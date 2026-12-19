@@ -1,0 +1,854 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
+)
+
+type fixedClock struct{ now time.Time }
+
+func (c *fixedClock) Now() time.Time { return c.now }
+
+// memStore embeds Store so tests only implement the methods they exercise.
+type memStore struct {
+	Store
+	mu              sync.Mutex
+	settings        domain.Settings
+	entries         []domain.Entry
+	accounts        map[int64][]domain.Account
+	chains          []domain.Chain
+	chainSeq        int64
+	candidates      map[int64][]domain.ChainCandidate
+	candidateHealth map[int64]domain.PathHealthIndex
+	zones           []domain.Zone
+	configs         []domain.NodeConfig
+	health          domain.HealthIndex
+	quality         map[domain.NodeKey]domain.NodeQualityState
+	events          []domain.Event
+	logs            []domain.LogEntry
+}
+
+func newMemStore() *memStore {
+	return &memStore{
+		settings:        domain.DefaultSettings(),
+		accounts:        map[int64][]domain.Account{},
+		health:          domain.HealthIndex{},
+		quality:         map[domain.NodeKey]domain.NodeQualityState{},
+		candidates:      map[int64][]domain.ChainCandidate{},
+		candidateHealth: map[int64]domain.PathHealthIndex{},
+	}
+}
+
+func (s *memStore) ListEntries(ctx context.Context) ([]domain.Entry, error) {
+	return append([]domain.Entry(nil), s.entries...), nil
+}
+func (s *memStore) ListAccounts(ctx context.Context, entryID int64) ([]domain.Account, error) {
+	return append([]domain.Account(nil), s.accounts[entryID]...), nil
+}
+func (s *memStore) ListChains(ctx context.Context) ([]domain.Chain, error) {
+	return append([]domain.Chain(nil), s.chains...), nil
+}
+func (s *memStore) ListNodes(ctx context.Context, filter NodeFilter, page Page) ([]domain.Node, string, error) {
+	return []domain.Node{}, "", nil
+}
+func (s *memStore) ListSources(ctx context.Context) ([]domain.Source, error) {
+	return []domain.Source{}, nil
+}
+func (s *memStore) GetChain(ctx context.Context, id int64) (domain.Chain, error) {
+	for _, c := range s.chains {
+		if c.ID == id {
+			return c, nil
+		}
+	}
+	return domain.Chain{}, domain.ErrNotFound
+}
+func (s *memStore) CreateChain(ctx context.Context, chain domain.Chain) (domain.Chain, error) {
+	chain = chain.Normalize()
+	if err := chain.Validate(); err != nil {
+		return domain.Chain{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.chainSeq++
+	chain.ID = s.chainSeq
+	chain.Revision = "1"
+	s.chains = append(s.chains, chain)
+	return chain, nil
+}
+func (s *memStore) UpdateChain(ctx context.Context, id int64, expectRevision string, mutate func(*domain.Chain) error) (domain.Chain, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.chains {
+		if s.chains[i].ID != id {
+			continue
+		}
+		if expectRevision != "" && expectRevision != s.chains[i].Revision {
+			return domain.Chain{}, &domain.PreconditionError{Revision: s.chains[i].Revision}
+		}
+		c := s.chains[i]
+		if err := mutate(&c); err != nil {
+			return domain.Chain{}, err
+		}
+		c.ID = id
+		c = c.Normalize()
+		if err := c.Validate(); err != nil {
+			return domain.Chain{}, err
+		}
+		s.chains[i] = c
+		return c, nil
+	}
+	return domain.Chain{}, domain.ErrNotFound
+}
+func (s *memStore) DeleteChain(ctx context.Context, id int64, expectRevision string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.chains {
+		if s.chains[i].ID == id {
+			s.chains = append(s.chains[:i], s.chains[i+1:]...)
+			return nil
+		}
+	}
+	return domain.ErrNotFound
+}
+func (s *memStore) SetChainHealth(ctx context.Context, chainID int64, health domain.Health) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.chains {
+		if s.chains[i].ID == chainID {
+			s.chains[i].Health = health
+			return nil
+		}
+	}
+	return domain.ErrNotFound
+}
+func (s *memStore) SetChainCandidatesUpdatedAt(ctx context.Context, chainID int64, at time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.chains {
+		if s.chains[i].ID == chainID {
+			if at.IsZero() {
+				at = time.Now().UTC()
+			}
+			v := at
+			s.chains[i].CandidatesUpdatedAt = &v
+			return nil
+		}
+	}
+	return domain.ErrNotFound
+}
+func (s *memStore) ReplaceChainCandidates(ctx context.Context, chainID int64, candidates []domain.ChainCandidate) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	found := false
+	for _, c := range s.chains {
+		if c.ID == chainID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return domain.ErrNotFound
+	}
+	old := map[string]int64{}
+	var nextID int64
+	for _, c := range s.candidates[chainID] {
+		old[c.PathKey] = c.ID
+		if c.ID >= nextID {
+			nextID = c.ID + 1
+		}
+	}
+	if nextID == 0 {
+		nextID = 1
+	}
+	out := make([]domain.ChainCandidate, len(candidates))
+	for i, c := range candidates {
+		c.ChainID = chainID
+		c.Active = true
+		if id, ok := old[c.PathKey]; ok {
+			c.ID = id
+		} else {
+			c.ID = nextID
+			nextID++
+		}
+		out[i] = c
+	}
+	s.candidates[chainID] = out
+	return nil
+}
+func (s *memStore) ListChainCandidates(ctx context.Context, chainID int64) ([]domain.ChainCandidate, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	found := false
+	for _, c := range s.chains {
+		if c.ID == chainID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, domain.ErrNotFound
+	}
+	out := make([]domain.ChainCandidate, 0, len(s.candidates[chainID]))
+	for _, c := range s.candidates[chainID] {
+		c.Hops = append([]domain.NodeKey(nil), c.Hops...)
+		c.Health = domain.ChainCandidateHealth{State: domain.HealthUnknown}
+		if h, ok := s.candidateHealth[chainID][c.PathKey]; ok {
+			c.Health = h
+		}
+		out = append(out, c)
+	}
+	return out, nil
+}
+func (s *memStore) GetChainCandidateHealth(ctx context.Context, chainID int64) (domain.PathHealthIndex, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := domain.PathHealthIndex{}
+	for k, v := range s.candidateHealth[chainID] {
+		out[k] = v
+	}
+	return out, nil
+}
+func (s *memStore) SetChainCandidateHealth(ctx context.Context, chainID int64, pathKey string, health domain.ChainCandidateHealth) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	found := false
+	for _, c := range s.candidates[chainID] {
+		if c.PathKey == pathKey {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return domain.ErrNotFound
+	}
+	if s.candidateHealth[chainID] == nil {
+		s.candidateHealth[chainID] = domain.PathHealthIndex{}
+	}
+	s.candidateHealth[chainID][pathKey] = health
+	return nil
+}
+func (s *memStore) SetChainCandidateHealthBatch(ctx context.Context, chainID int64, landing domain.NodeKey, health map[string]domain.ChainCandidateHealth) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var chain *domain.Chain
+	for i := range s.chains {
+		if s.chains[i].ID == chainID {
+			c := s.chains[i]
+			chain = &c
+			break
+		}
+	}
+	if chain == nil {
+		return domain.ErrNotFound
+	}
+	if chain.Mode != domain.ChainModeNode {
+		return domain.ErrConflict
+	}
+	if chain.LandingNodeKey != landing {
+		return domain.ErrConflict
+	}
+	normalized := make(map[string]domain.ChainCandidateHealth, len(health))
+	for pathKey, h := range health {
+		if h.State == "" {
+			h.State = domain.HealthUnknown
+		}
+		if !h.State.Valid() {
+			return domain.ErrInvalid
+		}
+		found := false
+		for _, c := range s.candidates[chainID] {
+			if c.PathKey != pathKey || !c.Active {
+				continue
+			}
+			if err := domain.ValidateNodeChainCandidate(chainID, landing, c.Hops); err != nil {
+				return err
+			}
+			if domain.NodeChainPathKey(chainID, landing, c.Hops) != pathKey {
+				return domain.ErrInvalid
+			}
+			found = true
+			break
+		}
+		if !found {
+			return domain.ErrNotFound
+		}
+		normalized[pathKey] = h
+	}
+	if s.candidateHealth[chainID] == nil {
+		s.candidateHealth[chainID] = domain.PathHealthIndex{}
+	}
+	for pathKey, h := range normalized {
+		s.candidateHealth[chainID][pathKey] = h
+	}
+	return nil
+}
+func (s *memStore) ListZones(ctx context.Context) ([]domain.Zone, error) {
+	return append([]domain.Zone(nil), s.zones...), nil
+}
+func (s *memStore) ListNodeConfigs(ctx context.Context) ([]domain.NodeConfig, error) {
+	return append([]domain.NodeConfig(nil), s.configs...), nil
+}
+func (s *memStore) GetNodeConfig(ctx context.Context, key domain.NodeKey) (domain.NodeConfig, error) {
+	for _, cfg := range s.configs {
+		if cfg.Key == key {
+			return cfg, nil
+		}
+	}
+	return domain.NodeConfig{}, domain.ErrNotFound
+}
+func (s *memStore) GetNodeQualityState(ctx context.Context, key domain.NodeKey) (domain.NodeQualityState, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q, ok := s.quality[key]
+	return q, ok, nil
+}
+func (s *memStore) ListNodeQualityStates(ctx context.Context) ([]domain.NodeQualityState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]domain.NodeQualityState, 0, len(s.quality))
+	for _, q := range s.quality {
+		out = append(out, q)
+	}
+	return out, nil
+}
+func (s *memStore) SetNodeQualityState(ctx context.Context, state domain.NodeQualityState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.quality == nil {
+		s.quality = map[domain.NodeKey]domain.NodeQualityState{}
+	}
+	s.quality[state.NodeKey] = state
+	return nil
+}
+func (s *memStore) DeleteNodeQualityState(ctx context.Context, key domain.NodeKey) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.quality, key)
+	return nil
+}
+func (s *memStore) GetHealthIndex(ctx context.Context) (domain.HealthIndex, error) {
+	out := domain.HealthIndex{}
+	for k, v := range s.health {
+		out[k] = v
+	}
+	return out, nil
+}
+func (s *memStore) GetSettings(ctx context.Context) (domain.Settings, error) {
+	return s.settings, nil
+}
+func (s *memStore) UpdateSettings(ctx context.Context, expectRevision string, mutate func(*domain.Settings) error) (domain.Settings, error) {
+	cur := s.settings
+	if expectRevision != "" && expectRevision != cur.Revision {
+		return domain.Settings{}, &domain.PreconditionError{Revision: cur.Revision}
+	}
+	if err := mutate(&cur); err != nil {
+		return domain.Settings{}, err
+	}
+	s.settings = cur
+	return cur, nil
+}
+func (s *memStore) AppendEvent(ctx context.Context, evt domain.Event) (domain.Event, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	evt.Seq = int64(len(s.events) + 1)
+	s.events = append(s.events, evt)
+	return evt, nil
+}
+func (s *memStore) ListEvents(ctx context.Context, afterSeq int64, limit int) ([]domain.Event, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]domain.Event, 0, limit)
+	for _, e := range s.events {
+		if e.Seq > afterSeq {
+			out = append(out, e)
+			if len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+func (s *memStore) LatestEventSeq(ctx context.Context) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return int64(len(s.events)), nil
+}
+func (s *memStore) AppendLog(ctx context.Context, entry domain.LogEntry) (domain.LogEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry.Seq = int64(len(s.logs) + 1)
+	s.logs = append(s.logs, entry)
+	return entry, nil
+}
+
+func recvMsg(t *testing.T, ch <-chan StreamMessage, timeout time.Duration) StreamMessage {
+	t.Helper()
+	select {
+	case m, ok := <-ch:
+		if !ok {
+			t.Fatal("stream channel closed")
+		}
+		return m
+	case <-time.After(timeout):
+		t.Fatal("timed out waiting for stream message")
+	}
+	return StreamMessage{}
+}
+
+func TestHubPublishSubscribeChannels(t *testing.T) {
+	clk := &fixedClock{now: time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)}
+	store := newMemStore()
+	hub := NewHub(clk, store)
+
+	all, unsubAll := hub.Subscribe([]string{"events", "operations"}, 0)
+	defer unsubAll()
+	opsOnly, unsubOps := hub.Subscribe([]string{"operations"}, 0)
+	defer unsubOps()
+	logsOnly, unsubLogs := hub.Subscribe([]string{"logs"}, 0)
+	defer unsubLogs()
+
+	if err := hub.Publish(context.Background(), domain.Event{Type: domain.EventEngineRebuilt, Data: map[string]any{"hash": "abc"}}); err != nil {
+		t.Fatal(err)
+	}
+	msg := recvMsg(t, all, time.Second)
+	if msg.Event != domain.EventEngineRebuilt || msg.ID != 1 || msg.Log {
+		t.Fatalf("unexpected message: %+v", msg)
+	}
+	var evt domain.Event
+	if err := json.Unmarshal(msg.Data, &evt); err != nil || evt.Seq != 1 || evt.Data["hash"] != "abc" {
+		t.Fatalf("bad event data %s: %v", msg.Data, err)
+	}
+
+	// Operation events only reach the operations channel.
+	if err := hub.Publish(context.Background(), domain.Event{Type: domain.EventOperationUpdated, Data: map[string]any{"id": "op_1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if m := recvMsg(t, opsOnly, time.Second); m.Event != domain.EventOperationUpdated || m.ID != 2 {
+		t.Fatalf("ops message: %+v", m)
+	}
+	if m := recvMsg(t, all, time.Second); m.ID != 2 {
+		t.Fatalf("all message: %+v", m)
+	}
+
+	// Logs are persisted, streamed without id, and only to the logs channel.
+	hub.PublishLog(context.Background(), domain.LogEntry{Level: "info", Message: "hello"})
+	logMsg := recvMsg(t, logsOnly, time.Second)
+	if !logMsg.Log || logMsg.ID != 0 || logMsg.Event != domain.EventLog {
+		t.Fatalf("log message: %+v", logMsg)
+	}
+	var logged domain.LogEntry
+	if err := json.Unmarshal(logMsg.Data, &logged); err != nil || logged.Message != "hello" || logged.Seq != 1 {
+		t.Fatalf("log data: %s err=%v", logMsg.Data, err)
+	}
+	_ = logged
+}
+
+func TestHubReplayAndGap(t *testing.T) {
+	clk := &fixedClock{now: time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)}
+	store := newMemStore()
+	hub := NewHub(clk, store)
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		if err := hub.Publish(ctx, domain.Event{Type: domain.EventSettingsChanged}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sub, unsub := hub.Subscribe([]string{"events"}, 1)
+	defer unsub()
+	m := recvMsg(t, sub, time.Second)
+	if m.ID != 2 {
+		t.Fatalf("replay first id = %d, want 2", m.ID)
+	}
+	m = recvMsg(t, sub, time.Second)
+	if m.ID != 3 {
+		t.Fatalf("replay second id = %d, want 3", m.ID)
+	}
+
+	// Push past the replay window and verify stream.gap precedes replay.
+	store.mu.Lock()
+	base := len(store.events)
+	store.mu.Unlock()
+	for i := 0; i < StreamReplayWindow+10; i++ {
+		if err := hub.Publish(ctx, domain.Event{Type: domain.EventSettingsChanged}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	latest := hub.LatestSeq()
+	gapSub, unsubGap := hub.Subscribe([]string{"events"}, 1)
+	defer unsubGap()
+	first := recvMsg(t, gapSub, 2*time.Second)
+	if first.Event != domain.EventStreamGap {
+		t.Fatalf("first message = %q, want stream.gap", first.Event)
+	}
+	var gap struct {
+		LatestSeq int64 `json:"latest_seq"`
+		Window    int   `json:"window"`
+	}
+	if err := json.Unmarshal(first.Data, &gap); err != nil || gap.LatestSeq != latest || gap.Window != StreamReplayWindow {
+		t.Fatalf("gap payload = %s err=%v latest=%d", first.Data, err, latest)
+	}
+	_ = base
+}
+
+func TestHubSlowConsumerDisconnected(t *testing.T) {
+	clk := &fixedClock{now: time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)}
+	store := newMemStore()
+	hub := NewHub(clk, store)
+	sub, unsub := hub.Subscribe([]string{"events"}, 0)
+	defer unsub()
+	ctx := context.Background()
+	for i := 0; i < StreamSubscriberBuffer+20; i++ {
+		if err := hub.Publish(ctx, domain.Event{Type: domain.EventSettingsChanged, At: clk.now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Drain: the channel was closed after overflowing.
+	count := 0
+	for {
+		select {
+		case _, ok := <-sub:
+			if !ok {
+				if count != StreamSubscriberBuffer {
+					t.Fatalf("received %d then closed, want %d", count, StreamSubscriberBuffer)
+				}
+				return
+			}
+			count++
+		case <-time.After(time.Second):
+			t.Fatalf("slow consumer channel not closed after %d messages", count)
+		}
+	}
+}
+
+type fakeEngine struct {
+	mu         sync.Mutex
+	status     EngineStatus
+	applyCalls int
+	buildErr   error
+	lastPolicy domain.PolicySnapshot
+	lastHealth domain.HealthIndex
+	setPolicy  int
+	setHealth  int
+}
+
+func (e *fakeEngine) BuildSpec(in EngineInput) (domain.EngineSpec, error) {
+	if e.buildErr != nil {
+		return domain.EngineSpec{}, e.buildErr
+	}
+	spec := domain.EngineSpec{BuilderVersion: "builder-test", SingBoxVersion: "1.14.9", Outbounds: []domain.OutboundSpec{}}
+	for _, n := range in.Nodes {
+		if n.Disabled {
+			continue
+		}
+		spec.Outbounds = append(spec.Outbounds, domain.OutboundSpec{
+			Tag: "n:" + string(n.Key), Type: n.Protocol, Server: n.Server, ServerPort: uint16(n.Port),
+			Options: map[string]any{"country": n.Country},
+		})
+	}
+	return spec, nil
+}
+
+func (e *fakeEngine) Apply(ctx context.Context, spec domain.EngineSpec) (EngineStatus, error) {
+	if e.buildErr != nil {
+		return e.status, e.buildErr
+	}
+	hash, err := domain.EngineHash(spec)
+	if err != nil {
+		return EngineStatus{}, err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.applyCalls++
+	e.status = EngineStatus{Hash: hash, State: EngineStateReady, Generation: int64(e.applyCalls), Outbounds: len(spec.Outbounds)}
+	return e.status, nil
+}
+
+func (e *fakeEngine) SetPolicy(snapshot domain.PolicySnapshot) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.setPolicy++
+	e.lastPolicy = snapshot
+}
+
+func (e *fakeEngine) SetHealth(index domain.HealthIndex) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.setHealth++
+	e.lastHealth = index
+}
+
+func (e *fakeEngine) Status() EngineStatus {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.status
+}
+
+func (e *fakeEngine) Close() error { return nil }
+
+func newTestApp(t *testing.T, store *memStore, engine EngineRuntime) *App {
+	t.Helper()
+	clock := &fixedClock{now: time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)}
+	a, err := New(Deps{Clock: clock, Store: store, Engine: engine})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func TestCatalogRevisionStableAndPolicyOnly(t *testing.T) {
+	store := newMemStore()
+	store.entries = []domain.Entry{{ID: 1, Name: "p", ListenHost: "127.0.0.1", Port: 18080, Mode: domain.EntryModeSticky}}
+	store.configs = []domain.NodeConfig{
+		{Key: "nk_a", Protocol: "vless", Server: "a.example", Port: 443, Country: "JP", SourceIDs: []int64{1}},
+		{Key: "nk_b", Protocol: "trojan", Server: "b.example", Port: 443, Country: "US", SourceIDs: []int64{2}, Disabled: true},
+	}
+	engine := &fakeEngine{}
+	a := newTestApp(t, store, engine)
+	ctx := context.Background()
+	s1, err := a.Catalog.BuildPolicy(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s1.Revision == "" {
+		t.Fatalf("empty revision")
+	}
+	if len(s1.Nodes) != 2 || s1.Nodes[0].Key != "nk_a" {
+		t.Fatalf("routes = %+v", s1.Nodes)
+	}
+	// Health changes never affect the policy revision.
+	store.health["nk_a"] = domain.Health{State: domain.HealthDown}
+	s2, err := a.Catalog.BuildPolicy(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s2.Revision != s1.Revision {
+		t.Fatalf("health changed policy revision: %s vs %s", s1.Revision, s2.Revision)
+	}
+	if s2.GeneratedAt.IsZero() {
+		t.Fatal("generated_at not set")
+	}
+	// Policy change changes the revision.
+	store.entries[0].Mode = domain.EntryModeRandom
+	s3, err := a.Catalog.BuildPolicy(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s3.Revision == s1.Revision {
+		t.Fatalf("policy change did not change revision")
+	}
+	// Entry order must not matter for the revision.
+	store.entries = append(store.entries, domain.Entry{ID: 2, Name: "q", ListenHost: "127.0.0.1", Port: 18081, Mode: domain.EntryModeSticky})
+	s4, _ := a.Catalog.BuildPolicy(ctx)
+	store.entries[0], store.entries[1] = store.entries[1], store.entries[0]
+	s5, _ := a.Catalog.BuildPolicy(ctx)
+	if s4.Revision != s5.Revision {
+		t.Fatalf("entry order changed revision")
+	}
+}
+
+func TestEngineReconcileSkipsUnchangedHash(t *testing.T) {
+	store := newMemStore()
+	store.entries = []domain.Entry{{ID: 1, Name: "p", ListenHost: "127.0.0.1", Port: 18080, Mode: domain.EntryModeSticky}}
+	store.configs = []domain.NodeConfig{
+		{Key: "nk_a", Protocol: "vless", Server: "a.example", Port: 443, Country: "JP", SourceIDs: []int64{1}},
+	}
+	engine := &fakeEngine{}
+	a := newTestApp(t, store, engine)
+	ctx := context.Background()
+	st, err := a.EngineService.Reconcile(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if engine.applyCalls != 1 || st.State != EngineStateReady || st.Hash == "" {
+		t.Fatalf("first reconcile: calls=%d status=%+v", engine.applyCalls, st)
+	}
+	if engine.setPolicy == 0 || engine.setHealth == 0 {
+		t.Fatalf("runtime did not receive policy/health: %d/%d", engine.setPolicy, engine.setHealth)
+	}
+	// Same configs but different policy -> hash unchanged, no rebuild.
+	store.entries[0].Name = "renamed"
+	st2, err := a.EngineService.Reconcile(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if engine.applyCalls != 1 {
+		t.Fatalf("policy-only change rebuilt engine: applyCalls=%d", engine.applyCalls)
+	}
+	if st2.Hash != st.Hash {
+		t.Fatalf("hash changed on policy-only edit")
+	}
+	// Health changes never reach Apply.
+	store.health["nk_a"] = domain.Health{State: domain.HealthDown}
+	if _, err := a.EngineService.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if engine.applyCalls != 1 {
+		t.Fatalf("health change rebuilt engine")
+	}
+	// Node config change -> hash changes -> Apply.
+	store.configs[0].Server = "changed.example"
+	if _, err := a.EngineService.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if engine.applyCalls != 2 {
+		t.Fatalf("config change did not rebuild: applyCalls=%d", engine.applyCalls)
+	}
+}
+
+func TestEngineBuildFailureRetainsOldStatus(t *testing.T) {
+	store := newMemStore()
+	store.configs = []domain.NodeConfig{{Key: "nk_a", Protocol: "vless", Server: "a.example", Port: 443}}
+	engine := &fakeEngine{}
+	a := newTestApp(t, store, engine)
+	ctx := context.Background()
+	if _, err := a.EngineService.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old := engine.Status()
+	engine.buildErr = errors.New("boom")
+	_, err := a.EngineService.Reconcile(ctx)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	code, _ := CodeOf(err)
+	if code != CodeEngineBuildFailed {
+		t.Fatalf("code = %q, want engine_build_failed", code)
+	}
+	if engine.Status().Hash != old.Hash || engine.Status().State != old.State {
+		t.Fatalf("old engine status not retained")
+	}
+	// The failure event was persisted.
+	found := false
+	for _, e := range store.events {
+		if e.Type == domain.EventEngineBuildFailed {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("engine.build_failed event not published")
+	}
+}
+
+func TestSettingsPatchValidation(t *testing.T) {
+	store := newMemStore()
+	store.settings.Revision = "rev_1"
+	engine := &fakeEngine{}
+	a := newTestApp(t, store, engine)
+	ctx := context.Background()
+	if _, err := a.Settings.Patch(ctx, "", map[string]any{"log_level": "debug"}); err == nil {
+		t.Fatal("missing If-Match accepted")
+	}
+	if _, err := a.Settings.Patch(ctx, "rev_1", map[string]any{"unknown": 1}); err == nil {
+		t.Fatal("unknown key accepted")
+	}
+	if _, err := a.Settings.Patch(ctx, "rev_1", map[string]any{"probe_concurrency": 0}); err == nil {
+		t.Fatal("invalid value accepted")
+	}
+	got, err := a.Settings.Patch(ctx, "rev_1", map[string]any{"log_level": "debug", "probe_down_after": 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.LogLevel != "debug" || got.ProbeDownAfter != 5 {
+		t.Fatalf("patch not applied: %+v", got)
+	}
+}
+
+type fakeAsyncEngine struct {
+	*fakeEngine
+	requested []domain.EngineSpec
+}
+
+func (e *fakeAsyncEngine) RequestReconcile(spec domain.EngineSpec) {
+	e.requested = append(e.requested, spec)
+}
+
+func TestEngineReconcileUsesRequestReconcile(t *testing.T) {
+	store := newMemStore()
+	store.configs = []domain.NodeConfig{{Key: "nk_a", Protocol: "vless", Server: "a.example", Port: 443}}
+	async := &fakeAsyncEngine{fakeEngine: &fakeEngine{}}
+	a := newTestApp(t, store, async)
+	ctx := context.Background()
+	if _, err := a.EngineService.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(async.requested) != 1 {
+		t.Fatalf("RequestReconcile calls = %d, want 1", len(async.requested))
+	}
+	if async.applyCalls != 0 {
+		t.Fatalf("synchronous Apply must not be called when RequestReconcile is available")
+	}
+	// The queued spec is the desired spec; simulate the worker finishing, then
+	// reconcile again: same hash ready must be a no-op.
+	if _, err := async.Apply(ctx, async.requested[0]); err != nil {
+		t.Fatal(err)
+	}
+	st, err := a.EngineService.Reconcile(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(async.requested) != 1 {
+		t.Fatalf("unchanged ready engine was re-queued: %d", len(async.requested))
+	}
+	if st.Hash == "" || st.State != EngineStateReady {
+		t.Fatalf("status = %+v, want ready with hash", st)
+	}
+}
+
+type fakeListeners struct {
+	status map[int64]domain.ListenerStatus
+}
+
+func (f *fakeListeners) Sync(ctx context.Context, entries []domain.Entry) (map[int64]domain.ListenerStatus, error) {
+	return f.status, nil
+}
+func (f *fakeListeners) Status() map[int64]domain.ListenerStatus { return f.status }
+func (f *fakeListeners) Close(ctx context.Context) error         { return nil }
+
+type fakeDetailSource struct {
+	details map[int64]ListenerDetail
+}
+
+func (f fakeDetailSource) ListenerDetail(id int64) (ListenerDetail, bool) {
+	d, ok := f.details[id]
+	return d, ok
+}
+
+func TestListenerDetailCodeSurfaced(t *testing.T) {
+	store := newMemStore()
+	store.entries = []domain.Entry{{ID: 3, Name: "p3", ListenHost: "127.0.0.1", Port: 18083, Mode: domain.EntryModeSticky}}
+	listeners := &fakeListeners{status: map[int64]domain.ListenerStatus{
+		3: {State: domain.ListenerError, Error: "address already in use"},
+	}}
+	clock := &fixedClock{now: time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)}
+	a, err := New(Deps{
+		Clock:     clock,
+		Store:     store,
+		Listeners: listeners,
+		ListenerDetails: fakeDetailSource{details: map[int64]ListenerDetail{
+			3: {Code: "port_in_use", Addr: "127.0.0.1:18083"},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	statuses := a.ListenerStatuses()
+	if statuses[3].Code != "port_in_use" || statuses[3].Addr != "127.0.0.1:18083" {
+		t.Fatalf("ListenerStatuses lost detail: %+v", statuses[3])
+	}
+	if listeners.status[3].Code != "" {
+		t.Fatalf("manager map mutated: %+v", listeners.status[3])
+	}
+	entries, err := a.Entries.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entries[0].Listener.Code != "port_in_use" || entries[0].Listener.Addr != "127.0.0.1:18083" {
+		t.Fatalf("entry listener detail not overlaid: %+v", entries[0].Listener)
+	}
+}

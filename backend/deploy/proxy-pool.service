@@ -1,0 +1,37 @@
+[Unit]
+Description=proxy-pool control plane and proxy entry listeners
+Documentation=file:/etc/proxy-pool/README
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=proxy-pool
+Group=proxy-pool
+# Keep the admin token in /etc/proxy-pool/poold.env (chmod 600, owned by root):
+#   POOL_ADMIN_TOKEN_FILE=/etc/proxy-pool/admin-token
+EnvironmentFile=-/etc/proxy-pool/poold.env
+ExecStart=/usr/local/bin/poold --listen 127.0.0.1:8080 --data-dir /var/lib/proxy-pool --log-level info
+Restart=on-failure
+RestartSec=2s
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+LimitNOFILE=65536
+
+# Sandboxing: read-only system, only the data directory is writable.
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/proxy-pool
+StateDirectory=proxy-pool
+StateDirectoryMode=0700
+PrivateTmp=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+RemoveIPC=true
+
+[Install]
+WantedBy=multi-user.target

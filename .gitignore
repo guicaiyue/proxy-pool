@@ -1,14 +1,36 @@
-.venv/
-__pycache__/
-*.pyc
-bin/
-.env
-runtime/
-configs/
-nohup.out
-*.log
-# 二开本地副产物（截图、临时配置），不进仓库
-.local/
+# old mihomo-pool leftovers (kept on disk only, not part of the rewrite)
+/.env
+/.systemd-unit
+/bin/
+/configs/
+/runtime/
+/.local/
+/.venv/
+/__pycache__/
+/tests/__pycache__/
+/tools/__pycache__/
+/secrets/
+/data/
+/dev-screens/
 
-# deploy/install-unit.sh 写的 unit 名（本机运行时产物）
-.systemd-unit
+# Go
+/backend/bin/
+/backend/data/
+/backend/tmp/
+/backend/poold
+/backend/internal/web/dist/*
+!/backend/internal/web/dist/.gitkeep
+
+# Local tooling caches
+.dsh/**/__pycache__/
+scripts/ci/__pycache__/
+
+# Frontend
+/frontend/node_modules/
+/frontend/**/node_modules/
+/frontend/**/dist/
+/frontend/**/.vite/
+/frontend/coverage/
+/frontend/playwright-report/
+/frontend/test-results/
+/frontend/apps/console/e2e/.artifacts/

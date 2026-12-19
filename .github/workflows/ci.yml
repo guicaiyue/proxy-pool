@@ -1,66 +1,220 @@
-name: CI
+name: ci
 
-# 这个仓库的门禁一直是本机手动跑的三条命令；CI 只是把它们搬到每次 PR 上，
-# 目的只有一个：别人（或机器人）提的 PR 在合并前必须真的绿过。
+# Continuous integration for the Go backend, React frontend, and container image.
 #
-# 注意 bin/ 在 .gitignore 里：不先把内核下载下来，`test_generated_config_passes_mihomo_t`
-# 会 skip —— SKIP 不算通过，所以这里必须显式下载。
+# Triggers deliberately have NO paths filters: every push and PR runs the full
+# gate (build config, backend, frontend, image build + smoke).
+#   push / PR                 -> build checks + image build & smoke; NO push
+#   push tag v*               -> above + push image (full 40-char sha, v* tag, latest)
+#   workflow_dispatch         -> above; publish=true pushes (full sha + latest)
+#   schedule (18:00 UTC)      -> nightly e2e only
+#
+# Release policy: only a pushed v* tag, or workflow_dispatch with inputs.publish
+# == true, pushes the image. Default-branch pushes, other branch pushes and PRs
+# never push and never move :latest. The immutable tag is always the full
+# 40-character commit SHA (same contract used for rollback).
 on:
   push:
-    branches: [master]
   pull_request:
-    branches: [master]
+  schedule:
+    - cron: '0 18 * * *'
   workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Build, smoke-test and push the image (same as a v* tag)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  gate:
+  check-build-config:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v4
+      - name: build config single-source checks
+        run: make check-build-config
+      - name: skill regression tests
+        run: make check-skill
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
+  check-go:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
         with:
-          python-version: "3.12"
-
-      - name: Set up Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: "20"
-
-      - name: Install python deps
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - name: install golangci-lint
         run: |
-          python -m venv .venv
-          .venv/bin/pip install --quiet pyyaml
+          set -euo pipefail
+          bin_dir="$(go env GOPATH)/bin"
+          curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/HEAD/install.sh \
+            | sh -s -- -b "$bin_dir" v2.16.0
+          echo "$bin_dir" >> "$GITHUB_PATH"
+      - name: check-go (gofmt/vet/golangci-lint/archtest/unit)
+        run: make check-go
+      - name: check-api (oapi-codegen drift)
+        run: make check-api
+      - name: build-backend
+        run: make build-backend
 
-      - name: Fetch mihomo kernel (bin/ 不进仓库，缺了内核用例会 skip)
+  check-web:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: frontend/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: frontend/.nvmrc
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - name: install
+        run: pnpm install --frozen-lockfile
+        working-directory: frontend
+      - name: check-web (gen:check/lint/lint:deps/typecheck/test)
+        run: make check-web
+      - name: build-web
+        run: make build-web
+
+  image:
+    needs: [check-build-config, check-go, check-web]
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v4
+      - name: Compute image metadata
+        id: meta
         env:
-          MIHOMO_VERSION: ${{ vars.MIHOMO_VERSION || 'v1.19.34' }}
+          REGISTRY_OVERRIDE: ${{ vars.REGISTRY }}
+          IMAGE_NAME_OVERRIDE: ${{ vars.IMAGE_NAME }}
+          PUBLISH: ${{ inputs.publish }}
         run: |
-          set -eu
-          mkdir -p bin
-          url="https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-linux-amd64-compatible-${MIHOMO_VERSION}.gz"
-          curl -fsSL --retry 3 -o /tmp/mihomo.gz "$url"
-          gunzip -c /tmp/mihomo.gz > bin/mihomo
-          chmod 755 bin/mihomo
-          ./bin/mihomo -v
+          set -euo pipefail
+          registry="${REGISTRY_OVERRIDE:-ghcr.io}"
+          image_name="${IMAGE_NAME_OVERRIDE:-$GITHUB_REPOSITORY}"
+          registry="$(printf '%s' "$registry" | tr '[:upper:]' '[:lower:]')"
+          image_name="$(printf '%s' "$image_name" | tr '[:upper:]' '[:lower:]')"
+          image="${registry}/${image_name}"
 
-      # run_all 把 SKIP 当失败：少了 node 或 bin/mihomo，相关用例会 skip 而不是红，
-      # 这里就会退出 1。所以上面两步（装 node、取内核）不是「顺手」，是门禁的一部分。
-      - name: Tests
-        run: .venv/bin/python tests/run_all.py
+          commit="$(git rev-parse HEAD)"
+          date="$(git show -s --format=%cI HEAD)"
+          source_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
 
-      - name: UI audit
-        run: node tools/ui-audit.mjs
+          push=false
+          version="$commit"
+          release_ref=""
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            case "$GITHUB_REF" in
+              refs/tags/v*) push=true; release_ref="$GITHUB_REF_NAME" ;;
+            esac
+          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "${PUBLISH:-false}" = "true" ]; then
+            push=true
+            case "$GITHUB_REF" in
+              refs/tags/v*) release_ref="$GITHUB_REF_NAME" ;;
+            esac
+          fi
 
-      - name: Contrast check
-        run: node tools/contrast-check.mjs
+          extra_tags=""
+          if [ -n "$release_ref" ]; then
+            version="$release_ref"
+            extra_tags="latest $release_ref"
+          elif [ "$push" = "true" ]; then
+            extra_tags="latest"
+          fi
+
+          # Immutable tag is always the full 40-char commit SHA; never shorten it.
+          tags="$commit"
+          if [ -n "$extra_tags" ]; then
+            tags="$tags $extra_tags"
+          fi
+
+          {
+            echo "registry=$registry"
+            echo "image=$image"
+            echo "version=$version"
+            echo "commit=$commit"
+            echo "date=$date"
+            echo "source_url=$source_url"
+            echo "push=$push"
+            echo "tags=$tags"
+            echo "extra_tags=$extra_tags"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build image (load locally, with release tags when applicable)
+        env:
+          IMAGE_REPO: ${{ steps.meta.outputs.image }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          BUILD_DATE: ${{ steps.meta.outputs.date }}
+          SOURCE_URL: ${{ steps.meta.outputs.source_url }}
+          EXTRA_TAGS: ${{ steps.meta.outputs.extra_tags }}
+          CACHE_FROM: type=gha,scope=image
+          CACHE_TO: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=image' || '' }}
+        run: |
+          set -euo pipefail
+          make image \
+            IMAGE="$IMAGE_REPO" TAG="$COMMIT" \
+            VERSION="$VERSION" COMMIT="$COMMIT" DATE="$BUILD_DATE" SOURCE_URL="$SOURCE_URL" \
+            PLATFORMS=linux/amd64 LOAD=1 PUSH=0 \
+            EXTRA_TAGS="$EXTRA_TAGS" \
+            CACHE_FROM="$CACHE_FROM" CACHE_TO="$CACHE_TO"
+
+      - name: Smoke-test image
+        env:
+          IMAGE_REPO: ${{ steps.meta.outputs.image }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          BUILD_DATE: ${{ steps.meta.outputs.date }}
+          SOURCE_URL: ${{ steps.meta.outputs.source_url }}
+        run: |
+          set -euo pipefail
+          make image-smoke \
+            IMAGE="$IMAGE_REPO" TAG="$COMMIT" \
+            VERSION="$VERSION" COMMIT="$COMMIT" DATE="$BUILD_DATE" SOURCE_URL="$SOURCE_URL"
+
+      - name: Login to container registry
+        if: steps.meta.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ steps.meta.outputs.registry }}
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Push image tags (only after smoke passed)
+        if: steps.meta.outputs.push == 'true'
+        env:
+          IMAGE_REPO: ${{ steps.meta.outputs.image }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          for tag in $TAGS; do
+            docker push "${IMAGE_REPO}:${tag}"
+          done
+          echo "pushed: ${IMAGE_REPO} [$TAGS]"
+
+  e2e:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - name: e2e
+        run: make e2e

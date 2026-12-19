@@ -1,41 +1,61 @@
-# mihomo-pool 的 Docker 部署示例。
+# proxy-pool compose example (Docker Engine / NAS Container Manager).
+# Prepare once:
+#   printf 'POOL_ADMIN_TOKEN=%s\n' "$(openssl rand -hex 32)" > .env
+#   chmod 600 .env
+#   docker compose up -d --build
 #
-# 为什么用 host 网络：端口条目是运行期动态开的（20000-20999），逐个 publish 没有意义；
-# 面板 8006、内核 9095、本地 7893/17990 也都按固定端口互相找。
-#
-#   MPOOL_TOKEN=换成你的token docker compose up -d
-#
-# token 必须由使用者给（`:?` 会在没给时报错退出）：默认 token 等于没有 token。
+# The admin API is published to 127.0.0.1 only. Entry proxy ports are NOT
+# published by default; see the commented range below and docs/deploy.md.
 services:
-  mihomo-pool:
-    build: .
-    image: xirizhi/mihomo-pool:local
-    container_name: mihomo-pool
-    network_mode: host
+  proxy-pool:
+    build:
+      context: .
+      dockerfile: backend/deploy/Dockerfile
+      args:
+        VERSION: ${PROXY_POOL_VERSION:-dev}
+        COMMIT: ${PROXY_POOL_COMMIT:-}
+        DATE: ${PROXY_POOL_DATE:-}
+    image: ${PROXY_POOL_IMAGE:-proxy-pool}:${PROXY_POOL_TAG:-dev}
+    container_name: proxy-pool
+    init: true
     restart: unless-stopped
-    environment:
-      MPOOL_TOKEN: "${MPOOL_TOKEN:?请先设置 MPOOL_TOKEN}"
-      MPOOL_PORT: "8006"
-      MPOOL_PORT_RANGE: "20000-20999"
-      # 需要 subconverter 时填它的地址（容器内默认没有）
-      MPOOL_SUBCONVERTER: ""
+    stop_grace_period: 30s
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    user: "65532:65532"
+    ports:
+      - "127.0.0.1:8080:8080"
+      # Entry listeners must use listen_host 0.0.0.0 inside the container.
+      # Publish only the ports you actually create entries on (example range):
+      # - "21000-21099:21000-21099"
     volumes:
-      - mihomo-runtime:/app/runtime
-      - mihomo-configs:/app/configs
+      - proxy-pool-data:/data
+    environment:
+      POOL_LISTEN_ADDR: 0.0.0.0:8080
+      POOL_DATA_DIR: /data
+      POOL_LOG_LEVEL: info
+      # Compose reads POOL_ADMIN_TOKEN from the project .env (or the process
+      # environment). A Docker Compose file secret is bind-mounted with the
+      # host file's owner/mode, so a root-owned 0600 secret is unreadable by
+      # the non-root 65532 container user; use the env var here instead.
+      POOL_ADMIN_TOKEN: ${POOL_ADMIN_TOKEN:?POOL_ADMIN_TOKEN 未设置（写入 .env 或环境变量）}
+      # POOL_CORS_ORIGINS: ""         # optional comma list; disabled by default
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8006/health"]
+      test: ["CMD", "/usr/local/bin/poold", "-healthcheck"]
       interval: 30s
       timeout: 5s
+      start_period: 10s
       retries: 3
-      start_period: 25s
     logging:
-      # 面板日志按天写满磁盘是部署机经典事故；容器 stdout/stderr 只留 3×20m。
-      # 内核日志不在这里（它在 runtime/mihomo.log，由面板自己轮转，见 README「日志」）。
       driver: json-file
       options:
-        max-size: "20m"
+        max-size: "10m"
         max-file: "3"
 
 volumes:
-  mihomo-runtime:
-  mihomo-configs:
+  proxy-pool-data: {}

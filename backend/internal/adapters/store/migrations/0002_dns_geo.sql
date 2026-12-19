@@ -1,0 +1,16 @@
+-- 0002_dns_geo.sql — DNS configuration and richer exit profiles.
+--
+-- SQLite has no "ALTER TABLE ... ADD COLUMN IF NOT EXISTS", so the columns are
+-- added idempotently in Go by ensureColumns (called right after migrations):
+-- it inspects PRAGMA table_info and adds only the missing columns. This keeps
+-- the upgrade safe for old databases that partially gained columns manually.
+--
+-- nodes:
+--   dns_servers       TEXT NOT NULL DEFAULT '[]'   (node-level DNS override)
+-- node_profiles:
+--   latitude          REAL
+--   longitude         REAL
+--   network_type      TEXT NOT NULL DEFAULT ''
+--   geo_source        TEXT NOT NULL DEFAULT ''
+--   hosting           INTEGER NOT NULL DEFAULT 0
+--   proxy             INTEGER NOT NULL DEFAULT 0

@@ -1,0 +1,32 @@
+# proxy-pool
+
+单机多出口代理池：Go 后端（outbound-only 嵌入 sing-box）+ React 管理面板；分支 `rewrite/go` 是零兼容重写，旧 Python/mihomo 实现只在 `master` 历史，不迁移旧数据。
+
+## 怎么跑
+
+- 全量检查：`make check`（Go gofmt/vet/golangci-lint/archtest/unit + 前端 pnpm check）。
+- 构建配置/镜像/skill：`make check-build-config`、`make check-skill`、`make image`、`make image-smoke`。
+- 端到端：`make e2e`；构建二进制（内嵌前端）：`make build`。
+- 前端：`cd frontend && pnpm dev|check|e2e`；Node 版本以 `frontend/.nvmrc` 为准，pnpm 由 `frontend/package.json` 的 `packageManager` 固定；`golangci-lint` 需在 PATH。
+- 不引入 Nx/Turbo/Bazel；Makefile 是任务入口，CI 在 `.github/workflows/ci.yml`（PR/分支只构建+冒烟，`v*` tag 或手动 dispatch `publish=true` 才推 GHCR）。
+
+## 结构
+
+- 契约唯一源：`backend/api/openapi.yaml`；改后跑 `make gen-api` 与 `cd frontend && pnpm gen`，不要手改生成物。
+- 后端：`cmd/poold` 唯一装配；`internal/domain` 纯逻辑，`app` 用例，`runtime`/`entry`/`adapters/*` 分层由 `backend/tools/archtest` 强制；说明见 `docs/architecture.md`、`docs/data.md`、`docs/engine.md`。
+- 链路：`fixed`（显式 hops）、`auto`（整路径自动组合、端到端探测与容差滞回，opt-in）与 `node`（固定落地节点、只优化中转前缀、T1/T2/T3 分层调度）；设计与现状见 `docs/plans/chain-optimizer.md`、`docs/plans/node-chain-optimization.md`，API 以 `backend/api/openapi.yaml` 为准。
+- 前端：`apps/console`（路由 + features）与 `packages/{api-client,ui,config}`；features 只能通过 `index.ts` 对外。
+- 部署/CI/skill 见 `docs/deploy.md`；Agent skill 位于 `.dsh/skills/proxy-pool-ops/`，`pp` 只通过 HTTP API 操作。
+
+## 约定
+
+- 不改 `master` 旧实现，不做旧数据兼容。
+- 不提交 `.env`、`secrets/`、token 或运行态数据；根 compose 通过 `.env` 的 `POOL_ADMIN_TOKEN` 提供 token（不要用 0600 root 文件 secret，容器 65532 读不到）。
+- 不自行 `git commit/push`，除非用户明确要求；提交前跑相关门禁。
+- 旧目录 `bin/`、`configs/`、`runtime/`、`tests/`、`tools/`、`.local/`、`.venv/` 与 `dev-screens/` 是旧实现残留/验证截图，不是本分支代码；不要删除或纳入构建（`.gitignore`/`.dockerignore` 已处理）。
+- 数据库/设置变更必须兼容迁移；DNS 优先级为节点 > 第一个非空来源 > 全局 > local，变更需使 `EngineHash` 改变。
+
+## 当前状态（2026-12-19）
+
+- `rewrite/go` 工作树仍未提交（旧树文件 staged 删除、新树文件 untracked）；节点链路优化 v1/v2/v3 已实现，`make check`、`make e2e`、`make check-api`、`make check-skill`、`make check-build-config` 与 294 节点复测通过；本地与 NAS 仍运行旧构建 `rewrite-20261218`，v2/v3 尚未部署到 NAS。
+- 已知待办：按用户要求提交并推送后验证 GitHub Actions/GHCR；NAS 订阅与部署配置、8000ms 超时基线、长稳运行 observation 仍待上线前/后确认。

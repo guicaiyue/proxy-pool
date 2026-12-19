@@ -1,0 +1,193 @@
+# data-probe 层：SQLite store、source 抓取/转换、probe
+
+本文件记录 `backend/internal/adapters/{store,source,probe}` 的实现约定、表结构、转换范围与限制，以及与 `internal/app` / `internal/domain` 的对齐点。实现按 `docs/REFACTOR.md` 与 `internal/app/ports.go` 的端口定义完成。
+
+## 1. store（`internal/adapters/store`）
+
+`Store` 直接实现 `app.Store`（编译期断言 `var _ app.Store = (*Store)(nil)`）。
+
+### 1.1 打开、连接池与 PRAGMA
+
+`Open(dataDir, opts...)`：
+
+- `dataDir` 与所有父目录以 `0700` 创建并强制 `chmod 0700`；数据库文件 `dataDir/pool.db` 强制 `0600`（`-wal`/`-shm` 存在时也设为 `0600`）。
+- 写连接池：`SetMaxOpenConns(1)`、`SetMaxIdleConns(1)`。DSN：
+  `file:...pool.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_txlock=immediate`
+- 读连接池：默认最多 4 连接（`WithReadMaxConns(n)`），`_pragma=query_only(1)` + `busy_timeout(5000)` + `foreign_keys(1)`，WAL 下可并发读。
+- `Open` 末尾确保 `settings/control` 行存在（首次运行生成 32 字节 pepper，经 hex 文本存进 settings 文档）。pepper 仅通过 `GetSettings` 返回给应用层，不进入 API JSON（`domain.Settings.Pepper` 为 `json:"-"`）。
+- `Store.Tx(ctx, fn)`：在写连接上开 `BEGIN IMMEDIATE` 事务，回调收到绑定该事务的 `*Store`（其读写都走同一 `*sql.Tx`，能读到未提交写）。回调返回错误或 panic 回滚；禁止嵌套事务。
+- 错误映射：`sql.ErrNoRows → domain.ErrNotFound`；SQLite UNIQUE/PRIMARY KEY 冲突 → 包装 `domain.ErrConflict`；FOREIGN KEY/CHECK/NOT NULL → 包装 `domain.ErrInvalid`。所有带 `expectRevision` 的方法在不匹配时返回 `*domain.PreconditionError{Revision: 当前 revision}`（`errors.Is(err, domain.ErrPrecondition)` 为真），由 app 映射为 412。
+
+### 1.2 迁移
+
+- 内嵌 `migrations/*.sql`（`go:embed`），`schema_migrations(version, name, applied_at)` 记录已应用版本，`PRAGMA user_version` 同步为最大版本号。
+- 每个迁移文件在单独事务中执行（modernc sqlite 支持单次 Exec 多语句）。重复 `Open` 幂等。
+- `0002_dns_geo.sql` 之后由 `ensureColumns` 幂等补齐旧库缺失列（`nodes.dns_servers` 与 `node_profiles` 的 `latitude/longitude/network_type/geo_source/hosting/proxy`），因此部分升级过的旧库也能安全打开。
+- `0003_auto_chain.sql` 后由 `ensureColumns` 幂等补齐 `chains.mode/filter/min_hops/max_hops/candidate_limit/probe_url`；新增 `chain_candidates` 与 `chain_candidate_health` 表（`IF NOT EXISTS`）。node 链新增 `chains.landing_node_key`、`chains.candidates_updated_at`（`ensureColumns`），以及 `0004_node_quality.sql` 的 `node_quality_state` 表。
+- `0001_init.sql` 表清单：
+
+| 表 | 关键列 / 约束 |
+| --- | --- |
+| `settings` | `key` PK（`control` 行存 JSON 文档：pepper + 全部 typed settings） |
+| `sources` | `name` UNIQUE，`kind IN ('url','file')`，`schedule_interval_s`，`priority`，`options` JSON，`headers` JSON（密钥，仅 `json:"-"` / `GetSourceHeaders` 暴露），`etag/last_modified/last_run_id/last_sha256/last_ok_at/node_count/next_attempt_at/last_error`，`revision` |
+| `source_runs` | `id` 自增，`state IN (queued,running,applied,suspect,approved,failed,not_modified)`，`trigger_kind`，`started_at/finished_at`，`fetched_bytes`，`sha256`，`node_count/prev_node_count`，`diff` JSON，`skipped` JSON，`error`，`not_modified`，`etag/last_modified`，`candidate_nodes` JSON（staged） |
+| `source_nodes` | PK `(source_id,node_key)`；`present`、`position`、`record`（`domain.NodeRecord` JSON）、`config_hash`、`first_seen_at/last_seen_at/last_run_id` |
+| `nodes` | `node_key` PK；`name/protocol/server/port`、`transport`/`security` JSON、`config` JSON（归一化 outbound，无 tag）、`country/country_source`、`disabled`、`tags`、`note`、`dns_servers` JSON（节点级覆盖，空数组清除）、`first_seen_at/last_seen_at/updated_at`、`revision` |
+| `chains` | `name` UNIQUE，`enabled`，`hops` JSON（固定链 1..4 无重复；auto/node 返回当前选中路径，可为空），`mode`（fixed/auto/node），`filter` JSON，`min_hops`，`max_hops`，`candidate_limit`，`probe_url`，`landing_node_key`（node 必填、不可变、source 刷新硬引用保护），`candidates_updated_at`，`revision`；新列由 `0003`/`ensureColumns` 补齐 |
+| `chain_candidates` | `id` 自增；`chain_id` FK→chains ON DELETE CASCADE；`slot`（engine 候选槽位）；`hops` JSON；`path_key`；`active`；`created_at/updated_at`；UNIQUE `(chain_id,path_key)` 与 `(chain_id,slot)` |
+| `chain_candidate_health` | PK `(chain_id,path_key)` FK→chains ON DELETE CASCADE；`state IN (unknown,healthy,degraded,down)`；`latency_ms/ewma_ms/p95_ms/jitter_ms/success_count/failure_count/consecutive_failures/sample_count/last_error/checked_at/stale/source/cooldown_until/recent_samples/updated_at`；`recent_samples` 为最近 20 次探测 `{at,latency_ms,ok}` JSON（`ensureColumns` 补列） |
+| `node_quality_state` | PK `node_key` FK→nodes ON DELETE CASCADE；`tier`（1/2/3，T1 高价值/T2 普通/T3 不可用）、`quality_score`、`purity_norm`、`stability_norm`、`bandwidth_mbps`（可空，当前未采集）、`last_probe_at`、`last_tier_change_at`、`reason`、`updated_at` |
+| `entries` | `port` 1..65535，`mode IN (random,sticky,specify,chain)`，`strategy`，`filter` JSON，`chain_id` FK→chains ON DELETE SET NULL，`listener_state/listener_error/listener_since`，`revision` |
+| `accounts` | `entry_id` FK→entries ON DELETE CASCADE，`username`，`password`（明文列，仅 Reveal/认证用），`enabled`，`target_kind/target_node_key/target_chain_id`，UNIQUE `(entry_id,username)`，`revision` |
+| `target_health` | PK `(target_kind,target_id)`，`target_kind IN (node,chain)`，`state IN (unknown,healthy,degraded,down)`，`latency_ms/checked_at/success_streak/fail_streak/last_error/stale/source/cooldown_until` |
+| `node_profiles` | `node_key` PK FK→nodes ON DELETE CASCADE；`exit_ip/country/city/asn/org`、`latitude/longitude`（可空）、`network_type`（residential/datacenter/mobile/proxy/unknown）、`geo_source`、`hosting/proxy`，`purity_score/purity_label/purity_factors/purity_rules_version`，`updated_at` |
+| `operations` | `id` PK，`state IN (queued,running,succeeded,failed,canceled)`，`progress_done/progress_total`，`result`/`error` JSON，`idempotency_key`（非空唯一部分索引），时间列 |
+| `events` | `seq` 自增，`type`，`data` JSON，`at` |
+| `logs` | `seq` 自增，`at`，`level`，`message`，`attrs` JSON（`app.Store.AppendLog/ListLogs` 需要；REFACTOR 表清单外的补充） |
+| `zones` | `country` PK，`zone`，`updated_at` |
+
+时间统一存固定宽度 UTC 文本 `2006-01-02T15:04:05.000000000Z`，可直接按字典序比较；Go 侧暴露 `time.Time`/`*time.Time`。
+
+### 1.3 与 app/domain 对齐的语义
+
+- `Source`：`UpdateSource` 持久化全部配置 + `State` + `Headers`，revision 每次 +1；`DeleteSource` 按 `expectRevision` 校验后级联删除 `source_runs/source_nodes`，并重算受影响节点。
+- `Source.Headers` 为只写密钥：`CreateSource/UpdateSource` 将 `Headers` 存入 `sources.headers`，`GetSourceHeaders` 返回该 map；`GetSource` 返回的 `Source.Headers` 也会被填充（`domain` 标签 `json:"-"` 保证 API 不输出；API 只输出 `options.header_names`）。
+- `SourceRun`：`CreateSourceRun` 自增 ID、持久化 `CandidateNodes`（`candidate_nodes` 列）与 diff/skipped，并按源只保留最新 50 条 run（`DefaultRunRetention = 50`）。`GetSourceRun/ListSourceRuns` 不返回候选节点内容（内部仍可由 `ApplySourceRun` 读取；`GetSourceRun` 内部加载候选以支持 `UpdateSourceRun` 不丢 staged 数据）。
+- `ApplySourceRun(sourceID, runID)`：
+  1. 事务内读取 run 的 `CandidateNodes`；空/重复 node_key 返回 `domain.ErrInvalid`。
+  2. 与本源当前 `present=1` 节点做 `domain.DiffNodes`，写回 run.diff。
+  3. 更新 `source_nodes`（先全量 `present=0`，再 upsert 候选为 `present=1`，保留 `first_seen_at`）。
+  4. 节点有效配置按 `sources.priority ASC, sources.id ASC` 小者胜：对受影响 key 重算 `nodes` 行（name/protocol/server/port/transport/security/config/country；`country_source='manual'` 时不被源覆盖）；用户字段 `disabled/tags/note` 保留。
+  5. 不再被任何源提供且**未被引用**的节点删除（级联 profile/health/清 accounts 目标）；被引用（accounts 的 node target，或任一 chain 的 hops）的节点保留并列入 `Protected`。旧来源移除后，后续一次 apply 会重新评估所有曾由该源提供的节点，因此解除引用后下一次 apply 会删除孤立节点。
+  6. 返回 `app.SourceApplyResult{Diff, Protected, NodeCount=len(Candidates)}`；run 状态由调用方（app）维护。
+- `SourceNodeRecords(sourceID)` 返回 `present=1` 的 `domain.NodeRecord`。
+- 节点读取：`GetNode/ListNodes` 返回 `domain.Node`（含 `Health` 默认 `unknown`、`Profile` 若存在、`Sources` 全部 source 引用含 present 标志）。`Config` map 内数字以 `json.Number` 保留原样。`ListNodeConfigs/GetNodeConfig` 供 engine 使用，`SourceIDs` 仅含 `present=1` 的来源。
+- `ListNodes` 过滤器映射：`Query`（name/node_key/server LIKE，转义 `%_\`）、`Country`（大写）、`Protocol`、`SourceID`（present=1 存在子查询）、`Health`（`unknown` 同时匹配无 health 行与 state=unknown）、`Tag`（`json_each(tags)`）、`Disabled`。游标为 `base64url("k:"+last_node_key)`，按 `node_key` 稳定排序，`limit` 1..200（0 默认 50），取 `limit+1` 判断 next_cursor。
+- `UpdateNode/UpdateNodesBulk`：仅持久化可变字段（name/disabled/tags/note/country/country_source）；有变化时 revision+1；`UpdateNodesBulk` 整体事务，任一 key 不存在则全部回滚。
+- `SetEntryListenerStatus` 不升 entry revision（REFACTOR 契约要求）。`UpdateEntry/DeleteEntry/CreateAccount/UpdateAccount/DeleteAccount/UpdateChain/DeleteChain` 均按 `expectRevision` 返回 `*domain.PreconditionError`。
+- 自动链候选：`ReplaceChainCandidates` 按 `chain_id` 替换候选行并保留同一 `(chain_id,path_key)` 的健康；`ListChainCandidates` 返回候选及其 `ChainCandidateHealth`；`GetChainCandidateHealth` 返回 `PathHealthIndex`，`SetChainCandidateHealth` 按 `(chain_id,path_key)` upsert 并保留累计计数；删除 chain 时级联清理。候选 `PathKey` 由 hop 序列规范化哈希得出，候选替换/重排不应丢失同一路径的统计。
+- 密码：`accounts.password` 明文列；`domain.Account` 无密码字段；`SetAccountPassword` 不改 revision；`RevealAccountPassword` 仅返回密码字符串（审计事件由 app 发布）。
+- `PutZones` 为整表替换（保留传入集合，删除未传入的 country）。
+- `Settings`：`GetSettings` 返回含 Response 隐藏 pepper 的文档；`UpdateSettings` 精确比对 revision（不匹配返回 `*domain.PreconditionError`），mutate 返回错误则不落盘；revision 为文档规范化 JSON 的 sha256 截断（`set_` 前缀），未改动时保持稳定。
+- `Operations`：`ListOperations` 使用 offset 游标（`base64url("off:"+n)`），按 `created_at DESC, id DESC`；`FindOperationByIdempotencyKey` 空 key 返回 `false`；`result/error` 以 JSON 持久化（`json.Number` 解码）。
+- `Events/Logs`：`AppendEvent` 返回带 `Seq` 与默认 `{}` Data 的事件；`ListEvents` 按 `seq ASC`；`LatestEventSeq` 空表返回 0；`ListLogs` 支持 `level` 过滤与 `after` 排他游标。
+- 维护辅助方法（非接口）：`PruneOperationsBefore/PruneEventsBefore/PruneLogsBefore`。
+
+### 1.4 并发与限制
+
+- 写事务串行（写池 1 连接 + immediate），读池并发只读；`go test -race` 覆盖并发读写。
+- `DeleteSource`/`ApplySourceRun` 会逐个重算受影响节点，节点量很大时是 O(n) 查询，必要时后续可批量化。
+- `nodes` 与 `source_nodes` 之间无外键（保持合并/删除顺序可控），清理在事务内手工完成；`node_profiles` 对 `nodes` 有级联删除。
+- 没有 outbox、没有 sticky 映射表（sticky 由 domain HRW 无状态计算）。
+
+## 2. source（`internal/adapters/source`）
+
+实现 `app.SourceFetcher`（`*Fetcher`）与 `app.Converter`（`*Converter`）。
+
+### 2.1 Fetcher
+
+- HTTP/HTTPS（`SourceKindURL`）：
+  - 仅 `http`/`https`；超时来自 `Options.TimeoutMS`（0 → 20s），大小上限 `Options.MaxBytes`（0 → 4MiB），`io.LimitReader(max+1)` 超限即报 `too_large`。
+  - 条件请求：`If-None-Match`（`req.ETag`）、`If-Modified-Since`（`req.LastModified`）；仅 `200`（返回 body）与 `304`（`NotModified=true`，空 body）被视为成功；其余状态返回 `FetchError{Class: http_status, Status, Temporary}`。
+  - 请求头：`req.Headers` 逐项设置（`Host` 走 `Request.Host`）；URL 内嵌 userinfo 在无 `Authorization` 时转 Basic；`User-Agent` 取 `Options.UserAgent`，空则 `proxy-pool/1.0`。
+  - 重定向：最多 3 跳（可配 `MaxRedirects`），每跳目标必须是 http/https，否则 `redirect` 错误。
+  - 响应 `ETag/Last-Modified` 返回给 app 更新 source state；`SHA256` 为 body 的 hex。
+- 文件（`SourceKindFile`，需 `Fetcher.AllowFiles=true`）：
+  - 仅绝对路径（或 `file://` URL），`FileRoots` 非空时限制在根目录内；目录/越界分别报 `file_denied`，缺失 `file_not_found`，权限 `file_denied`。
+  - 计算弱 ETag `W/"<modtime-ns>-<size>"` 与 `Last-Modified`；`req.ETag` 相等时返回 `NotModified`。
+- 错误分类：`FetchError{Class, Status, Temporary, RetryAfter, Message, Err}`；错误信息不含 URL/headers/密码/完整路径。`ClassifyFetchError(err) (class, retryable)` 供调度退避使用。
+- 退避（`backoff.go`）：基于 `github.com/cenkalti/backoff/v7`，1m 起步、30m 上限、×2、±20% 抖动；`RetryDelay(attempt)`、`NextAttempt(now, attempt)`、`NextAttemptAfterFailure(now, attempt, err)`（永久错误返回零时间）。
+- 测试使用 `httptest` 与临时文件，不访问外网。
+
+### 2.2 Converter（clash2singbox 实际用法与支持范围）
+
+依赖 `github.com/xmdhs/clash2singbox v0.2.0`：
+
+- `convert.Clash2sing(c clash.Clash, model.SINGLATEST)`：输入 `github.com/xmdhs/clash2singbox/model/clash.Clash`，输出 `[]singbox.SingBoxOut` 与 `[]*singbox.SingBoxEndpoint`；错误为 `errors.Join` 聚合的 `convert.ErrNotSupportType`/插件错误。
+- `convert.ParseURL(line)`：解析单条分享链接为 `clash.Proxies`（支持 ss/vmess/vless/trojan/hysteria/hy2|hysteria2/tuic/socks5/http/https/anytls；`vmess://` 为 base64 JSON，ss 支持 SIP003 plugin opts）。
+
+处理流程：
+
+1. 格式探测：YAML 根映射含 `proxies` 或 `proxy-groups` → Clash YAML；否则尝试整段 base64（Std/RawStd/URL/RawURL，先删空白）解码，解出 Clash YAML 或链接列表则按对应格式；再否则原文按链接列表；都不符合返回 `ErrUnsupportedFormat`。
+2. Clash YAML：
+   - 逐条 `proxies` 单独调用 `convert.Clash2sing(clash.Clash{Proxies: []clash.Proxies{p}})`，坏节点只进 `Skipped`（`Index` 为 proxies 序号，`Name` 为节点名，`Reason` 经过密钥脱敏）。`ssr` 等不支持类型进 `Skipped`；WireGuard 端点在 `model/singbox` 中是 endpoint 而非 outbound，进 `Skipped`。
+   - 插件选项修正：`clash.Proxies.PluginOpts` 是 `gopkg.in/yaml.v3` 的 `yaml.Node`，本包按预置依赖使用 `go.yaml.in/yaml/v3` 解码（两者 `yaml.Node` 类型不同），因此 `plugin-opts` 无法经库的 `UnmarshalYAML` 进入 `PluginOpts`。转换后从通用 YAML 文档读取 `plugin-opts`，按 clash2singbox 的格式补回 `ss` 的 `obfs`（`plugin: obfs` → `plugin=obfs-local`，`obfs=<mode>;obfs-host=<host>`）与 `v2ray-plugin`（`tls;host=...;path=...;mode=...;mux`）的 `PluginOpts`，转义规则与库一致（`\ ; =`）。
+   - 依赖内部 helper outbound 的节点（`Ignored=true` 的 detour 目标，例如 `plugin: shadow-tls` 的 `*-shadowtls`）无法作为独立节点归属，整条 proxy 进 `Skipped`（reason `helper outbound`），避免产生悬空 detour。
+   - `proxy-groups`：仅处理 `type: relay` 且成员 ≥2 的组。对全部 proxies + relay 组再跑一次 `Clash2sing`，只取 tag 以 `-relay-<group>` 结尾的 outbound；中间 `Ignored` 跳进 `Skipped`（`relay hop is internal`）；顶层 relay outbound 去掉 `detour` 后归一化，其 node_key 与其首跳 proxy 相同，按 `duplicate_node_key` 去重。其余组（select/url-test 等）被忽略；`rules/dns/providers/listeners` 等不参与 outbound 生成。
+3. 链接列表：逐行跳过空行/`#`/`//` 注释；`ParseURL` 失败进 `Skipped`，reason 用链接脱敏（不含完整链接与凭据）；`Name` 取 fragment，空则 `link-<行号>`；逐个 `Clash2sing` 并走 helper detour 检查。
+4. outbound 归一化（`collector.add`）：
+   - `json.Marshal(out)`（`SetEscapeHTML(false)`）→ `UseNumber` 解码为 map → 删除 `tag`（relay 另删 `detour`）→ map 键按 encoding/json 排序输出稳定，数字保持 `json.Number`。
+   - 提取 `NodeConfig`：`Key` 由 `domain.ComputeNodeKey` 计算：`Protocol=type`、`Server`、`Port=server_port`、`Network=network 或 transport.type`、`TLS=tls.enabled`、`SNI=tls.server_name`、`Transport{type,path,host,service_name}`（`host` 取 `transport.host`，否则 `transport.headers.Host` 首项；统一小写交给 domain）、`Secrets` 取 `password/uuid/auth_str/private_key/pre_shared_key/plugin_opts/username/obfs.password` 经 `domain.CanonicalSecrets` 后 HMAC。
+   - `Security{type: none|tls|reality, sni}`；`Config` 即上述无 tag map；`Tags/Country` 初始为空（country 可由后续人工/探测更新）。
+   - 按 `node_key` 去重：重复的后续节点进 `Skipped`（`duplicate_node_key`）。
+5. 无有效节点时返回 `Skipped` 及 `ErrEmpty`（`ErrUnsupportedFormat`/`ErrInvalidPayload` 分别对应格式不符/YAML 解析失败）；app 将其映射为 `conversion_empty`。
+
+**协议输出 type 命名**：保留 sing-box outbound 类型字符串（`shadowsocks`、`vmess`、`vless`、`trojan`、`hysteria`、`hysteria2`、`tuic`、`anytls`、`http`、`socks`），与 `Config["type"]` 一致，node 的 `protocol` 字段即此值。
+
+**已知限制**：
+
+- `clash.Clash` 的 `MyInt/MyBool` 自定义 `UnmarshalYAML` 方法签名属于 `gopkg.in/yaml.v3`，用 `go.yaml.in/yaml/v3` 解码时不会触发；原生 bool/int 值可正常解码，但诸如 `alterId: "0"`（字符串数字）、`udp: 1`（整数布尔）这类依赖自定义强转的写法可能解码失败（进 `Skipped` 或解析错误）。若后续允许直接依赖 `gopkg.in/yaml.v3`，可移除插件补丁并恢复完整强转。
+- WireGuard（endpoint）、shadow-tls 等需要 helper outbound 的节点不在节点目录中。
+- relay 组不产生独立节点（去重后丢弃其 detour 语义）；需要多跳请用本系统 `chains`。
+- 仅支持 `proxies`/`proxy-groups(relay)`/分享链接；不展开 `providers`/`proxy-providers`、不转 rules/DNS/endpoint。
+- `plugin: simple-obfs` 等 clash2singbox 不支持的插件名按库行为进 `Skipped`。
+
+### 2.3 其他辅助（供 app/调度接入）
+
+- `FlightGroup[T].Do(key, fn)`：按 key 单飞（同源并发刷新合并），不同 key 并发；不缓存结果。
+- `BlobStore`（`NewBlobStore(dataDir)`）：内容寻址存 `<dataDir>/blobs/sha256/<sha256>`，临时文件 + fsync + rename 原子写入，dir `0700`/file `0600`；`cmd/poold` 已将其注入 `app.Deps.Blobs`，`app.SourceService.Refresh` 在转换/入库前写 blob（未注入时跳过）。
+- 自动链候选（`internal/app/auto_chain.go`）：仅 `Mode=auto` 生成；过滤节点后按健康先验（节点延迟，未知/down 用大先验）取最多 16 个候选节点；按 `min_hops..max_hops` 做 beam search（宽度 `max(2*candidate_limit, 8)`，每多一跳加 50ms 先验惩罚），按先验排序后截取 `candidate_limit` 条，slot 为 0..K-1。该先验只用于候选排序，**最终选路只使用候选端到端探测统计**；候选在自动链创建/更新以及节点探测 sweep 的 `probeAutoChains` 中刷新并保存，候选行按 `path_key` 保留健康。手动 `POST /chains/{id}/probe` 对自动链探测当前 active 候选，不重新生成候选集合。
+- node 链候选（`internal/app/node_chain.go`）：固定 `landing_node_key` 为最后一跳，节点池排除落地、只生成前缀 `P`（`min_hops..max_hops` 含落地，直连 `[landing]` 是合法基线）；path_key 用 `nodev1` 命名空间哈希，slot 按已有 path_key 稳定保留（不压缩），刷新只在创建/更新、节点目录变化去抖、手动、低频慢刷新触发，探测轮内不重生成。所有启用且被引用 node 链的 outbound 预算为 `NodeChainOutboundBudget`（当前压测校准值 4096）。节点质量/层级由 `app/node_tier.go` 在节点探测后更新；node 链候选探测语义周期为 T1 60s/T2 300s/T3 900s，scheduler job `node_chain_tier1/2/3` 的 tick 为 10s/10s/900s，app 按 chainID 的 FNV-1a 确定性槽位（槽数 `interval/tick`）与 `lastProbeStart + interval` 判断到期（每 tick 最多 32 条到期链；空轮只读链列表与 tier）。T3 跳过候选优化，节点恢复依赖节点健康 sweep。每轮每链最多探测 2 个候选（当前选中 + 探索位/最佳挑战者），失败候选按 `min(interval*2^min(failures,3), 30m, staleAfter/2)` 的 `cooldown_until` 退避；同链 single-flight 与手动 5s 复用只在 app 内存（不新增表/列/API 字段），链/节点目录/健康变化会失效该缓存。
+
+## 3. probe（`internal/adapters/probe`）
+
+实现 `app.Prober`（`*Prober`）。
+
+- `DialerProvider`：`DialerFor(ctx, app.ProbeTarget) (DialFunc, error)`，`DialFunc(ctx, network, address)` 拨通到 `host:port`（域名透传，不本地解析）。
+  - `probe.RuntimeDialers{Nodes, Chains, Tags}` 适配 `internal/runtime.Manager` 的 `DialNode` / `DialChain` / `DialTag`（接口定义在本包以避免 adapters 互导；main 直接 `&probe.Prober{Dialers: &probe.RuntimeDialers{Nodes: mgr, Chains: mgr, Tags: mgr}}`）。
+  - 自动链候选探测目标 `ProbeTargetChainCandidate` 使用调用方给出的 engine outbound `Tag`（`ac:<chainID>:<slot>:<hop>` 终端 tag），经 `DialTag` 拨号；固定链继续用 `ProbeTargetChain`。
+  - 入口目标（`ProbeTargetEntry`）不需要 provider：Prober 直连 `entry.ListenHost:Port`（`0.0.0.0`/`::` 归一为 loopback），用内置 SOCKS5 客户端握手（无认证或 RFC 1929 用户名/密码）建立到 `LatencyURL` 的隧道；`Target.Username/Password` 只在内存中使用，不进日志/错误。
+- `Probe`：
+  - 超时 `ProbeOptions.TimeoutMS`（0 → 8000ms）；`LatencyURL` 空则回落 `https://www.gstatic.com/generate_204`；非法 URL/未知 target kind 返回 error。
+  - 延迟：经 dial 建 HTTP(S) 连接 GET `LatencyURL`，计时到响应头（成功最小记 1ms）；仅 200/204 为 `OK=true`；非 200/204、超时、拨号失败均为 `OK=false` 且返回 nil error（`Error` 文本，脱敏）。
+- 出口画像：延迟成功后（且配置了 `IPURL`）经同一 dial 取 JSON（≤64KiB，独立超时）；`domain.ParseExitProfile` 兼容 ipify、ipinfo.io、ip-api.com、ipapi.co、ipwho.is、ipapi.is 字段别名（ip/query/origin、country_code/countryCode、city、org/isp/asn/as/connection.*/location.*、lat/lon/loc、hosting/proxy/vpn/mobile 及 security/privacy 嵌套），ASN 从 `AS<num> ...` 或数字解析；按 provider 标记分类 `network_type`（hosting→datacenter、proxy/vpn/tor→proxy、mobile→mobile、明确全 false→residential、无标记→org 关键词或 unknown），并记录 `geo_source`。画像获取失败不否定延迟成功（`ExitProfile=nil`）。
+- 地理补全：控制面 `app.GeoResolver`（`internal/adapters/geo`）对所有节点只做一轮批量查询：收集本轮唯一出口 IP → `probe_geo_url`（ip-api batch，一次 ≤100 IP）→ 失败/缺失走 `probe_geo_fallback_url`（`{ip}` 模板，限制并发）→ 按 IP 缓存 `probe_geo_ttl_s`。节点已有同 exit_ip 且未过 TTL 的画像时复用，不重复请求；地理查询失败只留空/unknown，不影响健康与延迟。单节点探测与整轮 sweep 走同一路径。
+- 节点 sweep 的 profile 跳过：仅当既有 profile 完整（`exit_ip` 非空、`network_type` 非空且非 `unknown`、`country`/`asn`/`latitude` 至少一项）且 `updated_at` 非零、不在未来、年龄小于 `min(probe_geo_ttl_s, 1h)` 时才跳过出口 IP/profile/geo 请求（`probe_geo_ttl_s<=0` 时总是完整探测）；跳过时只测延迟、保留既有 profile、不写 `node_profiles`、不发 `node.profile_updated`，健康/tier 照常更新。down/T3 节点使用 `IPURL=""` 的快速恢复探测（`min(probe_timeout_ms, 2000ms)`），每 4 次恢复探测用一次完整超时，历史 `latency_ms` 大于短超时时立即用完整超时；仍走真实代理延迟探测。sweep 观测只写结构化日志（`node probe sweep finished`，含分段耗时、profile 取/跳过计数、recovery 计数与配置快照），不新增表/列或 API 字段；空 tier 轮次与 scheduler tier 成功日志只进进程 debug logger，不写 `logs` 表/SSE。
+- 状态机/纯度规则**已在 `internal/domain` 实现并测试**，probe 适配器不再重复：`domain.ApplyProbe/ApplyDialFailure/MarkStale/NextCooldown/ProbeRoundSuspect/HealthState.Usable`、`domain.ScorePurity/DefaultPurityRules/PurityLabel`；app 的 `ProbeService` 负责调用并持久化（`UpdateNodeHealth/PutNodeProfile/SetChainHealth`）。
+- 自动链/node 链候选健康独立于 `target_health` 存储；单次探测 timeout/失败只更新该候选的 `failure_count/consecutive_failures/state` 并追加一条失败样本，不会删除候选或改写链 hops。每次探测（成功/失败）追加到 `recent_samples`（保留最近 20 条）；成功样本以 alpha=0.3 更新 EWMA，`p95_ms` 为最近成功样本的 nearest-rank 真实分位数（成功样本 <5 时为 0，选路回退 EWMA）；连续失败达到阈值才进入 `down` 并在选路时跳过，后续探测成功可恢复。链级 `health` 是该轮选中最优候选的汇总视图，不参与候选选路。自动链选中路径变化时发布 `chain.auto_switched`；node 链选中前缀变化时发布 `chain.node_switched`；节点 tier 变化发布 `node.tier_changed`。node 链的落地节点不可用时不换出口、不回落 auto；路径探测不回写节点健康。
+
+## 3.1 DNS 配置
+
+- 全局 `settings.dns_servers` / `dns_strategy`（默认 `prefer_ipv4`）/ `dns_disable_cache`（默认 `true`，适配节点域名动态 IP）/ `dns_timeout_ms`（默认 3000）；URI 支持 `system`、裸 IP/主机（等价 `udp://`）、`udp://`、`tcp://`、`tls://`、`https://host[:port][/path]`（默认 `/dns-query`），见 `internal/domain/dns.go`。
+- `sources.options.dns_servers` 覆盖全局（按 source priority 第一个非空生效）；`nodes.dns_servers` 覆盖来源与全局，空数组清除覆盖恢复继承。
+- 任一层 DNS 变更都进入 `EngineSpec.DNS` 并改变 `EngineHash`，触发引擎重建（source 更新也会调用 `CatalogService.Refresh`）。
+- `probe_geo_url` / `probe_geo_fallback_url` / `probe_geo_ttl_s` 为控制面地理查询设置，默认 ip-api batch + ipwho.is fallback + 6h TTL。
+
+## 4. 对齐现状与已知限制
+
+已对齐：
+
+- `store.Store` 编译期实现 `app.Store`（含 `Source.Headers`、`SourceRun.CandidateNodes/ETag/LastModified`、`ApplySourceRun` 引用保护与优先级合并、`logs` 表）。
+- `source.Fetcher` 实现 `app.SourceFetcher`；`source.Converter` 实现 `app.Converter`，输出 `domain.NodeRecord`（`domain.ComputeNodeKey`）。
+- `probe.Prober` 实现 `app.Prober`，输出 `domain.ExitProfile`。
+- `cmd/poold` 已装配 `store.Open(dataDir)`、`probe.Prober`（`RuntimeDialers`）、`geo.NewResolver(6h)`、`source.Fetcher{AllowFiles: true}`、`source.Converter`、`source.BlobStore` 与 `source.FlightGroup[domain.SourceRun]`，并注入 `app.Deps`。
+- `app.SourceService.Refresh` 已使用注入的 `Blobs`（转换/入库前写原文 blob）与 `Flight`（同源并发刷新单飞），不注入时分别跳过或使用应用内单飞。
+
+已知限制：
+
+- `Probe` 对 `chain` 目标通过 `RuntimeDialers.Chains.DialChain` 直达链终端 outbound；自动链候选通过候选终端 tag 探测；`app.ProbeService.ProbeChain/ProbeEntry` 覆盖固定链与入口路径；单节点 `probe` 对 `NodeKey` 使用 `DialNode`（不经 health/filter 门禁），符合主动探测需求。
+- 节点 `protocol` 目前保留 sing-box outbound type 字符串（如 `shadowsocks`/`hysteria2`）；如果前端契约希望 `ss`/`hy2` 这类短名，需要 A 在 domain/API 映射层统一（store/source 仅存该字符串，不另做映射）。
+- 纯度规则版本 `purity-v1` 与国家惩罚表由 `domain.DefaultPurityRules` 决定；如需按配置扩展，应改 domain（probe 仅透传 `ExitProfile`）。
+
+## 5. 验证命令
+
+```bash
+cd backend
+gofmt -l internal/adapters/store internal/adapters/source internal/adapters/probe
+go vet ./internal/adapters/store ./internal/adapters/source ./internal/adapters/probe
+go test -race -count=1 ./internal/adapters/store ./internal/adapters/source ./internal/adapters/probe
+go test -count=1 -short ./...
+go run ./tools/archtest
+```
+
+测试覆盖：临时文件 DB 的 PRAGMA/权限/迁移幂等/事务回滚与 panic 回滚/唯一与外键约束/并发读写；settings revision 412 语义；source/source run 生命周期、diff、suspect/approve 所需 staged 候选保留、优先级合并、引用保护与孤立清理、50 条 run 保留；节点过滤/游标、health/profile、entry/account/chain/zone CRUD 与 listener 状态；operation/event/log；Fetcher HTTP 条件请求、重定向上限、超时、大小上限、文件白名单、错误分类与退避；Converter Clash YAML/分享链接/base64、插件选项、relay/helper 处理、node_key 稳定性与敏感性、密钥不泄漏；Probe 延迟/画像/超时/拨号失败、SOCKS5 入口、多家 IP API fixture 解析、时区注入时钟。

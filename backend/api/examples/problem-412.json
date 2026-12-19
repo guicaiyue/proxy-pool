@@ -1,0 +1,10 @@
+{
+  "type": "about:blank",
+  "title": "Precondition Failed",
+  "status": 412,
+  "code": "precondition_failed",
+  "detail": "If-Match revision does not match the current entry revision",
+  "instance": "/api/v1/entries/3",
+  "trace_id": "01J9Z6K2V7Q8R9S0T1U2V3W4X5",
+  "revision": "rev_3f9a1c2b7d4e5f60"
+}

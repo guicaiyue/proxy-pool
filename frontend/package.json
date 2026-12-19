@@ -1,0 +1,35 @@
+{
+  "name": "proxy-pool-frontend",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.16.1",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "dev": "pnpm --filter @proxy-pool/console dev",
+    "build:web": "pnpm --filter @proxy-pool/console build",
+    "preview:web": "pnpm --filter @proxy-pool/console preview",
+    "gen": "pnpm --filter @proxy-pool/api-client gen",
+    "gen:check": "pnpm --filter @proxy-pool/api-client gen:check",
+    "lint": "eslint .",
+    "lint:deps": "depcruise apps packages --config .dependency-cruiser.cjs --output-type err-long",
+    "typecheck": "pnpm -r --if-present run typecheck",
+    "test": "pnpm run test:run",
+    "test:run": "pnpm -r --if-present run test:run",
+    "check": "pnpm gen:check && pnpm lint && pnpm lint:deps && pnpm typecheck && pnpm test:run",
+    "check:contrast": "node tools/contrast-check.mjs",
+    "check:bundle": "node tools/bundle-check.mjs",
+    "e2e": "playwright test --pass-with-no-tests"
+  },
+  "devDependencies": {
+    "@playwright/test": "catalog:",
+    "dependency-cruiser": "catalog:",
+    "eslint": "catalog:",
+    "eslint-import-resolver-typescript": "catalog:",
+    "msw": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

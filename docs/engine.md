@@ -1,0 +1,228 @@
+# Engine / Runtime / Entry（B 负责人范围）
+
+范围：`backend/internal/adapters/singbox/**`（sing-box 嵌入）、`backend/internal/runtime/**`（快照、Engine 生命周期、路由）、`backend/internal/entry/**`（自持 mixed listener）。唯一契约/领域类型来自 `internal/domain` 与 `internal/app`，本范围不修改它们。
+
+## 0. P0 实测结论（sing-box v1.14.9 官方 Go 库，本机 `go test -race` 验证）
+
+### 0.1 真实 API 签名（v1.14.9）
+
+```go
+// github.com/sagernet/sing/service
+func ExtendContext(ctx context.Context) context.Context // 克隆 service registry，供每个 Box 独占注册
+
+// github.com/sagernet/sing-box/include
+func Context(ctx context.Context) context.Context // 全新注册表（inbound/outbound/dns/service/...）
+
+// github.com/sagernet/sing-box
+func New(options box.Options) (*Box, error)
+type box.Options struct {
+    option.Options
+    Context                    context.Context
+    PlatformLogWriter          log.PlatformWriter
+    NetworkNamespaceHolderArgs []string
+}
+func (s *Box) Start() error
+func (s *Box) Close() error
+func (s *Box) Outbound() adapter.OutboundManager
+
+// github.com/sagernet/sing-box/adapter
+type OutboundManager interface {
+    Outbounds() []Outbound
+    Outbound(tag string) (Outbound, bool)
+    Default() Outbound
+    ...
+}
+type Outbound interface {
+    Type() string; Tag() string; Network() []string; Dependencies() []string
+    N.Dialer // DialContext(ctx, network string, destination M.Socksaddr) (net.Conn, error)
+}
+
+// github.com/sagernet/sing/common/metadata
+func ParseSocksaddrHostPort(host string, port uint16) Socksaddr // 非 IP 时 Fqdn=host，不解析
+```
+
+Embedding 结构（实际可用，见 `internal/adapters/singbox/builder.go`）：
+
+```go
+ctx, cancel := newBoxContext() // include.Context(context.Background()) 后 service.ExtendContext，再 WithCancel
+opts := option.Options{
+    Log: &option.LogOptions{Disabled: true}, // 仅静默输出，无 PlatformLogWriter
+    Outbounds: parsed,                        // []option.Outbound
+    DNS: dnsOptions, // 来自 spec.DNS：始终含 local；配置的 udp/tcp/tls/https 服务器按确定性 tag 加入
+    Route: &option.RouteOptions{
+        Final: finalTag, // 无 outbound 时为空
+        DefaultDomainResolver: &option.DomainResolveOptions{Server: "local"},
+    },
+}
+b, err := box.New(box.Options{Context: ctx, Options: opts})
+err = b.Start()
+```
+
+不配置：inbounds、`experimental.cache_file`、`PlatformLogWriter`、`clash_api`、services/api、route rules/rule_set、endpoint 等。
+
+节点域名解析：`EngineSpec.DNS` 参与 `EngineHash`。每个节点/链式 hop 的 outbound
+`Options["domain_resolver"]` 指向有效 DNS 服务器的确定性 tag（`pp-dns:<sha1 前 8 位>`，
+或 `local`）。优先级：节点级 `dns_servers` > 第一个非空 source `dns_servers` > 全局
+`settings.dns_servers` > `local`。`strategy`、`timeout`、`disable_cache` 同时写入
+sing-box DNS 选项与每个 `domain_resolver`；DoH/DoT 服务器主机名自身通过 `local` bootstrap。
+`ValidateOutbound` 在验证单节点时会去掉 `domain_resolver`，完整解析器与服务器定义在
+`Build` 时一起验证。
+
+`option.Outbound` 通过 `github.com/sagernet/sing/common/json` 的
+`UnmarshalExtendedContext[option.Outbound](ctx, raw)` 解析，ctx 必须来自 `include.Context` 链（携带 OutboundOptionsRegistry）。直接构造 option 时字段 `Options` 必须是**指针**类型（例如 `&option.SOCKSOutboundOptions{}`）；直接传值会在 `outbound.Register` 处 panic。
+
+### 0.2 实测行为
+
+| 验证 | 结果 |
+| --- | --- |
+| outbound-only Box 创建 / Start / Close | 通过；零 outbound 也能 `New+Start`（`Final` 为空），Dial 任意 tag 报错 |
+| `Outbound().Outbound(tag).DialContext(ctx,"tcp", M.ParseSocksaddrHostPort("fqdn.invalid", 443))` | 通过；本地 SOCKS5 测试上游收到 `fqdn.invalid:443`，**域名原样透传，无本地解析** |
+| 链（detour） | 通过；`c:1:1`（`detour:"c:1:0"`）拨号时第一跳上游收到第二跳服务器 `127.0.0.1:<portB>`，终端跳上游收到原始目标 `target.invalid:8080` |
+| 两个/八个 Box 并发创建、Start、Close | 通过（`-race`），但**必须串行化 `include.Context`**：`include.InboundRegistry()` 在 `include/quic_stub.go:48` 写全局 `naive.ConfigureHTTP3ListenerFunc`，并发调用 `include.Context` 会被 `-race` 抓成 DATA RACE；`singbox` 包用 `includeMu` 包住 `include.Context`（每次仍新建注册表 + `service.ExtendContext`） |
+| `Box.Close` 对直拨连接的影响 | **会关闭**通过 `Outbound().DialContext` 直拨的连接：默认 dialer 调用 `route.ConnectionManager.TrackConn`，而 `Box.Close` 的 scope 调用 `ConnectionManager.CloseAll()`（与“只跟踪经 router 的连接”的猜测相反）。因此旧代必须 **drain 后再 Close**（见 runtime.EngineHandle） |
+| sing-box 连接包装层与半关闭 | 上游 `route.trackedConn` 嵌入 `net.Conn` 且未实现 `CloseWrite`，会吞掉半关闭导致 entry 隧道在客户端 EOF 后挂起；`runtime.trackedConn.CloseWrite` 沿 `Upstream() any` 解包找到底层 TCPConn；entry relay 也做同样的解包并在不支持时降级为完整关闭 |
+| 版本号 | 库内 `version.Version` 默认 `"unknown"`（仅 cmd 构建注入）；`Builder.SingBoxVersion()` 从 `debug.ReadBuildInfo` 读 `github.com/sagernet/sing-box` 版本，读不到时回退固定 `v1.14.9` |
+
+### 0.3 混合入口协议复用可行性
+
+- `sing-box v1.14.9` **没有** `transport/http` 包；HTTP 代理握手实现在 `github.com/sagernet/sing/protocol/http`：`HandleConnectionEx(ctx, conn, *http.Reader, *auth.Authenticator, N.TCPConnectionHandlerEx, source, onClose) error`。
+- `github.com/sagernet/sing/protocol/socks`：`HandleConnectionEx(ctx, conn, *bufio.Reader, *auth.Authenticator, HandlerEx, PacketListener, udpTimeout, source, onClose) error`。`auth.Authenticator` 是静态 `userMap`，`Verify` 用 `common.Contains`（非常量时间）；且帮助函数在 SOCKS5 下会自动接受 `UDP ASSOCIATE`（先回成功再走 packet handler），无法逐连接读实时 Policy。
+- 结论：**不采用** sing 的两个 HandleConnectionEx，也不新增 `things-go/go-socks5` / `elazarl/goproxy` 依赖；`internal/entry` 用标准库自实现混合握手（SOCKS5 用户名密码 + HTTP CONNECT/Basic 认证 + 域名透传），满足常量时间比较、实时 Policy 回调、显式拒绝 UDP ASSOCIATE/BIND、仅 HTTP CONNECT。无需 A 再加依赖。
+
+## 1. runtime（`internal/runtime`）
+
+对外实现 `app.EngineRuntime` 与 entry 的认证/拨号端口；`runtime.Manager` 也可直接作为 `entry.PolicyView`（`EntryRequiresAuth` / `AccountPassword`）并满足 `entry.DialFunc` 签名（`Dial`）。
+
+### 1.1 快照
+
+- `SetPolicy(domain.PolicySnapshot)` / `Policy()`：`atomic.Pointer`，写入时深拷贝 Entries/Accounts/Chains/Nodes/Filter 等切片与指针，调用方修改原对象不影响快照。
+- `SetHealth(domain.HealthIndex)` / `Health()`：`atomic.Pointer`，写入时拷贝 map。
+- `SetPathHealth(domain.PathHealthIndex)` / `SetAutoChainTolerance(ms int)`：可选接口方法（`app.PathHealthSetter`、`app.AutoChainToleranceSetter`），用于推送自动链候选健康与容差；同样不触发 Box 重建，也不改变 `EngineHash`。
+- node 链候选与 auto 共用 `PathHealthIndex`（node 的 path_key 带 `nodev1` 命名空间）；`EvaluateNodeChainSelection(chainID)` 由 runtime 持有链级选择状态，app 在推送后调用并发布 `chain.node_switched`。
+- 这些状态变化都不触发 Box 重建，也不改变 EngineHash。
+
+### 1.2 EngineSpec 与 BuildSpec
+
+`BuildSpec(app.EngineInput{Revision, Policy, Nodes})` 确定性、无副作用：
+
+1. 遍历排序后的 `Nodes`：跳过 `Disabled`；`nodeOutbound` 从 `NodeConfig`（`Protocol/Server/Port`，缺失时回退 `Config["type"/"server"/"server_port"]`）构造 `domain.OutboundSpec`：
+   - `Tag = "n:" + node_key`（`runtime.NodeTag`）
+   - `Type/Server/ServerPort` 取自节点，`Options` = `NodeConfig.Config` 去掉 `type/tag/server/server_port/detour` 后的剩余键
+   - 逐个调用 `EngineBuilder.ValidateOutbound`，失败节点**跳过**（坏节点隔离，避免污染整包构建）
+2. 被引用链：`Policy.Entries` 中 `chain_id != nil` 的、`Policy.Accounts` 中 target 为 chain 的 chain id；对每个 `Policy.Chains` 中启用的链生成 outbounds：
+   - **固定链**（`mode=fixed`）：`ValidateChainHops` 合法且所有 hop 节点有效未禁用时生成 hop outbounds：
+   - `Tag = domain.ChainTag(chainID, i)`（`c:<id>:<i>`），`Detour = domain.ChainTag(chainID, i-1)`（i>0），终端 tag 为 `domain.ChainTerminalTag`
+   - 未引用链、含无效/禁用 hop 的链不生成
+   - **自动链**（`mode=auto`）：遍历 `chain.Candidates`（`ChainCandidate`，`active` 且 `hops` 合法），为每个候选 slot 生成 1..4 个 hop outbound：
+     - `Tag = domain.AutoChainTag(chainID, slot, i)`（`ac:<id>:<slot>:<i>`），`Detour = AutoChainTag(chainID, slot, i-1)`（i>0），终端 tag 为 `AutoChainTerminalTag`
+     - 候选内任一 hop 无效/禁用或 `nodeOutbound` 失败则跳过该候选；固定链的 `c:` tag 不受影响
+     - 候选 outbounds 参与 `EngineHash`；仅候选集合/配置变化时 hash 变化，候选健康更新不改变 hash
+3. 填 `BuilderVersion` / `SingBoxVersion`（来自 builder），经 `domain.CanonicalizeEngineSpec` 按 tag 排序。Hash 使用 `domain.EngineHash`（含 builder/sing-box 版本、key 序归一）。
+
+与 app 对齐：`EngineService.Reconcile` 计算 `domain.EngineHash(spec)`；`Manager.Apply` 内部对同一 spec 归一后算出的 hash 与之相同（`TestApplyHashMatchesDomainEngineHash` 验证）。`Apply` 对空版本 spec 会回填 builder 版本，不改变 hash。
+
+### 1.3 生命周期
+
+- 状态：`app.EngineStatus.State` 取值 `empty/ready/building/failed/draining`（复用 `app.EngineState*` 常量）。`Status()` 返回副本（`Since` 深拷贝）。
+- `Apply(ctx, spec)`：同步、与后台单飞共享 `buildMu`；若活动代 hash 相同且未关闭则 no-op；成功则 swap 新 `EngineHandle`、`retire` 旧代、`Generation++`、发 `engine.rebuilt` 事件；失败保留旧 Activity Engine、记录 `last_error`、状态 `failed`、返回 `engine_build_failed` 并发出 `engine.build_failed` 事件。
+- `RequestReconcile(spec)`：后台 worker 防抖（默认 **300ms**）合并请求，单飞构建；同 hash no-op；失败保留旧 Engine 并按 `retry_base`（1s）指数退避到 `retry_max`（30s）重试；新请求重置防抖与退避。非法 spec 记录失败事件且不进入重试循环。
+- `Close()`：置 closed + cancel，状态 `draining`，等 worker 退出，强制关闭活动 EngineHandle 与跟踪连接，状态回 `empty`；幂等。
+- 事件：`Options.OnEvent(EngineEvent)`，Type 为 `engine.rebuilt` / `engine.build_failed`，携带 `At/Hash/PrevHash/Outbounds/Error`（无凭据）。`app.EngineService` 自行发持久事件时可把 `OnEvent` 留空避免重复。
+
+### 1.4 EngineHandle 引用计数与 drain
+
+- 初始 refs=1（Manager 持有）；每次拨号先 `Acquire`，连接包装为 `trackedConn`（map 跟踪）；`Close` 时 untrack + `Release`。
+- 被替换后 `retire()`：标记 `replaced`、释放 Manager 引用；`refs==0 && conns==0` 立即 `engine.Close()`（singbox Engine.Close 先 cancel context 再 `Box.Close`）；否则启动 drain 定时器（默认 **30s**，`Options.DrainTimeout` 可配）。
+- drain 超时：`forceClose()` 先关闭所有跟踪连接，再 `engine.Close()`；幂等。`Close()` 也走 `forceClose`。
+- 为什么必须 drain：见 0.2，`Box.Close` 会关闭所有直拨连接。
+- `trackedConn` 提供 `CloseWrite` 解包（见 0.2）。
+
+### 1.5 路由（四模式）
+
+- `Decide(entryID, username)` 读当前 Policy/Health 与活动 Engine 的 outbound tag 集合（无活动 Engine 视为无出站）。入口不存在/禁用 → `target_unavailable`。
+- `random`：`domain.SelectCandidates(policy.Nodes, health, entry.Filter)` 再按 `NodeTag` 是否在 Engine 中过滤；排序由 SelectCandidates 保证。
+  - `rotate`：每 entry 独立的原子计数器（首个请求计数 0），`domain.RotatePick`。
+  - `random`：`domain.RandomPick`；支持注入 `Options.Rand`（测试可复现），未注入用 `math/rand/v2` 全局源。
+  - `least_conn`：按当前节点活跃连接数（Manager 维护 `loads`，任意通过路由/DialNode/DialChain 建立的连接在打开期间 +1，关闭/强制关闭时 -1）选最少，平局随机（`domain.LeastConnPick`）。
+  - 无候选 → `no_available_node`。
+- `sticky`：对过滤后的候选调用 `domain.StickyPick(entryID, username, candidates)`，即 `SHA256("sticky:v1\0"+entryID+"\0"+username+"\0"+nodeKey)` 取最大；无状态、首选取 down 时取次高、恢复自动回原桶；无候选 → `no_available_node`。账号校验在认证层完成。
+- `specify`：`domain.ResolveAccount(policy.Accounts, entryID, username)` 必须存在且启用；`Target.Kind=node` 要求节点未禁用、健康可用、Engine 有 tag，否则 `target_unavailable`（不回退）；`Target.Kind=chain` 走链解析（失败 `chain_unavailable`）；无 target/未知 kind → `target_unavailable`。
+- `chain`（固定）：`entry.chain_id` 必须存在、链启用、hops 1..4 且无重复（`domain.ValidateChainHops`）、链健康状态可用（`chain.Health.State.Usable()`，`down` 排除；unknown/degraded 可用）、每个 hop 节点存在未禁用且健康可用且 Engine 有 `c:<id>:<i>`；终端 tag 为 `c:<id>:<len-1>`；任一不满足 → `chain_unavailable`。
+- `chain`（自动）：链启用且有候选；候选须 `active`、hops 非空、每个 hop 节点未禁用且健康可用、且 Engine 有对应 `ac:<id>:<slot>:<i>` tag。选择键按 entry（`specify` 账号按 `entryID+username+chainID`）保存当前候选；`domain.PickAutoChainCandidate` 过滤不可用候选后按候选健康评分：最近成功样本 ≥5 时用真实 p95（nearest-rank），否则用 EWMA，加失败率、连续失败、stale 惩罚；未测候选排在已测健康候选之后。若当前候选仍可用且 `bestScore + auto_chain_tolerance_ms >= currentScore` 则保持当前候选，否则切换；当前候选不可用或优势超过容差时切换，无可用候选返回 `chain_unavailable`。固定链仍走原 `resolveChain` 路径。
+- `chain`（node）：链启用、落地节点存在/未禁用/健康可用/有 `n:<landing>` tag；候选 active、末跳恒为 landing、每个 hop 可用且 `ac:<id>:<slot>:<i>` tag 已建；按同一评分选择前缀，链级共享状态 `n:<chainID>`，带 120s 驻留/60s 切换冷却与 tolerance 滞回；落地不可用返回 `target_unavailable`，无候选返回 `chain_unavailable`。BuildSpec 只为启用且被 entry/specify 引用的 node 链构建候选 outbound；auto 仍无条件预构建启用 auto 链。
+- 健康：`down` 排除；`unknown`/`stale`/`degraded` 可用（通过 `domain.HealthState.Usable` 与 `domain.Filter.Matches`）。
+- 错误同时包装 runtime sentinel（`ErrNoAvailableNode`/`ErrTargetUnavailable`/`ErrChainUnavailable`/`ErrClosed`）与 `*app.Error`（`no_available_node`/`target_unavailable`/`chain_unavailable`/`internal`），`errors.Is` 与 `app.CodeOf` 均可用。
+
+### 1.6 认证与拨号端口
+
+- `EntryRequiresAuth(entryID) (exists, required)`：entry 存在且启用时，`sticky`/`specify` 为 true，`random`/`chain` 为 false。
+- `AccountPassword(entryID, username)`：要求 entry 启用、账号在 Policy 中存在且启用；密码通过 `Options.Credentials` 回调**实时**读取（供 app/store 轮换后立即生效）。常量时间比较由 entry 侧完成（SHA-256 + `subtle.ConstantTimeCompare`）。
+- `Dial(ctx, entryID, username, network, host, port)`：先 `Acquire` 活动代（旧代连接保持到结束或 drain 超时），路由决策，调用 `Engine.DialContext(tag, network, Dest{host,port})`（FQDN 透传），成功则包装跟踪并计负载；失败释放引用。
+- 额外探测/直拨辅助：`DialTag`（任意 engine tag，自动链候选探测使用候选终端 tag）、`DialNode`（不按健康/过滤拦截，供探测恢复）、`DialChain`（校验链与 hop tag，不按健康拦截）。`NodeTag` 导出。
+
+## 2. singbox adapter（`internal/adapters/singbox`）
+
+- `Builder` 实现 `runtime.EngineBuilder`：`BuilderVersion() = "singbox-adapter/1"`，`SingBoxVersion()` 见 0.2。
+- `Build(ctx, spec)`：逐节点组合出 `{"type","tag","server","server_port","detour",...options}`（Options 中的冲突字段被 spec 字段覆盖；`type/tag` 始终取自 spec），用 `singjson.UnmarshalExtendedContext` 解析；重复/空 tag 直接报错；`box.New + Start`；成功后按 tag 索引 `b.Outbound().Outbound(tag)`；**全有或全无**，任何失败返回 error 且调用方保留旧 Engine。
+- `ValidateOutbound(ctx, spec)` / 包级 `ValidateOutbound(spec)`：单 outbound 解析 + 临时 `box.New`（不 Start）校验；带 `Detour` 的 chain hop 用 stub `direct` outbound 占位，校验后关闭。捕获未知类型、字段类型错误、依赖缺失等；不拨号、不检查服务器可达性。
+- `Engine`：`HasTag`（关闭后 false）、`DialContext(ctx, tag, network, runtime.Dest)`（`M.ParseSocksaddrHostPort`，未知名报错且关闭后拒绝）、`Close`（幂等：cancel context → `Box.Close`）、`Spec`。
+- 并发安全：`includeMu` 串行 `include.Context`；每个 Engine 独立 context/cancel；`Builder` 可被多 goroutine 并发调用 `Build/ValidateOutbound`（`-race` 测试）。
+
+## 3. entry（`internal/entry`）
+
+- `Manager` 实现 `app.ListenerManager`：`Sync(ctx, []domain.Entry)`、`Status()`、`Close(ctx)`；另有 `DetailOf/Details` 暴露 `Detail{EntryID,State,Code,Error,Addr,Since}`（`Code` = `port_in_use`/`listener_failed`）。
+- listener diff 键：`(entryID, ListenHost, Port, Enabled)`。相同则完全不动（不重启、不改 Since、不改重试定时器）；非 listener 字段（name/mode/filter/strategy/accounts）不参与。关闭/删除/禁用会关闭 listener、停重试定时器并使旧 accept loop/定时器失效（epoch 递增）。`Sync` 返回所有 entry 的 `domain.ListenerStatus{State,Error,Since}`（State：`starting/running/stopped/error`）。
+- 绑定失败：state=`error`，端口占用识别为 `CodePortInUse`（`syscall.EADDRINUSE`），其余 `listener_failed`；按 5s→10s→20s→40s→60s 封顶 60s 退避重试（`Options.BackoffBase/Max` 可调，默认 5s/60s），端口释放后自动恢复 running；不影响其他 entry/Engine。
+- `Close`：停止定时器、关闭所有 listener 与活动连接、等待 handler/accept goroutine（或 ctx 取消），端口释放；幂等；关闭后 `Sync` 返回错误。
+- 协议：
+  - 首字节 0x05 → SOCKS5；0x04 直接关闭（不支持 SOCKS4）；其余 → HTTP。
+  - SOCKS5：认证要求实时读取 `PolicyView.EntryRequiresAuth`；sticky/specify 必须 `0x02` 用户名密码（否则 `0xFF`），校验后回 `0x01 0x00/0x01`；random/chain 接受无认证（若客户端只提供 0x02 也接受并忽略凭据）。仅 `CONNECT(0x01)`；`BIND(0x02)`、`UDP ASSOCIATE(0x03)` 及其他命令明确回 `0x07`（command not supported）；ATYP 支持 IPv4/IPv6/域名（域名原样透传）；拨号失败映射 0x05/0x06/0x03/0x04/0x01。
+  - HTTP：仅 `CONNECT`（其他方法 `405` + `Allow: CONNECT`）；sticky/specify 要求 `Proxy-Authorization: Basic`，缺失/错误回 `407` + `Proxy-Authenticate: Basic realm="proxy-pool"`；random/chain 匿名可连。authority 解析支持 `host:port`、缺省端口 443、IPv6 `[::1]:443`；拨号失败 `502`。
+  - 认证：用户名即路由键原样传给 `DialFunc`；密码比较用 SHA-256 摘要 + `subtle.ConstantTimeCompare`（长度无关）；每次认证尝试都实时读 Policy/凭据回调，无需重启 listener；错误回调 `OnError` 只带错误文本，不写密码。
+  - relay：双向 copy + 半关闭传播（解包 `Upstream()`/`Unwrap()`），不支持半关闭时降级关闭对端，避免挂起。
+- 限制：不实现 SOCKS5 UDP ASSOCIATE/BIND（按需求拒绝）；HTTP 仅 CONNECT，不代理普通 HTTP 请求。
+
+## 4. 测试与门禁（本机实测）
+
+```text
+cd backend
+go test -race -count=1 -timeout 120s ./internal/adapters/singbox ./internal/runtime ./internal/entry
+ok  github.com/guicaiyue/proxy-pool/backend/internal/adapters/singbox 1.051s
+ok  github.com/guicaiyue/proxy-pool/backend/internal/runtime     1.341s
+ok  github.com/guicaiyue/proxy-pool/backend/internal/entry       1.042s
+
+golangci-lint run ./internal/adapters/singbox/... ./internal/runtime/... ./internal/entry/...
+0 issues.
+```
+
+覆盖要点：
+
+- singbox：FQDN 透传、链 detour 逐跳目标、`Engine.Close` 关闭直拨连接 + 关闭后拒拨、8 路并发 Build/Dial/Close（-race）、ValidateOutbound（有效/未知类型/字段类型错/空 tag/detour hop）、零 outbound 构建、重复 tag、取消上下文。
+- runtime：BuildSpec 节点/链/过滤/校验跳过/确定性、版本进入 hash、Policy/Health 不重建且快照隔离、认证端口、rotate/random/least_conn、sticky HRW 最小迁移与恢复、specify 节点/链/不回退、chain 可用性（禁用/无效 hop/缺链/健康 down/hop down）、Dial 路由与负载计数、Apply 失败保留旧 Engine 与事件、同 hash no-op、hash 与 `domain.EngineHash` 一致、drain 等待/超时强制关闭/手动引用计数、RequestReconcile 防抖单飞失败重试、非法 spec、Close 强关、状态 building/ready/empty。
+- entry：真实 loopback SOCKS5/HTTP CONNECT 认证与拒绝、错口令 407 / SOCKS auth fail 且不拨号、random 匿名、不支持命令 0x07、HTTP 405、域名透传、实时策略（改密码/切匿名无需重启）、listener diff 不重启（Since 不变）、改端口/禁用/删除释放端口、端口占用错误 + 退避恢复、多 entry 单点失败互不影响、Close 释放端口与连接、5s→60s 退避序列、缺省端口 443、拨号失败错误码。
+- auto chain：候选 tag 与 BuildSpec/EngineHash、候选选择与容差滞回、PathHealth 更新不重建、节点 sweep 探测自动链候选、单次 timeout 保留候选（`internal/domain/auto_chain_test.go`、`internal/app/auto_chain_test.go`、`internal/runtime/auto_chain_test.go` 等）。
+- 另在 /tmp 镜像做过一次全链路临时测试（未入库，避免跨包 import 破坏 archtest）：entry(真实 listener) → runtime.Manager（sticky 认证 + chain 路由）→ singbox Engine → 本地 SOCKS5 上游；验证 sticky 认证 + FQDN、chain 双跳 `upA→upB→target.invalid:8080`、HTTP CONNECT + Basic 认证，通过。
+
+## 5. 与 app / 装配层的接口现状
+
+已对齐并直接使用：
+
+- `runtime.Manager` 实现 `app.EngineRuntime`（`BuildSpec(EngineInput)`、`Apply(ctx,spec)`、`SetPolicy`、`SetHealth`、`Status()`、`Close() error`）；`Status.State` 复用 `app.EngineState*`，`Apply` 成功 status.Hash == `domain.EngineHash(spec)`。
+- `entry.Manager` 实现 `app.ListenerManager`（`Sync(ctx, []domain.Entry)`、`Status()`、`Close(ctx)`）；返回 `domain.ListenerStatus`（`Since *time.Time`）。
+- domain 类型：`PolicySnapshot/Entry/Account/Chain/ChainCandidate/ChainCandidateHealth/PathHealthIndex/NodeRoute/Filter/HealthIndex/SelectCandidates/StickyPick/RotatePick/RandomPick/LeastConnPick/PickAutoChainCandidate/ChainTag/ChainTerminalTag/AutoChainTag/AutoChainTerminalTag/EngineSpec/OutboundSpec/EngineHash/CanonicalizeEngineSpec/ValidateChainHops/ResolveAccount`。
+- 节点 tag 约定 `n:<node_key>`（runtime.NodeTag）；固定链 tag 用 `domain.ChainTag`/`ChainTerminalTag`，自动链候选 tag 用 `domain.AutoChainTag`/`AutoChainTerminalTag`。
+
+已装配：
+
+1. **凭据回调**：`cmd/poold` 将 `credentialLookup(st)` 注入 `runtime.Options.Credentials`；密码实时从 store 读取，轮换后无需重启 listener。
+2. **事件接线**：`cmd/poold` 的 `runtime.Options.OnEvent` 把 `engine.rebuilt`/`engine.build_failed` 发布到事件总线；`EntryManager` 的 `OnChange`/`OnError` 记录日志与事件。`app.EngineService.Reconcile` 优先走 `RequestReconcile`（异步路径由 runtime 发事件），同步 `Apply` 回退路径由 app 发布事件，两条路径不重复发。
+3. **入口状态字段**：`domain.ListenerStatus` 为 `{State,Error,Since}`，`entry.Detail.Code` 提供 `port_in_use`/`listener_failed`；`cmd/poold` 的 `entryListenerDetails` 实现 `app.ListenerDetailSource`，`EntryService` 将 `Code`/`Addr` 合并后写入 store 并在 `entry.listener_changed` 事件中携带。
+4. **同步 vs 防抖**：`app.EngineRuntime.Apply` 仍是同步单飞；`runtime.Manager.RequestReconcile`（300ms 防抖 + 失败退避重试）通过可选的 `app.RequestReconciler` 接口被 `EngineService.Reconcile` 检测并优先使用，运行时事件由 `OnEvent` 发出，旧 Engine 在失败时保留。
+5. **entry 持久化**：`EntryService` 在 listener 同步后调用 `store.SetEntryListenerStatus` 保存状态；启动时 `cmd/poold` 对已持久化 entries 调用 `entryMgr.Sync` 并回写状态。
+6. **自动链健康推送**：`CatalogService.PushPathHealth` 读取各自动链的 `chain_candidate_health`，汇总为 `PathHealthIndex` 推给 runtime 的 `PathHealthSetter`，并推送 `auto_chain_tolerance_ms`；该路径不调用 engine reconcile，不触发重建。
+
+已知边界：
+
+1. **BuildSpec 静默隔离**：无效节点/链在 `BuildSpec` 中跳过（不入 outbounds），没有回传 `skipped` 列表；如需在事件/日志中报告坏节点，需要扩展 `EngineInput`/返回或预过滤。
+2. **HTTP 入口范围**：entry 仅支持 HTTP CONNECT（+基本认证）；普通 HTTP 明文代理（absolute-form GET）有意不支持并返回 405。
+3. **Engine drain 超时**：`engine_drain_timeout_s` 在进程启动时读取，运行期修改保存后于下次启动生效（runtime 暂无热更新 setter）。

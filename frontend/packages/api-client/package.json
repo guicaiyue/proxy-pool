@@ -1,0 +1,30 @@
+{
+  "name": "@proxy-pool/api-client",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./mocks": "./src/mocks/index.ts",
+    "./schema": "./src/schema.d.ts"
+  },
+  "scripts": {
+    "gen": "node ./scripts/gen.mjs",
+    "gen:check": "node ./scripts/gen-check.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest",
+    "test:run": "vitest run"
+  },
+  "dependencies": {
+    "msw": "catalog:",
+    "openapi-fetch": "catalog:",
+    "openapi-msw": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "openapi-typescript": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

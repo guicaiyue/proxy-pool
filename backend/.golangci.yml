@@ -1,0 +1,34 @@
+version: "2"
+
+run:
+  timeout: 5m
+  tests: true
+  modules-download-mode: readonly
+
+linters:
+  default: standard
+  enable:
+    - depguard
+    - misspell
+  settings:
+    depguard:
+      rules:
+        domain-stdlib-only:
+          files:
+            - "**/internal/domain/**"
+          allow:
+            - "$gostd"
+        app-stdlib-domain:
+          files:
+            - "**/internal/app/**"
+          allow:
+            - "$gostd"
+            - "github.com/guicaiyue/proxy-pool/backend/internal/domain"
+    misspell:
+      locale: US
+  exclusions:
+    rules: []
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

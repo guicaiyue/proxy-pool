@@ -1,0 +1,72 @@
+package httpapi
+
+import (
+	"net/http"
+
+	gen "github.com/guicaiyue/proxy-pool/backend/api/gen"
+	"github.com/guicaiyue/proxy-pool/backend/internal/app"
+	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
+)
+
+// GetSettings implements GET /api/v1/settings.
+func (s *Server) GetSettings(w http.ResponseWriter, r *http.Request) {
+	st, err := s.app.Settings.Get(r.Context())
+	if err != nil {
+		s.writeProblem(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, settingsToGen(st))
+}
+
+// PatchSettings implements PATCH /api/v1/settings.
+func (s *Server) PatchSettings(w http.ResponseWriter, r *http.Request, params gen.PatchSettingsParams) {
+	body, err := decodeJSON[gen.SettingsPatch](w, r, false)
+	if err != nil {
+		s.writeProblem(w, r, err)
+		return
+	}
+	updated, err := s.app.Settings.Patch(r.Context(), parseIfMatch(string(params.IfMatch)), settingsPatchToMap(body))
+	if err != nil {
+		s.writeProblem(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, settingsToGen(updated))
+}
+
+// ListOperations implements GET /api/v1/operations.
+func (s *Server) ListOperations(w http.ResponseWriter, r *http.Request, params gen.ListOperationsParams) {
+	filter := app.OperationFilter{Kind: derefString(params.Kind)}
+	if params.State != nil {
+		state := domain.OperationState(*params.State)
+		if !gen.OperationState(state).Valid() || !state.Valid() {
+			s.writeProblem(w, r, app.ValidationErrorf("state", "state must be queued, running, succeeded, failed or canceled"))
+			return
+		}
+		filter.State = state
+	}
+	page := app.Page{Limit: derefInt(params.Limit), Cursor: derefString(params.Cursor)}
+	items, next, err := s.app.Operations.List(r.Context(), filter, page)
+	if err != nil {
+		s.writeProblem(w, r, err)
+		return
+	}
+	out := make([]gen.Operation, 0, len(items))
+	for _, op := range items {
+		out = append(out, operationToGen(op))
+	}
+	var nextCursor *string
+	if next != "" {
+		nextCursor = &next
+	}
+	writeJSON(w, http.StatusOK, gen.OperationList{Items: out, NextCursor: nextCursor})
+}
+
+// GetOperation implements GET /api/v1/operations/{id}.
+func (s *Server) GetOperation(w http.ResponseWriter, r *http.Request, id string) {
+	op, err := s.app.Operations.Get(r.Context(), id)
+	if err != nil {
+		s.writeProblem(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, operationToGen(op))
+}

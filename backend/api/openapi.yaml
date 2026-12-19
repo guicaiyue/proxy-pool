@@ -1,0 +1,3386 @@
+openapi: 3.0.3
+info:
+  title: proxy-pool API
+  version: 1.0.0
+  description: |
+    Control-plane API for proxy-pool. This file is the single source of truth
+    for the frontend TypeScript client. All endpoints except `/healthz` and
+    `/readyz` require `Authorization: Bearer <admin token>`. Errors use
+    `application/problem+json` (RFC 9457). Write resources expose an opaque
+    `revision` and require `If-Match: "<revision>"` on PATCH.
+servers:
+  - url: /
+security:
+  - bearerAuth: []
+paths:
+  /healthz:
+    get:
+      operationId: getHealthz
+      summary: Liveness probe
+      security: []
+      responses:
+        '200':
+          description: Process is alive
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+  /readyz:
+    get:
+      operationId: getReadyz
+      summary: Readiness probe
+      security: []
+      responses:
+        '200':
+          description: Readiness state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadyResponse'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /api/v1/auth/session:
+    get:
+      operationId: getAuthSession
+      summary: Validate the bearer token
+      responses:
+        '200':
+          description: Authenticated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/status:
+    get:
+      operationId: getStatus
+      summary: Service status summary
+      responses:
+        '200':
+          description: Status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/engine:
+    get:
+      operationId: getEngine
+      summary: Current engine generation
+      responses:
+        '200':
+          description: Engine status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EngineStatus'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/engine/reconcile:
+    post:
+      operationId: reconcileEngine
+      summary: Rebuild the engine if the desired spec hash changed
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202':
+          $ref: '#/components/responses/AcceptedOperation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/diagnostics:
+    get:
+      operationId: getDiagnostics
+      summary: Runtime diagnostics
+      responses:
+        '200':
+          description: Diagnostics
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Diagnostics'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/openapi.yaml:
+    get:
+      operationId: getOpenapiDocument
+      summary: Download this OpenAPI document
+      responses:
+        '200':
+          description: OpenAPI 3.0.3 YAML
+          content:
+            application/yaml:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/v1/snapshot:
+    get:
+      operationId: getSnapshot
+      summary: Catalog snapshot (nodes, entries, chains, zones; no health/profile)
+      responses:
+        '200':
+          description: Catalog snapshot
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogSnapshot'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/node-status:
+    get:
+      operationId: getNodeStatus
+      summary: Health and exit profile per node
+      responses:
+        '200':
+          description: Node status
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NodeStatusView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/events:
+    get:
+      operationId: listEvents
+      summary: Persisted events after a sequence number
+      parameters:
+        - name: after_seq
+          in: query
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+            default: 0
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Events
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/logs:
+    get:
+      operationId: listLogs
+      summary: Persisted log entries
+      parameters:
+        - name: after
+          in: query
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+            default: 0
+        - $ref: '#/components/parameters/Limit'
+        - name: level
+          in: query
+          schema:
+            type: string
+            enum: [debug, info, warn, error]
+      responses:
+        '200':
+          description: Logs
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LogList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/stream:
+    get:
+      operationId: streamEvents
+      summary: Server-Sent Events stream
+      description: |
+        Single SSE endpoint. `channels` is a comma list of `events`,
+        `operations`, `logs` (default `events,operations`). Persistent events
+        carry `id: <seq>` and support `Last-Event-ID` replay; if the requested
+        id is older than the replay window a `stream.gap` event is sent first.
+        Log events (`event: log`) carry no id and are never replayed. A `: ping`
+        comment is sent every 15s. A slow consumer whose buffer fills is
+        disconnected. The frontend consumes this with fetch + ReadableStream
+        and the Bearer header.
+      parameters:
+        - name: channels
+          in: query
+          schema:
+            type: string
+            default: events,operations
+            example: events,operations
+        - name: Last-Event-ID
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: SSE stream
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-cache
+            X-Accel-Buffering:
+              schema:
+                type: string
+                example: 'no'
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+      x-sse-events:
+        engine.rebuilt:
+          $ref: '#/components/schemas/EngineRebuiltEvent'
+        engine.build_failed:
+          $ref: '#/components/schemas/EngineBuildFailedEvent'
+        source.run_finished:
+          $ref: '#/components/schemas/SourceRunFinishedEvent'
+        source.suspect:
+          $ref: '#/components/schemas/SourceSuspectEvent'
+        node.catalog_changed:
+          $ref: '#/components/schemas/NodeCatalogChangedEvent'
+        node.health_changed:
+          $ref: '#/components/schemas/NodeHealthChangedEvent'
+        node.profile_updated:
+          $ref: '#/components/schemas/NodeProfileUpdatedEvent'
+        entry.listener_changed:
+          $ref: '#/components/schemas/EntryListenerChangedEvent'
+        operation.updated:
+          $ref: '#/components/schemas/OperationUpdatedEvent'
+        probe.sweep_finished:
+          $ref: '#/components/schemas/ProbeSweepFinishedEvent'
+        settings.changed:
+          $ref: '#/components/schemas/SettingsChangedEvent'
+        stream.gap:
+          $ref: '#/components/schemas/StreamGapEvent'
+        log:
+          $ref: '#/components/schemas/LogEvent'
+  /api/v1/sources:
+    get:
+      operationId: listSources
+      summary: List sources
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Sources
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    post:
+      operationId: createSource
+      summary: Create a source
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SourceCreate'
+      responses:
+        '201':
+          description: Created source
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Source'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/sources/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+    get:
+      operationId: getSource
+      summary: Get a source
+      responses:
+        '200':
+          description: Source
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Source'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    patch:
+      operationId: patchSource
+      summary: Update a source
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SourcePatch'
+      responses:
+        '200':
+          description: Updated source
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Source'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      operationId: deleteSource
+      summary: Delete a source
+      parameters:
+        - $ref: '#/components/parameters/IfMatchOptional'
+      responses:
+        '204':
+          description: Deleted
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/sources/{id}/refresh:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+    post:
+      operationId: refreshSource
+      summary: Fetch and apply a source (202 Operation)
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202':
+          $ref: '#/components/responses/AcceptedOperation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/sources/{id}/runs:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+    get:
+      operationId: listSourceRuns
+      summary: List source refresh runs
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Source runs
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceRunList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/sources/{id}/runs/{runId}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+      - name: runId
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+    get:
+      operationId: getSourceRun
+      summary: Get one source run (diff, skipped, error)
+      responses:
+        '200':
+          description: Source run
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceRun'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/sources/{id}/runs/{runId}/approve:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+      - name: runId
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+    post:
+      operationId: approveSourceRun
+      summary: Apply a suspect source run (202 Operation)
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202':
+          $ref: '#/components/responses/AcceptedOperation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/nodes:
+    get:
+      operationId: listNodes
+      summary: List nodes (paginated)
+      parameters:
+        - name: q
+          in: query
+          schema:
+            type: string
+        - name: country
+          in: query
+          schema:
+            type: string
+        - name: protocol
+          in: query
+          schema:
+            type: string
+        - name: source_id
+          in: query
+          schema:
+            type: integer
+            format: int64
+        - name: health
+          in: query
+          schema:
+            $ref: '#/components/schemas/HealthState'
+        - name: disabled
+          in: query
+          schema:
+            type: boolean
+        - name: tag
+          in: query
+          schema:
+            type: string
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Nodes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NodeList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/nodes/probe:
+    post:
+      operationId: probeNodes
+      summary: Probe many nodes (sweep when body is empty) (202 Operation)
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NodeProbeRequest'
+      responses:
+        '202':
+          $ref: '#/components/responses/AcceptedOperation'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/nodes/bulk:
+    post:
+      operationId: bulkUpdateNodes
+      summary: Bulk update node disabled/tags/note/country
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NodeBulkRequest'
+      responses:
+        '200':
+          description: Updated nodes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NodeBulkResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/nodes/{key}:
+    parameters:
+      - name: key
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getNode
+      summary: Get a node
+      responses:
+        '200':
+          description: Node
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Node'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    patch:
+      operationId: patchNode
+      summary: Update node disabled/tags/note/country
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NodePatch'
+      responses:
+        '200':
+          description: Updated node
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Node'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/nodes/{key}/probe:
+    parameters:
+      - name: key
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      operationId: probeNode
+      summary: Probe one node (202 Operation)
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202':
+          $ref: '#/components/responses/AcceptedOperation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/nodes/{key}/profile:
+    parameters:
+      - name: key
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getNodeProfile
+      summary: Get a node exit profile
+      responses:
+        '200':
+          description: Node profile
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NodeProfile'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/entries:
+    get:
+      operationId: listEntries
+      summary: List port entries
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Entries
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EntryList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    post:
+      operationId: createEntry
+      summary: Create a port entry
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EntryCreate'
+      responses:
+        '201':
+          description: Created entry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Entry'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/entries/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+    get:
+      operationId: getEntry
+      summary: Get a port entry
+      responses:
+        '200':
+          description: Entry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Entry'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    patch:
+      operationId: patchEntry
+      summary: Update a port entry
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EntryPatch'
+      responses:
+        '200':
+          description: Updated entry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Entry'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      operationId: deleteEntry
+      summary: Delete a port entry
+      parameters:
+        - $ref: '#/components/parameters/IfMatchOptional'
+      responses:
+        '204':
+          description: Deleted
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/entries/{id}/probe:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+    post:
+      operationId: probeEntry
+      summary: Probe through an entry listener (202 Operation)
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202':
+          $ref: '#/components/responses/AcceptedOperation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/entries/{id}/accounts:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+    get:
+      operationId: listAccounts
+      summary: List accounts of an entry (no passwords)
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Accounts
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    post:
+      operationId: createAccount
+      summary: Create an account (password is generated, not returned)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AccountCreate'
+      responses:
+        '201':
+          description: Created account (no password)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/entries/{id}/accounts/{accountId}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+      - name: accountId
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+    get:
+      operationId: getAccount
+      summary: Get an account (no password)
+      responses:
+        '200':
+          description: Account
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    patch:
+      operationId: patchAccount
+      summary: Update an account
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AccountPatch'
+      responses:
+        '200':
+          description: Updated account
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      operationId: deleteAccount
+      summary: Delete an account
+      parameters:
+        - $ref: '#/components/parameters/IfMatchOptional'
+      responses:
+        '204':
+          description: Deleted
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/entries/{id}/accounts/{accountId}/rotate-password:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+      - name: accountId
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+    post:
+      operationId: rotateAccountPassword
+      summary: Rotate an account password (returns the new password once)
+      responses:
+        '200':
+          description: New credential (no-store)
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountSecret'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/entries/{id}/accounts/{accountId}/reveal:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+      - name: accountId
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+    post:
+      operationId: revealAccountPassword
+      summary: Reveal an account password (audited, no-store)
+      responses:
+        '200':
+          description: Credential (no-store)
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountSecret'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/chains:
+    get:
+      operationId: listChains
+      summary: List chains
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - name: mode
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [fixed, auto, node]
+        - name: landing_node_key
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Chains
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChainList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    post:
+      operationId: createChain
+      summary: Create a chain
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChainCreate'
+      responses:
+        '201':
+          description: Created chain
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Chain'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/chains/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+    get:
+      operationId: getChain
+      summary: Get a chain
+      responses:
+        '200':
+          description: Chain
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Chain'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    patch:
+      operationId: patchChain
+      summary: Update a chain
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChainPatch'
+      responses:
+        '200':
+          description: Updated chain
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Chain'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      operationId: deleteChain
+      summary: Delete a chain
+      parameters:
+        - $ref: '#/components/parameters/IfMatchOptional'
+      responses:
+        '204':
+          description: Deleted
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/chains/{id}/probe:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+    post:
+      operationId: probeChain
+      summary: Probe a chain, or all active candidates of an auto/node chain (202 Operation)
+      description: |
+        Fixed chains probe the chain as a whole. Auto and node chains probe
+        every active candidate path end to end and update candidate health;
+        the operation result summarizes the per-candidate outcomes and includes
+        the candidate list for auto and node chains.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202':
+          $ref: '#/components/responses/AcceptedOperation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/chains/{id}/candidates/refresh:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+    post:
+      operationId: refreshChainCandidates
+      summary: Refresh candidate paths of an auto or node chain (202 Operation)
+      description: |
+        Regenerates the candidate paths for an auto or node chain. Node chains
+        keep the landing node fixed (every candidate ends at landing_node_key).
+        The operation result contains chain_id, whether the active candidate
+        set changed, and the refreshed candidates.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202':
+          $ref: '#/components/responses/AcceptedOperation'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/chains/{id}/candidates:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+    get:
+      operationId: listChainCandidates
+      summary: List candidate paths of a chain
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Chain candidates with measured health
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChainCandidateList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/zones:
+    get:
+      operationId: listZones
+      summary: List country zones
+      responses:
+        '200':
+          description: Zones
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ZoneList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/zones/sync:
+    post:
+      operationId: syncZones
+      summary: Sync zones from the node catalog (202 Operation)
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202':
+          $ref: '#/components/responses/AcceptedOperation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/zones/{country}:
+    parameters:
+      - name: country
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: '^[A-Za-z]{2}$'
+    patch:
+      operationId: patchZone
+      summary: Set the zone of one country
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ZonePatch'
+      responses:
+        '200':
+          description: Updated zone
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Zone'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/settings:
+    get:
+      operationId: getSettings
+      summary: Get control-plane settings
+      responses:
+        '200':
+          description: Settings
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Settings'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    patch:
+      operationId: patchSettings
+      summary: Patch whitelisted settings
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SettingsPatch'
+      responses:
+        '200':
+          description: Updated settings
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Settings'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/operations:
+    get:
+      operationId: listOperations
+      summary: List operations
+      parameters:
+        - name: state
+          in: query
+          schema:
+            $ref: '#/components/schemas/OperationState'
+        - name: kind
+          in: query
+          schema:
+            type: string
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Operations
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OperationList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/operations/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getOperation
+      summary: Get an operation
+      responses:
+        '200':
+          description: Operation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Operation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Admin token from POOL_ADMIN_TOKEN or POOL_ADMIN_TOKEN_FILE.
+  headers:
+    Location:
+      description: URL of the created operation.
+      schema:
+        type: string
+        example: /api/v1/operations/op_0123456789abcdef01234567
+    ETag:
+      description: Current revision ETag.
+      schema:
+        type: string
+        example: W/"catalog-rev_0123456789abcdef"
+    WWWAuthenticate:
+      schema:
+        type: string
+        example: Bearer
+    RetryAfter:
+      schema:
+        type: integer
+        example: 30
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 50
+    Cursor:
+      name: cursor
+      in: query
+      schema:
+        type: string
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true
+      description: 'Opaque revision from the latest GET, quoted as "<revision>".'
+      schema:
+        type: string
+    IfMatchOptional:
+      name: If-Match
+      in: header
+      required: false
+      description: 'Optional opaque revision; when present it is validated.'
+      schema:
+        type: string
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Deduplicates long-running operations for 24h.
+      schema:
+        type: string
+  responses:
+    BadRequest:
+      description: Validation failed or malformed request
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Unauthorized:
+      description: Missing or invalid bearer token
+      headers:
+        WWW-Authenticate:
+          $ref: '#/components/headers/WWWAuthenticate'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Forbidden:
+      description: Forbidden
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: Resource not found
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Conflict:
+      description: Conflict (duplicate, port in use, chain referenced, not approvable)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    PreconditionFailed:
+      description: If-Match revision mismatch; Problem.revision carries the current revision
+      headers:
+        ETag:
+          $ref: '#/components/headers/ETag'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Unprocessable:
+      description: Conversion produced no usable nodes
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    TooManyRequests:
+      description: Rate limited
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    InternalError:
+      description: Internal error
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ServiceUnavailable:
+      description: Service unavailable
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    AcceptedOperation:
+      description: Long-running operation accepted; poll the Location header.
+      headers:
+        Location:
+          $ref: '#/components/headers/Location'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Operation'
+  schemas:
+    HealthResponse:
+      type: object
+      required: [ok, version]
+      properties:
+        ok:
+          type: boolean
+        version:
+          type: string
+    ReadyResponse:
+      type: object
+      required: [ready, version]
+      properties:
+        ready:
+          type: boolean
+        version:
+          type: string
+        engine:
+          $ref: '#/components/schemas/EngineStatus'
+    Session:
+      type: object
+      required: [authenticated, kind]
+      properties:
+        authenticated:
+          type: boolean
+        kind:
+          type: string
+          enum: [bootstrap]
+    FieldError:
+      type: object
+      required: [path, message]
+      properties:
+        path:
+          type: string
+        message:
+          type: string
+    Problem:
+      type: object
+      description: RFC 9457 problem document
+      required: [type, title, status, code, detail, instance, trace_id]
+      properties:
+        type:
+          type: string
+          example: about:blank
+        title:
+          type: string
+        status:
+          type: integer
+        code:
+          type: string
+          enum:
+            - validation_failed
+            - not_found
+            - conflict
+            - precondition_failed
+            - unauthenticated
+            - forbidden
+            - source_suspect
+            - conversion_empty
+            - engine_build_failed
+            - no_available_node
+            - target_unavailable
+            - chain_unavailable
+            - port_in_use
+            - listener_failed
+            - operation_failed
+            - internal
+        detail:
+          type: string
+        instance:
+          type: string
+        errors:
+          type: array
+          items:
+            $ref: '#/components/schemas/FieldError'
+        trace_id:
+          type: string
+        revision:
+          type: string
+          description: Current resource revision for precondition_failed.
+    Transport:
+      type: object
+      required: [type, path, host, service_name]
+      properties:
+        type:
+          type: string
+        path:
+          type: string
+        host:
+          type: string
+        service_name:
+          type: string
+    Security:
+      type: object
+      required: [type, sni]
+      properties:
+        type:
+          type: string
+          description: none, tls or reality
+        sni:
+          type: string
+    SourceRef:
+      type: object
+      required: [source_id, present]
+      properties:
+        source_id:
+          type: integer
+          format: int64
+        present:
+          type: boolean
+    PurityFactor:
+      type: object
+      required: [rule, label, delta]
+      properties:
+        rule:
+          type: string
+        label:
+          type: string
+        delta:
+          type: integer
+        detail:
+          type: string
+    Purity:
+      type: object
+      required: [score, label, factors, rules_version]
+      properties:
+        score:
+          type: integer
+          minimum: 0
+          maximum: 100
+        label:
+          type: string
+          enum: [clean, moderate, suspicious, poor]
+        factors:
+          type: array
+          items:
+            $ref: '#/components/schemas/PurityFactor'
+        rules_version:
+          type: string
+    NodeProfile:
+      type: object
+      required: [exit_ip, country, city, asn, org, purity, updated_at]
+      properties:
+        exit_ip:
+          type: string
+        country:
+          type: string
+        city:
+          type: string
+        asn:
+          type: integer
+        org:
+          type: string
+        latitude:
+          type: number
+          format: double
+        longitude:
+          type: number
+          format: double
+        network_type:
+          $ref: '#/components/schemas/NetworkType'
+        geo_source:
+          type: string
+        hosting:
+          type: boolean
+        proxy:
+          type: boolean
+        purity:
+          $ref: '#/components/schemas/Purity'
+        updated_at:
+          type: string
+          format: date-time
+    NetworkType:
+      type: string
+      enum: [residential, datacenter, mobile, proxy, unknown]
+      description: Exit IP classification (residential/家宽, datacenter/机房, mobile, proxy, unknown).
+    HealthState:
+      type: string
+      enum: [unknown, healthy, degraded, down]
+    Health:
+      type: object
+      required:
+        - state
+        - latency_ms
+        - checked_at
+        - success_streak
+        - fail_streak
+        - last_error
+        - stale
+        - source
+        - cooldown_until
+      properties:
+        state:
+          $ref: '#/components/schemas/HealthState'
+        latency_ms:
+          type: integer
+          format: int64
+          nullable: true
+        checked_at:
+          type: string
+          format: date-time
+          nullable: true
+        success_streak:
+          type: integer
+        fail_streak:
+          type: integer
+        last_error:
+          type: string
+        stale:
+          type: boolean
+        source:
+          type: string
+        cooldown_until:
+          type: string
+          format: date-time
+          nullable: true
+    NodeBase:
+      type: object
+      required:
+        - key
+        - name
+        - protocol
+        - server
+        - port
+        - transport
+        - security
+        - sources
+        - country
+        - country_source
+        - disabled
+        - tags
+        - note
+        - first_seen_at
+        - last_seen_at
+        - revision
+      properties:
+        key:
+          type: string
+        name:
+          type: string
+        protocol:
+          type: string
+        server:
+          type: string
+        port:
+          type: integer
+        transport:
+          $ref: '#/components/schemas/Transport'
+        security:
+          $ref: '#/components/schemas/Security'
+        sources:
+          type: array
+          items:
+            $ref: '#/components/schemas/SourceRef'
+        country:
+          type: string
+        country_source:
+          type: string
+        disabled:
+          type: boolean
+        tags:
+          type: array
+          items:
+            type: string
+        note:
+          type: string
+        dns_servers:
+          type: array
+          items:
+            type: string
+        first_seen_at:
+          type: string
+          format: date-time
+        last_seen_at:
+          type: string
+          format: date-time
+        revision:
+          type: string
+    Node:
+      type: object
+      required:
+        - key
+        - name
+        - protocol
+        - server
+        - port
+        - transport
+        - security
+        - sources
+        - country
+        - country_source
+        - disabled
+        - tags
+        - note
+        - first_seen_at
+        - last_seen_at
+        - revision
+        - health
+        - profile
+      properties:
+        key:
+          type: string
+        name:
+          type: string
+        protocol:
+          type: string
+        server:
+          type: string
+        port:
+          type: integer
+        transport:
+          $ref: '#/components/schemas/Transport'
+        security:
+          $ref: '#/components/schemas/Security'
+        sources:
+          type: array
+          items:
+            $ref: '#/components/schemas/SourceRef'
+        country:
+          type: string
+        country_source:
+          type: string
+        disabled:
+          type: boolean
+        tags:
+          type: array
+          items:
+            type: string
+        note:
+          type: string
+        dns_servers:
+          type: array
+          items:
+            type: string
+        first_seen_at:
+          type: string
+          format: date-time
+        last_seen_at:
+          type: string
+          format: date-time
+        revision:
+          type: string
+        health:
+          $ref: '#/components/schemas/Health'
+        profile:
+          allOf:
+            - $ref: '#/components/schemas/NodeProfile'
+          nullable: true
+        quality_tier:
+          type: integer
+          minimum: 1
+          maximum: 3
+          description: Node value tier (1 high, 2 normal, 3 unavailable/bad). Read-only; derived from node quality state.
+        quality_score:
+          type: number
+          format: double
+          description: Node quality score used by tiered scheduling. Read-only.
+        quality_reason:
+          type: string
+          description: Human-readable reason for the current quality tier. Read-only.
+        quality_updated_at:
+          type: string
+          format: date-time
+          description: When the node quality state was last updated. Read-only.
+        next_probe_at:
+          type: string
+          format: date-time
+          description: Next scheduled probe time derived from the node tier. Read-only.
+    NodeList:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Node'
+        next_cursor:
+          type: string
+          nullable: true
+    NodePatch:
+      type: object
+      additionalProperties: false
+      properties:
+        disabled:
+          type: boolean
+        tags:
+          type: array
+          items:
+            type: string
+        note:
+          type: string
+        country:
+          type: string
+        dns_servers:
+          type: array
+          items:
+            type: string
+          nullable: true
+          description: Node-level DNS server override (replace). Empty array clears the override; omitted keeps the current value.
+    NodeProbeRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        keys:
+          type: array
+          items:
+            type: string
+          description: Node keys to probe; empty or absent selects all enabled sourced nodes.
+    NodeBulkRequest:
+      type: object
+      additionalProperties: false
+      required: [keys, patch]
+      properties:
+        keys:
+          type: array
+          minItems: 1
+          items:
+            type: string
+        patch:
+          $ref: '#/components/schemas/NodePatch'
+    NodeBulkResult:
+      type: object
+      required: [items, updated]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Node'
+        updated:
+          type: integer
+    EntryMode:
+      type: string
+      enum: [random, sticky, specify, chain]
+    Strategy:
+      type: string
+      enum: [rotate, random, least_conn]
+    Filter:
+      type: object
+      required: [countries, protocols, source_ids, tags]
+      properties:
+        countries:
+          type: array
+          items:
+            type: string
+        protocols:
+          type: array
+          items:
+            type: string
+        source_ids:
+          type: array
+          items:
+            type: integer
+            format: int64
+        tags:
+          type: array
+          items:
+            type: string
+    ListenerState:
+      type: string
+      enum: [starting, running, stopped, error]
+    ListenerStatus:
+      type: object
+      required: [state, error, since]
+      properties:
+        state:
+          $ref: '#/components/schemas/ListenerState'
+        error:
+          type: string
+        since:
+          type: string
+          format: date-time
+          nullable: true
+        code:
+          type: string
+          enum: ['', port_in_use, listener_failed]
+          description: Stable listener failure code when known (optional extension).
+        addr:
+          type: string
+          description: Bound listen address when running (optional extension).
+    Entry:
+      type: object
+      required:
+        - id
+        - name
+        - listen_host
+        - port
+        - enabled
+        - mode
+        - strategy
+        - filter
+        - chain_id
+        - listener
+        - revision
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        listen_host:
+          type: string
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        enabled:
+          type: boolean
+        mode:
+          $ref: '#/components/schemas/EntryMode'
+        strategy:
+          $ref: '#/components/schemas/Strategy'
+        filter:
+          $ref: '#/components/schemas/Filter'
+        chain_id:
+          type: integer
+          format: int64
+          nullable: true
+        listener:
+          $ref: '#/components/schemas/ListenerStatus'
+        revision:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    EntryList:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Entry'
+        next_cursor:
+          type: string
+          nullable: true
+    EntryCreate:
+      type: object
+      additionalProperties: false
+      required: [name, port, mode]
+      properties:
+        name:
+          type: string
+        listen_host:
+          type: string
+          default: 127.0.0.1
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        enabled:
+          type: boolean
+          default: true
+        mode:
+          $ref: '#/components/schemas/EntryMode'
+        strategy:
+          $ref: '#/components/schemas/Strategy'
+        filter:
+          $ref: '#/components/schemas/Filter'
+        chain_id:
+          type: integer
+          format: int64
+          nullable: true
+    EntryPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+        listen_host:
+          type: string
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        enabled:
+          type: boolean
+        mode:
+          $ref: '#/components/schemas/EntryMode'
+        strategy:
+          $ref: '#/components/schemas/Strategy'
+        filter:
+          $ref: '#/components/schemas/Filter'
+        chain_id:
+          type: integer
+          format: int64
+          nullable: true
+    TargetKind:
+      type: string
+      enum: [node, chain]
+    AccountTarget:
+      type: object
+      required: [kind]
+      properties:
+        kind:
+          $ref: '#/components/schemas/TargetKind'
+        node_key:
+          type: string
+        chain_id:
+          type: integer
+          format: int64
+    Account:
+      type: object
+      required: [id, entry_id, username, enabled, target, revision]
+      properties:
+        id:
+          type: integer
+          format: int64
+        entry_id:
+          type: integer
+          format: int64
+        username:
+          type: string
+        enabled:
+          type: boolean
+        target:
+          allOf:
+            - $ref: '#/components/schemas/AccountTarget'
+          nullable: true
+        revision:
+          type: string
+    AccountList:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Account'
+        next_cursor:
+          type: string
+          nullable: true
+    AccountCreate:
+      type: object
+      additionalProperties: false
+      required: [username]
+      properties:
+        username:
+          type: string
+        enabled:
+          type: boolean
+          default: true
+        target:
+          $ref: '#/components/schemas/AccountTarget'
+    AccountPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        username:
+          type: string
+        enabled:
+          type: boolean
+        target:
+          $ref: '#/components/schemas/AccountTarget'
+        clear_target:
+          type: boolean
+    AccountSecret:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+        password:
+          type: string
+    Chain:
+      type: object
+      required: [id, name, enabled, hops, revision, health]
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        enabled:
+          type: boolean
+        hops:
+          type: array
+          minItems: 0
+          maxItems: 4
+          items:
+            type: string
+          description: Fixed chains require 1..4 hops; auto and node chains expose the currently selected path and may be empty. Node-chain paths always end at landing_node_key.
+        mode:
+          type: string
+          enum: [fixed, auto, node]
+          description: Fixed chains use explicit hops; auto chains compose and select candidate paths; node chains optimize the transit prefix while keeping landing_node_key fixed. Defaults to fixed.
+        landing_node_key:
+          type: string
+          description: Fixed final hop of a node chain (required for mode=node, empty for fixed/auto). Immutable after creation.
+        candidates_updated_at:
+          type: string
+          format: date-time
+          description: When the candidate set was last refreshed. Read-only; auto chains may omit it.
+        filter:
+          $ref: '#/components/schemas/Filter'
+        min_hops:
+          type: integer
+          minimum: 1
+          maximum: 4
+          description: Defaults to 1.
+        max_hops:
+          type: integer
+          minimum: 1
+          maximum: 4
+          description: Defaults to 2.
+        candidate_limit:
+          type: integer
+          minimum: 2
+          maximum: 32
+          description: Defaults to 8. Node chains accept 2..16; auto chains accept 2..32.
+        probe_url:
+          type: string
+          description: Optional per-chain probe URL; empty uses the global probe_latency_url.
+        revision:
+          type: string
+        health:
+          $ref: '#/components/schemas/Health'
+    ChainList:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Chain'
+        next_cursor:
+          type: string
+          nullable: true
+    ChainCreate:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name:
+          type: string
+        enabled:
+          type: boolean
+          default: true
+        hops:
+          type: array
+          minItems: 0
+          maxItems: 4
+          items:
+            type: string
+          description: Required for fixed chains (1..4 hops); optional for auto chains.
+        mode:
+          type: string
+          enum: [fixed, auto, node]
+          description: Defaults to fixed.
+        landing_node_key:
+          type: string
+          description: Landing node of a node chain (required for mode=node). Fixed final hop; immutable after creation.
+        filter:
+          $ref: '#/components/schemas/Filter'
+        min_hops:
+          type: integer
+          minimum: 1
+          maximum: 4
+          description: Defaults to 1.
+        max_hops:
+          type: integer
+          minimum: 1
+          maximum: 4
+          description: Defaults to 2.
+        candidate_limit:
+          type: integer
+          minimum: 2
+          maximum: 32
+          description: Defaults to 8.
+        probe_url:
+          type: string
+    ChainPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+        enabled:
+          type: boolean
+        hops:
+          type: array
+          minItems: 0
+          maxItems: 4
+          items:
+            type: string
+        mode:
+          type: string
+          enum: [fixed, auto, node]
+        filter:
+          $ref: '#/components/schemas/Filter'
+        min_hops:
+          type: integer
+          minimum: 1
+          maximum: 4
+        max_hops:
+          type: integer
+          minimum: 1
+          maximum: 4
+        candidate_limit:
+          type: integer
+          minimum: 2
+          maximum: 32
+        probe_url:
+          type: string
+    ChainCandidateSample:
+      type: object
+      required: [at, latency_ms, ok]
+      properties:
+        at:
+          type: string
+          format: date-time
+        latency_ms:
+          type: integer
+          format: int64
+        ok:
+          type: boolean
+    ChainCandidateHealth:
+      type: object
+      required:
+        - state
+        - latency_ms
+        - ewma_ms
+        - p95_ms
+        - jitter_ms
+        - success_count
+        - failure_count
+        - consecutive_failures
+        - sample_count
+        - last_error
+        - checked_at
+        - stale
+        - source
+        - cooldown_until
+        - updated_at
+      properties:
+        state:
+          $ref: '#/components/schemas/HealthState'
+        latency_ms:
+          type: integer
+          format: int64
+          nullable: true
+        ewma_ms:
+          type: number
+        p95_ms:
+          type: number
+        jitter_ms:
+          type: number
+        success_count:
+          type: integer
+        failure_count:
+          type: integer
+        consecutive_failures:
+          type: integer
+        sample_count:
+          type: integer
+        last_error:
+          type: string
+        checked_at:
+          type: string
+          format: date-time
+          nullable: true
+        stale:
+          type: boolean
+        source:
+          type: string
+        cooldown_until:
+          type: string
+          format: date-time
+          nullable: true
+        updated_at:
+          type: string
+          format: date-time
+        recent_samples:
+          type: array
+          maxItems: 20
+          items:
+            $ref: '#/components/schemas/ChainCandidateSample'
+          description: Recent successful and failed probe samples in chronological order.
+    ChainCandidate:
+      type: object
+      required: [id, chain_id, slot, hops, path_key, active, health]
+      properties:
+        id:
+          type: integer
+          format: int64
+        chain_id:
+          type: integer
+          format: int64
+        slot:
+          type: integer
+        hops:
+          type: array
+          minItems: 1
+          maxItems: 4
+          items:
+            type: string
+        path_key:
+          type: string
+        active:
+          type: boolean
+        health:
+          $ref: '#/components/schemas/ChainCandidateHealth'
+    ChainCandidateList:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChainCandidate'
+        next_cursor:
+          type: string
+          nullable: true
+    SourceKind:
+      type: string
+      enum: [url, file]
+    SourceSchedule:
+      type: object
+      required: [interval_seconds]
+      properties:
+        interval_seconds:
+          type: integer
+          minimum: 0
+    SourceOptions:
+      type: object
+      required: [user_agent, timeout_ms, max_bytes, header_names, suspect_min_ratio]
+      properties:
+        user_agent:
+          type: string
+        timeout_ms:
+          type: integer
+        max_bytes:
+          type: integer
+          format: int64
+        header_names:
+          type: array
+          items:
+            type: string
+        suspect_min_ratio:
+          type: number
+          minimum: 0
+          maximum: 1
+        dns_servers:
+          type: array
+          items:
+            type: string
+          description: DNS server URIs used to resolve node server domains from this source; empty inherits the global setting.
+    SourceOptionsInput:
+      type: object
+      additionalProperties: false
+      properties:
+        user_agent:
+          type: string
+        timeout_ms:
+          type: integer
+        max_bytes:
+          type: integer
+          format: int64
+        header_names:
+          type: array
+          items:
+            type: string
+        suspect_min_ratio:
+          type: number
+          minimum: 0
+          maximum: 1
+        dns_servers:
+          type: array
+          items:
+            type: string
+    SourceState:
+      type: object
+      required:
+        - etag
+        - last_modified
+        - last_run_id
+        - last_sha256
+        - last_ok_at
+        - node_count
+        - next_attempt_at
+      properties:
+        etag:
+          type: string
+        last_modified:
+          type: string
+        last_run_id:
+          type: integer
+          format: int64
+          nullable: true
+        last_sha256:
+          type: string
+        last_ok_at:
+          type: string
+          format: date-time
+          nullable: true
+        node_count:
+          type: integer
+        next_attempt_at:
+          type: string
+          format: date-time
+          nullable: true
+    Source:
+      type: object
+      required: [id, name, url, kind, enabled, schedule, priority, options, state, revision]
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        url:
+          type: string
+        kind:
+          $ref: '#/components/schemas/SourceKind'
+        enabled:
+          type: boolean
+        schedule:
+          $ref: '#/components/schemas/SourceSchedule'
+        priority:
+          type: integer
+        options:
+          $ref: '#/components/schemas/SourceOptions'
+        state:
+          $ref: '#/components/schemas/SourceState'
+        revision:
+          type: string
+    SourceList:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Source'
+        next_cursor:
+          type: string
+          nullable: true
+    SourceCreate:
+      type: object
+      additionalProperties: false
+      required: [name, url]
+      properties:
+        name:
+          type: string
+        url:
+          type: string
+        kind:
+          $ref: '#/components/schemas/SourceKind'
+        enabled:
+          type: boolean
+          default: true
+        schedule:
+          $ref: '#/components/schemas/SourceSchedule'
+        priority:
+          type: integer
+          default: 0
+        options:
+          $ref: '#/components/schemas/SourceOptionsInput'
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+          description: Write-only secret request headers; never returned.
+    SourcePatch:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+        url:
+          type: string
+        kind:
+          $ref: '#/components/schemas/SourceKind'
+        enabled:
+          type: boolean
+        schedule:
+          $ref: '#/components/schemas/SourceSchedule'
+        priority:
+          type: integer
+        options:
+          $ref: '#/components/schemas/SourceOptionsInput'
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+          description: Write-only secret request headers; replaces the stored map.
+    NodeRef:
+      type: object
+      required: [key, name, protocol, server, port]
+      properties:
+        key:
+          type: string
+        name:
+          type: string
+        protocol:
+          type: string
+        server:
+          type: string
+        port:
+          type: integer
+    NodeChange:
+      type: object
+      required: [before, after]
+      properties:
+        before:
+          $ref: '#/components/schemas/NodeRef'
+        after:
+          $ref: '#/components/schemas/NodeRef'
+    NodeDiff:
+      type: object
+      required: [added, removed, changed, unchanged]
+      properties:
+        added:
+          type: array
+          items:
+            $ref: '#/components/schemas/NodeRef'
+        removed:
+          type: array
+          items:
+            $ref: '#/components/schemas/NodeRef'
+        changed:
+          type: array
+          items:
+            $ref: '#/components/schemas/NodeChange'
+        unchanged:
+          type: array
+          items:
+            $ref: '#/components/schemas/NodeRef'
+    SkippedNode:
+      type: object
+      required: [index, name, reason]
+      properties:
+        index:
+          type: integer
+        name:
+          type: string
+        reason:
+          type: string
+    SourceRunState:
+      type: string
+      enum: [queued, running, applied, suspect, approved, failed, not_modified]
+    SourceRun:
+      type: object
+      required:
+        - id
+        - source_id
+        - state
+        - trigger
+        - started_at
+        - finished_at
+        - fetched_bytes
+        - sha256
+        - node_count
+        - prev_node_count
+        - diff
+        - skipped
+        - error
+        - not_modified
+      properties:
+        id:
+          type: integer
+          format: int64
+        source_id:
+          type: integer
+          format: int64
+        state:
+          $ref: '#/components/schemas/SourceRunState'
+        trigger:
+          type: string
+        started_at:
+          type: string
+          format: date-time
+        finished_at:
+          type: string
+          format: date-time
+          nullable: true
+        fetched_bytes:
+          type: integer
+          format: int64
+        sha256:
+          type: string
+        node_count:
+          type: integer
+        prev_node_count:
+          type: integer
+        diff:
+          $ref: '#/components/schemas/NodeDiff'
+        skipped:
+          type: array
+          items:
+            $ref: '#/components/schemas/SkippedNode'
+        error:
+          type: string
+        not_modified:
+          type: boolean
+    SourceRunList:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/SourceRun'
+        next_cursor:
+          type: string
+          nullable: true
+    Zone:
+      type: object
+      required: [country, zone, updated_at]
+      properties:
+        country:
+          type: string
+        zone:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+    ZoneList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Zone'
+    ZonePatch:
+      type: object
+      additionalProperties: false
+      required: [zone]
+      properties:
+        zone:
+          type: string
+    Settings:
+      type: object
+      required:
+        - revision
+        - probe_latency_url
+        - probe_ip_url
+        - probe_timeout_ms
+        - probe_concurrency
+        - probe_interval_s
+        - probe_down_after
+        - probe_round_suspect_ratio
+        - engine_drain_timeout_s
+        - default_source_user_agent
+        - default_source_timeout_ms
+        - default_source_max_bytes
+        - default_source_suspect_ratio
+        - dns_servers
+        - dns_strategy
+        - dns_disable_cache
+        - dns_timeout_ms
+        - probe_geo_url
+        - probe_geo_fallback_url
+        - probe_geo_ttl_s
+        - auto_chain_tolerance_ms
+        - log_level
+      properties:
+        revision:
+          type: string
+        probe_latency_url:
+          type: string
+        probe_ip_url:
+          type: string
+        probe_timeout_ms:
+          type: integer
+        probe_concurrency:
+          type: integer
+        probe_interval_s:
+          type: integer
+        probe_down_after:
+          type: integer
+        probe_round_suspect_ratio:
+          type: number
+        engine_drain_timeout_s:
+          type: integer
+        default_source_user_agent:
+          type: string
+        default_source_timeout_ms:
+          type: integer
+        default_source_max_bytes:
+          type: integer
+          format: int64
+        default_source_suspect_ratio:
+          type: number
+        dns_servers:
+          type: array
+          items:
+            type: string
+        dns_strategy:
+          type: string
+          enum: [as_is, prefer_ipv4, prefer_ipv6, ipv4_only, ipv6_only]
+        dns_disable_cache:
+          type: boolean
+        dns_timeout_ms:
+          type: integer
+        probe_geo_url:
+          type: string
+        probe_geo_fallback_url:
+          type: string
+        probe_geo_ttl_s:
+          type: integer
+        auto_chain_tolerance_ms:
+          type: integer
+          minimum: 0
+          maximum: 5000
+          default: 50
+          description: Hysteresis in milliseconds before switching an auto-chain selection to a faster candidate.
+        auto_chain_probe_interval_s:
+          type: integer
+          minimum: 0
+          maximum: 86400
+          description: Seconds between independent auto-chain probe runs; defaults to 0 (0 reuses the node probe sweep).
+        log_level:
+          type: string
+          enum: [debug, info, warn, error]
+    SettingsPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        probe_latency_url:
+          type: string
+        probe_ip_url:
+          type: string
+        probe_timeout_ms:
+          type: integer
+        probe_concurrency:
+          type: integer
+        probe_interval_s:
+          type: integer
+        probe_down_after:
+          type: integer
+        probe_round_suspect_ratio:
+          type: number
+        engine_drain_timeout_s:
+          type: integer
+        default_source_user_agent:
+          type: string
+        default_source_timeout_ms:
+          type: integer
+        default_source_max_bytes:
+          type: integer
+          format: int64
+        default_source_suspect_ratio:
+          type: number
+        dns_servers:
+          type: array
+          items:
+            type: string
+        dns_strategy:
+          type: string
+          enum: [as_is, prefer_ipv4, prefer_ipv6, ipv4_only, ipv6_only]
+        dns_disable_cache:
+          type: boolean
+        dns_timeout_ms:
+          type: integer
+        probe_geo_url:
+          type: string
+        probe_geo_fallback_url:
+          type: string
+        probe_geo_ttl_s:
+          type: integer
+        auto_chain_tolerance_ms:
+          type: integer
+          minimum: 0
+          maximum: 5000
+        auto_chain_probe_interval_s:
+          type: integer
+          minimum: 0
+          maximum: 86400
+        log_level:
+          type: string
+          enum: [debug, info, warn, error]
+    EngineState:
+      type: string
+      enum: [empty, ready, building, failed, draining]
+    EngineStatus:
+      type: object
+      required: [hash, state, generation, outbounds, since]
+      properties:
+        hash:
+          type: string
+        state:
+          $ref: '#/components/schemas/EngineState'
+        generation:
+          type: integer
+          format: int64
+        outbounds:
+          type: integer
+        since:
+          type: string
+          format: date-time
+          nullable: true
+        last_error:
+          type: string
+    CatalogCounts:
+      type: object
+      required: [nodes, entries, chains, sources, zones]
+      properties:
+        nodes:
+          type: integer
+        entries:
+          type: integer
+        chains:
+          type: integer
+        sources:
+          type: integer
+        zones:
+          type: integer
+    CatalogSnapshot:
+      type: object
+      required: [revision, generated_at, engine, nodes, entries, chains, zones, counts]
+      properties:
+        revision:
+          type: string
+        generated_at:
+          type: string
+          format: date-time
+        engine:
+          $ref: '#/components/schemas/EngineStatus'
+        nodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/NodeBase'
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/Entry'
+        chains:
+          type: array
+          items:
+            $ref: '#/components/schemas/Chain'
+        zones:
+          type: array
+          items:
+            $ref: '#/components/schemas/Zone'
+        counts:
+          $ref: '#/components/schemas/CatalogCounts'
+    NodeStatusItem:
+      type: object
+      required: [node_key, health, profile]
+      properties:
+        node_key:
+          type: string
+        health:
+          $ref: '#/components/schemas/Health'
+        profile:
+          allOf:
+            - $ref: '#/components/schemas/NodeProfile'
+          nullable: true
+    NodeStatusView:
+      type: object
+      required: [revision, items]
+      properties:
+        revision:
+          type: string
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/NodeStatusItem'
+    HealthCounts:
+      type: object
+      required: [total, healthy, degraded, down, unknown, stale]
+      properties:
+        total:
+          type: integer
+        healthy:
+          type: integer
+        degraded:
+          type: integer
+        down:
+          type: integer
+        unknown:
+          type: integer
+        stale:
+          type: integer
+    StatusResponse:
+      type: object
+      required: [ok, version, uptime_s, engine, counts, health]
+      properties:
+        ok:
+          type: boolean
+        version:
+          type: string
+        commit:
+          type: string
+        go_version:
+          type: string
+        uptime_s:
+          type: integer
+          format: int64
+        engine:
+          $ref: '#/components/schemas/EngineStatus'
+        counts:
+          $ref: '#/components/schemas/CatalogCounts'
+        health:
+          $ref: '#/components/schemas/HealthCounts'
+    ListenerDiagnostic:
+      type: object
+      required: [entry_id, state, error]
+      properties:
+        entry_id:
+          type: integer
+          format: int64
+        state:
+          $ref: '#/components/schemas/ListenerState'
+        error:
+          type: string
+        code:
+          type: string
+          enum: ['', port_in_use, listener_failed]
+        addr:
+          type: string
+    Diagnostics:
+      type: object
+      required: [generated_at, version, engine, counts, listeners]
+      properties:
+        generated_at:
+          type: string
+          format: date-time
+        version:
+          type: string
+        engine:
+          $ref: '#/components/schemas/EngineStatus'
+        counts:
+          $ref: '#/components/schemas/CatalogCounts'
+        listeners:
+          type: array
+          items:
+            $ref: '#/components/schemas/ListenerDiagnostic'
+        health:
+          $ref: '#/components/schemas/HealthCounts'
+    Event:
+      type: object
+      required: [seq, type, at]
+      properties:
+        seq:
+          type: integer
+          format: int64
+        type:
+          type: string
+        at:
+          type: string
+          format: date-time
+        data:
+          type: object
+          additionalProperties: true
+    EventList:
+      type: object
+      required: [items, latest_seq]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Event'
+        latest_seq:
+          type: integer
+          format: int64
+    LogEntry:
+      type: object
+      required: [seq, at, level, message]
+      properties:
+        seq:
+          type: integer
+          format: int64
+        at:
+          type: string
+          format: date-time
+        level:
+          type: string
+          enum: [debug, info, warn, error]
+        message:
+          type: string
+        attrs:
+          type: object
+          additionalProperties: true
+    LogList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/LogEntry'
+        latest:
+          type: integer
+          format: int64
+    OperationState:
+      type: string
+      enum: [queued, running, succeeded, failed, canceled]
+    OperationProgress:
+      type: object
+      required: [done, total]
+      properties:
+        done:
+          type: integer
+        total:
+          type: integer
+    OperationError:
+      type: object
+      required: [code, detail]
+      properties:
+        code:
+          type: string
+        detail:
+          type: string
+    Operation:
+      type: object
+      required:
+        - id
+        - kind
+        - state
+        - progress
+        - result
+        - error
+        - created_at
+        - started_at
+        - finished_at
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+        state:
+          $ref: '#/components/schemas/OperationState'
+        progress:
+          $ref: '#/components/schemas/OperationProgress'
+        result:
+          type: object
+          additionalProperties: true
+          nullable: true
+        error:
+          allOf:
+            - $ref: '#/components/schemas/OperationError'
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        started_at:
+          type: string
+          format: date-time
+          nullable: true
+        finished_at:
+          type: string
+          format: date-time
+          nullable: true
+    OperationList:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Operation'
+        next_cursor:
+          type: string
+          nullable: true
+    EngineRebuiltEvent:
+      type: object
+      required: [type, hash, generation, outbounds]
+      properties:
+        type:
+          type: string
+          enum: [engine.rebuilt]
+        revision:
+          type: string
+        hash:
+          type: string
+        generation:
+          type: integer
+          format: int64
+        outbounds:
+          type: integer
+    EngineBuildFailedEvent:
+      type: object
+      required: [type, error]
+      properties:
+        type:
+          type: string
+          enum: [engine.build_failed]
+        revision:
+          type: string
+        hash:
+          type: string
+        error:
+          type: string
+    SourceRunFinishedEvent:
+      type: object
+      required: [type, source_id, run_id, state]
+      properties:
+        type:
+          type: string
+          enum: [source.run_finished]
+        source_id:
+          type: integer
+          format: int64
+        run_id:
+          type: integer
+          format: int64
+        state:
+          type: string
+        not_modified:
+          type: boolean
+        error:
+          type: string
+    SourceSuspectEvent:
+      type: object
+      required: [type, source_id, run_id]
+      properties:
+        type:
+          type: string
+          enum: [source.suspect]
+        source_id:
+          type: integer
+          format: int64
+        run_id:
+          type: integer
+          format: int64
+        prev_count:
+          type: integer
+        node_count:
+          type: integer
+    NodeCatalogChangedEvent:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [node.catalog_changed]
+        source_id:
+          type: integer
+          format: int64
+        run_id:
+          type: integer
+          format: int64
+        node_key:
+          type: string
+        count:
+          type: integer
+        node_count:
+          type: integer
+    NodeHealthChangedEvent:
+      type: object
+      required: [type, node_key, state]
+      properties:
+        type:
+          type: string
+          enum: [node.health_changed]
+        node_key:
+          type: string
+        state:
+          $ref: '#/components/schemas/HealthState'
+        latency_ms:
+          type: integer
+          format: int64
+          nullable: true
+    NodeProfileUpdatedEvent:
+      type: object
+      required: [type, node_key]
+      properties:
+        type:
+          type: string
+          enum: [node.profile_updated]
+        node_key:
+          type: string
+        purity_score:
+          type: integer
+        purity_label:
+          type: string
+    EntryListenerChangedEvent:
+      type: object
+      required: [type, entry_id, state]
+      properties:
+        type:
+          type: string
+          enum: [entry.listener_changed]
+        entry_id:
+          type: integer
+          format: int64
+        state:
+          $ref: '#/components/schemas/ListenerState'
+        error:
+          type: string
+    OperationUpdatedEvent:
+      type: object
+      required: [type, id, kind, state]
+      properties:
+        type:
+          type: string
+          enum: [operation.updated]
+        id:
+          type: string
+        kind:
+          type: string
+        state:
+          $ref: '#/components/schemas/OperationState'
+        error:
+          $ref: '#/components/schemas/OperationError'
+    ProbeSweepFinishedEvent:
+      type: object
+      required: [type, total, failed, suspect, applied]
+      properties:
+        type:
+          type: string
+          enum: [probe.sweep_finished]
+        total:
+          type: integer
+        failed:
+          type: integer
+        suspect:
+          type: boolean
+        applied:
+          type: boolean
+    SettingsChangedEvent:
+      type: object
+      required: [type, keys]
+      properties:
+        type:
+          type: string
+          enum: [settings.changed]
+        keys:
+          type: array
+          items:
+            type: string
+    StreamGapEvent:
+      type: object
+      required: [type, latest_seq, window]
+      properties:
+        type:
+          type: string
+          enum: [stream.gap]
+        latest_seq:
+          type: integer
+          format: int64
+        window:
+          type: integer
+    LogEvent:
+      type: object
+      required: [type, seq, at, level, message]
+      properties:
+        type:
+          type: string
+          enum: [log]
+        seq:
+          type: integer
+          format: int64
+        at:
+          type: string
+          format: date-time
+        level:
+          type: string
+          enum: [debug, info, warn, error]
+        message:
+          type: string
+        attrs:
+          type: object
+          additionalProperties: true

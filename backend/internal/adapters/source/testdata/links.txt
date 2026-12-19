@@ -1,0 +1,9 @@
+# comment line
+ss://aes-256-gcm:pass123@ss2.example.com:8388#ss-link
+vmess://eyJ2IjogIjIiLCAicHMiOiAidm1lc3MtbGluayIsICJhZGQiOiAidm0yLmV4YW1wbGUuY29tIiwgInBvcnQiOiAiNDQzIiwgImlkIjogIjMzMzMzMzMzLTMzMzMtMzMzMy0zMzMzLTMzMzMzMzMzMzMzMyIsICJhaWQiOiAiMCIsICJzY3kiOiAiYXV0byIsICJuZXQiOiAid3MiLCAidHlwZSI6ICJub25lIiwgImhvc3QiOiAid3MyLmV4YW1wbGUuY29tIiwgInBhdGgiOiAiL3YiLCAidGxzIjogInRscyIsICJzbmkiOiAidm0yLmV4YW1wbGUuY29tIn0=
+trojan://trpass@tr2.example.com:443?sni=tr2.example.com#trojan-link
+vless://44444444-4444-4444-4444-444444444444@vl2.example.com:443?security=tls&sni=vl2.example.com&type=ws&path=%2Fws&host=ws2.example.com#vless-link
+ftp://bad.example.com:21#bad-link
+not-a-link-at-all
+ss://aes-256-gcm:pass123@ss2.example.com:8388#ss-duplicate
+hy2://hypass@hy2.example.com:443?sni=hy2.example.com#hy2-link

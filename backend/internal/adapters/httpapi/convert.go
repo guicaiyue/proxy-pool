@@ -1,0 +1,1088 @@
+package httpapi
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+
+	gen "github.com/guicaiyue/proxy-pool/backend/api/gen"
+	"github.com/guicaiyue/proxy-pool/backend/internal/app"
+	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
+)
+
+const maxBodyBytes = 1 << 20
+
+// ---- domain -> API models ----
+
+func healthToGen(h domain.Health) gen.Health {
+	state := gen.HealthState(h.State)
+	if state == "" || !state.Valid() {
+		state = gen.HealthStateUnknown
+	}
+	return gen.Health{
+		State:         state,
+		LatencyMs:     h.LatencyMS,
+		CheckedAt:     h.CheckedAt,
+		SuccessStreak: h.SuccessStreak,
+		FailStreak:    h.FailStreak,
+		LastError:     h.LastError,
+		Stale:         h.Stale,
+		Source:        h.Source,
+		CooldownUntil: h.CooldownUntil,
+	}
+}
+
+func healthCountsToGen(c domain.HealthCounts) gen.HealthCounts {
+	return gen.HealthCounts{
+		Total:    c.Total,
+		Healthy:  c.Healthy,
+		Degraded: c.Degraded,
+		Down:     c.Down,
+		Unknown:  c.Unknown,
+		Stale:    c.Stale,
+	}
+}
+
+func engineStatusToGen(s app.EngineStatus) gen.EngineStatus {
+	state := gen.EngineState(s.State)
+	if state == "" || !state.Valid() {
+		state = gen.EngineStateEmpty
+	}
+	var lastErr *string
+	if s.LastError != "" {
+		v := s.LastError
+		lastErr = &v
+	}
+	return gen.EngineStatus{
+		Hash:       s.Hash,
+		State:      state,
+		Generation: s.Generation,
+		Outbounds:  s.Outbounds,
+		Since:      s.Since,
+		LastError:  lastErr,
+	}
+}
+
+func purityToGen(p domain.Purity) gen.Purity {
+	factors := make([]gen.PurityFactor, 0, len(p.Factors))
+	for _, f := range p.Factors {
+		var detail *string
+		if f.Detail != "" {
+			d := f.Detail
+			detail = &d
+		}
+		factors = append(factors, gen.PurityFactor{
+			Rule:   f.Rule,
+			Label:  f.Label,
+			Delta:  f.Delta,
+			Detail: detail,
+		})
+	}
+	label := gen.PurityLabel(p.Label)
+	if !label.Valid() {
+		label = gen.PurityLabel(domain.PurityLabel(p.Score))
+	}
+	return gen.Purity{
+		Score:        p.Score,
+		Label:        label,
+		Factors:      factors,
+		RulesVersion: p.RulesVersion,
+	}
+}
+
+func profileToGen(p domain.NodeProfile) *gen.NodeProfile {
+	out := &gen.NodeProfile{
+		ExitIp:    p.ExitIP,
+		Country:   p.Country,
+		City:      p.City,
+		Asn:       p.ASN,
+		Org:       p.Org,
+		Latitude:  p.Latitude,
+		Longitude: p.Longitude,
+		Purity:    purityToGen(p.Purity),
+		UpdatedAt: p.UpdatedAt,
+	}
+	if p.GeoSource != "" {
+		v := p.GeoSource
+		out.GeoSource = &v
+	}
+	if p.NetworkType != "" {
+		nt := gen.NetworkType(p.NetworkType)
+		if nt.Valid() {
+			out.NetworkType = &nt
+		}
+	}
+	if p.NetworkType != "" || p.Hosting || p.Proxy {
+		hosting := p.Hosting
+		proxy := p.Proxy
+		out.Hosting = &hosting
+		out.Proxy = &proxy
+	}
+	return out
+}
+
+func nodeBaseToGen(n domain.NodeBase) gen.NodeBase {
+	sources := make([]gen.SourceRef, 0, len(n.Sources))
+	for _, s := range n.Sources {
+		sources = append(sources, gen.SourceRef{SourceId: s.SourceID, Present: s.Present})
+	}
+	tags := append([]string(nil), n.Tags...)
+	if tags == nil {
+		tags = []string{}
+	}
+	dnsServers := append([]string(nil), n.DNSServers...)
+	if dnsServers == nil {
+		dnsServers = []string{}
+	}
+	return gen.NodeBase{
+		Key:           string(n.Key),
+		Name:          n.Name,
+		Protocol:      n.Protocol,
+		Server:        n.Server,
+		Port:          n.Port,
+		Transport:     gen.Transport{Type: n.Transport.Type, Path: n.Transport.Path, Host: n.Transport.Host, ServiceName: n.Transport.ServiceName},
+		Security:      gen.Security{Type: n.Security.Type, Sni: n.Security.SNI},
+		Sources:       sources,
+		Country:       n.Country,
+		CountrySource: n.CountrySource,
+		Disabled:      n.Disabled,
+		Tags:          tags,
+		Note:          n.Note,
+		DnsServers:    &dnsServers,
+		FirstSeenAt:   n.FirstSeenAt,
+		LastSeenAt:    n.LastSeenAt,
+		Revision:      n.Revision,
+	}
+}
+
+func nodeToGen(n domain.Node) gen.Node {
+	base := nodeBaseToGen(n.NodeBase)
+	out := gen.Node{
+		Country:       base.Country,
+		CountrySource: base.CountrySource,
+		Disabled:      base.Disabled,
+		FirstSeenAt:   base.FirstSeenAt,
+		Health:        healthToGen(n.Health),
+		Key:           base.Key,
+		LastSeenAt:    base.LastSeenAt,
+		Name:          base.Name,
+		Note:          base.Note,
+		DnsServers:    base.DnsServers,
+		Port:          base.Port,
+		Profile:       profileToGenPtr(n.Profile),
+		Protocol:      base.Protocol,
+		Revision:      base.Revision,
+		Security:      base.Security,
+		Server:        base.Server,
+		Sources:       base.Sources,
+		Tags:          base.Tags,
+		Transport:     base.Transport,
+	}
+	if n.QualityTier != nil {
+		v := int(*n.QualityTier)
+		out.QualityTier = &v
+	}
+	if n.QualityScore != nil {
+		v := *n.QualityScore
+		out.QualityScore = &v
+	}
+	if n.QualityReason != "" {
+		v := n.QualityReason
+		out.QualityReason = &v
+	}
+	out.QualityUpdatedAt = n.QualityUpdatedAt
+	out.NextProbeAt = n.NextProbeAt
+	return out
+}
+
+func profileToGenPtr(p *domain.NodeProfile) *gen.NodeProfile {
+	if p == nil {
+		return nil
+	}
+	return profileToGen(*p)
+}
+
+func filterToGen(f domain.Filter) gen.Filter {
+	countries := append([]string(nil), f.Countries...)
+	if countries == nil {
+		countries = []string{}
+	}
+	protocols := append([]string(nil), f.Protocols...)
+	if protocols == nil {
+		protocols = []string{}
+	}
+	sourceIDs := append([]int64(nil), f.SourceIDs...)
+	if sourceIDs == nil {
+		sourceIDs = []int64{}
+	}
+	tags := append([]string(nil), f.Tags...)
+	if tags == nil {
+		tags = []string{}
+	}
+	return gen.Filter{
+		Countries: countries,
+		Protocols: protocols,
+		SourceIds: sourceIDs,
+		Tags:      tags,
+	}
+}
+
+func listenerToGen(l domain.ListenerStatus) gen.ListenerStatus {
+	state := gen.ListenerState(l.State)
+	if !state.Valid() {
+		state = gen.ListenerStateStopped
+	}
+	out := gen.ListenerStatus{State: state, Error: l.Error, Since: l.Since}
+	if l.Code != "" {
+		code := gen.ListenerStatusCode(l.Code)
+		out.Code = &code
+	}
+	if l.Addr != "" {
+		addr := l.Addr
+		out.Addr = &addr
+	}
+	return out
+}
+
+func entryToGen(e domain.Entry) gen.Entry {
+	mode := gen.EntryMode(e.Mode)
+	strategy := gen.Strategy(e.Strategy)
+	return gen.Entry{
+		Id:         e.ID,
+		Name:       e.Name,
+		ListenHost: e.ListenHost,
+		Port:       e.Port,
+		Enabled:    e.Enabled,
+		Mode:       mode,
+		Strategy:   strategy,
+		Filter:     filterToGen(e.Filter),
+		ChainId:    e.ChainID,
+		Listener:   listenerToGen(e.Listener),
+		Revision:   e.Revision,
+		CreatedAt:  e.CreatedAt,
+		UpdatedAt:  e.UpdatedAt,
+	}
+}
+
+func accountToGen(a domain.Account) gen.Account {
+	return gen.Account{
+		Id:       a.ID,
+		EntryId:  a.EntryID,
+		Username: a.Username,
+		Enabled:  a.Enabled,
+		Target:   accountTargetToGen(a.Target),
+		Revision: a.Revision,
+	}
+}
+
+func accountTargetToGen(t *domain.AccountTarget) *gen.AccountTarget {
+	if t == nil {
+		return nil
+	}
+	out := &gen.AccountTarget{Kind: gen.TargetKind(t.Kind), ChainId: t.ChainID}
+	if t.NodeKey != "" {
+		k := string(t.NodeKey)
+		out.NodeKey = &k
+	}
+	return out
+}
+
+func chainToGen(c domain.Chain) gen.Chain {
+	hops := make([]string, 0, len(c.Hops))
+	for _, h := range c.Hops {
+		hops = append(hops, string(h))
+	}
+	mode := gen.ChainMode(c.Mode)
+	if mode == "" || !mode.Valid() {
+		mode = gen.ChainModeFixed
+	}
+	filter := filterToGen(c.Filter)
+	out := gen.Chain{
+		Id:       c.ID,
+		Name:     c.Name,
+		Enabled:  c.Enabled,
+		Hops:     hops,
+		Revision: c.Revision,
+		Health:   healthToGen(c.Health),
+		Mode:     &mode,
+		Filter:   &filter,
+	}
+	if c.MinHops > 0 {
+		v := c.MinHops
+		out.MinHops = &v
+	}
+	if c.MaxHops > 0 {
+		v := c.MaxHops
+		out.MaxHops = &v
+	}
+	if c.CandidateLimit > 0 {
+		v := c.CandidateLimit
+		out.CandidateLimit = &v
+	}
+	if c.ProbeURL != "" {
+		v := c.ProbeURL
+		out.ProbeUrl = &v
+	}
+	if c.LandingNodeKey != "" {
+		v := string(c.LandingNodeKey)
+		out.LandingNodeKey = &v
+	}
+	out.CandidatesUpdatedAt = c.CandidatesUpdatedAt
+	return out
+}
+
+func chainCandidateToGen(c domain.ChainCandidate) gen.ChainCandidate {
+	hops := make([]string, 0, len(c.Hops))
+	for _, h := range c.Hops {
+		hops = append(hops, string(h))
+	}
+	state := gen.HealthState(c.Health.State)
+	if state == "" || !state.Valid() {
+		state = gen.HealthStateUnknown
+	}
+	var recentSamples *[]gen.ChainCandidateSample
+	if len(c.Health.RecentSamples) > 0 {
+		samples := make([]gen.ChainCandidateSample, 0, len(c.Health.RecentSamples))
+		for _, s := range c.Health.RecentSamples {
+			samples = append(samples, gen.ChainCandidateSample{
+				At:        s.At,
+				LatencyMs: s.LatencyMS,
+				Ok:        s.OK,
+			})
+		}
+		recentSamples = &samples
+	}
+	health := gen.ChainCandidateHealth{
+		State:               state,
+		LatencyMs:           c.Health.LatencyMS,
+		EwmaMs:              float32(c.Health.EWMAms),
+		P95Ms:               float32(c.Health.P95ms),
+		JitterMs:            float32(c.Health.JitterMS),
+		SuccessCount:        c.Health.SuccessCount,
+		FailureCount:        c.Health.FailureCount,
+		ConsecutiveFailures: c.Health.ConsecutiveFailures,
+		SampleCount:         c.Health.SampleCount,
+		LastError:           c.Health.LastError,
+		CheckedAt:           c.Health.CheckedAt,
+		Stale:               c.Health.Stale,
+		Source:              c.Health.Source,
+		CooldownUntil:       c.Health.CooldownUntil,
+		UpdatedAt:           c.Health.UpdatedAt,
+		RecentSamples:       recentSamples,
+	}
+	return gen.ChainCandidate{
+		Id:      c.ID,
+		ChainId: c.ChainID,
+		Slot:    c.Slot,
+		Hops:    hops,
+		PathKey: c.PathKey,
+		Active:  c.Active,
+		Health:  health,
+	}
+}
+
+func zoneToGen(z domain.Zone) gen.Zone {
+	return gen.Zone{Country: z.Country, Zone: z.Zone, UpdatedAt: z.UpdatedAt}
+}
+
+func sourceToGen(s domain.Source) gen.Source {
+	kind := gen.SourceKind(s.Kind)
+	headerNames := append([]string(nil), s.Options.HeaderNames...)
+	if headerNames == nil {
+		headerNames = []string{}
+	}
+	userAgent := s.Options.UserAgent
+	timeoutMS := s.Options.TimeoutMS
+	maxBytes := s.Options.MaxBytes
+	ratio := float32(s.Options.SuspectMinRatio)
+	dnsServers := append([]string(nil), s.Options.DNSServers...)
+	if dnsServers == nil {
+		dnsServers = []string{}
+	}
+	return gen.Source{
+		Id:       s.ID,
+		Name:     s.Name,
+		Url:      s.URL,
+		Kind:     kind,
+		Enabled:  s.Enabled,
+		Schedule: gen.SourceSchedule{IntervalSeconds: s.Schedule.IntervalSeconds},
+		Priority: s.Priority,
+		Options: gen.SourceOptions{
+			UserAgent:       userAgent,
+			TimeoutMs:       timeoutMS,
+			MaxBytes:        maxBytes,
+			HeaderNames:     headerNames,
+			SuspectMinRatio: ratio,
+			DnsServers:      &dnsServers,
+		},
+		State: gen.SourceState{
+			Etag:          s.State.ETag,
+			LastModified:  s.State.LastModified,
+			LastRunId:     s.State.LastRunID,
+			LastSha256:    s.State.LastSHA256,
+			LastOkAt:      s.State.LastOKAt,
+			NodeCount:     s.State.NodeCount,
+			NextAttemptAt: s.State.NextAttemptAt,
+		},
+		Revision: s.Revision,
+	}
+}
+
+func nodeRefToGen(n domain.NodeRef) gen.NodeRef {
+	return gen.NodeRef{Key: string(n.Key), Name: n.Name, Protocol: n.Protocol, Server: n.Server, Port: n.Port}
+}
+
+func nodeDiffToGen(d domain.NodeDiff) gen.NodeDiff {
+	add := make([]gen.NodeRef, 0, len(d.Added))
+	for _, n := range d.Added {
+		add = append(add, nodeRefToGen(n))
+	}
+	rem := make([]gen.NodeRef, 0, len(d.Removed))
+	for _, n := range d.Removed {
+		rem = append(rem, nodeRefToGen(n))
+	}
+	unch := make([]gen.NodeRef, 0, len(d.Unchanged))
+	for _, n := range d.Unchanged {
+		unch = append(unch, nodeRefToGen(n))
+	}
+	changed := make([]gen.NodeChange, 0, len(d.Changed))
+	for _, c := range d.Changed {
+		changed = append(changed, gen.NodeChange{Before: nodeRefToGen(c.Before), After: nodeRefToGen(c.After)})
+	}
+	return gen.NodeDiff{Added: add, Removed: rem, Changed: changed, Unchanged: unch}
+}
+
+func sourceRunToGen(r domain.SourceRun) gen.SourceRun {
+	skipped := make([]gen.SkippedNode, 0, len(r.Skipped))
+	for _, s := range r.Skipped {
+		skipped = append(skipped, gen.SkippedNode{Index: s.Index, Name: s.Name, Reason: s.Reason})
+	}
+	return gen.SourceRun{
+		Id:            r.ID,
+		SourceId:      r.SourceID,
+		State:         gen.SourceRunState(r.State),
+		Trigger:       r.Trigger,
+		StartedAt:     r.StartedAt,
+		FinishedAt:    r.FinishedAt,
+		FetchedBytes:  r.FetchedBytes,
+		Sha256:        r.SHA256,
+		NodeCount:     r.NodeCount,
+		PrevNodeCount: r.PrevNodeCount,
+		Diff:          nodeDiffToGen(r.Diff),
+		Skipped:       skipped,
+		Error:         r.Error,
+		NotModified:   r.NotModified,
+	}
+}
+
+func settingsToGen(s domain.Settings) gen.Settings {
+	level := gen.SettingsLogLevel(s.LogLevel)
+	if !level.Valid() {
+		level = gen.SettingsLogLevelInfo
+	}
+	strategy := gen.SettingsDnsStrategy(s.DNSStrategy)
+	if !strategy.Valid() {
+		strategy = gen.SettingsDnsStrategyPreferIpv4
+	}
+	dnsServers := append([]string(nil), s.DNSServers...)
+	if dnsServers == nil {
+		dnsServers = []string{}
+	}
+	autoChainProbeIntervalS := s.AutoChainProbeIntervalS
+	return gen.Settings{
+		Revision:                  s.Revision,
+		ProbeLatencyUrl:           s.ProbeLatencyURL,
+		ProbeIpUrl:                s.ProbeIPURL,
+		ProbeTimeoutMs:            s.ProbeTimeoutMS,
+		ProbeConcurrency:          s.ProbeConcurrency,
+		ProbeIntervalS:            s.ProbeIntervalS,
+		ProbeDownAfter:            s.ProbeDownAfter,
+		ProbeRoundSuspectRatio:    float32(s.ProbeRoundSuspectRatio),
+		EngineDrainTimeoutS:       s.EngineDrainTimeoutS,
+		DefaultSourceUserAgent:    s.DefaultSourceUserAgent,
+		DefaultSourceTimeoutMs:    s.DefaultSourceTimeoutMS,
+		DefaultSourceMaxBytes:     s.DefaultSourceMaxBytes,
+		DefaultSourceSuspectRatio: float32(s.DefaultSourceSuspectRatio),
+		DnsServers:                dnsServers,
+		DnsStrategy:               strategy,
+		DnsDisableCache:           s.DNSDisableCache,
+		DnsTimeoutMs:              s.DNSTimeoutMS,
+		ProbeGeoUrl:               s.ProbeGeoURL,
+		ProbeGeoFallbackUrl:       s.ProbeGeoFallbackURL,
+		ProbeGeoTtlS:              s.ProbeGeoTTLS,
+		AutoChainToleranceMs:      s.AutoChainToleranceMS,
+		AutoChainProbeIntervalS:   &autoChainProbeIntervalS,
+		LogLevel:                  level,
+	}
+}
+
+func eventToGen(e domain.Event) gen.Event {
+	var data *map[string]any
+	if len(e.Data) > 0 {
+		d := e.Data
+		data = &d
+	}
+	return gen.Event{Seq: e.Seq, Type: e.Type, At: e.At, Data: data}
+}
+
+func logEntryToGen(l domain.LogEntry) gen.LogEntry {
+	level := gen.LogEntryLevel(l.Level)
+	if !level.Valid() {
+		level = gen.LogEntryLevelInfo
+	}
+	var attrs *map[string]any
+	if len(l.Attrs) > 0 {
+		a := l.Attrs
+		attrs = &a
+	}
+	return gen.LogEntry{Seq: l.Seq, At: l.At, Level: level, Message: l.Message, Attrs: attrs}
+}
+
+// toMap converts any JSON-marshalable value into the object shape used by
+// Operation.result. Non-object values are wrapped so the schema stays valid.
+func toMap(v any) *map[string]any {
+	if v == nil {
+		return nil
+	}
+	if m, ok := v.(map[string]any); ok {
+		return &m
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
+		var anyVal any
+		if err2 := json.Unmarshal(raw, &anyVal); err2 == nil {
+			return &map[string]any{"value": anyVal}
+		}
+		return nil
+	}
+	return &m
+}
+
+func operationToGen(op domain.Operation) gen.Operation {
+	var opErr *gen.OperationError
+	if op.Error != nil {
+		opErr = &gen.OperationError{Code: op.Error.Code, Detail: op.Error.Detail}
+	}
+	state := gen.OperationState(op.State)
+	if !state.Valid() {
+		state = gen.OperationStateQueued
+	}
+	return gen.Operation{
+		Id:         op.ID,
+		Kind:       op.Kind,
+		State:      state,
+		Progress:   gen.OperationProgress{Done: op.Progress.Done, Total: op.Progress.Total},
+		Result:     toMap(op.Result),
+		Error:      opErr,
+		CreatedAt:  op.CreatedAt,
+		StartedAt:  op.StartedAt,
+		FinishedAt: op.FinishedAt,
+	}
+}
+
+// ---- request models -> app inputs ----
+
+func filterFromGen(f *gen.Filter) *domain.Filter {
+	if f == nil {
+		return nil
+	}
+	out := domain.Filter{
+		Countries: append([]string(nil), f.Countries...),
+		Protocols: append([]string(nil), f.Protocols...),
+		SourceIDs: append([]int64(nil), f.SourceIds...),
+		Tags:      append([]string(nil), f.Tags...),
+	}
+	return &out
+}
+
+func entryInputFromCreate(in gen.EntryCreate) app.EntryInput {
+	input := app.EntryInput{
+		Name:       in.Name,
+		ListenHost: "127.0.0.1",
+		Port:       in.Port,
+		Enabled:    true,
+		Mode:       domain.EntryMode(in.Mode),
+		Filter:     domain.Filter{},
+		ChainID:    in.ChainId,
+	}
+	if in.ListenHost != nil {
+		input.ListenHost = *in.ListenHost
+	}
+	if in.Enabled != nil {
+		input.Enabled = *in.Enabled
+	}
+	if in.Strategy != nil {
+		input.Strategy = domain.Strategy(*in.Strategy)
+	}
+	if f := filterFromGen(in.Filter); f != nil {
+		input.Filter = *f
+	}
+	return input
+}
+
+func entryPatchFromGen(in gen.EntryPatch) app.EntryPatch {
+	patch := app.EntryPatch{
+		Name:       in.Name,
+		ListenHost: in.ListenHost,
+		Port:       in.Port,
+		Enabled:    in.Enabled,
+		ChainID:    in.ChainId,
+	}
+	if in.Mode != nil {
+		m := domain.EntryMode(*in.Mode)
+		patch.Mode = &m
+	}
+	if in.Strategy != nil {
+		s := domain.Strategy(*in.Strategy)
+		patch.Strategy = &s
+	}
+	patch.Filter = filterFromGen(in.Filter)
+	return patch
+}
+
+func accountTargetFromGen(t *gen.AccountTarget) *domain.AccountTarget {
+	if t == nil {
+		return nil
+	}
+	out := &domain.AccountTarget{Kind: domain.TargetKind(t.Kind), ChainID: t.ChainId}
+	if t.NodeKey != nil {
+		out.NodeKey = domain.NodeKey(*t.NodeKey)
+	}
+	return out
+}
+
+func accountInputFromCreate(in gen.AccountCreate) app.AccountInput {
+	input := app.AccountInput{Username: in.Username, Enabled: true, Target: accountTargetFromGen(in.Target)}
+	if in.Enabled != nil {
+		input.Enabled = *in.Enabled
+	}
+	return input
+}
+
+func accountPatchFromGen(in gen.AccountPatch) app.AccountPatch {
+	patch := app.AccountPatch{
+		Username: in.Username,
+		Enabled:  in.Enabled,
+		Target:   accountTargetFromGen(in.Target),
+	}
+	if in.ClearTarget != nil {
+		patch.ClearTarget = *in.ClearTarget
+	}
+	return patch
+}
+
+func chainInputFromCreate(in gen.ChainCreate) app.ChainInput {
+	hops := []domain.NodeKey{}
+	if in.Hops != nil {
+		hops = hopsFromStrings(*in.Hops)
+	}
+	input := app.ChainInput{Name: in.Name, Enabled: true, Hops: hops}
+	if in.Enabled != nil {
+		input.Enabled = *in.Enabled
+	}
+	if in.Mode != nil {
+		input.Mode = domain.ChainMode(*in.Mode)
+	}
+	if f := filterFromGen(in.Filter); f != nil {
+		input.Filter = *f
+	}
+	if in.MinHops != nil {
+		input.MinHops = *in.MinHops
+	}
+	if in.MaxHops != nil {
+		input.MaxHops = *in.MaxHops
+	}
+	if in.CandidateLimit != nil {
+		input.CandidateLimit = *in.CandidateLimit
+	}
+	if in.ProbeUrl != nil {
+		input.ProbeURL = *in.ProbeUrl
+	}
+	if in.LandingNodeKey != nil {
+		input.LandingNodeKey = domain.NodeKey(*in.LandingNodeKey)
+	}
+	return input
+}
+
+func chainPatchFromGen(in gen.ChainPatch) app.ChainPatch {
+	patch := app.ChainPatch{Name: in.Name, Enabled: in.Enabled}
+	if in.Hops != nil {
+		hops := hopsFromStrings(*in.Hops)
+		patch.Hops = &hops
+	}
+	if in.Mode != nil {
+		m := domain.ChainMode(*in.Mode)
+		patch.Mode = &m
+	}
+	if f := filterFromGen(in.Filter); f != nil {
+		patch.Filter = f
+	}
+	if in.MinHops != nil {
+		v := *in.MinHops
+		patch.MinHops = &v
+	}
+	if in.MaxHops != nil {
+		v := *in.MaxHops
+		patch.MaxHops = &v
+	}
+	if in.CandidateLimit != nil {
+		v := *in.CandidateLimit
+		patch.CandidateLimit = &v
+	}
+	if in.ProbeUrl != nil {
+		v := *in.ProbeUrl
+		patch.ProbeURL = &v
+	}
+	return patch
+}
+
+func hopsFromStrings(in []string) []domain.NodeKey {
+	out := make([]domain.NodeKey, len(in))
+	for i, h := range in {
+		out[i] = domain.NodeKey(h)
+	}
+	return out
+}
+
+func nodePatchFromGen(in gen.NodePatch) app.NodePatch {
+	return app.NodePatch{Disabled: in.Disabled, Tags: in.Tags, Note: in.Note, Country: in.Country, DNSServers: in.DnsServers}
+}
+
+func sourceOptionsFromInput(in *gen.SourceOptionsInput) domain.SourceOptions {
+	opts := domain.SourceOptions{}
+	if in == nil {
+		return opts
+	}
+	if in.UserAgent != nil {
+		opts.UserAgent = *in.UserAgent
+	}
+	if in.TimeoutMs != nil {
+		opts.TimeoutMS = *in.TimeoutMs
+	}
+	if in.MaxBytes != nil {
+		opts.MaxBytes = *in.MaxBytes
+	}
+	if in.HeaderNames != nil {
+		opts.HeaderNames = append([]string{}, (*in.HeaderNames)...)
+	}
+	if in.SuspectMinRatio != nil {
+		opts.SuspectMinRatio = float64(*in.SuspectMinRatio)
+	}
+	if in.DnsServers != nil {
+		opts.DNSServers = append([]string{}, (*in.DnsServers)...)
+	}
+	return opts
+}
+
+func sourceInputFromCreate(in gen.SourceCreate) app.SourceInput {
+	input := app.SourceInput{
+		Name:     in.Name,
+		URL:      in.Url,
+		Enabled:  true,
+		Priority: 0,
+		Options:  sourceOptionsFromInput(in.Options),
+	}
+	if in.Enabled != nil {
+		input.Enabled = *in.Enabled
+	}
+	if in.Kind != nil {
+		input.Kind = domain.SourceKind(*in.Kind)
+	}
+	if in.Schedule != nil {
+		input.Schedule = domain.SourceSchedule{IntervalSeconds: in.Schedule.IntervalSeconds}
+	}
+	if in.Priority != nil {
+		input.Priority = *in.Priority
+	}
+	if in.Headers != nil {
+		h := make(map[string]string, len(*in.Headers))
+		for k, v := range *in.Headers {
+			h[k] = v
+		}
+		input.Headers = h
+	}
+	return input
+}
+
+func sourcePatchFromGen(in gen.SourcePatch) app.SourcePatch {
+	patch := app.SourcePatch{
+		Name:     in.Name,
+		URL:      in.Url,
+		Enabled:  in.Enabled,
+		Priority: in.Priority,
+	}
+	if in.Kind != nil {
+		k := domain.SourceKind(*in.Kind)
+		patch.Kind = &k
+	}
+	if in.Schedule != nil {
+		s := domain.SourceSchedule{IntervalSeconds: in.Schedule.IntervalSeconds}
+		patch.Schedule = &s
+	}
+	if in.Options != nil {
+		opts := sourceOptionsFromInput(in.Options)
+		patch.Options = &opts
+	}
+	if in.Headers != nil {
+		h := make(map[string]string, len(*in.Headers))
+		for k, v := range *in.Headers {
+			h[k] = v
+		}
+		patch.Headers = &h
+	}
+	return patch
+}
+
+func settingsPatchToMap(in gen.SettingsPatch) map[string]any {
+	m := make(map[string]any)
+	if in.ProbeLatencyUrl != nil {
+		m["probe_latency_url"] = *in.ProbeLatencyUrl
+	}
+	if in.ProbeIpUrl != nil {
+		m["probe_ip_url"] = *in.ProbeIpUrl
+	}
+	if in.ProbeTimeoutMs != nil {
+		m["probe_timeout_ms"] = *in.ProbeTimeoutMs
+	}
+	if in.ProbeConcurrency != nil {
+		m["probe_concurrency"] = *in.ProbeConcurrency
+	}
+	if in.ProbeIntervalS != nil {
+		m["probe_interval_s"] = *in.ProbeIntervalS
+	}
+	if in.ProbeDownAfter != nil {
+		m["probe_down_after"] = *in.ProbeDownAfter
+	}
+	if in.ProbeRoundSuspectRatio != nil {
+		m["probe_round_suspect_ratio"] = float64(*in.ProbeRoundSuspectRatio)
+	}
+	if in.EngineDrainTimeoutS != nil {
+		m["engine_drain_timeout_s"] = *in.EngineDrainTimeoutS
+	}
+	if in.DefaultSourceUserAgent != nil {
+		m["default_source_user_agent"] = *in.DefaultSourceUserAgent
+	}
+	if in.DefaultSourceTimeoutMs != nil {
+		m["default_source_timeout_ms"] = *in.DefaultSourceTimeoutMs
+	}
+	if in.DefaultSourceMaxBytes != nil {
+		m["default_source_max_bytes"] = *in.DefaultSourceMaxBytes
+	}
+	if in.DefaultSourceSuspectRatio != nil {
+		m["default_source_suspect_ratio"] = float64(*in.DefaultSourceSuspectRatio)
+	}
+	if in.DnsServers != nil {
+		m["dns_servers"] = append([]string{}, (*in.DnsServers)...)
+	}
+	if in.DnsStrategy != nil {
+		m["dns_strategy"] = string(*in.DnsStrategy)
+	}
+	if in.DnsDisableCache != nil {
+		m["dns_disable_cache"] = *in.DnsDisableCache
+	}
+	if in.DnsTimeoutMs != nil {
+		m["dns_timeout_ms"] = *in.DnsTimeoutMs
+	}
+	if in.ProbeGeoUrl != nil {
+		m["probe_geo_url"] = *in.ProbeGeoUrl
+	}
+	if in.ProbeGeoFallbackUrl != nil {
+		m["probe_geo_fallback_url"] = *in.ProbeGeoFallbackUrl
+	}
+	if in.ProbeGeoTtlS != nil {
+		m["probe_geo_ttl_s"] = *in.ProbeGeoTtlS
+	}
+	if in.AutoChainToleranceMs != nil {
+		m["auto_chain_tolerance_ms"] = *in.AutoChainToleranceMs
+	}
+	if in.AutoChainProbeIntervalS != nil {
+		m["auto_chain_probe_interval_s"] = *in.AutoChainProbeIntervalS
+	}
+	if in.LogLevel != nil {
+		m["log_level"] = string(*in.LogLevel)
+	}
+	return m
+}
+
+// ---- HTTP helpers ----
+
+func derefString(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+func derefInt(p *int) int {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
+func derefInt64(p *int64) int64 {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
+// decodeJSON decodes a single JSON value from the request body. When optional
+// is true an empty body is accepted and yields the zero value.
+func decodeJSON[T any](w http.ResponseWriter, r *http.Request, optional bool) (T, error) {
+	var out T
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(&out); err != nil {
+		if optional && errors.Is(err, io.EOF) {
+			return out, nil
+		}
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return out, app.ValidationErrorf("body", "request body is too large")
+		}
+		return out, app.InvalidError("invalid JSON request body: " + err.Error())
+	}
+	// Reject trailing data after the first JSON value.
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return out, app.InvalidError("invalid JSON request body: multiple values")
+		}
+		return out, app.InvalidError("invalid JSON request body: " + err.Error())
+	}
+	return out, nil
+}
+
+// parseIfMatch strips optional weak prefix and surrounding quotes from an
+// If-Match header value and returns the opaque revision.
+func parseIfMatch(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return ""
+	}
+	if strings.HasPrefix(v, "W/") || strings.HasPrefix(v, "w/") {
+		v = strings.TrimSpace(v[2:])
+	}
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		v = v[1 : len(v)-1]
+	}
+	return strings.TrimSpace(v)
+}
+
+// parseIfMatchPtr normalizes an optional If-Match pointer.
+func parseIfMatchPtr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return parseIfMatch(*p)
+}
+
+const cursorVersion = "v1"
+
+func encodeCursor(id int64) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(cursorVersion + ":" + strconv.FormatInt(id, 10)))
+}
+
+func decodeCursor(cursor string) (int64, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		return 0, err
+	}
+	s := string(raw)
+	prefix := cursorVersion + ":"
+	if !strings.HasPrefix(s, prefix) {
+		return 0, fmt.Errorf("unsupported cursor version")
+	}
+	id, err := strconv.ParseInt(strings.TrimPrefix(s, prefix), 10, 64)
+	if err != nil || id <= 0 {
+		return 0, fmt.Errorf("invalid cursor id")
+	}
+	return id, nil
+}
+
+// paginateSlice applies limit/cursor pagination to an in-memory list sorted by
+// ascending id. It returns a non-nil page slice and a nil next cursor on the
+// last page.
+func paginateSlice[T any](items []T, limit *int, cursor *string, idOf func(T) int64) ([]T, *string, error) {
+	lim := 50
+	if limit != nil {
+		lim = *limit
+	}
+	if lim < 1 || lim > 200 {
+		return nil, nil, app.ValidationErrorf("limit", "limit must be 1..200")
+	}
+	after := int64(0)
+	if cursor != nil && *cursor != "" {
+		v, err := decodeCursor(*cursor)
+		if err != nil {
+			return nil, nil, app.ValidationErrorf("cursor", "cursor is invalid")
+		}
+		after = v
+	}
+	sorted := append([]T(nil), items...)
+	sort.SliceStable(sorted, func(i, j int) bool { return idOf(sorted[i]) < idOf(sorted[j]) })
+	page := make([]T, 0, lim)
+	var next *string
+	for _, it := range sorted {
+		id := idOf(it)
+		if id <= after {
+			continue
+		}
+		if len(page) == lim {
+			c := encodeCursor(idOf(page[len(page)-1]))
+			next = &c
+			break
+		}
+		page = append(page, it)
+	}
+	return page, next, nil
+}
+
+// paginateSliceDesc is paginateSlice for newest-first lists (source runs).
+func paginateSliceDesc[T any](items []T, limit *int, cursor *string, idOf func(T) int64) ([]T, *string, error) {
+	lim := 50
+	if limit != nil {
+		lim = *limit
+	}
+	if lim < 1 || lim > 200 {
+		return nil, nil, app.ValidationErrorf("limit", "limit must be 1..200")
+	}
+	before := int64(-1)
+	hasCursor := false
+	if cursor != nil && *cursor != "" {
+		v, err := decodeCursor(*cursor)
+		if err != nil {
+			return nil, nil, app.ValidationErrorf("cursor", "cursor is invalid")
+		}
+		before = v
+		hasCursor = true
+	}
+	sorted := append([]T(nil), items...)
+	sort.SliceStable(sorted, func(i, j int) bool { return idOf(sorted[i]) > idOf(sorted[j]) })
+	page := make([]T, 0, lim)
+	var next *string
+	for _, it := range sorted {
+		id := idOf(it)
+		if hasCursor && id >= before {
+			continue
+		}
+		if len(page) == lim {
+			c := encodeCursor(idOf(page[len(page)-1]))
+			next = &c
+			break
+		}
+		page = append(page, it)
+	}
+	return page, next, nil
+}

@@ -1,0 +1,16 @@
+{
+  "name": "provider-a",
+  "url": "https://example.com/subscription",
+  "kind": "url",
+  "enabled": true,
+  "schedule": { "interval_seconds": 3600 },
+  "priority": 10,
+  "options": {
+    "user_agent": "proxy-pool/1.0",
+    "timeout_ms": 20000,
+    "max_bytes": 4194304,
+    "header_names": ["Authorization"],
+    "suspect_min_ratio": 0.6
+  },
+  "headers": { "Authorization": "Bearer REDACTED" }
+}

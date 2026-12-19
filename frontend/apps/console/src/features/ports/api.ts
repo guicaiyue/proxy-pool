@@ -1,0 +1,323 @@
+import { queryOptions } from '@tanstack/react-query';
+import { isApiError, type components } from '@proxy-pool/api-client';
+import { apiClient } from '../../shared/api/client';
+
+export type Entry = components['schemas']['Entry'];
+export type EntryCreate = components['schemas']['EntryCreate'];
+export type EntryPatch = components['schemas']['EntryPatch'];
+export type EntryMode = components['schemas']['EntryMode'];
+export type EntryStrategy = components['schemas']['Strategy'];
+export type EntryFilter = components['schemas']['Filter'];
+export type ListenerState = components['schemas']['ListenerState'];
+
+export type Account = components['schemas']['Account'];
+export type AccountCreate = components['schemas']['AccountCreate'];
+export type AccountPatch = components['schemas']['AccountPatch'];
+export type AccountTarget = components['schemas']['AccountTarget'];
+export type AccountSecret = components['schemas']['AccountSecret'];
+
+export type Chain = components['schemas']['Chain'];
+export type Zone = components['schemas']['Zone'];
+export type NodeBase = components['schemas']['NodeBase'];
+export type Operation = components['schemas']['Operation'];
+export type OperationState = components['schemas']['OperationState'];
+export type CatalogSnapshot = components['schemas']['CatalogSnapshot'];
+
+export const PORT_QUERY_KEYS = {
+  entries: ['ports', 'entries'] as const,
+  chains: ['ports', 'chains'] as const,
+  zones: ['ports', 'zones'] as const,
+  snapshot: ['ports', 'snapshot'] as const,
+  accounts: (entryId: number) => ['ports', 'accounts', entryId] as const,
+  account: (entryId: number, accountId: number) =>
+    ['ports', 'account', entryId, accountId] as const,
+  operation: (operationId: string) => ['ports', 'operation', operationId] as const,
+};
+
+const PAGE_LIMIT = 200;
+const MAX_PAGES = 50;
+
+/**
+ * Follow cursor pagination until exhausted. The API pages are stable, so
+ * repeating cursor values stop the loop defensively.
+ */
+async function fetchAllPages<T>(
+  fetchPage: (
+    cursor: string | undefined,
+  ) => Promise<{ items: T[]; next_cursor: string | null }>,
+): Promise<T[]> {
+  const items: T[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < MAX_PAGES; page += 1) {
+    const data = await fetchPage(cursor);
+    items.push(...data.items);
+    if (!data.next_cursor || data.next_cursor === cursor) {
+      return items;
+    }
+    cursor = data.next_cursor;
+  }
+  return items;
+}
+
+function pageQuery(cursor: string | undefined): { limit: number; cursor?: string } {
+  return { limit: PAGE_LIMIT, ...(cursor ? { cursor } : {}) };
+}
+
+export async function fetchEntries(): Promise<Entry[]> {
+  return fetchAllPages(async (cursor) => {
+    const result = await apiClient.raw.GET('/api/v1/entries', {
+      params: { query: pageQuery(cursor) },
+    });
+    return apiClient.unwrap(result);
+  });
+}
+
+export async function fetchChains(): Promise<Chain[]> {
+  return fetchAllPages(async (cursor) => {
+    const result = await apiClient.raw.GET('/api/v1/chains', {
+      params: { query: pageQuery(cursor) },
+    });
+    return apiClient.unwrap(result);
+  });
+}
+
+export async function fetchAccount(
+  entryId: number,
+  accountId: number,
+): Promise<Account> {
+  const result = await apiClient.raw.GET('/api/v1/entries/{id}/accounts/{accountId}', {
+    params: { path: { id: entryId, accountId } },
+  });
+  return apiClient.unwrap(result);
+}
+
+export async function fetchAccounts(entryId: number): Promise<Account[]> {
+  return fetchAllPages(async (cursor) => {
+    const result = await apiClient.raw.GET('/api/v1/entries/{id}/accounts', {
+      params: { path: { id: entryId }, query: pageQuery(cursor) },
+    });
+    return apiClient.unwrap(result);
+  });
+}
+
+export async function fetchZones(): Promise<Zone[]> {
+  const result = await apiClient.raw.GET('/api/v1/zones');
+  return apiClient.unwrap(result).items;
+}
+
+export async function fetchSnapshot(): Promise<CatalogSnapshot> {
+  const result = await apiClient.raw.GET('/api/v1/snapshot');
+  return apiClient.unwrap(result);
+}
+
+export async function fetchOperation(operationId: string): Promise<Operation> {
+  const result = await apiClient.raw.GET('/api/v1/operations/{id}', {
+    params: { path: { id: operationId } },
+  });
+  return apiClient.unwrap(result);
+}
+
+export const entriesQueryOptions = queryOptions({
+  queryKey: PORT_QUERY_KEYS.entries,
+  queryFn: fetchEntries,
+  staleTime: 10_000,
+});
+
+export const chainsQueryOptions = queryOptions({
+  queryKey: PORT_QUERY_KEYS.chains,
+  queryFn: fetchChains,
+  staleTime: 30_000,
+});
+
+export const zonesQueryOptions = queryOptions({
+  queryKey: PORT_QUERY_KEYS.zones,
+  queryFn: fetchZones,
+  staleTime: 60_000,
+});
+
+export const snapshotQueryOptions = queryOptions({
+  queryKey: PORT_QUERY_KEYS.snapshot,
+  queryFn: fetchSnapshot,
+  staleTime: 30_000,
+});
+
+export function accountsQueryOptions(entryId: number) {
+  return queryOptions({
+    queryKey: PORT_QUERY_KEYS.accounts(entryId),
+    queryFn: () => fetchAccounts(entryId),
+    staleTime: 5_000,
+  });
+}
+
+export function accountQueryOptions(entryId: number, accountId: number) {
+  return queryOptions({
+    queryKey: PORT_QUERY_KEYS.account(entryId, accountId),
+    queryFn: () => fetchAccount(entryId, accountId),
+    staleTime: 0,
+  });
+}
+
+const TERMINAL_OPERATION_STATES: ReadonlySet<OperationState> = new Set([
+  'succeeded',
+  'failed',
+  'canceled',
+]);
+
+export function operationQueryOptions(operationId: string) {
+  return queryOptions({
+    queryKey: PORT_QUERY_KEYS.operation(operationId),
+    queryFn: () => fetchOperation(operationId),
+    refetchInterval: (query) => {
+      const state = query.state.data?.state;
+      return state && TERMINAL_OPERATION_STATES.has(state) ? false : 1000;
+    },
+    staleTime: 0,
+  });
+}
+
+/** Quote an opaque revision as required by If-Match. */
+export function ifMatchValue(revision: string): string {
+  return `"${revision}"`;
+}
+
+export async function createEntry(body: EntryCreate): Promise<Entry> {
+  const result = await apiClient.raw.POST('/api/v1/entries', { body });
+  return apiClient.unwrap(result);
+}
+
+export async function patchEntry(
+  id: number,
+  revision: string,
+  body: EntryPatch,
+): Promise<Entry> {
+  const result = await apiClient.raw.PATCH('/api/v1/entries/{id}', {
+    params: { path: { id }, header: { 'If-Match': ifMatchValue(revision) } },
+    body,
+  });
+  return apiClient.unwrap(result);
+}
+
+export async function deleteEntry(id: number, revision: string): Promise<void> {
+  const result = await apiClient.raw.DELETE('/api/v1/entries/{id}', {
+    params: { path: { id }, header: { 'If-Match': ifMatchValue(revision) } },
+  });
+  apiClient.unwrap(result);
+}
+
+export async function createAccount(
+  entryId: number,
+  body: AccountCreate,
+): Promise<Account> {
+  const result = await apiClient.raw.POST('/api/v1/entries/{id}/accounts', {
+    params: { path: { id: entryId } },
+    body,
+  });
+  return apiClient.unwrap(result);
+}
+
+export async function patchAccount(
+  entryId: number,
+  accountId: number,
+  revision: string,
+  body: AccountPatch,
+): Promise<Account> {
+  const result = await apiClient.raw.PATCH('/api/v1/entries/{id}/accounts/{accountId}', {
+    params: {
+      path: { id: entryId, accountId },
+      header: { 'If-Match': ifMatchValue(revision) },
+    },
+    body,
+  });
+  return apiClient.unwrap(result);
+}
+
+export async function deleteAccount(
+  entryId: number,
+  accountId: number,
+  revision: string,
+): Promise<void> {
+  const result = await apiClient.raw.DELETE('/api/v1/entries/{id}/accounts/{accountId}', {
+    params: {
+      path: { id: entryId, accountId },
+      header: { 'If-Match': ifMatchValue(revision) },
+    },
+  });
+  apiClient.unwrap(result);
+}
+
+export async function revealAccountPassword(
+  entryId: number,
+  accountId: number,
+): Promise<AccountSecret> {
+  const result = await apiClient.raw.POST(
+    '/api/v1/entries/{id}/accounts/{accountId}/reveal',
+    { params: { path: { id: entryId, accountId } } },
+  );
+  return apiClient.unwrap(result);
+}
+
+export async function rotateAccountPassword(
+  entryId: number,
+  accountId: number,
+): Promise<AccountSecret> {
+  const result = await apiClient.raw.POST(
+    '/api/v1/entries/{id}/accounts/{accountId}/rotate-password',
+    { params: { path: { id: entryId, accountId } } },
+  );
+  return apiClient.unwrap(result);
+}
+
+function createIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `probe-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+export interface ProbeStartResult {
+  operation: Operation;
+  location: string | null;
+}
+
+export async function probeEntry(entryId: number): Promise<ProbeStartResult> {
+  const result = await apiClient.raw.POST('/api/v1/entries/{id}/probe', {
+    params: {
+      path: { id: entryId },
+      header: { 'Idempotency-Key': createIdempotencyKey() },
+    },
+  });
+  return {
+    operation: apiClient.unwrap(result),
+    location: result.response.headers.get('Location'),
+  };
+}
+
+export function isPreconditionFailure(error: unknown): boolean {
+  return isApiError(error) && (error.status === 412 || error.code === 'precondition_failed');
+}
+
+export function conflictRevision(error: unknown): string | undefined {
+  if (!isApiError(error)) return undefined;
+  const revision = error.problem?.['revision'];
+  return typeof revision === 'string' ? revision : undefined;
+}
+
+export function apiErrorMessage(error: unknown): string {
+  if (isApiError(error)) {
+    const summary = [error.title, error.detail].filter(Boolean).join('：');
+    if (error.errors && error.errors.length > 0) {
+      const fields = error.errors
+        .map((item) => (item.path ? `${item.path}：${item.message}` : item.message))
+        .join('；');
+      return `${summary || '请求失败'}（${fields}）`;
+    }
+    return summary || `请求失败（HTTP ${error.status}）`;
+  }
+  return error instanceof Error ? error.message : '请求失败';
+}
+
+export function preconditionMessage(subject: string, error: unknown): string {
+  const revision = conflictRevision(error);
+  const current = revision ? `，当前 revision：${revision}` : '';
+  return `${subject}已被其他操作修改（412 条件请求失败${current}），已刷新最新数据，请重新打开后重试。`;
+}

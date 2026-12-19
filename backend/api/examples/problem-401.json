@@ -1,0 +1,9 @@
+{
+  "type": "about:blank",
+  "title": "Unauthorized",
+  "status": 401,
+  "code": "unauthenticated",
+  "detail": "missing or invalid bearer token",
+  "instance": "/api/v1/status",
+  "trace_id": "01J9Z6K2V7Q8R9S0T1U2V3W4X6"
+}

@@ -1,0 +1,117 @@
+port: 7890
+socks-port: 7891
+allow-lan: false
+mode: rule
+log-level: info
+dns:
+  enable: true
+  nameserver:
+    - 1.1.1.1
+proxies:
+  - name: ss-obfs
+    type: ss
+    server: ss.example.com
+    port: 8388
+    cipher: aes-256-gcm
+    password: secret-ss
+    plugin: obfs
+    plugin-opts:
+      mode: tls
+      host: obfs.example.com
+  - name: ss-v2ray
+    type: ss
+    server: ssv2.example.com
+    port: 8443
+    cipher: chacha20-ietf-poly1305
+    password: secret-ss2
+    plugin: v2ray-plugin
+    plugin-opts:
+      mode: websocket
+      tls: true
+      host: ws.example.com
+      path: /ray
+  - name: vmess-ws
+    type: vmess
+    server: vm.example.com
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    alterId: 0
+    cipher: auto
+    tls: true
+    servername: vm.example.com
+    network: ws
+    ws-opts:
+      path: /ws
+      headers:
+        Host: ws.example.com
+  - name: trojan-grpc
+    type: trojan
+    server: tr.example.com
+    port: 443
+    password: secret-tr
+    sni: tr.example.com
+    network: grpc
+    grpc-opts:
+      grpc-service-name: svc
+  - name: vless-reality
+    type: vless
+    server: vl.example.com
+    port: 443
+    uuid: 22222222-2222-2222-2222-222222222222
+    tls: true
+    servername: www.example.com
+    flow: xtls-rprx-vision
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: pubkey-material
+      short-id: abcd
+  - name: hy2
+    type: hysteria2
+    server: hy.example.com
+    port: 443
+    password: secret-hy
+    sni: hy.example.com
+  - name: bad-type
+    type: ssr
+    server: ssr.example.com
+    port: 1234
+    cipher: aes-128-cfb
+    password: secret-ssr
+    protocol: origin
+  - name: ss-helper
+    type: ss
+    server: stls.example.com
+    port: 443
+    cipher: aes-256-gcm
+    password: secret-stls
+    plugin: shadow-tls
+    plugin-opts:
+      host: stls.example.com
+      password: tls-password
+      version: 3
+  - name: ss-bad-plugin
+    type: ss
+    server: badplugin.example.com
+    port: 443
+    cipher: aes-256-gcm
+    password: secret-bad
+    plugin: unknown-plugin
+proxy-groups:
+  - name: Select
+    type: select
+    proxies:
+      - ss-obfs
+      - vmess-ws
+  - name: relay-chain
+    type: relay
+    proxies:
+      - vmess-ws
+      - trojan-grpc
+rules:
+  - DOMAIN-SUFFIX,example.com,DIRECT
+  - MATCH,Select
+providers:
+  - name: unused-provider
+    type: http
+    url: https://example.invalid/provider
+    path: ./provider.yaml

@@ -1,0 +1,15 @@
+{
+  "name": "jp-random",
+  "listen_host": "127.0.0.1",
+  "port": 18080,
+  "enabled": true,
+  "mode": "random",
+  "strategy": "least_conn",
+  "filter": {
+    "countries": ["jp"],
+    "protocols": ["vless", "trojan"],
+    "source_ids": [1],
+    "tags": ["fast"]
+  },
+  "chain_id": null
+}

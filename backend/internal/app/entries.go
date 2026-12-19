@@ -1,0 +1,278 @@
+package app
+
+import (
+	"context"
+	"strings"
+
+	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
+)
+
+// EntryInput creates an entry.
+type EntryInput struct {
+	Name       string
+	ListenHost string
+	Port       int
+	Enabled    bool
+	Mode       domain.EntryMode
+	Strategy   domain.Strategy
+	Filter     domain.Filter
+	ChainID    *int64
+}
+
+// EntryPatch partially updates an entry. Nil fields are unchanged. Switching
+// away from chain mode clears chain_id automatically.
+type EntryPatch struct {
+	Name       *string
+	ListenHost *string
+	Port       *int
+	Enabled    *bool
+	Mode       *domain.EntryMode
+	Strategy   *domain.Strategy
+	Filter     *domain.Filter
+	ChainID    *int64
+}
+
+// EntryService implements entry CRUD and listener reconciliation.
+type EntryService struct {
+	clock           Clock
+	store           Store
+	bus             EventBus
+	listeners       ListenerManager
+	listenerDetails ListenerDetailSource
+	catalog         *CatalogService
+}
+
+// List returns all entries.
+func (s *EntryService) List(ctx context.Context) ([]domain.Entry, error) {
+	entries, err := s.store.ListEntries(ctx)
+	if err != nil {
+		return nil, mapStoreErr(err)
+	}
+	for i := range entries {
+		s.overlayListenerDetail(&entries[i])
+	}
+	return entries, nil
+}
+
+// Get returns one entry.
+func (s *EntryService) Get(ctx context.Context, id int64) (domain.Entry, error) {
+	e, err := s.store.GetEntry(ctx, id)
+	if err != nil {
+		return domain.Entry{}, mapStoreErr(err)
+	}
+	s.overlayListenerDetail(&e)
+	return e, nil
+}
+
+// overlayListenerDetail fills the optional listener code/addr from the
+// detailed source; these fields are in-memory diagnostics and not persisted by
+// the store.
+func (s *EntryService) overlayListenerDetail(e *domain.Entry) {
+	if s.listenerDetails == nil {
+		return
+	}
+	if d, ok := s.listenerDetails.ListenerDetail(e.ID); ok {
+		e.Listener.Code = d.Code
+		e.Listener.Addr = d.Addr
+	}
+}
+
+// Create creates an entry, starts its listener when enabled, and refreshes the
+// policy snapshot.
+func (s *EntryService) Create(ctx context.Context, in EntryInput) (domain.Entry, error) {
+	now := s.clock.Now()
+	host := strings.TrimSpace(in.ListenHost)
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	strategy := in.Strategy
+	if in.Mode == domain.EntryModeRandom && strategy == "" {
+		strategy = domain.StrategyRotate
+	}
+	e := domain.Entry{
+		Name:       strings.TrimSpace(in.Name),
+		ListenHost: host,
+		Port:       in.Port,
+		Enabled:    in.Enabled,
+		Mode:       in.Mode,
+		Strategy:   strategy,
+		Filter:     in.Filter.Normalize(),
+		ChainID:    in.ChainID,
+		Listener:   domain.ListenerStatus{State: domain.ListenerStopped},
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	if err := e.Validate(); err != nil {
+		return domain.Entry{}, WrapInvalid("entry", err)
+	}
+	entries, err := s.store.ListEntries(ctx)
+	if err != nil {
+		return domain.Entry{}, mapStoreErr(err)
+	}
+	if err := checkPortConflict(entries, e); err != nil {
+		return domain.Entry{}, err
+	}
+	created, err := s.store.CreateEntry(ctx, e)
+	if err != nil {
+		return domain.Entry{}, mapStoreErr(err)
+	}
+	if err := s.syncListeners(ctx); err != nil {
+		return created, err
+	}
+	if s.catalog != nil {
+		_ = s.catalog.Refresh(ctx)
+	}
+	return created, nil
+}
+
+// Update applies a partial update with If-Match semantics.
+func (s *EntryService) Update(ctx context.Context, id int64, expectRevision string, patch EntryPatch) (domain.Entry, error) {
+	cur, err := s.store.GetEntry(ctx, id)
+	if err != nil {
+		return domain.Entry{}, mapStoreErr(err)
+	}
+	if expectRevision == "" {
+		return domain.Entry{}, PreconditionError("If-Match revision is required", cur.Revision)
+	}
+	entries, err := s.store.ListEntries(ctx)
+	if err != nil {
+		return domain.Entry{}, mapStoreErr(err)
+	}
+	updated, err := s.store.UpdateEntry(ctx, id, expectRevision, func(e *domain.Entry) error {
+		applyEntryPatch(e, patch)
+		e.UpdatedAt = s.clock.Now()
+		if err := e.Validate(); err != nil {
+			return WrapInvalid("entry", err)
+		}
+		return checkPortConflict(entries, *e)
+	})
+	if err != nil {
+		return domain.Entry{}, mapStoreErr(err)
+	}
+	if err := s.syncListeners(ctx); err != nil {
+		return updated, err
+	}
+	if s.catalog != nil {
+		_ = s.catalog.Refresh(ctx)
+	}
+	return updated, nil
+}
+
+// Delete removes an entry and stops its listener.
+func (s *EntryService) Delete(ctx context.Context, id int64, expectRevision string) error {
+	cur, err := s.store.GetEntry(ctx, id)
+	if err != nil {
+		return mapStoreErr(err)
+	}
+	if expectRevision == "" {
+		// If-Match is optional on DELETE; validate only when present.
+		expectRevision = cur.Revision
+	}
+	if err := s.store.DeleteEntry(ctx, id, expectRevision); err != nil {
+		return mapStoreErr(err)
+	}
+	if err := s.syncListeners(ctx); err != nil {
+		return err
+	}
+	if s.catalog != nil {
+		_ = s.catalog.Refresh(ctx)
+	}
+	return nil
+}
+
+func applyEntryPatch(e *domain.Entry, patch EntryPatch) {
+	if patch.Name != nil {
+		e.Name = strings.TrimSpace(*patch.Name)
+	}
+	if patch.ListenHost != nil {
+		e.ListenHost = strings.TrimSpace(*patch.ListenHost)
+	}
+	if patch.Port != nil {
+		e.Port = *patch.Port
+	}
+	if patch.Enabled != nil {
+		e.Enabled = *patch.Enabled
+	}
+	if patch.Mode != nil {
+		e.Mode = *patch.Mode
+		if e.Mode != domain.EntryModeChain {
+			e.ChainID = nil
+		}
+		if e.Mode == domain.EntryModeRandom && e.Strategy == "" {
+			e.Strategy = domain.StrategyRotate
+		}
+	}
+	if patch.Strategy != nil {
+		e.Strategy = *patch.Strategy
+	}
+	if patch.Filter != nil {
+		e.Filter = patch.Filter.Normalize()
+	}
+	if patch.ChainID != nil {
+		id := *patch.ChainID
+		e.ChainID = &id
+	}
+}
+
+func checkPortConflict(entries []domain.Entry, e domain.Entry) error {
+	for _, other := range entries {
+		if other.ID == e.ID {
+			continue
+		}
+		if other.Port != e.Port {
+			continue
+		}
+		if other.ListenHost == e.ListenHost || isWildcardHost(other.ListenHost) || isWildcardHost(e.ListenHost) {
+			return &Error{Code: CodePortInUse, Detail: "port is already used by another entry"}
+		}
+	}
+	return nil
+}
+
+func isWildcardHost(h string) bool {
+	switch strings.TrimSpace(h) {
+	case "", "0.0.0.0", "::", "[::]":
+		return true
+	}
+	return false
+}
+
+func (s *EntryService) syncListeners(ctx context.Context) error {
+	if s.listeners == nil {
+		return nil
+	}
+	entries, err := s.store.ListEntries(ctx)
+	if err != nil {
+		return mapStoreErr(err)
+	}
+	statuses, err := s.listeners.Sync(ctx, entries)
+	if err != nil {
+		return &Error{Code: CodeListenerFailed, Detail: err.Error(), Cause: err}
+	}
+	byID := make(map[int64]domain.Entry, len(entries))
+	for _, e := range entries {
+		byID[e.ID] = e
+	}
+	for id, st := range statuses {
+		if s.listenerDetails != nil {
+			if d, ok := s.listenerDetails.ListenerDetail(id); ok {
+				st.Code = d.Code
+				st.Addr = d.Addr
+			}
+		}
+		old, ok := byID[id]
+		if err := s.store.SetEntryListenerStatus(ctx, id, st); err != nil {
+			return mapStoreErr(err)
+		}
+		if ok && old.Listener.State == st.State && old.Listener.Error == st.Error && old.Listener.Code == st.Code {
+			continue
+		}
+		publish(ctx, s.bus, s.clock, domain.EventEntryListenerChange, map[string]any{
+			"entry_id": id,
+			"state":    st.State,
+			"error":    st.Error,
+			"code":     st.Code,
+		})
+	}
+	return nil
+}

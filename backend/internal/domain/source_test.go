@@ -1,0 +1,125 @@
+package domain
+
+import (
+	"errors"
+	"testing"
+)
+
+func TestIsSuspectDrop(t *testing.T) {
+	cases := []struct {
+		prev, next int
+		ratio      float64
+		want       bool
+	}{
+		{0, 0, 0.6, false},
+		{0, 5, 0.6, false},
+		{10, 6, 0.6, false}, // exactly 60% is not below threshold
+		{10, 5, 0.6, true},
+		{10, 0, 0.6, true},
+		{10, 9, 0.6, false},
+		{10, 5, 0, true}, // default ratio 0.6
+		{10, 7, 0, false},
+	}
+	for _, c := range cases {
+		if got := IsSuspectDrop(c.prev, c.next, c.ratio); got != c.want {
+			t.Errorf("IsSuspectDrop(%d,%d,%v) = %v, want %v", c.prev, c.next, c.ratio, got, c.want)
+		}
+	}
+}
+
+func TestSourceValidation(t *testing.T) {
+	ok := Source{
+		Name: "sub", URL: "https://example.com/sub", Kind: SourceKindURL, Enabled: true,
+		Options: DefaultSourceOptions(),
+	}
+	if err := ok.Validate(); err != nil {
+		t.Fatalf("valid source rejected: %v", err)
+	}
+	file := ok
+	file.Kind = SourceKindFile
+	file.URL = "/etc/proxy/sub.yaml"
+	if err := file.Validate(); err != nil {
+		t.Fatalf("valid file source rejected: %v", err)
+	}
+	bad := []Source{
+		{Name: "", URL: "https://x", Kind: SourceKindURL, Options: DefaultSourceOptions()},
+		{Name: "x", URL: "", Kind: SourceKindURL, Options: DefaultSourceOptions()},
+		{Name: "x", URL: "ftp://x", Kind: SourceKindURL, Options: DefaultSourceOptions()},
+		{Name: "x", URL: "https://x", Kind: "bogus", Options: DefaultSourceOptions()},
+		{Name: "x", URL: "https://x", Kind: SourceKindURL, Schedule: SourceSchedule{IntervalSeconds: -1}, Options: DefaultSourceOptions()},
+		{Name: "x", URL: "https://x", Kind: SourceKindURL, Options: SourceOptions{TimeoutMS: 10, MaxBytes: 1 << 20, SuspectMinRatio: 0.6}},
+		{Name: "x", URL: "https://x", Kind: SourceKindURL, Options: SourceOptions{TimeoutMS: 20000, MaxBytes: 1, SuspectMinRatio: 0.6}},
+		{Name: "x", URL: "https://x", Kind: SourceKindURL, Options: SourceOptions{TimeoutMS: 20000, MaxBytes: 1 << 20, SuspectMinRatio: 0}},
+	}
+	for i, s := range bad {
+		if err := s.Validate(); err == nil {
+			t.Errorf("bad source %d accepted", i)
+		} else if !errors.Is(err, ErrInvalid) {
+			t.Errorf("bad source %d error not ErrInvalid: %v", i, err)
+		}
+	}
+}
+
+func TestChainValidation(t *testing.T) {
+	c := Chain{ID: 1, Name: "chain", Hops: []NodeKey{"nk_a", "nk_b"}}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("valid chain rejected: %v", err)
+	}
+	bad := [][]NodeKey{
+		nil,
+		{},
+		{"nk_a", "nk_a"},
+		{"nk_a", "nk_b", "nk_c", "nk_d", "nk_e"},
+		{"nk_a", " "},
+	}
+	for i, hops := range bad {
+		if err := ValidateChainHops(hops); err == nil {
+			t.Errorf("bad hops %d accepted: %v", i, hops)
+		}
+	}
+	if err := ValidateChainHops([]NodeKey{"a", "b", "c", "d"}); err != nil {
+		t.Fatalf("4 hops rejected: %v", err)
+	}
+}
+
+func TestAccountValidation(t *testing.T) {
+	node := AccountTarget{Kind: TargetKindNode, NodeKey: "nk_a"}
+	if err := node.Validate(); err != nil {
+		t.Fatalf("node target rejected: %v", err)
+	}
+	cid := int64(2)
+	chain := AccountTarget{Kind: TargetKindChain, ChainID: &cid}
+	if err := chain.Validate(); err != nil {
+		t.Fatalf("chain target rejected: %v", err)
+	}
+	badTargets := []AccountTarget{
+		{Kind: TargetKindNode},
+		{Kind: TargetKindNode, NodeKey: "nk_a", ChainID: &cid},
+		{Kind: TargetKindChain},
+		{Kind: TargetKindChain, ChainID: &cid, NodeKey: "nk_a"},
+		{Kind: "bogus"},
+	}
+	for i, tg := range badTargets {
+		if err := tg.Validate(); err == nil {
+			t.Errorf("bad target %d accepted", i)
+		}
+	}
+	for _, u := range []string{"", "a:b", "a b", "a\nb"} {
+		if err := ValidateUsername(u); err == nil {
+			t.Errorf("bad username %q accepted", u)
+		}
+	}
+	if err := ValidateUsername("user.name-1@x"); err != nil {
+		t.Fatalf("valid username rejected: %v", err)
+	}
+	acc := Account{EntryID: 1, Username: "alice", Enabled: true, Target: &node}
+	if err := acc.Validate(); err != nil {
+		t.Fatalf("valid account rejected: %v", err)
+	}
+	if got, ok := ResolveAccount([]Account{acc}, 1, "alice"); !ok || got.ID != acc.ID {
+		t.Fatalf("resolve failed")
+	}
+	if _, ok := ResolveAccount([]Account{acc}, 2, "alice"); ok {
+		t.Fatal("resolved wrong entry")
+	}
+}

@@ -1,0 +1,224 @@
+package domain
+
+import (
+	"testing"
+	"time"
+)
+
+func TestNodeChainTierIntervalsAndTicks(t *testing.T) {
+	intervals := map[NodeTier]time.Duration{
+		NodeTierT1:  60 * time.Second,
+		NodeTierT2:  300 * time.Second,
+		NodeTierT3:  900 * time.Second,
+		NodeTier(0): 300 * time.Second,
+	}
+	for tier, want := range intervals {
+		if got := NodeChainTierInterval(tier); got != want {
+			t.Errorf("NodeChainTierInterval(%v) = %v, want %v", tier, got, want)
+		}
+	}
+	ticks := map[NodeTier]time.Duration{
+		NodeTierT1:  10 * time.Second,
+		NodeTierT2:  10 * time.Second,
+		NodeTierT3:  900 * time.Second,
+		NodeTier(0): 10 * time.Second,
+	}
+	for tier, want := range ticks {
+		if got := NodeChainTierTick(tier); got != want {
+			t.Errorf("NodeChainTierTick(%v) = %v, want %v", tier, got, want)
+		}
+	}
+	if NodeChainTierT1Interval/NodeChainTierT1Tick < 2 {
+		t.Fatal("T1 tick must be much smaller than its semantic interval")
+	}
+}
+
+func TestNodeChainProbeSlotsDeterministicAndBounded(t *testing.T) {
+	interval := NodeChainTierT2Interval
+	tick := NodeChainTierT2Tick
+	slots := int(interval / tick)
+	seen := map[int]bool{}
+	for id := int64(1); id <= 200; id++ {
+		slot := NodeChainProbeSlot(id, interval, tick)
+		if slot < 0 || slot >= slots {
+			t.Fatalf("slot for %d = %d, want 0..%d", id, slot, slots-1)
+		}
+		if again := NodeChainProbeSlot(id, interval, tick); again != slot {
+			t.Fatalf("slot for %d not deterministic: %d vs %d", id, slot, again)
+		}
+		seen[slot] = true
+	}
+	if len(seen) < 5 {
+		t.Fatalf("slot distribution too narrow: %d distinct slots", len(seen))
+	}
+	if NodeChainProbeSlot(5, time.Second, 10*time.Second) != 0 {
+		t.Fatal("single-slot interval must map to slot 0")
+	}
+}
+
+func TestNodeChainProbeDueBucketAndInterval(t *testing.T) {
+	interval := NodeChainTierT1Interval
+	tick := NodeChainTierT1Tick
+	chainID := int64(42)
+	base := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
+	slot := NodeChainProbeSlot(chainID, interval, tick)
+
+	// Find the first matching tick at or after base.
+	match := base
+	for i := 0; i < int(interval/tick)+2 && !NodeChainProbeSlotMatches(chainID, interval, tick, match); i++ {
+		match = match.Add(tick)
+	}
+	if !NodeChainProbeSlotMatches(chainID, interval, tick, match) {
+		t.Fatal("no matching slot found")
+	}
+	if (match.UnixNano()/int64(tick))%int64(interval/tick) != int64(slot) {
+		t.Fatalf("slot match mismatch at %v", match)
+	}
+
+	// Never probed: due exactly on a matching slot, not on other ticks.
+	if !NodeChainProbeDue(nil, chainID, interval, tick, match) {
+		t.Fatal("never-probed chain not due at matching slot")
+	}
+	if NodeChainProbeDue(nil, chainID, interval, tick, match.Add(tick)) {
+		t.Fatal("never-probed chain due off-slot")
+	}
+	var zero time.Time
+	if !NodeChainProbeDue(&zero, chainID, interval, tick, match) {
+		t.Fatal("zero last probe start should be treated as never probed")
+	}
+
+	// Last probe start = match: due at match+interval, not earlier.
+	last := match
+	if NodeChainProbeDue(&last, chainID, interval, tick, match.Add(interval-tick)) {
+		t.Fatal("chain due before interval elapsed")
+	}
+	if !NodeChainProbeDue(&last, chainID, interval, tick, match.Add(interval)) {
+		t.Fatal("chain not due at next slot after interval")
+	}
+	// Same chain id gives the same slot across calls (restart-stable).
+	if NodeChainProbeSlot(chainID, interval, tick) != slot {
+		t.Fatal("slot changed across calls")
+	}
+}
+
+// TestNodeChainProbeActualIntervalOnTickGrid simulates a tick loop and asserts
+// the actual probe spacing for T1 is the semantic 60s period quantized to the
+// 10s tick (never 120s), and that first probes spread across slots.
+func TestNodeChainProbeActualIntervalOnTickGrid(t *testing.T) {
+	interval := NodeChainTierT1Interval
+	tick := NodeChainTierT1Tick
+	start := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
+	chainID := int64(77)
+	var last *time.Time
+	var probeTimes []time.Time
+	now := start
+	for step := 0; step < int(3*interval/tick)+2; step++ {
+		if NodeChainProbeDue(last, chainID, interval, tick, now) {
+			t := now
+			last = &t
+			probeTimes = append(probeTimes, now)
+		}
+		now = now.Add(tick)
+	}
+	if len(probeTimes) < 2 {
+		t.Fatalf("probe times = %v, want >=2", probeTimes)
+	}
+	for i := 1; i < len(probeTimes); i++ {
+		gap := probeTimes[i].Sub(probeTimes[i-1])
+		if gap < interval || gap >= interval+tick {
+			t.Fatalf("probe gap %v, want [%v, %v)", gap, interval, interval+tick)
+		}
+	}
+	// First probe must happen within the first interval (spread by slot).
+	if probeTimes[0].Sub(start) >= interval {
+		t.Fatalf("first probe at +%v, want within one interval %v", probeTimes[0].Sub(start), interval)
+	}
+	// Chains with different ids get different first-probe offsets.
+	offsets := map[time.Duration]bool{}
+	for id := int64(1); id <= 30; id++ {
+		var l *time.Time
+		clock := start
+		for i := 0; i < int(interval/tick); i++ {
+			if NodeChainProbeDue(l, id, interval, tick, clock) {
+				offsets[clock.Sub(start)] = true
+				break
+			}
+			clock = clock.Add(tick)
+		}
+	}
+	if len(offsets) < 2 {
+		t.Fatalf("first-probe offsets not spread: %v", offsets)
+	}
+}
+
+func TestNodeChainCandidateCooldown(t *testing.T) {
+	interval := NodeChainTierT2Interval
+	staleAfter := 900 * time.Second
+	// Without the staleAfter cap the backoff grows exponentially up to 30m.
+	e1 := NodeChainCandidateCooldown(interval, 1, 0)
+	e2 := NodeChainCandidateCooldown(interval, 2, 0)
+	e3 := NodeChainCandidateCooldown(interval, 3, 0)
+	if e1 <= 0 || e2 <= e1 || e3 <= e2 {
+		t.Fatalf("cooldown not increasing: %v %v %v", e1, e2, e3)
+	}
+	c1 := NodeChainCandidateCooldown(interval, 1, staleAfter)
+	c2 := NodeChainCandidateCooldown(interval, 2, staleAfter)
+	c3 := NodeChainCandidateCooldown(interval, 3, staleAfter)
+	if c1 <= 0 || c2 < c1 || c3 < c2 {
+		t.Fatalf("capped cooldown not monotonic: %v %v %v", c1, c2, c3)
+	}
+	maxAllowed := staleAfter / 2
+	if maxAllowed > NodeChainCandidateCooldownMax {
+		maxAllowed = NodeChainCandidateCooldownMax
+	}
+	for _, d := range []time.Duration{c1, c2, c3, NodeChainCandidateCooldown(interval, 9, staleAfter)} {
+		if d > maxAllowed {
+			t.Fatalf("cooldown %v exceeds min(30m, staleAfter/2)=%v", d, maxAllowed)
+		}
+	}
+	if got := NodeChainCandidateCooldown(interval, 0, staleAfter); got != 0 {
+		t.Fatalf("zero failures cooldown = %v, want 0", got)
+	}
+	if got := NodeChainCandidateCooldown(interval, -1, staleAfter); got != 0 {
+		t.Fatalf("negative failures cooldown = %v, want 0", got)
+	}
+	// staleAfter <= 0 uses only the 30m cap.
+	if got := NodeChainCandidateCooldown(interval, 3, 0); got != NodeChainCandidateCooldownMax {
+		t.Fatalf("staleAfter<=0 cooldown = %v, want 30m cap %v", got, NodeChainCandidateCooldownMax)
+	}
+	// T1 failures are capped by staleAfter/2 as well (min applies).
+	if got := NodeChainCandidateCooldown(NodeChainTierT1Interval, 3, staleAfter); got > maxAllowed {
+		t.Fatalf("T1 cooldown = %v, want <= %v", got, maxAllowed)
+	}
+}
+
+func TestNodeChainCandidateScoreExport(t *testing.T) {
+	latA := int64(100)
+	latB := int64(200)
+	hA := ChainCandidateHealth{State: HealthHealthy, LatencyMS: &latA, EWMAms: 100, SampleCount: 5}
+	hB := ChainCandidateHealth{State: HealthHealthy, LatencyMS: &latB, EWMAms: 200, SampleCount: 5}
+	sa, ma := NodeChainCandidateScore(hA, true)
+	sb, mb := NodeChainCandidateScore(hB, true)
+	if !ma || !mb {
+		t.Fatalf("measured flags = %v/%v, want both true", ma, mb)
+	}
+	if sa >= sb {
+		t.Fatalf("scores a=%v b=%v, want lower latency lower score", sa, sb)
+	}
+	// Unmeasured sorts after measured on equal/absent data.
+	su, mu := NodeChainCandidateScore(ChainCandidateHealth{State: HealthUnknown}, false)
+	if mu {
+		t.Fatalf("missing health reported measured: score=%v", su)
+	}
+	routes := []NodeRoute{{Key: "nk_land"}, {Key: "nk_a"}, {Key: "nk_b"}}
+	health := HealthIndex{"nk_land": {State: HealthHealthy}, "nk_a": {State: HealthHealthy}, "nk_b": {State: HealthHealthy}}
+	cands := []ChainCandidate{
+		{Slot: 0, Hops: []NodeKey{"nk_b", "nk_land"}, PathKey: "pb", Health: hB},
+		{Slot: 1, Hops: []NodeKey{"nk_a", "nk_land"}, PathKey: "pa", Health: hA},
+	}
+	ph := PathHealthIndex{"pb": hB, "pa": hA}
+	chosen, ok := SelectNodeChainCandidate(cands, ph, routes, health, "nk_land", NodeChainSelection{}, time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC), 0)
+	if !ok || chosen.PathKey != "pa" {
+		t.Fatalf("selection = %+v ok=%v, want pa (consistent with score export)", chosen, ok)
+	}
+}

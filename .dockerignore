@@ -1,17 +1,30 @@
-# 镜像里只放代码与前端资源。清单式忽略：这些进镜像只有坏处（泄密或体积）。
 .git
 .github
-.venv
-__pycache__
-*.pyc
-.local
-runtime
-configs
-bin
-tmp
-node_modules
+.dsh
+**/node_modules
+**/__pycache__
+frontend/apps/console/dist
+frontend/playwright-report
+frontend/test-results
+backend/bin
+backend/internal/web/dist
+*.db
+*.db-wal
+*.db-shm
+# Root-anchored ignores for old mihomo-pool leftovers / local runtime state.
+# Never ignore backend/deploy/, frontend/.npmrc, workspace manifests, or
+# backend/** / frontend/** sources.
+/configs/
+/runtime/
+/.venv/
+/bin/
+/dev-screens/
+/tests/
+/tools/
+/.local/
+/deploy/
+/backend/poold
+/data/
+/secrets/
 .env
-.env.example
-docs
-tests
-tools
+.env.*

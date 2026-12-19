@@ -1,0 +1,28 @@
+{
+  "name": "@proxy-pool/config",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./eslint/base": "./eslint/base.js",
+    "./eslint/react": "./eslint/react.js",
+    "./eslint/boundaries": "./eslint/boundaries.js",
+    "./tsconfig/base.json": "./tsconfig/base.json",
+    "./tsconfig/app.json": "./tsconfig/app.json",
+    "./tsconfig/lib.json": "./tsconfig/lib.json",
+    "./vitest/base": "./vitest/base.mjs"
+  },
+  "dependencies": {
+    "@eslint/js": "catalog:",
+    "eslint-import-resolver-typescript": "catalog:",
+    "eslint-plugin-boundaries": "catalog:",
+    "eslint-plugin-react-hooks": "catalog:",
+    "eslint-plugin-react-refresh": "catalog:",
+    "globals": "catalog:",
+    "typescript-eslint": "catalog:"
+  },
+  "peerDependencies": {
+    "eslint": "^9.39.5",
+    "vitest": "^5.1.2"
+  }
+}

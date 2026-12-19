@@ -1,0 +1,212 @@
+/*
+ * Design tokens for proxy-pool console (Tailwind v4).
+ * Consumed by apps/console/src/styles/index.css via
+ *   @import "tailwindcss";
+ *   @import "@proxy-pool/ui/theme.css";
+ *
+ * Palette follows the old mihomo-pool panel ("Monochrome Near-Black
+ * Workspace"): neutral black/white/grey, Inter + JetBrains Mono, hairline
+ * dividers, restrained radii. Values are copied from master:static/app.css.
+ *
+ * Theme resolution:
+ *   1. `:root` holds the dark token set (dark remains the CSS default so a
+ *      missing JS attribute never flashes light in a dark room).
+ *   2. `prefers-color-scheme: light` flips the default to light unless the
+ *      document explicitly opts into dark via `<html data-theme="dark">`.
+ *   3. `[data-theme="light"]` forces light regardless of the OS preference.
+ *   4. The app resolves the three-state preference (auto / light / dark) and
+ *      writes the resolved `data-theme` before first paint; `auto` follows
+ *      `prefers-color-scheme`.
+ *
+ * `--pp-color-primary-contrast` is the foreground color placed on
+ * `--pp-color-primary`; `--pp-color-danger-contrast` on `--pp-color-danger`.
+ * Every `--pp-color-*` token must be declared in all four blocks below.
+ */
+
+:root {
+  --pp-font-sans:
+    'Inter', 'PingFang SC', 'HarmonyOS Sans SC', 'Noto Sans CJK SC', 'Source Han Sans SC',
+    -apple-system, 'Segoe UI', sans-serif;
+  --pp-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --pp-radius-sm: 0.25rem;
+  --pp-radius-md: 0.5rem;
+  --pp-radius-lg: 0.875rem;
+
+  /* Dark is the CSS default theme. */
+  color-scheme: dark;
+
+  --pp-color-bg: #0f0f11;
+  --pp-color-surface: #18181b;
+  --pp-color-surface-muted: #222226; /* old --surface-2 */
+  --pp-color-surface-3: #2a2a2e; /* old --surface-3 */
+  --pp-color-border: rgba(255, 255, 255, 0.09); /* old --line */
+  --pp-color-border-strong: rgba(255, 255, 255, 0.15); /* old --line-strong */
+  --pp-color-text: #f4f4f6;
+  --pp-color-text-muted: rgba(244, 244, 246, 0.58); /* old --ink-3 */
+  --pp-color-placeholder: rgba(244, 244, 246, 0.6);
+  --pp-color-primary: #f5f5f5;
+  --pp-color-primary-hover: #ffffff;
+  --pp-color-primary-contrast: #171717;
+  --pp-color-success: #33d17a;
+  --pp-color-success-text: #5fe39a;
+  --pp-color-warning: #fbbf24;
+  --pp-color-warning-text: #fcd34d;
+  --pp-color-danger: #ff4d4d;
+  --pp-color-danger-contrast: #171717;
+  --pp-color-danger-text: #ff8a8a;
+  --pp-color-info: #7da2ff;
+  --pp-color-info-text: #9db8ff;
+  --pp-color-overlay: rgba(0, 0, 0, 0.65);
+  --pp-color-hover: rgba(255, 255, 255, 0.04);
+  --pp-color-hover-weak: rgba(255, 255, 255, 0.02);
+  --pp-color-selected: rgba(255, 255, 255, 0.08);
+  --pp-color-grid: rgba(255, 255, 255, 0.06);
+
+  --pp-shadow-pop:
+    0 28px 72px rgba(0, 0, 0, 0.62), 0 4px 14px rgba(0, 0, 0, 0.4),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme='dark']) {
+    color-scheme: light;
+
+    --pp-color-bg: #ffffff;
+    --pp-color-surface: #ffffff;
+    --pp-color-surface-muted: #f7f7f8;
+    --pp-color-surface-3: #efeff1;
+    --pp-color-border: rgba(0, 0, 0, 0.14);
+    --pp-color-border-strong: rgba(0, 0, 0, 0.22);
+    --pp-color-text: #1d1d21;
+    --pp-color-text-muted: rgba(29, 29, 33, 0.62);
+    --pp-color-placeholder: rgba(29, 29, 33, 0.62);
+    --pp-color-primary: #171717;
+    --pp-color-primary-hover: #2e2e33;
+    --pp-color-primary-contrast: #ffffff;
+    --pp-color-success: #15803d;
+    --pp-color-success-text: #0f5c2b;
+    --pp-color-warning: #b45309;
+    --pp-color-warning-text: #8a3e06;
+    --pp-color-danger: #dc2626;
+    --pp-color-danger-contrast: #ffffff;
+    --pp-color-danger-text: #a81c1c;
+    --pp-color-info: #2563eb;
+    --pp-color-info-text: #1d4ed8;
+    --pp-color-overlay: rgba(0, 0, 0, 0.45);
+    --pp-color-hover: rgba(0, 0, 0, 0.04);
+    --pp-color-hover-weak: rgba(0, 0, 0, 0.02);
+    --pp-color-selected: rgba(0, 0, 0, 0.08);
+    --pp-color-grid: rgba(0, 0, 0, 0.06);
+
+    --pp-shadow-pop:
+      0 20px 48px rgba(0, 0, 0, 0.14), 0 2px 8px rgba(0, 0, 0, 0.08),
+      inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  }
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+
+  --pp-color-bg: #ffffff;
+  --pp-color-surface: #ffffff;
+  --pp-color-surface-muted: #f7f7f8;
+  --pp-color-surface-3: #efeff1;
+  --pp-color-border: rgba(0, 0, 0, 0.14);
+  --pp-color-border-strong: rgba(0, 0, 0, 0.22);
+  --pp-color-text: #1d1d21;
+  --pp-color-text-muted: rgba(29, 29, 33, 0.62);
+  --pp-color-placeholder: rgba(29, 29, 33, 0.62);
+  --pp-color-primary: #171717;
+  --pp-color-primary-hover: #2e2e33;
+  --pp-color-primary-contrast: #ffffff;
+  --pp-color-success: #15803d;
+  --pp-color-success-text: #0f5c2b;
+  --pp-color-warning: #b45309;
+  --pp-color-warning-text: #8a3e06;
+  --pp-color-danger: #dc2626;
+  --pp-color-danger-contrast: #ffffff;
+  --pp-color-danger-text: #a81c1c;
+  --pp-color-info: #2563eb;
+  --pp-color-info-text: #1d4ed8;
+  --pp-color-overlay: rgba(0, 0, 0, 0.45);
+  --pp-color-hover: rgba(0, 0, 0, 0.04);
+  --pp-color-hover-weak: rgba(0, 0, 0, 0.02);
+  --pp-color-selected: rgba(0, 0, 0, 0.08);
+  --pp-color-grid: rgba(0, 0, 0, 0.06);
+
+  --pp-shadow-pop:
+    0 20px 48px rgba(0, 0, 0, 0.14), 0 2px 8px rgba(0, 0, 0, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --pp-color-bg: #0f0f11;
+  --pp-color-surface: #18181b;
+  --pp-color-surface-muted: #222226;
+  --pp-color-surface-3: #2a2a2e;
+  --pp-color-border: rgba(255, 255, 255, 0.09);
+  --pp-color-border-strong: rgba(255, 255, 255, 0.15);
+  --pp-color-text: #f4f4f6;
+  --pp-color-text-muted: rgba(244, 244, 246, 0.58);
+  --pp-color-placeholder: rgba(244, 244, 246, 0.6);
+  --pp-color-primary: #f5f5f5;
+  --pp-color-primary-hover: #ffffff;
+  --pp-color-primary-contrast: #171717;
+  --pp-color-success: #33d17a;
+  --pp-color-success-text: #5fe39a;
+  --pp-color-warning: #fbbf24;
+  --pp-color-warning-text: #fcd34d;
+  --pp-color-danger: #ff4d4d;
+  --pp-color-danger-contrast: #171717;
+  --pp-color-danger-text: #ff8a8a;
+  --pp-color-info: #7da2ff;
+  --pp-color-info-text: #9db8ff;
+  --pp-color-overlay: rgba(0, 0, 0, 0.65);
+  --pp-color-hover: rgba(255, 255, 255, 0.04);
+  --pp-color-hover-weak: rgba(255, 255, 255, 0.02);
+  --pp-color-selected: rgba(255, 255, 255, 0.08);
+  --pp-color-grid: rgba(255, 255, 255, 0.06);
+
+  --pp-shadow-pop:
+    0 28px 72px rgba(0, 0, 0, 0.62), 0 4px 14px rgba(0, 0, 0, 0.4),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+@theme inline {
+  --font-sans: var(--pp-font-sans);
+  --font-mono: var(--pp-font-mono);
+
+  --color-bg: var(--pp-color-bg);
+  --color-surface: var(--pp-color-surface);
+  --color-surface-muted: var(--pp-color-surface-muted);
+  --color-surface-3: var(--pp-color-surface-3);
+  --color-border: var(--pp-color-border);
+  --color-border-strong: var(--pp-color-border-strong);
+  --color-text: var(--pp-color-text);
+  --color-text-muted: var(--pp-color-text-muted);
+  --color-placeholder: var(--pp-color-placeholder);
+  --color-primary: var(--pp-color-primary);
+  --color-primary-hover: var(--pp-color-primary-hover);
+  --color-primary-contrast: var(--pp-color-primary-contrast);
+  --color-success: var(--pp-color-success);
+  --color-success-text: var(--pp-color-success-text);
+  --color-warning: var(--pp-color-warning);
+  --color-warning-text: var(--pp-color-warning-text);
+  --color-danger: var(--pp-color-danger);
+  --color-danger-contrast: var(--pp-color-danger-contrast);
+  --color-danger-text: var(--pp-color-danger-text);
+  --color-info: var(--pp-color-info);
+  --color-info-text: var(--pp-color-info-text);
+  --color-overlay: var(--pp-color-overlay);
+  --color-hover: var(--pp-color-hover);
+  --color-hover-weak: var(--pp-color-hover-weak);
+  --color-selected: var(--pp-color-selected);
+  --color-grid: var(--pp-color-grid);
+
+  --radius-sm: var(--pp-radius-sm);
+  --radius-md: var(--pp-radius-md);
+  --radius-lg: var(--pp-radius-lg);
+}

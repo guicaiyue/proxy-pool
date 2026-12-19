@@ -1,0 +1,8 @@
+{
+  "extends": "../../packages/config/tsconfig/base.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "allowImportingTsExtensions": false
+  },
+  "include": ["vite.config.ts", "vitest.config.ts", "../../playwright.config.ts"]
+}

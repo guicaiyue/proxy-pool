@@ -1,0 +1,9 @@
+{
+  "extends": "../../../packages/config/tsconfig/base.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "moduleResolution": "Bundler",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"]
+  },
+  "include": ["./**/*.ts", "../../../playwright.config.ts"]
+}

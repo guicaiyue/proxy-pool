@@ -1,0 +1,5 @@
+proxies:
+  - name: bad
+    type: unknown-proto
+    server: x.example.com
+    port: 443
