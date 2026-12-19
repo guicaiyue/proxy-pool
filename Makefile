@@ -42,10 +42,12 @@ check-web:
 
 # Regenerate the API types and fail if the checked-in output drifted.
 check-api:
-	cd $(BACKEND) && go tool oapi-codegen -config api/oapi-codegen.yaml api/openapi.yaml && git diff --exit-code -- api/gen
+	# Pin the generator toolchain to the go.mod Go version: oapi-codegen's
+	# embedded flate-compressed spec differs across Go toolchains.
+	cd $(BACKEND) && GOTOOLCHAIN=go1.26.0 go tool oapi-codegen -config api/oapi-codegen.yaml api/openapi.yaml && git diff --exit-code -- api/gen
 
 gen-api:
-	cd $(BACKEND) && go tool oapi-codegen -config api/oapi-codegen.yaml api/openapi.yaml
+	cd $(BACKEND) && GOTOOLCHAIN=go1.26.0 go tool oapi-codegen -config api/oapi-codegen.yaml api/openapi.yaml
 
 e2e:
 	cd $(BACKEND) && CGO_ENABLED=1 go test -tags e2e -race -count=1 -timeout 120s ./tests/e2e
