@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -250,6 +251,40 @@ func listenerToGen(l domain.ListenerStatus) gen.ListenerStatus {
 	return out
 }
 
+// entryFilterToGen renders the entry filter, including the entry-only latency
+// gate that the shared chain filter does not carry.
+func entryFilterToGen(f domain.Filter) gen.EntryFilter {
+	base := filterToGen(f)
+	out := gen.EntryFilter{
+		Countries: base.Countries,
+		Protocols: base.Protocols,
+		SourceIds: base.SourceIds,
+		Tags:      base.Tags,
+	}
+	if f.MaxLatencyMS != nil {
+		latency := *f.MaxLatencyMS
+		out.MaxLatencyMs = &latency
+	}
+	return out
+}
+
+func entryFilterFromGen(f *gen.EntryFilter) *domain.Filter {
+	if f == nil {
+		return nil
+	}
+	out := domain.Filter{
+		Countries: append([]string(nil), f.Countries...),
+		Protocols: append([]string(nil), f.Protocols...),
+		SourceIDs: append([]int64(nil), f.SourceIds...),
+		Tags:      append([]string(nil), f.Tags...),
+	}
+	if f.MaxLatencyMs != nil {
+		latency := *f.MaxLatencyMs
+		out.MaxLatencyMS = &latency
+	}
+	return &out
+}
+
 func entryToGen(e domain.Entry) gen.Entry {
 	mode := gen.EntryMode(e.Mode)
 	strategy := gen.Strategy(e.Strategy)
@@ -261,12 +296,48 @@ func entryToGen(e domain.Entry) gen.Entry {
 		Enabled:    e.Enabled,
 		Mode:       mode,
 		Strategy:   strategy,
-		Filter:     filterToGen(e.Filter),
+		Filter:     entryFilterToGen(e.Filter),
+		CategoryId: e.CategoryID,
 		ChainId:    e.ChainID,
 		Listener:   listenerToGen(e.Listener),
 		Revision:   e.Revision,
 		CreatedAt:  e.CreatedAt,
 		UpdatedAt:  e.UpdatedAt,
+	}
+}
+
+func entryCandidatesToGen(c app.EntryCandidates) gen.EntryCandidates {
+	items := make([]gen.EntryCandidate, 0, len(c.Items))
+	for _, row := range c.Items {
+		state := gen.HealthState(row.HealthState)
+		if !state.Valid() {
+			state = gen.HealthStateUnknown
+		}
+		items = append(items, gen.EntryCandidate{
+			NodeKey:     string(row.NodeKey),
+			Name:        row.Name,
+			Protocol:    row.Protocol,
+			Country:     row.Country,
+			LatencyMs:   row.LatencyMS,
+			HealthState: state,
+			CheckedAt:   row.CheckedAt,
+		})
+	}
+	missing := make([]string, 0, len(c.MissingOutbound))
+	for _, key := range c.MissingOutbound {
+		missing = append(missing, string(key))
+	}
+	mode := gen.EntryMode(c.Mode)
+	if !mode.Valid() {
+		mode = gen.EntryModeRandom
+	}
+	return gen.EntryCandidates{
+		EntryId:         c.EntryID,
+		Mode:            mode,
+		Items:           items,
+		MissingOutbound: missing,
+		EngineChecked:   c.EngineChecked,
+		GeneratedAt:     c.GeneratedAt,
 	}
 }
 
@@ -613,6 +684,7 @@ func entryInputFromCreate(in gen.EntryCreate) app.EntryInput {
 		Enabled:    true,
 		Mode:       domain.EntryMode(in.Mode),
 		Filter:     domain.Filter{},
+		CategoryID: in.CategoryId,
 		ChainID:    in.ChainId,
 	}
 	if in.ListenHost != nil {
@@ -624,19 +696,27 @@ func entryInputFromCreate(in gen.EntryCreate) app.EntryInput {
 	if in.Strategy != nil {
 		input.Strategy = domain.Strategy(*in.Strategy)
 	}
-	if f := filterFromGen(in.Filter); f != nil {
+	if f := entryFilterFromGen(in.Filter); f != nil {
 		input.Filter = *f
 	}
 	return input
 }
 
-func entryPatchFromGen(in gen.EntryPatch) app.EntryPatch {
+// entryPatchFromGen converts a PATCH body. keys are the raw top-level JSON
+// keys of the body: category_id is applied only when the caller actually sent
+// it, because an explicit null means "uncategorize" while an omitted field
+// means "leave unchanged".
+func entryPatchFromGen(in gen.EntryPatch, keys map[string]json.RawMessage) app.EntryPatch {
 	patch := app.EntryPatch{
 		Name:       in.Name,
 		ListenHost: in.ListenHost,
 		Port:       in.Port,
 		Enabled:    in.Enabled,
+		CategoryID: in.CategoryId,
 		ChainID:    in.ChainId,
+	}
+	if _, ok := keys["category_id"]; ok {
+		patch.CategorySet = true
 	}
 	if in.Mode != nil {
 		m := domain.EntryMode(*in.Mode)
@@ -646,8 +726,28 @@ func entryPatchFromGen(in gen.EntryPatch) app.EntryPatch {
 		s := domain.Strategy(*in.Strategy)
 		patch.Strategy = &s
 	}
-	patch.Filter = filterFromGen(in.Filter)
+	patch.Filter = entryFilterFromGen(in.Filter)
 	return patch
+}
+
+func categoryToGen(c domain.EntryCategory) gen.EntryCategory {
+	return gen.EntryCategory{
+		Id:        c.ID,
+		Name:      c.Name,
+		System:    c.System,
+		SortOrder: c.SortOrder,
+		Revision:  c.Revision,
+		CreatedAt: c.CreatedAt,
+		UpdatedAt: c.UpdatedAt,
+	}
+}
+
+func categoryInputFromCreate(in gen.EntryCategoryCreate) app.CategoryInput {
+	return app.CategoryInput{Name: in.Name}
+}
+
+func categoryPatchFromGen(in gen.EntryCategoryPatch) app.CategoryPatch {
+	return app.CategoryPatch{Name: in.Name}
 }
 
 func accountTargetFromGen(t *gen.AccountTarget) *domain.AccountTarget {
@@ -962,6 +1062,32 @@ func decodeJSON[T any](w http.ResponseWriter, r *http.Request, optional bool) (T
 		return out, app.InvalidError("invalid JSON request body: " + err.Error())
 	}
 	return out, nil
+}
+
+// decodeJSONWithKeys decodes the body into T like decodeJSON and also returns
+// the raw top-level object keys, so a handler can tell an omitted field from an
+// explicit null.
+func decodeJSONWithKeys[T any](w http.ResponseWriter, r *http.Request) (T, map[string]json.RawMessage, error) {
+	var zero T
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return zero, nil, app.ValidationErrorf("body", "request body is too large")
+		}
+		return zero, nil, app.InvalidError("read request body: " + err.Error())
+	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	out, err := decodeJSON[T](w, r, false)
+	if err != nil {
+		return zero, nil, err
+	}
+	keys := map[string]json.RawMessage{}
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		return zero, nil, app.InvalidError("invalid JSON request body: " + err.Error())
+	}
+	return out, keys, nil
 }
 
 // parseIfMatch strips optional weak prefix and surrounding quotes from an

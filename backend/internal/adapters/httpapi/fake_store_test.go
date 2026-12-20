@@ -32,8 +32,10 @@ type fakeStore struct {
 	health   map[domain.NodeKey]domain.Health
 	profiles map[domain.NodeKey]domain.NodeProfile
 
-	entries  map[int64]*fakeEntry
-	entrySeq int64
+	entries    map[int64]*fakeEntry
+	entrySeq   int64
+	categories map[int64]*fakeCategory
+	catSeq     int64
 
 	accounts   map[int64]map[int64]*fakeAccount
 	accountSeq int64
@@ -71,6 +73,11 @@ type fakeEntry struct {
 	rev   int
 }
 
+type fakeCategory struct {
+	category domain.EntryCategory
+	rev      int
+}
+
 type fakeAccount struct {
 	account  domain.Account
 	password string
@@ -91,6 +98,8 @@ func newFakeStore() *fakeStore {
 		health:          make(map[domain.NodeKey]domain.Health),
 		profiles:        make(map[domain.NodeKey]domain.NodeProfile),
 		entries:         make(map[int64]*fakeEntry),
+		categories:      map[int64]*fakeCategory{1: {category: domain.EntryCategory{ID: 1, Name: domain.SystemCategoryLowLatencyName, System: true}, rev: 1}},
+		catSeq:          1,
 		accounts:        make(map[int64]map[int64]*fakeAccount),
 		chains:          make(map[int64]*fakeChain),
 		candidates:      make(map[int64][]domain.ChainCandidate),
@@ -512,6 +521,101 @@ func (f *fakeStore) SetEntryListenerStatus(_ context.Context, entryID int64, sta
 	defer f.mu.Unlock()
 	if rec, ok := f.entries[entryID]; ok {
 		rec.entry.Listener = status
+	}
+	return nil
+}
+
+// ---- entry categories ----
+
+func (f *fakeStore) ListEntryCategories(context.Context) ([]domain.EntryCategory, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]domain.EntryCategory, 0, len(f.categories))
+	for _, rec := range f.categories {
+		c := rec.category
+		c.Revision = f.revString("cat", rec.rev)
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].System != out[j].System {
+			return out[i].System
+		}
+		if out[i].SortOrder != out[j].SortOrder {
+			return out[i].SortOrder < out[j].SortOrder
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
+func (f *fakeStore) GetEntryCategory(_ context.Context, id int64) (domain.EntryCategory, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec, ok := f.categories[id]
+	if !ok {
+		return domain.EntryCategory{}, domain.ErrNotFound
+	}
+	c := rec.category
+	c.Revision = f.revString("cat", rec.rev)
+	return c, nil
+}
+
+func (f *fakeStore) CreateEntryCategory(_ context.Context, category domain.EntryCategory) (domain.EntryCategory, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, rec := range f.categories {
+		if rec.category.Name == category.Name {
+			return domain.EntryCategory{}, domain.ErrConflict
+		}
+	}
+	f.catSeq++
+	category.ID = f.catSeq
+	rec := &fakeCategory{category: category, rev: 1}
+	f.categories[category.ID] = rec
+	category.Revision = f.revString("cat", rec.rev)
+	return category, nil
+}
+
+func (f *fakeStore) UpdateEntryCategory(_ context.Context, id int64, expectRevision string, mutate func(*domain.EntryCategory) error) (domain.EntryCategory, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec, ok := f.categories[id]
+	if !ok {
+		return domain.EntryCategory{}, domain.ErrNotFound
+	}
+	cur := f.revString("cat", rec.rev)
+	if expectRevision != cur {
+		return domain.EntryCategory{}, &domain.PreconditionError{Revision: cur}
+	}
+	c := rec.category
+	if err := mutate(&c); err != nil {
+		return domain.EntryCategory{}, err
+	}
+	rec.category = c
+	rec.rev++
+	c.Revision = f.revString("cat", rec.rev)
+	return c, nil
+}
+
+func (f *fakeStore) DeleteEntryCategory(_ context.Context, id int64, expectRevision string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec, ok := f.categories[id]
+	if !ok {
+		return domain.ErrNotFound
+	}
+	if rec.category.System {
+		return domain.ErrSystemCategory
+	}
+	cur := f.revString("cat", rec.rev)
+	if expectRevision != "" && expectRevision != cur {
+		return &domain.PreconditionError{Revision: cur}
+	}
+	delete(f.categories, id)
+	for _, entryRec := range f.entries {
+		if entryRec.entry.CategoryID != nil && *entryRec.entry.CategoryID == id {
+			entryRec.entry.CategoryID = nil
+		}
 	}
 	return nil
 }

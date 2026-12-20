@@ -64,7 +64,19 @@
 - `GET/POST /entries`、`GET/PATCH/DELETE /entries/{id}`、
   `POST /entries/{id}/probe`（202）。
 - Entry 模式 `random|sticky|specify|chain`；random 策略
-  `rotate|random|least_conn`；`filter{countries,protocols,source_ids,tags}`。
+  `rotate|random|least_conn`；条目过滤
+  `EntryFilter{countries,protocols,source_ids,tags,max_latency_ms}`
+  （`max_latency_ms` 只纳入最近一次测速不高于该值的节点，未测速节点不计入；
+  链的 `filter` 仍是 `Filter`，没有延迟轴）。
+- 分类：`GET/POST /entry-categories`（系统分类固定排第一）、
+  `PATCH/DELETE /entry-categories/{id}`。条目用 `category_id` 归类，
+  `null` 表示未分类；`PATCH` 省略该字段表示不改，显式 `null` 表示清空。
+  系统分类（`system:true`）由服务端播种、不可删除，其下端口不可删除、不可移出
+  （删除分类只把条目变成未分类，不删端口）。
+- `GET /entries/{id}/candidates`：按请求现算的候选节点（过滤 ∧ 健康 ∧ 引擎现有出站），按延迟升序，带
+  `latency_ms/health_state/checked_at`；`engine_checked=false` 表示运行时没提供出站视图（列表只按过滤与健康算），
+  `missing_outbound` 是符合条件但引擎里还没有出站的节点（拨不通，等下一次重建）。specify/chain 入口返回空列表：
+  它们不走过滤（specify 按账号目标、chain 走链路）。
 - `listener{state,error,since}` 由 listener 管理回写，不改变 entry revision；
   可选扩展字段 `code`（`port_in_use`/`listener_failed`）与 `addr` 在已知时填充
   （`/diagnostics` 的 listener 行同样可选）。

@@ -92,6 +92,13 @@ type Store interface {
 	DeleteEntry(ctx context.Context, id int64, expectRevision string) error
 	SetEntryListenerStatus(ctx context.Context, entryID int64, status domain.ListenerStatus) error
 
+	// Entry categories.
+	ListEntryCategories(ctx context.Context) ([]domain.EntryCategory, error)
+	GetEntryCategory(ctx context.Context, id int64) (domain.EntryCategory, error)
+	CreateEntryCategory(ctx context.Context, category domain.EntryCategory) (domain.EntryCategory, error)
+	UpdateEntryCategory(ctx context.Context, id int64, expectRevision string, mutate func(*domain.EntryCategory) error) (domain.EntryCategory, error)
+	DeleteEntryCategory(ctx context.Context, id int64, expectRevision string) error
+
 	// Accounts. Passwords are stored reversibly and never appear on the
 	// domain.Account record.
 	ListAccounts(ctx context.Context, entryID int64) ([]domain.Account, error)
@@ -249,6 +256,42 @@ type EngineRuntime interface {
 	SetHealth(index domain.HealthIndex)
 	Status() EngineStatus
 	Close() error
+}
+
+// EngineOutboundSource is an optional EngineRuntime capability: which node
+// outbounds the active engine generation actually contains. A node without an
+// outbound cannot be dialed, so it is not a candidate even when the filter and
+// health would allow it.
+type EngineOutboundSource interface {
+	NodeOutbounds() (map[domain.NodeKey]bool, error)
+}
+
+// EntryCandidateRow is one node the entry would route to right now.
+type EntryCandidateRow struct {
+	NodeKey     domain.NodeKey     `json:"node_key"`
+	Name        string             `json:"name"`
+	Protocol    string             `json:"protocol"`
+	Country     string             `json:"country"`
+	LatencyMS   *int64             `json:"latency_ms"`
+	HealthState domain.HealthState `json:"health_state"`
+	CheckedAt   *time.Time         `json:"checked_at"`
+}
+
+// EntryCandidates is the live candidate set of one entry, computed on demand
+// from the filter, the health index and the active engine generation. It is
+// never cached: the answer describes what a connection opened right now would
+// draw from.
+type EntryCandidates struct {
+	EntryID int64               `json:"entry_id"`
+	Mode    domain.EntryMode    `json:"mode"`
+	Items   []EntryCandidateRow `json:"items"`
+	// MissingOutbound lists nodes that pass the filter and health checks but
+	// have no outbound in the active engine (they are not dialable yet).
+	MissingOutbound []domain.NodeKey `json:"missing_outbound"`
+	// EngineChecked is false when the runtime could not be asked; Items then
+	// come from filter and health only.
+	EngineChecked bool      `json:"engine_checked"`
+	GeneratedAt   time.Time `json:"generated_at"`
 }
 
 // RequestReconciler is an optional EngineRuntime capability implemented by

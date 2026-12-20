@@ -117,6 +117,23 @@ func (m *Manager) Policy() domain.PolicySnapshot {
 	return *p
 }
 
+// NodeOutbounds reports which node outbounds the active engine generation
+// actually contains. A node missing here cannot be dialed yet even when the
+// filter and health allow it (the engine is still building, a build failed, or
+// the node arrived after the last build). It never triggers a rebuild.
+func (m *Manager) NodeOutbounds() (map[domain.NodeKey]bool, error) {
+	p := m.policy.Load()
+	if p == nil {
+		return map[domain.NodeKey]bool{}, nil
+	}
+	h := m.active.Load()
+	out := make(map[domain.NodeKey]bool, len(p.Nodes))
+	for _, route := range p.Nodes {
+		out[route.Key] = h != nil && h.engine.HasTag(NodeTag(route.Key))
+	}
+	return out, nil
+}
+
 // SetHealth atomically publishes the node health index. It never triggers a
 // box rebuild.
 func (m *Manager) SetHealth(index domain.HealthIndex) {
@@ -260,12 +277,19 @@ func clonePolicySnapshot(in domain.PolicySnapshot) domain.PolicySnapshot {
 }
 
 func cloneFilter(f domain.Filter) domain.Filter {
-	return domain.Filter{
+	out := domain.Filter{
 		Countries: append([]string(nil), f.Countries...),
 		Protocols: append([]string(nil), f.Protocols...),
 		SourceIDs: append([]int64(nil), f.SourceIDs...),
 		Tags:      append([]string(nil), f.Tags...),
 	}
+	// Every filter axis must be copied here: a dropped axis silently widens the
+	// entry's candidate set at routing time.
+	if f.MaxLatencyMS != nil {
+		v := *f.MaxLatencyMS
+		out.MaxLatencyMS = &v
+	}
+	return out
 }
 
 // ---------------------------------------------------------------------------

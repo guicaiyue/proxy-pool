@@ -461,6 +461,44 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/entry-categories": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List entry categories (system category first) */
+        get: operations["listEntryCategories"];
+        put?: never;
+        /** Create an entry category */
+        post: operations["createEntryCategory"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/entry-categories/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete an entry category (its entries become uncategorized) */
+        delete: operations["deleteEntryCategory"];
+        options?: never;
+        head?: never;
+        /** Rename an entry category */
+        patch: operations["patchEntryCategory"];
+        trace?: never;
+    };
     "/api/v1/entries": {
         parameters: {
             query?: never;
@@ -513,6 +551,28 @@ export interface paths {
         put?: never;
         /** Probe through an entry listener (202 Operation) */
         post: operations["probeEntry"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/entries/{id}/candidates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        /**
+         * List the nodes this entry would route to right now
+         * @description Computed on demand from the entry filter, the node health index and the active engine generation; nothing is cached, so two calls can differ. specify/chain entries return an empty list: their routing does not draw from the filter (specify pins per account target, chain follows the chain).
+         */
+        get: operations["listEntryCandidates"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1018,6 +1078,13 @@ export interface components {
             source_ids: number[];
             tags: string[];
         };
+        EntryFilter: components["schemas"]["Filter"] & {
+            /**
+             * Format: int64
+             * @description Entry-only latency gate: a node is a candidate only when its last measured latency is at or below this value. Nodes without a measured latency are excluded. Unset means no latency constraint.
+             */
+            max_latency_ms?: number | null;
+        };
         /** @enum {string} */
         ListenerState: "starting" | "running" | "stopped" | "error";
         ListenerStatus: {
@@ -1042,7 +1109,9 @@ export interface components {
             enabled: boolean;
             mode: components["schemas"]["EntryMode"];
             strategy: components["schemas"]["Strategy"];
-            filter: components["schemas"]["Filter"];
+            filter: components["schemas"]["EntryFilter"];
+            /** Format: int64 */
+            category_id: number | null;
             /** Format: int64 */
             chain_id: number | null;
             listener: components["schemas"]["ListenerStatus"];
@@ -1056,6 +1125,57 @@ export interface components {
             items: components["schemas"]["Entry"][];
             next_cursor: string | null;
         };
+        EntryCategory: {
+            /** Format: int64 */
+            id: number;
+            name: string;
+            /** @description System categories are seeded by the server, cannot be deleted, and always keep at least one port entry. */
+            system: boolean;
+            sort_order: number;
+            revision: string;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        EntryCategoryList: {
+            items: components["schemas"]["EntryCategory"][];
+            next_cursor: string | null;
+        };
+        EntryCategoryCreate: {
+            /** @description Unique category name, 1..64 characters. */
+            name: string;
+        };
+        EntryCategoryPatch: {
+            /** @description Unique category name, 1..64 characters. */
+            name?: string;
+        };
+        EntryCandidate: {
+            node_key: string;
+            name: string;
+            protocol: string;
+            country: string;
+            /**
+             * Format: int64
+             * @description Last measured latency; null when the node was never measured.
+             */
+            latency_ms: number | null;
+            health_state: components["schemas"]["HealthState"];
+            /** Format: date-time */
+            checked_at: string | null;
+        };
+        EntryCandidates: {
+            /** Format: int64 */
+            entry_id: number;
+            mode: components["schemas"]["EntryMode"];
+            items: components["schemas"]["EntryCandidate"][];
+            /** @description Nodes that pass the filter and health checks but have no outbound in the active engine generation yet, so they cannot be dialed. */
+            missing_outbound: string[];
+            /** @description Only meaningful for random/sticky entries. False when the runtime could not be asked, so items rest on filter and health only. */
+            engine_checked: boolean;
+            /** Format: date-time */
+            generated_at: string;
+        };
         EntryCreate: {
             name: string;
             /** @default 127.0.0.1 */
@@ -1065,7 +1185,9 @@ export interface components {
             enabled: boolean;
             mode: components["schemas"]["EntryMode"];
             strategy?: components["schemas"]["Strategy"];
-            filter?: components["schemas"]["Filter"];
+            filter?: components["schemas"]["EntryFilter"];
+            /** Format: int64 */
+            category_id?: number | null;
             /** Format: int64 */
             chain_id?: number | null;
         };
@@ -1076,7 +1198,12 @@ export interface components {
             enabled?: boolean;
             mode?: components["schemas"]["EntryMode"];
             strategy?: components["schemas"]["Strategy"];
-            filter?: components["schemas"]["Filter"];
+            filter?: components["schemas"]["EntryFilter"];
+            /**
+             * Format: int64
+             * @description Omitted keeps the current category; explicit null clears it (uncategorized). Entries of a system category cannot be moved out.
+             */
+            category_id?: number | null;
             /** Format: int64 */
             chain_id?: number | null;
         };
@@ -2528,6 +2655,122 @@ export interface operations {
             500: components["responses"]["InternalError"];
         };
     };
+    listEntryCategories: {
+        parameters: {
+            query?: {
+                limit?: components["parameters"]["Limit"];
+                cursor?: components["parameters"]["Cursor"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Entry categories */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EntryCategoryList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    createEntryCategory: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EntryCategoryCreate"];
+            };
+        };
+        responses: {
+            /** @description Created category */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EntryCategory"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            409: components["responses"]["Conflict"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    deleteEntryCategory: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional opaque revision; when present it is validated. */
+                "If-Match"?: components["parameters"]["IfMatchOptional"];
+            };
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    patchEntryCategory: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Opaque revision from the latest GET, quoted as "<revision>". */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EntryCategoryPatch"];
+            };
+        };
+        responses: {
+            /** @description Updated category */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EntryCategory"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            500: components["responses"]["InternalError"];
+        };
+    };
     listEntries: {
         parameters: {
             query?: {
@@ -2683,6 +2926,31 @@ export interface operations {
         requestBody?: never;
         responses: {
             202: components["responses"]["AcceptedOperation"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    listEntryCandidates: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Live candidate nodes ordered by measured latency */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EntryCandidates"];
+                };
+            };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
             500: components["responses"]["InternalError"];

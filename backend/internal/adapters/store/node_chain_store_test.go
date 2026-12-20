@@ -92,7 +92,7 @@ func TestOpenOldChainDatabaseAddsNodeChainColumns(t *testing.T) {
 		}
 	}
 	var version int
-	if err := st.writeDB.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != 4 {
+	if err := st.writeDB.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != schemaVersion(t) {
 		t.Fatalf("user_version = %d, %v", version, err)
 	}
 }

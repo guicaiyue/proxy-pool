@@ -50,19 +50,34 @@ type Filter struct {
 	Protocols []string
 	SourceIDs []int64
 	Tags      []string
+	// MaxLatencyMS gates candidates by their last measured latency. Nil means
+	// no latency constraint. A set value also excludes nodes whose latency is
+	// unknown: "below 500ms" cannot be answered without a measurement.
+	MaxLatencyMS *int64
 }
+
+// MaxLatencyLimitMS is the largest accepted MaxLatencyMS value (10 minutes).
+const MaxLatencyLimitMS int64 = 600000
 
 // Normalize returns a canonical copy of the filter: countries and protocols
 // are trimmed and lowercased, tags trimmed, duplicates removed, source ids
 // sorted, and every slice non-nil.
 func (f Filter) Normalize() Filter {
-	return Filter{
+	out := Filter{
 		Countries: normalizeStringSet(f.Countries, true),
 		Protocols: normalizeStringSet(f.Protocols, true),
 		SourceIDs: normalizeInt64Set(f.SourceIDs),
 		Tags:      normalizeStringSet(f.Tags, false),
 	}
+	if f.MaxLatencyMS != nil {
+		v := *f.MaxLatencyMS
+		out.MaxLatencyMS = &v
+	}
+	return out
 }
+
+// LatencyBounded reports whether the filter carries a latency constraint.
+func (f Filter) LatencyBounded() bool { return f.MaxLatencyMS != nil }
 
 func normalizeStringSet(in []string, lower bool) []string {
 	out := make([]string, 0, len(in))
@@ -134,6 +149,7 @@ type Entry struct {
 	Mode       EntryMode      `json:"mode"`
 	Strategy   Strategy       `json:"strategy"`
 	Filter     Filter         `json:"filter"`
+	CategoryID *int64         `json:"category_id"`
 	ChainID    *int64         `json:"chain_id"`
 	Listener   ListenerStatus `json:"listener"`
 	Revision   string         `json:"revision"`
@@ -180,6 +196,14 @@ func (e Entry) Validate() error {
 			return fmt.Errorf("%w: country filter must use ISO 3166 alpha-2 codes", ErrInvalid)
 		}
 	}
+	if e.Filter.MaxLatencyMS != nil {
+		if *e.Filter.MaxLatencyMS < 1 || *e.Filter.MaxLatencyMS > MaxLatencyLimitMS {
+			return fmt.Errorf("%w: max_latency_ms must be 1..%d", ErrInvalid, MaxLatencyLimitMS)
+		}
+	}
+	if e.CategoryID != nil && *e.CategoryID <= 0 {
+		return fmt.Errorf("%w: category_id must be positive", ErrInvalid)
+	}
 	return nil
 }
 
@@ -201,6 +225,11 @@ func (f Filter) Matches(r NodeRoute, h Health) bool {
 	}
 	if !h.State.Usable() {
 		return false
+	}
+	if f.MaxLatencyMS != nil {
+		if h.LatencyMS == nil || *h.LatencyMS > *f.MaxLatencyMS {
+			return false
+		}
 	}
 	if len(f.Countries) > 0 {
 		country := strings.ToLower(strings.TrimSpace(r.Country))

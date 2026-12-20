@@ -254,7 +254,7 @@ func TestAutoChainMigrationFromOldSchema(t *testing.T) {
 		t.Fatalf("old chain filter not normalized: %+v", old.Filter)
 	}
 	var version int
-	if err := st.writeDB.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != 4 {
+	if err := st.writeDB.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != schemaVersion(t) {
 		t.Fatalf("user_version = %d, %v", version, err)
 	}
 	var tables int

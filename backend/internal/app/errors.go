@@ -130,6 +130,8 @@ func CodeOf(err error) (code, detail string) {
 		return CodeTargetUnavailable, err.Error()
 	case errors.Is(err, domain.ErrInvalid):
 		return CodeValidationFailed, err.Error()
+	case errors.Is(err, domain.ErrSystemCategory):
+		return CodeConflict, err.Error()
 	case errors.Is(err, domain.ErrUnsupported):
 		return CodeValidationFailed, err.Error()
 	}

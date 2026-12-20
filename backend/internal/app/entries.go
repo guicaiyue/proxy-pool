@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
@@ -16,6 +17,7 @@ type EntryInput struct {
 	Mode       domain.EntryMode
 	Strategy   domain.Strategy
 	Filter     domain.Filter
+	CategoryID *int64
 	ChainID    *int64
 }
 
@@ -29,7 +31,11 @@ type EntryPatch struct {
 	Mode       *domain.EntryMode
 	Strategy   *domain.Strategy
 	Filter     *domain.Filter
-	ChainID    *int64
+	// CategoryID is only applied when CategorySet is true, so an explicit
+	// null (uncategorize) is distinguishable from an omitted field.
+	CategoryID  *int64
+	CategorySet bool
+	ChainID     *int64
 }
 
 // EntryService implements entry CRUD and listener reconciliation.
@@ -40,6 +46,10 @@ type EntryService struct {
 	listeners       ListenerManager
 	listenerDetails ListenerDetailSource
 	catalog         *CatalogService
+	engine          EngineRuntime
+	// bindProbe reports whether a TCP listener can bind host:port. Tests
+	// replace it; nil means the real probe.
+	bindProbe func(host string, port int) bool
 }
 
 // List returns all entries.
@@ -97,6 +107,7 @@ func (s *EntryService) Create(ctx context.Context, in EntryInput) (domain.Entry,
 		Mode:       in.Mode,
 		Strategy:   strategy,
 		Filter:     in.Filter.Normalize(),
+		CategoryID: in.CategoryID,
 		ChainID:    in.ChainID,
 		Listener:   domain.ListenerStatus{State: domain.ListenerStopped},
 		CreatedAt:  now,
@@ -104,6 +115,9 @@ func (s *EntryService) Create(ctx context.Context, in EntryInput) (domain.Entry,
 	}
 	if err := e.Validate(); err != nil {
 		return domain.Entry{}, WrapInvalid("entry", err)
+	}
+	if _, err := s.requireCategory(ctx, e.CategoryID); err != nil {
+		return domain.Entry{}, err
 	}
 	entries, err := s.store.ListEntries(ctx)
 	if err != nil {
@@ -134,6 +148,20 @@ func (s *EntryService) Update(ctx context.Context, id int64, expectRevision stri
 	if expectRevision == "" {
 		return domain.Entry{}, PreconditionError("If-Match revision is required", cur.Revision)
 	}
+	current, err := s.categoryOf(ctx, cur.CategoryID)
+	if err != nil {
+		return domain.Entry{}, err
+	}
+	if current != nil && current.System && patch.CategorySet {
+		if patch.CategoryID == nil || *patch.CategoryID != current.ID {
+			return domain.Entry{}, ConflictError("entries of the system category cannot be moved out of it")
+		}
+	}
+	if patch.CategorySet {
+		if _, err := s.requireCategory(ctx, patch.CategoryID); err != nil {
+			return domain.Entry{}, err
+		}
+	}
 	entries, err := s.store.ListEntries(ctx)
 	if err != nil {
 		return domain.Entry{}, mapStoreErr(err)
@@ -163,6 +191,13 @@ func (s *EntryService) Delete(ctx context.Context, id int64, expectRevision stri
 	cur, err := s.store.GetEntry(ctx, id)
 	if err != nil {
 		return mapStoreErr(err)
+	}
+	category, err := s.categoryOf(ctx, cur.CategoryID)
+	if err != nil {
+		return err
+	}
+	if category != nil && category.System {
+		return ConflictError("the system category always keeps one port entry; disable the entry instead of deleting it")
 	}
 	if expectRevision == "" {
 		// If-Match is optional on DELETE; validate only when present.
@@ -208,10 +243,50 @@ func applyEntryPatch(e *domain.Entry, patch EntryPatch) {
 	if patch.Filter != nil {
 		e.Filter = patch.Filter.Normalize()
 	}
+	if patch.CategorySet {
+		if patch.CategoryID == nil {
+			e.CategoryID = nil
+		} else {
+			id := *patch.CategoryID
+			e.CategoryID = &id
+		}
+	}
 	if patch.ChainID != nil {
 		id := *patch.ChainID
 		e.ChainID = &id
 	}
+}
+
+// categoryOf loads the category of an entry. A nil id or a category that has
+// disappeared is reported as nil (uncategorized).
+func (s *EntryService) categoryOf(ctx context.Context, id *int64) (*domain.EntryCategory, error) {
+	if id == nil {
+		return nil, nil
+	}
+	category, err := s.store.GetEntryCategory(ctx, *id)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, mapStoreErr(err)
+	}
+	return &category, nil
+}
+
+// requireCategory rejects a category_id that does not exist so the caller gets
+// a validation error instead of a raw foreign-key failure.
+func (s *EntryService) requireCategory(ctx context.Context, id *int64) (*domain.EntryCategory, error) {
+	if id == nil {
+		return nil, nil
+	}
+	category, err := s.store.GetEntryCategory(ctx, *id)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return nil, ValidationErrorf("category_id", "category %d does not exist", *id)
+		}
+		return nil, mapStoreErr(err)
+	}
+	return &category, nil
 }
 
 func checkPortConflict(entries []domain.Entry, e domain.Entry) error {

@@ -695,6 +695,104 @@ paths:
           $ref: '#/components/responses/NotFound'
         '500':
           $ref: '#/components/responses/InternalError'
+  /api/v1/entry-categories:
+    get:
+      operationId: listEntryCategories
+      summary: List entry categories (system category first)
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Entry categories
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EntryCategoryList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    post:
+      operationId: createEntryCategory
+      summary: Create an entry category
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EntryCategoryCreate'
+      responses:
+        '201':
+          description: Created category
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EntryCategory'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/entry-categories/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+    patch:
+      operationId: patchEntryCategory
+      summary: Rename an entry category
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EntryCategoryPatch'
+      responses:
+        '200':
+          description: Updated category
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EntryCategory'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      operationId: deleteEntryCategory
+      summary: Delete an entry category (its entries become uncategorized)
+      parameters:
+        - $ref: '#/components/parameters/IfMatchOptional'
+      responses:
+        '204':
+          description: Deleted
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '500':
+          $ref: '#/components/responses/InternalError'
   /api/v1/entries:
     get:
       operationId: listEntries
@@ -823,6 +921,36 @@ paths:
       responses:
         '202':
           $ref: '#/components/responses/AcceptedOperation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/entries/{id}/candidates:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+    get:
+      operationId: listEntryCandidates
+      summary: List the nodes this entry would route to right now
+      description: >-
+        Computed on demand from the entry filter, the node health index and the
+        active engine generation; nothing is cached, so two calls can differ.
+        specify/chain entries return an empty list: their routing does not draw
+        from the filter (specify pins per account target, chain follows the
+        chain).
+      responses:
+        '200':
+          description: Live candidate nodes ordered by measured latency
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EntryCandidates'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
@@ -1980,6 +2108,21 @@ components:
           type: array
           items:
             type: string
+    EntryFilter:
+      allOf:
+        - $ref: '#/components/schemas/Filter'
+        - type: object
+          properties:
+            max_latency_ms:
+              type: integer
+              format: int64
+              nullable: true
+              minimum: 1
+              maximum: 600000
+              description: >-
+                Entry-only latency gate: a node is a candidate only when its last
+                measured latency is at or below this value. Nodes without a
+                measured latency are excluded. Unset means no latency constraint.
     ListenerState:
       type: string
       enum: [starting, running, stopped, error]
@@ -2013,6 +2156,7 @@ components:
         - mode
         - strategy
         - filter
+        - category_id
         - chain_id
         - listener
         - revision
@@ -2037,7 +2181,11 @@ components:
         strategy:
           $ref: '#/components/schemas/Strategy'
         filter:
-          $ref: '#/components/schemas/Filter'
+          $ref: '#/components/schemas/EntryFilter'
+        category_id:
+          type: integer
+          format: int64
+          nullable: true
         chain_id:
           type: integer
           format: int64
@@ -2063,6 +2211,107 @@ components:
         next_cursor:
           type: string
           nullable: true
+    EntryCategory:
+      type: object
+      required: [id, name, system, sort_order, revision, created_at, updated_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        system:
+          type: boolean
+          description: >-
+            System categories are seeded by the server, cannot be deleted, and
+            always keep at least one port entry.
+        sort_order:
+          type: integer
+        revision:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    EntryCategoryList:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/EntryCategory'
+        next_cursor:
+          type: string
+          nullable: true
+    EntryCategoryCreate:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name:
+          type: string
+          description: Unique category name, 1..64 characters.
+    EntryCategoryPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          description: Unique category name, 1..64 characters.
+    EntryCandidate:
+      type: object
+      required: [node_key, name, protocol, country, latency_ms, health_state, checked_at]
+      properties:
+        node_key:
+          type: string
+        name:
+          type: string
+        protocol:
+          type: string
+        country:
+          type: string
+        latency_ms:
+          type: integer
+          format: int64
+          nullable: true
+          description: Last measured latency; null when the node was never measured.
+        health_state:
+          $ref: '#/components/schemas/HealthState'
+        checked_at:
+          type: string
+          format: date-time
+          nullable: true
+    EntryCandidates:
+      type: object
+      required: [entry_id, mode, items, missing_outbound, engine_checked, generated_at]
+      properties:
+        entry_id:
+          type: integer
+          format: int64
+        mode:
+          $ref: '#/components/schemas/EntryMode'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/EntryCandidate'
+        missing_outbound:
+          type: array
+          items:
+            type: string
+          description: >-
+            Nodes that pass the filter and health checks but have no outbound in
+            the active engine generation yet, so they cannot be dialed.
+        engine_checked:
+          type: boolean
+          description: >-
+            Only meaningful for random/sticky entries. False when the runtime
+            could not be asked, so items rest on filter and health only.
+        generated_at:
+          type: string
+          format: date-time
     EntryCreate:
       type: object
       additionalProperties: false
@@ -2085,7 +2334,11 @@ components:
         strategy:
           $ref: '#/components/schemas/Strategy'
         filter:
-          $ref: '#/components/schemas/Filter'
+          $ref: '#/components/schemas/EntryFilter'
+        category_id:
+          type: integer
+          format: int64
+          nullable: true
         chain_id:
           type: integer
           format: int64
@@ -2109,7 +2362,14 @@ components:
         strategy:
           $ref: '#/components/schemas/Strategy'
         filter:
-          $ref: '#/components/schemas/Filter'
+          $ref: '#/components/schemas/EntryFilter'
+        category_id:
+          type: integer
+          format: int64
+          nullable: true
+          description: >-
+            Omitted keeps the current category; explicit null clears it
+            (uncategorized). Entries of a system category cannot be moved out.
         chain_id:
           type: integer
           format: int64

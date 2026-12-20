@@ -54,12 +54,12 @@ func (s *Server) GetEntry(w http.ResponseWriter, r *http.Request, id int64) {
 
 // PatchEntry implements PATCH /api/v1/entries/{id}.
 func (s *Server) PatchEntry(w http.ResponseWriter, r *http.Request, id int64, params gen.PatchEntryParams) {
-	body, err := decodeJSON[gen.EntryPatch](w, r, false)
+	body, keys, err := decodeJSONWithKeys[gen.EntryPatch](w, r)
 	if err != nil {
 		s.writeProblem(w, r, err)
 		return
 	}
-	updated, err := s.app.Entries.Update(r.Context(), id, parseIfMatch(string(params.IfMatch)), entryPatchFromGen(body))
+	updated, err := s.app.Entries.Update(r.Context(), id, parseIfMatch(string(params.IfMatch)), entryPatchFromGen(body, keys))
 	if err != nil {
 		s.writeProblem(w, r, err)
 		return
@@ -74,6 +74,16 @@ func (s *Server) DeleteEntry(w http.ResponseWriter, r *http.Request, id int64, p
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// ListEntryCandidates implements GET /api/v1/entries/{id}/candidates.
+func (s *Server) ListEntryCandidates(w http.ResponseWriter, r *http.Request, id int64) {
+	candidates, err := s.app.Entries.Candidates(r.Context(), id)
+	if err != nil {
+		s.writeProblem(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, entryCandidatesToGen(candidates))
 }
 
 // ProbeEntry implements POST /api/v1/entries/{id}/probe (202 Operation).

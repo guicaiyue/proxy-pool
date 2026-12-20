@@ -15,6 +15,11 @@ const ENDPOINTS: Array<{ method: string; path: string; description: string }> = 
   { method: 'GET', path: '/api/v1/sources', description: '来源列表' },
   { method: 'GET', path: '/api/v1/nodes', description: '节点查询（q/country/protocol/source_id/health/disabled/tag）' },
   { method: 'GET', path: '/api/v1/entries', description: '端口条目查询' },
+  {
+    method: 'GET',
+    path: '/api/v1/entry-categories',
+    description: '端口分类查询（系统分类固定排第一，不可删除）',
+  },
   { method: 'GET', path: '/api/v1/status', description: '服务状态与版本' },
   { method: 'GET', path: '/api/v1/engine', description: '引擎状态' },
   { method: 'GET', path: '/api/v1/settings', description: '控制面设置' },

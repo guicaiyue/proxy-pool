@@ -14,17 +14,17 @@ import (
 
 // Entries -------------------------------------------------------------------
 
-const entryCols = `id, name, listen_host, port, enabled, mode, strategy, filter, chain_id,
+const entryCols = `id, name, listen_host, port, enabled, mode, strategy, filter, category_id, chain_id,
 	listener_state, listener_error, listener_since, created_at, updated_at, revision`
 
 func scanEntry(sc interface{ Scan(...any) error }) (domain.Entry, int64, error) {
 	var e domain.Entry
 	var enabled int
 	var filterRaw, mode, strategy, listenerState, listenerError, created, updated string
-	var chainID sql.NullInt64
+	var categoryID, chainID sql.NullInt64
 	var listenerSince sql.NullString
 	var rev int64
-	if err := sc.Scan(&e.ID, &e.Name, &e.ListenHost, &e.Port, &enabled, &mode, &strategy, &filterRaw, &chainID,
+	if err := sc.Scan(&e.ID, &e.Name, &e.ListenHost, &e.Port, &enabled, &mode, &strategy, &filterRaw, &categoryID, &chainID,
 		&listenerState, &listenerError, &listenerSince, &created, &updated, &rev); err != nil {
 		return domain.Entry{}, 0, err
 	}
@@ -37,6 +37,10 @@ func scanEntry(sc interface{ Scan(...any) error }) (domain.Entry, int64, error) 
 		}
 	}
 	e.Filter = e.Filter.Normalize()
+	if categoryID.Valid {
+		v := categoryID.Int64
+		e.CategoryID = &v
+	}
 	if chainID.Valid {
 		v := chainID.Int64
 		e.ChainID = &v
@@ -107,11 +111,11 @@ func (s *Store) CreateEntry(ctx context.Context, entry domain.Entry) (domain.Ent
 	if ls.Since != nil {
 		since = fmtTime(*ls.Since)
 	}
-	res, err := s.w.ExecContext(ctx, `INSERT INTO entries (name, listen_host, port, enabled, mode, strategy, filter, chain_id,
+	res, err := s.w.ExecContext(ctx, `INSERT INTO entries (name, listen_host, port, enabled, mode, strategy, filter, category_id, chain_id,
 		listener_state, listener_error, listener_since, created_at, updated_at, revision)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
 		entry.Name, entry.ListenHost, entry.Port, boolInt(entry.Enabled), string(entry.Mode), string(entry.Strategy),
-		string(filterRaw), entry.ChainID, string(ls.State), ls.Error, since, fmtTime(created), fmtTime(updated))
+		string(filterRaw), entry.CategoryID, entry.ChainID, string(ls.State), ls.Error, since, fmtTime(created), fmtTime(updated))
 	if err != nil {
 		return domain.Entry{}, mapDBErr(err)
 	}
@@ -151,9 +155,9 @@ func (s *Store) UpdateEntry(ctx context.Context, id int64, expectRevision string
 		if err != nil {
 			return fmt.Errorf("%w: encode filter: %v", domain.ErrInvalid, err)
 		}
-		if _, err := tx.w.ExecContext(ctx, `UPDATE entries SET name=?, listen_host=?, port=?, enabled=?, mode=?, strategy=?, filter=?, chain_id=?, updated_at=?, revision=? WHERE id=?`,
+		if _, err := tx.w.ExecContext(ctx, `UPDATE entries SET name=?, listen_host=?, port=?, enabled=?, mode=?, strategy=?, filter=?, category_id=?, chain_id=?, updated_at=?, revision=? WHERE id=?`,
 			cur.Name, cur.ListenHost, cur.Port, boolInt(cur.Enabled), string(cur.Mode), string(cur.Strategy),
-			string(filterRaw), cur.ChainID, fmtTime(updated), rev+1, id); err != nil {
+			string(filterRaw), cur.CategoryID, cur.ChainID, fmtTime(updated), rev+1, id); err != nil {
 			return mapDBErr(err)
 		}
 		loaded, err := tx.GetEntry(ctx, id)

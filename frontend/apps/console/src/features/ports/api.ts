@@ -7,7 +7,12 @@ export type EntryCreate = components['schemas']['EntryCreate'];
 export type EntryPatch = components['schemas']['EntryPatch'];
 export type EntryMode = components['schemas']['EntryMode'];
 export type EntryStrategy = components['schemas']['Strategy'];
-export type EntryFilter = components['schemas']['Filter'];
+export type EntryFilter = components['schemas']['EntryFilter'];
+export type EntryCategory = components['schemas']['EntryCategory'];
+export type EntryCandidates = components['schemas']['EntryCandidates'];
+export type EntryCandidate = components['schemas']['EntryCandidate'];
+export type EntryCategoryCreate = components['schemas']['EntryCategoryCreate'];
+export type EntryCategoryPatch = components['schemas']['EntryCategoryPatch'];
 export type ListenerState = components['schemas']['ListenerState'];
 
 export type Account = components['schemas']['Account'];
@@ -25,6 +30,10 @@ export type CatalogSnapshot = components['schemas']['CatalogSnapshot'];
 
 export const PORT_QUERY_KEYS = {
   entries: ['ports', 'entries'] as const,
+  categories: ['ports', 'entry-categories'] as const,
+  candidatesRoot: ['ports', 'entry-candidates'] as const,
+  candidates: (entryId: number) =>
+    ['ports', 'entry-candidates', entryId] as const,
   chains: ['ports', 'chains'] as const,
   zones: ['ports', 'zones'] as const,
   snapshot: ['ports', 'snapshot'] as const,
@@ -70,6 +79,24 @@ export async function fetchEntries(): Promise<Entry[]> {
     });
     return apiClient.unwrap(result);
   });
+}
+
+export async function fetchEntryCategories(): Promise<EntryCategory[]> {
+  return fetchAllPages(async (cursor) => {
+    const result = await apiClient.raw.GET('/api/v1/entry-categories', {
+      params: { query: pageQuery(cursor) },
+    });
+    return apiClient.unwrap(result);
+  });
+}
+
+export async function fetchEntryCandidates(
+  entryId: number,
+): Promise<EntryCandidates> {
+  const result = await apiClient.raw.GET('/api/v1/entries/{id}/candidates', {
+    params: { path: { id: entryId } },
+  });
+  return apiClient.unwrap(result);
 }
 
 export async function fetchChains(): Promise<Chain[]> {
@@ -122,6 +149,22 @@ export const entriesQueryOptions = queryOptions({
   queryFn: fetchEntries,
   staleTime: 10_000,
 });
+
+export const categoriesQueryOptions = queryOptions({
+  queryKey: PORT_QUERY_KEYS.categories,
+  queryFn: fetchEntryCategories,
+  staleTime: 30_000,
+});
+
+export function candidatesQueryOptions(entryId: number) {
+  return queryOptions({
+    queryKey: PORT_QUERY_KEYS.candidates(entryId),
+    queryFn: () => fetchEntryCandidates(entryId),
+    // The answer is computed per request; never serve a cached one.
+    staleTime: 0,
+    gcTime: 30_000,
+  });
+}
 
 export const chainsQueryOptions = queryOptions({
   queryKey: PORT_QUERY_KEYS.chains,
@@ -199,6 +242,35 @@ export async function patchEntry(
 
 export async function deleteEntry(id: number, revision: string): Promise<void> {
   const result = await apiClient.raw.DELETE('/api/v1/entries/{id}', {
+    params: { path: { id }, header: { 'If-Match': ifMatchValue(revision) } },
+  });
+  apiClient.unwrap(result);
+}
+
+export async function createEntryCategory(
+  body: EntryCategoryCreate,
+): Promise<EntryCategory> {
+  const result = await apiClient.raw.POST('/api/v1/entry-categories', { body });
+  return apiClient.unwrap(result);
+}
+
+export async function patchEntryCategory(
+  id: number,
+  revision: string,
+  body: EntryCategoryPatch,
+): Promise<EntryCategory> {
+  const result = await apiClient.raw.PATCH('/api/v1/entry-categories/{id}', {
+    params: { path: { id }, header: { 'If-Match': ifMatchValue(revision) } },
+    body,
+  });
+  return apiClient.unwrap(result);
+}
+
+export async function deleteEntryCategory(
+  id: number,
+  revision: string,
+): Promise<void> {
+  const result = await apiClient.raw.DELETE('/api/v1/entry-categories/{id}', {
     params: { path: { id }, header: { 'If-Match': ifMatchValue(revision) } },
   });
   apiClient.unwrap(result);

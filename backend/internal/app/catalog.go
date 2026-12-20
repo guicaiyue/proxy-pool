@@ -109,17 +109,7 @@ func (c *CatalogService) BuildPolicy(ctx context.Context) (domain.PolicySnapshot
 	if err != nil {
 		return domain.PolicySnapshot{}, mapStoreErr(err)
 	}
-	routes := make([]domain.NodeRoute, 0, len(configs))
-	for _, cfg := range configs {
-		routes = append(routes, domain.NodeRoute{
-			Key:       cfg.Key,
-			Protocol:  cfg.Protocol,
-			Country:   cfg.Country,
-			SourceIDs: cfg.SourceIDs,
-			Tags:      cfg.Tags,
-			Disabled:  cfg.Disabled,
-		})
-	}
+	routes := nodeRoutesFromConfigs(configs)
 	sort.Slice(routes, func(i, j int) bool { return routes[i].Key < routes[j].Key })
 
 	snap := domain.PolicySnapshot{

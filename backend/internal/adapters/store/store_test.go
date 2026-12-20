@@ -17,6 +17,21 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
+// schemaVersion is the migration version a freshly opened store reports. It is
+// derived from the embedded migrations so adding one does not require editing
+// every schema assertion.
+func schemaVersion(t *testing.T) int {
+	t.Helper()
+	files, err := loadMigrations()
+	if err != nil {
+		t.Fatalf("load migrations: %v", err)
+	}
+	if len(files) == 0 {
+		t.Fatalf("no embedded migrations")
+	}
+	return files[len(files)-1].version
+}
+
 func openTestStore(t *testing.T) (*Store, string) {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "data")
@@ -98,7 +113,7 @@ func TestOpenPermissionsPragmasAndSchema(t *testing.T) {
 		{"PRAGMA synchronous", "1"},
 		{"PRAGMA busy_timeout", "5000"},
 		{"PRAGMA foreign_keys", "1"},
-		{"PRAGMA user_version", "4"},
+		{"PRAGMA user_version", strconv.Itoa(schemaVersion(t))},
 	}
 	for _, c := range checks {
 		var got string
@@ -116,7 +131,7 @@ func TestOpenPermissionsPragmasAndSchema(t *testing.T) {
 	if _, err := st.readDB.ExecContext(ctx, `INSERT INTO settings (key, value, updated_at) VALUES ('x','y','z')`); err == nil {
 		t.Fatalf("read pool accepted a write")
 	}
-	for _, tbl := range []string{"schema_migrations", "settings", "sources", "source_runs", "source_nodes", "nodes", "chains", "chain_candidates", "chain_candidate_health", "node_quality_state", "entries", "accounts", "target_health", "node_profiles", "operations", "events", "logs", "zones"} {
+	for _, tbl := range []string{"schema_migrations", "settings", "sources", "source_runs", "source_nodes", "nodes", "chains", "chain_candidates", "chain_candidate_health", "node_quality_state", "entry_categories", "entries", "accounts", "target_health", "node_profiles", "operations", "events", "logs", "zones"} {
 		var name string
 		if err := st.writeDB.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name=?`, tbl).Scan(&name); err != nil {
 			t.Errorf("table %s missing: %v", tbl, err)
@@ -157,13 +172,13 @@ func TestMigrationIdempotentAndSeedSettings(t *testing.T) {
 		t.Fatalf("settings not stable across reopen")
 	}
 	var n int
-	if err := st2.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&n); err != nil || n != 4 {
+	if err := st2.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&n); err != nil || n != schemaVersion(t) {
 		t.Fatalf("schema_migrations count = %d, %v", n, err)
 	}
 	if err := migrate(ctx, st2.writeDB); err != nil {
 		t.Fatalf("re-migrate: %v", err)
 	}
-	if err := st2.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&n); err != nil || n != 4 {
+	if err := st2.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&n); err != nil || n != schemaVersion(t) {
 		t.Fatalf("schema_migrations count after re-migrate = %d, %v", n, err)
 	}
 }

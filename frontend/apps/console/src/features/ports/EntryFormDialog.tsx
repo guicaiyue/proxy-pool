@@ -5,6 +5,7 @@ import { Button, ErrorBanner } from './ui';
 import {
   PORT_QUERY_KEYS,
   apiErrorMessage,
+  categoriesQueryOptions,
   chainsQueryOptions,
   createEntry,
   isPreconditionFailure,
@@ -12,6 +13,7 @@ import {
   preconditionMessage,
   zonesQueryOptions,
   type Entry,
+  type EntryCategory,
   type EntryCreate,
   type EntryFilter,
   type EntryMode,
@@ -39,10 +41,12 @@ interface EntryFormValues {
   mode: EntryMode;
   strategy: EntryStrategy;
   chain_id: string;
+  category_id: string;
   countries: string;
   protocols: string;
   source_ids: string;
   tags: string;
+  max_latency_ms: string;
 }
 
 function csvTokens(value: string): string[] {
@@ -67,6 +71,12 @@ function parseSourceIds(value: string): number[] | null {
   return [...new Set(ids)];
 }
 
+function parseLatencyLimit(value: string): number | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  return Number(trimmed);
+}
+
 const entryFormSchema = z
   .object({
     name: z.string().trim().min(1, '请输入条目名称'),
@@ -83,10 +93,12 @@ const entryFormSchema = z
     mode: z.enum(['random', 'sticky', 'specify', 'chain']),
     strategy: z.enum(['rotate', 'random', 'least_conn']),
     chain_id: z.string(),
+    category_id: z.string(),
     countries: z.string(),
     protocols: z.string(),
     source_ids: z.string(),
     tags: z.string(),
+    max_latency_ms: z.string(),
   })
   .superRefine((value, ctx) => {
     if (value.mode === 'chain' && !value.chain_id) {
@@ -95,6 +107,21 @@ const entryFormSchema = z
         path: ['chain_id'],
         message: 'chain 模式必须选择一条链路',
       });
+    }
+    if (value.max_latency_ms.trim() !== '') {
+      const limit = parseLatencyLimit(value.max_latency_ms);
+      if (
+        limit === null ||
+        !Number.isInteger(limit) ||
+        limit < 1 ||
+        limit > 600000
+      ) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['max_latency_ms'],
+          message: '延迟上限必须是 1–600000 的整数（毫秒），留空表示不限制',
+        });
+      }
     }
     if (
       (value.mode === 'random' || value.mode === 'sticky') &&
@@ -126,10 +153,16 @@ function entryToFormValues(entry: Entry | null, preset?: EntryFormPreset): Entry
       entry?.chain_id != null
         ? String(entry.chain_id)
         : (preset?.chainId ?? ''),
+    category_id:
+      entry?.category_id != null ? String(entry.category_id) : '',
     countries: entry?.filter.countries.join(', ') ?? '',
     protocols: entry?.filter.protocols.join(', ') ?? '',
     source_ids: entry?.filter.source_ids.join(', ') ?? '',
     tags: entry?.filter.tags.join(', ') ?? '',
+    max_latency_ms:
+      entry?.filter.max_latency_ms != null
+        ? String(entry.filter.max_latency_ms)
+        : '',
   };
 }
 
@@ -139,6 +172,7 @@ function buildFilter(values: EntryFormValues): EntryFilter {
     protocols: csvTokens(values.protocols),
     source_ids: parseSourceIds(values.source_ids) ?? [],
     tags: csvTokens(values.tags),
+    max_latency_ms: parseLatencyLimit(values.max_latency_ms),
   };
 }
 
@@ -149,6 +183,7 @@ function buildCreate(values: EntryFormValues): EntryCreate {
     port: Number(values.port),
     enabled: values.enabled,
     mode: values.mode,
+    category_id: values.category_id ? Number(values.category_id) : null,
   };
   if (values.mode === 'random') {
     payload.strategy = values.strategy;
@@ -175,6 +210,7 @@ function buildPatch(values: EntryFormValues, entry: Entry): EntryPatch {
         ? buildFilter(values)
         : entry.filter,
     chain_id: values.mode === 'chain' ? Number(values.chain_id) : null,
+    category_id: values.category_id ? Number(values.category_id) : null,
   };
 }
 
@@ -207,6 +243,7 @@ export function EntryFormDialog({
 
   const chainsQuery = useQuery(chainsQueryOptions);
   const zonesQuery = useQuery(zonesQueryOptions);
+  const categoriesQuery = useQuery(categoriesQueryOptions);
 
   const saveMutation = useMutation({
     mutationFn: (validated: EntryFormValues) =>
@@ -234,6 +271,12 @@ export function EntryFormDialog({
   const chains = chainsQuery.data ?? [];
   const chainGroups = groupChainsByMode(chains);
   const zones = zonesQuery.data ?? [];
+  const categories: EntryCategory[] = categoriesQuery.data ?? [];
+  // The system category owns its port: the server refuses to move the entry
+  // out, so the select is locked here instead of failing on save.
+  const lockedCategory = categories.find(
+    (category) => category.system && category.id === entry?.category_id,
+  );
 
   function handleClose(): void {
     if (!saving) onClose();
@@ -335,6 +378,33 @@ export function EntryFormDialog({
                   className="mt-1 text-xs text-danger"
                 >
                   {fieldErrors.name}
+                </p>
+              ) : null}
+            </div>
+            <div>
+              <label htmlFor={`${idPrefix}-category`} className={LABEL_CLASS}>
+                分类
+              </label>
+              <select
+                id={`${idPrefix}-category`}
+                name="category_id"
+                value={values.category_id}
+                onChange={(event) => update('category_id', event.target.value)}
+                className={`${INPUT_CLASS} mt-1`}
+                disabled={lockedCategory != null || categoriesQuery.isPending}
+              >
+                <option value="">未分类</option>
+                {categories.map((category) => (
+                  <option key={category.id} value={String(category.id)}>
+                    {category.system
+                      ? `${category.name}（系统）`
+                      : category.name}
+                  </option>
+                ))}
+              </select>
+              {lockedCategory ? (
+                <p className="mt-1 text-xs text-text-muted">
+                  系统类别下的端口不能移到别的分类；需要停用请取消勾选「启用该条目」。
                 </p>
               ) : null}
             </div>
@@ -612,6 +682,49 @@ export function EntryFormDialog({
                       {fieldErrors.source_ids}
                     </p>
                   ) : null}
+                </div>
+                <div>
+                  <label
+                    htmlFor={`${idPrefix}-max-latency`}
+                    className={LABEL_CLASS}
+                  >
+                    延迟上限（ms）
+                  </label>
+                  <input
+                    id={`${idPrefix}-max-latency`}
+                    name="max_latency_ms"
+                    type="number"
+                    min={1}
+                    max={600000}
+                    step={1}
+                    value={values.max_latency_ms}
+                    onChange={(event) =>
+                      update('max_latency_ms', event.target.value)
+                    }
+                    aria-invalid={fieldErrors.max_latency_ms ? true : undefined}
+                    aria-describedby={
+                      fieldErrors.max_latency_ms
+                        ? `${idPrefix}-max-latency-error`
+                        : `${idPrefix}-max-latency-hint`
+                    }
+                    className={`${INPUT_CLASS} mt-1 font-mono`}
+                    placeholder="例如：500"
+                  />
+                  {fieldErrors.max_latency_ms ? (
+                    <p
+                      id={`${idPrefix}-max-latency-error`}
+                      className="mt-1 text-xs text-danger"
+                    >
+                      {fieldErrors.max_latency_ms}
+                    </p>
+                  ) : (
+                    <p
+                      id={`${idPrefix}-max-latency-hint`}
+                      className="mt-1 text-xs text-text-muted"
+                    >
+                      只纳入最近一次测速不高于该值的节点（未测速的节点不计入）；留空不限制。
+                    </p>
+                  )}
                 </div>
                 <div>
                   <label htmlFor={`${idPrefix}-tags`} className={LABEL_CLASS}>

@@ -4,13 +4,18 @@ import { Button, Badge, ErrorBanner, type BadgeTone } from './ui';
 import {
   PORT_QUERY_KEYS,
   apiErrorMessage,
+  categoriesQueryOptions,
   chainsQueryOptions,
+  createEntryCategory,
+  deleteEntryCategory,
   deleteEntry,
   entriesQueryOptions,
   isPreconditionFailure,
   patchEntry,
+  patchEntryCategory,
   preconditionMessage,
   type Entry,
+  type EntryCategory,
   type EntryFilter,
   type ListenerState,
 } from './api';
@@ -22,8 +27,11 @@ import {
 } from './labels';
 import { EntryFormDialog, type EntryFormPreset } from './EntryFormDialog';
 import { AccountsDrawer } from './AccountsDrawer';
+import { CategoryDialog } from './CategoryDialog';
+import { EntryCandidatesDrawer } from './EntryCandidatesDrawer';
 import { ConfirmDialog } from './ConfirmDialog';
 import { EntryProbeControl } from './EntryProbeControl';
+import { groupEntriesByCategory } from './grouping';
 import { streamManager } from '../../shared/realtime';
 
 const LISTENER_LABELS: Record<ListenerState, string> = {
@@ -54,6 +62,9 @@ function formatFilterSummary(filter: EntryFilter): string {
   if (filter.tags.length > 0) {
     parts.push(`标签 ${filter.tags.join(', ')}`);
   }
+  if (filter.max_latency_ms != null) {
+    parts.push(`延迟 ≤ ${filter.max_latency_ms}ms`);
+  }
   return parts.length > 0 ? parts.join(' · ') : '未过滤（全部候选）';
 }
 
@@ -79,12 +90,24 @@ export function PortsPage() {
     initialPreset ? { entry: null, preset: initialPreset } : null,
   );
   const [accountsEntryId, setAccountsEntryId] = useState<number | null>(null);
+  const [candidatesEntryId, setCandidatesEntryId] = useState<number | null>(
+    null,
+  );
   const [deleteTarget, setDeleteTarget] = useState<Entry | null>(null);
+  const [categoryDialog, setCategoryDialog] = useState<
+    { mode: 'create' } | { mode: 'rename'; category: EntryCategory } | null
+  >(null);
+  const [categoryError, setCategoryError] = useState<string | null>(null);
+  const [categoryDeleteTarget, setCategoryDeleteTarget] =
+    useState<EntryCategory | null>(null);
 
   const entriesQuery = useQuery(entriesQueryOptions);
   const chainsQuery = useQuery(chainsQueryOptions);
+  const categoriesQuery = useQuery(categoriesQueryOptions);
 
   const entries = entriesQuery.data ?? [];
+  const categories = categoriesQuery.data ?? [];
+  const groups = groupEntriesByCategory(entries, categories);
   const chains = chainsQuery.data ?? [];
   const chainNames = new Map(chains.map((chain) => [chain.id, chain.name]));
   const chainById = new Map(chains.map((chain) => [chain.id, chain]));
@@ -107,6 +130,10 @@ export function PortsPage() {
     accountsEntryId == null
       ? null
       : entries.find((entry) => entry.id === accountsEntryId) ?? null;
+  const candidatesEntry =
+    candidatesEntryId == null
+      ? null
+      : entries.find((entry) => entry.id === candidatesEntryId) ?? null;
 
   useEffect(() => {
     return streamManager.addEventListener((event) => {
@@ -116,6 +143,17 @@ export function PortsPage() {
       ) {
         void queryClient.invalidateQueries({
           queryKey: PORT_QUERY_KEYS.entries,
+        });
+      }
+      // A candidate list is a live snapshot: a finished probe sweep or a new
+      // engine generation changes it, so an open candidate drawer re-asks.
+      if (
+        event.event === 'probe.sweep_finished' ||
+        event.event === 'engine.rebuilt' ||
+        event.event === 'entry.listener_changed'
+      ) {
+        void queryClient.invalidateQueries({
+          queryKey: PORT_QUERY_KEYS.candidatesRoot,
         });
       }
     });
@@ -179,6 +217,53 @@ export function PortsPage() {
     setFormState({ entry: null });
   }
 
+  const createCategoryMutation = useMutation({
+    mutationFn: (name: string) => createEntryCategory({ name }),
+    onSuccess: (created) => {
+      setCategoryDialog(null);
+      setCategoryError(null);
+      setNotice(`分类「${created.name}」已创建`);
+      void queryClient.invalidateQueries({
+        queryKey: PORT_QUERY_KEYS.categories,
+      });
+    },
+    onError: (error) => setCategoryError(apiErrorMessage(error)),
+  });
+
+  const renameCategoryMutation = useMutation({
+    mutationFn: (input: { category: EntryCategory; name: string }) =>
+      patchEntryCategory(input.category.id, input.category.revision, {
+        name: input.name,
+      }),
+    onSuccess: (updated) => {
+      setCategoryDialog(null);
+      setCategoryError(null);
+      setNotice(`分类已重命名为「${updated.name}」`);
+      void queryClient.invalidateQueries({
+        queryKey: PORT_QUERY_KEYS.categories,
+      });
+    },
+    onError: (error) => setCategoryError(apiErrorMessage(error)),
+  });
+
+  const deleteCategoryMutation = useMutation({
+    mutationFn: (category: EntryCategory) =>
+      deleteEntryCategory(category.id, category.revision),
+    onSuccess: (_, category) => {
+      setCategoryDeleteTarget(null);
+      setPageError(null);
+      setNotice(`分类「${category.name}」已删除，其中的端口变为未分类`);
+      void queryClient.invalidateQueries({
+        queryKey: PORT_QUERY_KEYS.categories,
+      });
+      refreshEntries();
+    },
+    onError: (error) => {
+      setCategoryDeleteTarget(null);
+      reportMutationError('分类', error);
+    },
+  });
+
   function openEdit(entry: Entry): void {
     setPageError(null);
     setNotice(null);
@@ -211,9 +296,19 @@ export function PortsPage() {
             </p>
           ) : null}
         </div>
-        <Button variant="primary" onClick={openCreate}>
-          新建条目
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            onClick={() => {
+              setCategoryError(null);
+              setCategoryDialog({ mode: 'create' });
+            }}
+          >
+            新建分类
+          </Button>
+          <Button variant="primary" onClick={openCreate}>
+            新建条目
+          </Button>
+        </div>
       </header>
 
       {pageError ? (
@@ -244,16 +339,7 @@ export function PortsPage() {
           </div>
         ) : null}
 
-        {entriesQuery.isSuccess && entries.length === 0 ? (
-          <div className="flex flex-col items-center gap-3 p-8 text-sm text-text-muted">
-            <p>还没有端口条目。</p>
-            <Button variant="primary" onClick={openCreate}>
-              新建第一个条目
-            </Button>
-          </div>
-        ) : null}
-
-        {entriesQuery.isSuccess && entries.length > 0 ? (
+        {entriesQuery.isSuccess ? (
           <div className="overflow-x-auto">
             <table
               className="w-full min-w-[1080px] border-collapse text-left text-sm"
@@ -287,142 +373,233 @@ export function PortsPage() {
                   </th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-border">
-                {entries.map((entry) => (
-                  <tr key={entry.id} className="align-top">
-                    <td className="px-4 py-3">
-                      <div className="font-medium">{entry.name}</div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-xs text-text-muted">
-                        <span>#{entry.id}</span>
-                        <span
-                          className="max-w-[10rem] truncate"
-                          title={`revision: ${entry.revision}`}
-                        >
-                          rev {entry.revision}
+              {groups.map((group) => (
+                <tbody key={group.key} className="divide-y divide-border">
+                  <tr className="bg-surface-muted/70">
+                    <th
+                      scope="colgroup"
+                      colSpan={8}
+                      className="px-4 py-2 text-left"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-semibold">
+                          {group.category ? group.category.name : '未分类'}
                         </span>
-                      </div>
-                    </td>
-                    <td className="px-4 py-3">
-                      <code className="whitespace-nowrap rounded bg-surface-muted px-1.5 py-0.5 font-mono text-xs">
-                        {entry.listen_host}:{entry.port}
-                      </code>
-                    </td>
-                    <td className="px-4 py-3">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <Badge tone="info">{entry.mode}</Badge>
-                        <span className="text-xs text-text-muted">
-                          {ENTRY_MODE_LABELS[entry.mode]}
+                        {group.category?.system ? (
+                          <Badge tone="info">系统</Badge>
+                        ) : null}
+                        <span className="text-xs font-normal text-text-muted">
+                          {group.entries.length} 个端口
                         </span>
-                      </div>
-                      {entry.mode === 'random' ? (
-                        <div className="mt-1 text-xs text-text-muted">
-                          {STRATEGY_LABELS[entry.strategy]}
-                        </div>
-                      ) : null}
-                    </td>
-                    <td className="max-w-[16rem] px-4 py-3 text-xs text-text-muted">
-                      {entry.mode === 'random' || entry.mode === 'sticky'
-                        ? formatFilterSummary(entry.filter)
-                        : '—'}
-                    </td>
-                    <td className="px-4 py-3 text-xs">
-                      {(() => {
-                        const chain =
-                          entry.chain_id != null
-                            ? chainById.get(entry.chain_id)
-                            : undefined;
-                        if (!chain) return chainNameFor(entry);
-                        const mode = chainModeOf(chain);
-                        return (
-                          <div className="space-y-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span>{`${chain.name}（#${chain.id}）`}</span>
-                              <Badge
-                                tone={
-                                  mode === 'node'
-                                    ? 'success'
-                                    : mode === 'auto'
-                                      ? 'info'
-                                      : 'neutral'
-                                }
+                        {group.category ? (
+                          <span className="ml-auto flex flex-wrap items-center gap-1.5">
+                            <Button
+                              onClick={() => {
+                                const category = group.category;
+                                if (!category) return;
+                                setCategoryError(null);
+                                setCategoryDialog({
+                                  mode: 'rename',
+                                  category,
+                                });
+                              }}
+                              aria-label={`重命名分类 ${group.category.name}`}
+                            >
+                              重命名
+                            </Button>
+                            {group.category.system ? (
+                              <span className="text-xs text-text-muted">
+                                系统分类不可删除
+                              </span>
+                            ) : (
+                              <Button
+                                variant="danger"
+                                onClick={() => {
+                                  const category = group.category;
+                                  if (!category) return;
+                                  setPageError(null);
+                                  setNotice(null);
+                                  setCategoryDeleteTarget(category);
+                                }}
+                                aria-label={`删除分类 ${group.category.name}`}
                               >
-                                {chainModeLabel(chain)}
-                              </Badge>
-                            </div>
-                            {mode === 'node' ? (
-                              <div className="text-text-muted">
-                                落地固定：
-                                <code className="font-mono">
-                                  {chain.landing_node_key || '—'}
-                                </code>
-                              </div>
-                            ) : null}
+                                删除分类
+                              </Button>
+                            )}
+                          </span>
+                        ) : null}
+                      </div>
+                    </th>
+                  </tr>
+                  {group.entries.map((entry) => (
+                    <tr key={entry.id} className="align-top">
+                      <td className="px-4 py-3">
+                        <div className="font-medium">{entry.name}</div>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-xs text-text-muted">
+                          <span>#{entry.id}</span>
+                          <span
+                            className="max-w-[10rem] truncate"
+                            title={`revision: ${entry.revision}`}
+                          >
+                            rev {entry.revision}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="px-4 py-3">
+                        <code className="whitespace-nowrap rounded bg-surface-muted px-1.5 py-0.5 font-mono text-xs">
+                          {entry.listen_host}:{entry.port}
+                        </code>
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge tone="info">{entry.mode}</Badge>
+                          <span className="text-xs text-text-muted">
+                            {ENTRY_MODE_LABELS[entry.mode]}
+                          </span>
+                        </div>
+                        {entry.mode === 'random' ? (
+                          <div className="mt-1 text-xs text-text-muted">
+                            {STRATEGY_LABELS[entry.strategy]}
                           </div>
-                        );
-                      })()}
-                    </td>
-                    <td className="px-4 py-3">
-                      <Badge tone={LISTENER_TONES[entry.listener.state]}>
-                        {LISTENER_LABELS[entry.listener.state]}
-                      </Badge>
-                      {entry.listener.error ? (
-                        <p className="mt-1 max-w-[16rem] break-words text-xs text-danger">
-                          {entry.listener.error}
-                        </p>
-                      ) : null}
-                    </td>
-                    <td className="px-4 py-3">
-                      <input
-                        type="checkbox"
-                        checked={entry.enabled}
-                        onChange={() => toggleMutation.mutate(entry)}
-                        disabled={
-                          toggleMutation.isPending &&
-                          toggleMutation.variables?.id === entry.id
-                        }
-                        aria-label={`启用 ${entry.name}`}
-                        title={entry.enabled ? '点击停用' : '点击启用'}
-                        className="h-4 w-4 accent-primary"
-                      />
-                    </td>
-                    <td className="px-4 py-3">
-                      <div className="flex flex-wrap items-start gap-1.5">
-                        <Button
-                          onClick={() => {
-                            setPageError(null);
-                            setNotice(null);
-                            setAccountsEntryId(entry.id);
-                          }}
-                          aria-label={`管理 ${entry.name} 的账号`}
-                        >
-                          账号
-                        </Button>
-                        <EntryProbeControl
-                          entryId={entry.id}
-                          entryName={entry.name}
+                        ) : null}
+                      </td>
+                      <td className="max-w-[16rem] px-4 py-3 text-xs text-text-muted">
+                        {entry.mode === 'random' || entry.mode === 'sticky'
+                          ? formatFilterSummary(entry.filter)
+                          : '—'}
+                      </td>
+                      <td className="px-4 py-3 text-xs">
+                        {(() => {
+                          const chain =
+                            entry.chain_id != null
+                              ? chainById.get(entry.chain_id)
+                              : undefined;
+                          if (!chain) return chainNameFor(entry);
+                          const mode = chainModeOf(chain);
+                          return (
+                            <div className="space-y-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span>{`${chain.name}（#${chain.id}）`}</span>
+                                <Badge
+                                  tone={
+                                    mode === 'node'
+                                      ? 'success'
+                                      : mode === 'auto'
+                                        ? 'info'
+                                        : 'neutral'
+                                  }
+                                >
+                                  {chainModeLabel(chain)}
+                                </Badge>
+                              </div>
+                              {mode === 'node' ? (
+                                <div className="text-text-muted">
+                                  落地固定：
+                                  <code className="font-mono">
+                                    {chain.landing_node_key || '—'}
+                                  </code>
+                                </div>
+                              ) : null}
+                            </div>
+                          );
+                        })()}
+                      </td>
+                      <td className="px-4 py-3">
+                        <Badge tone={LISTENER_TONES[entry.listener.state]}>
+                          {LISTENER_LABELS[entry.listener.state]}
+                        </Badge>
+                        {entry.listener.error ? (
+                          <p className="mt-1 max-w-[16rem] break-words text-xs text-danger">
+                            {entry.listener.error}
+                          </p>
+                        ) : null}
+                      </td>
+                      <td className="px-4 py-3">
+                        <input
+                          type="checkbox"
+                          checked={entry.enabled}
+                          onChange={() => toggleMutation.mutate(entry)}
+                          disabled={
+                            toggleMutation.isPending &&
+                            toggleMutation.variables?.id === entry.id
+                          }
+                          aria-label={`启用 ${entry.name}`}
+                          title={entry.enabled ? '点击停用' : '点击启用'}
+                          className="h-4 w-4 accent-primary"
                         />
-                        <Button
-                          onClick={() => openEdit(entry)}
-                          aria-label={`编辑 ${entry.name}`}
-                        >
-                          编辑
-                        </Button>
-                        <Button
-                          variant="danger"
-                          onClick={() => {
-                            setPageError(null);
-                            setNotice(null);
-                            setDeleteTarget(entry);
-                          }}
-                          aria-label={`删除 ${entry.name}`}
-                        >
-                          删除
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="flex flex-wrap items-start gap-1.5">
+                          <Button
+                            onClick={() => {
+                              setPageError(null);
+                              setNotice(null);
+                              setCandidatesEntryId(entry.id);
+                            }}
+                            aria-label={`查看 ${entry.name} 的候选节点`}
+                          >
+                            节点
+                          </Button>
+                          <Button
+                            onClick={() => {
+                              setPageError(null);
+                              setNotice(null);
+                              setAccountsEntryId(entry.id);
+                            }}
+                            aria-label={`管理 ${entry.name} 的账号`}
+                          >
+                            账号
+                          </Button>
+                          <EntryProbeControl
+                            entryId={entry.id}
+                            entryName={entry.name}
+                          />
+                          <Button
+                            onClick={() => openEdit(entry)}
+                            aria-label={`编辑 ${entry.name}`}
+                          >
+                            编辑
+                          </Button>
+                          <Button
+                            variant="danger"
+                            disabled={group.category?.system === true}
+                            title={
+                              group.category?.system
+                                ? '系统类别下的端口不可删除，可停用该条目'
+                                : undefined
+                            }
+                            onClick={() => {
+                              setPageError(null);
+                              setNotice(null);
+                              setDeleteTarget(entry);
+                            }}
+                            aria-label={`删除 ${entry.name}`}
+                          >
+                            删除
+                          </Button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              ))}
+              {entries.length === 0 ? (
+                <tbody>
+                  <tr>
+                    <td
+                      colSpan={8}
+                      className="px-4 py-8 text-center text-sm text-text-muted"
+                    >
+                      <div className="flex flex-col items-center gap-3">
+                        <p>还没有端口条目。</p>
+                        <Button variant="primary" onClick={openCreate}>
+                          新建第一个条目
                         </Button>
                       </div>
                     </td>
                   </tr>
-                ))}
-              </tbody>
+                </tbody>
+              ) : null}
             </table>
           </div>
         ) : null}
@@ -454,6 +631,13 @@ export function PortsPage() {
         />
       ) : null}
 
+      {candidatesEntry ? (
+        <EntryCandidatesDrawer
+          entry={candidatesEntry}
+          onClose={() => setCandidatesEntryId(null)}
+        />
+      ) : null}
+
       {deleteTarget ? (
         <ConfirmDialog
           title="删除条目"
@@ -470,6 +654,52 @@ export function PortsPage() {
           pending={deleteMutation.isPending}
           onCancel={() => setDeleteTarget(null)}
           onConfirm={() => deleteMutation.mutate(deleteTarget)}
+        />
+      ) : null}
+
+      {categoryDialog ? (
+        <CategoryDialog
+          mode={categoryDialog.mode}
+          initialName={
+            categoryDialog.mode === 'rename'
+              ? categoryDialog.category.name
+              : undefined
+          }
+          pending={
+            createCategoryMutation.isPending || renameCategoryMutation.isPending
+          }
+          error={categoryError}
+          onSubmit={(name) => {
+            setCategoryError(null);
+            if (categoryDialog.mode === 'create') {
+              createCategoryMutation.mutate(name);
+            } else {
+              renameCategoryMutation.mutate({
+                category: categoryDialog.category,
+                name,
+              });
+            }
+          }}
+          onCancel={() => {
+            setCategoryDialog(null);
+            setCategoryError(null);
+          }}
+        />
+      ) : null}
+
+      {categoryDeleteTarget ? (
+        <ConfirmDialog
+          title="删除分类"
+          description={
+            <>
+              确认删除分类 <strong>{categoryDeleteTarget.name}</strong>
+              ？该分类下的端口不会被删除，会变为「未分类」。
+            </>
+          }
+          confirmLabel="确认删除"
+          pending={deleteCategoryMutation.isPending}
+          onCancel={() => setCategoryDeleteTarget(null)}
+          onConfirm={() => deleteCategoryMutation.mutate(categoryDeleteTarget)}
         />
       ) : null}
     </div>

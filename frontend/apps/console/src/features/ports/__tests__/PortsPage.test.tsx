@@ -9,6 +9,7 @@ import type {
   Account,
   Chain,
   Entry,
+  EntryCategory,
   EntryCreate,
   NodeBase,
   Operation,
@@ -47,6 +48,7 @@ function makeEntry(overrides: Partial<Entry> = {}): Entry {
     mode: 'random',
     strategy: 'rotate',
     filter: EMPTY_FILTER,
+    category_id: null,
     chain_id: null,
     listener: { state: 'running', error: '', since: '2026-12-18T00:00:00Z' },
     revision: 'rev-1',
@@ -64,6 +66,21 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
     enabled: true,
     target: null,
     revision: 'acc-1',
+    ...overrides,
+  };
+}
+
+function makeCategory(
+  overrides: Partial<EntryCategory> = {},
+): EntryCategory {
+  return {
+    id: 1,
+    name: '低延迟',
+    system: true,
+    sort_order: 0,
+    revision: 'cat-1',
+    created_at: '2026-12-18T00:00:00Z',
+    updated_at: '2026-12-18T00:00:00Z',
     ...overrides,
   };
 }
@@ -162,6 +179,7 @@ function makeProblem(overrides: Partial<Problem> = {}): Problem {
 function installReferenceHandlers(
   chains: Chain[] = [],
   zones: Zone[] = [],
+  categories: EntryCategory[] = [makeCategory()],
 ): void {
   server.use(
     mockHttp.get('/api/v1/chains', ({ response }) =>
@@ -169,6 +187,9 @@ function installReferenceHandlers(
     ),
     mockHttp.get('/api/v1/zones', ({ response }) =>
       response(200).json({ items: zones }),
+    ),
+    mockHttp.get('/api/v1/entry-categories', ({ response }) =>
+      response(200).json({ items: categories, next_cursor: null }),
     ),
   );
 }
@@ -350,11 +371,13 @@ describe('PortsPage', () => {
       enabled: true,
       mode: 'random',
       strategy: 'least_conn',
+      category_id: null,
       filter: {
         countries: ['JP', 'HK'],
         protocols: ['vless'],
         source_ids: [2, 3],
         tags: ['edge', 'hk'],
+        max_latency_ms: null,
       },
     });
     await waitFor(() =>
@@ -582,5 +605,99 @@ describe('PortsPage', () => {
     const status = screen.getByTestId('probe-status-1');
     expect(status).toHaveTextContent('203.0.113.9');
     expect(status).toHaveTextContent('延迟 42 ms');
+  });
+
+  it('groups entries by category, pins the system category and refuses its delete', async () => {
+    const system = makeCategory();
+    const hongkong = makeCategory({
+      id: 2,
+      name: '香港',
+      system: false,
+      sort_order: 1,
+      revision: 'cat-2',
+    });
+    const entries: Entry[] = [
+      makeEntry({
+        id: 1,
+        name: '低延迟端口',
+        port: 20000,
+        category_id: system.id,
+        filter: { ...EMPTY_FILTER, max_latency_ms: 500 },
+      }),
+      makeEntry({ id: 2, name: '香港端口', port: 21000, category_id: hongkong.id }),
+      makeEntry({ id: 3, name: '散养端口', port: 21001, category_id: null }),
+    ];
+    installReferenceHandlers([], [], [system, hongkong]);
+    server.use(
+      mockHttp.get('/api/v1/entries', ({ response }) =>
+        response(200).json({ items: entries, next_cursor: null }),
+      ),
+    );
+
+    await renderPortsPage();
+    expect(await screen.findByText('低延迟端口')).toBeInTheDocument();
+
+    // Group headers keep the API order (system first) and the uncategorized
+    // bucket sits last.
+    const groupLabels = screen
+      .getAllByText(/^(低延迟|香港|未分类)$/)
+      .map((node) => node.textContent);
+    expect(groupLabels).toEqual(['低延迟', '香港', '未分类']);
+    const systemBadge = screen.getByText('系统');
+    expect(systemBadge).toBeInTheDocument();
+    expect(screen.getAllByText('1 个端口')).toHaveLength(3);
+
+    // The system entry's port cannot be deleted, but its category can still be
+    // renamed; a normal category can be deleted.
+    expect(screen.getByRole('button', { name: '删除 低延迟端口' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '删除分类 香港' })).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: '删除分类 低延迟' }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(screen.getByRole('row', { name: /低延迟端口/ })).getByText(
+        '延迟 ≤ 500ms',
+      ),
+    ).toBeInTheDocument();
+
+    // Uncategorized group shows the entry that has no category.
+    expect(
+      within(screen.getByRole('row', { name: /散养端口/ })).getByText(
+        '127.0.0.1:21001',
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('creates a category from the ports page', async () => {
+    const categories: EntryCategory[] = [makeCategory()];
+    installReferenceHandlers([], [], categories);
+    let createdBody: unknown = null;
+    server.use(
+      mockHttp.get('/api/v1/entries', ({ response }) =>
+        response(200).json({ items: [], next_cursor: null }),
+      ),
+      mockHttp.post('/api/v1/entry-categories', async ({ request, response }) => {
+        createdBody = await request.json();
+        const created = makeCategory({
+          id: 2,
+          name: '香港',
+          system: false,
+          sort_order: 1,
+          revision: 'cat-2',
+        });
+        categories.push(created);
+        return response(201).json(created);
+      }),
+    );
+
+    const { user } = await renderPortsPage();
+    expect(await screen.findByText('还没有端口条目。')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '新建分类' }));
+    const dialog = await screen.findByRole('dialog', { name: '新建分类' });
+    await user.type(within(dialog).getByLabelText('名称'), '香港');
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
+
+    await waitFor(() => expect(createdBody).toEqual({ name: '香港' }));
+    expect(await screen.findByText('分类「香港」已创建')).toBeInTheDocument();
   });
 });

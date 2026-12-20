@@ -49,6 +49,7 @@ type App struct {
 	EngineService *EngineService
 	Nodes         *NodeService
 	Entries       *EntryService
+	Categories    *CategoryService
 	Accounts      *AccountService
 	Chains        *ChainService
 	Zones         *ZoneService
@@ -92,7 +93,8 @@ func New(deps Deps) (*App, error) {
 	a.Catalog.engineSvc = a.EngineService
 
 	a.Nodes = &NodeService{clock: a.clock, store: a.store, bus: a.bus, catalog: a.Catalog}
-	a.Entries = &EntryService{clock: a.clock, store: a.store, bus: a.bus, listeners: a.listeners, listenerDetails: a.listenerDetails, catalog: a.Catalog}
+	a.Entries = &EntryService{clock: a.clock, store: a.store, bus: a.bus, listeners: a.listeners, listenerDetails: a.listenerDetails, catalog: a.Catalog, engine: a.engine, bindProbe: defaultBindProbe}
+	a.Categories = &CategoryService{clock: a.clock, store: a.store}
 	a.Accounts = &AccountService{clock: a.clock, store: a.store, bus: a.bus, catalog: a.Catalog}
 	a.Chains = &ChainService{clock: a.clock, store: a.store, bus: a.bus, catalog: a.Catalog, nodeFlights: nodeFlights}
 	a.Zones = &ZoneService{clock: a.clock, store: a.store, bus: a.bus, catalog: a.Catalog}

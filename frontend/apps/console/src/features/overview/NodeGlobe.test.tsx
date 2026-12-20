@@ -104,6 +104,7 @@ describe('NodeGlobe', () => {
             mode: 'chain',
             strategy: 'rotate',
             filter: { countries: [], protocols: [], source_ids: [], tags: [] },
+            category_id: null,
             chain_id: 1,
             listener: { state: 'running', error: '', since: null },
             revision: 'r1',

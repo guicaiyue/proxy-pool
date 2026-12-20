@@ -129,6 +129,10 @@ func Open(dataDir string, opts ...Option) (*Store, error) {
 		_ = writeDB.Close()
 		return nil, err
 	}
+	if err := ensureIndexes(context.Background(), writeDB); err != nil {
+		_ = writeDB.Close()
+		return nil, err
+	}
 	fixFilePerms(dbPath)
 
 	readDB, err := sql.Open("sqlite", sqliteDSN(dbPath, readParam))
@@ -147,6 +151,11 @@ func Open(dataDir string, opts ...Option) (*Store, error) {
 
 	st := &Store{dir: absDir, path: dbPath, writeDB: writeDB, readDB: readDB, w: writeDB, r: readDB}
 	if err := st.ensureSettings(context.Background()); err != nil {
+		_ = readDB.Close()
+		_ = writeDB.Close()
+		return nil, err
+	}
+	if err := st.ensureSystemCategory(context.Background()); err != nil {
 		_ = readDB.Close()
 		_ = writeDB.Close()
 		return nil, err
@@ -442,6 +451,7 @@ type columnMigration struct {
 
 var columnMigrations = []columnMigration{
 	{"nodes", "dns_servers", "ALTER TABLE nodes ADD COLUMN dns_servers TEXT NOT NULL DEFAULT '[]'"},
+	{"entries", "category_id", "ALTER TABLE entries ADD COLUMN category_id INTEGER REFERENCES entry_categories(id) ON DELETE SET NULL"},
 	{"chains", "mode", "ALTER TABLE chains ADD COLUMN mode TEXT NOT NULL DEFAULT 'fixed'"},
 	{"chains", "filter", "ALTER TABLE chains ADD COLUMN filter TEXT NOT NULL DEFAULT '{}'"},
 	{"chains", "min_hops", "ALTER TABLE chains ADD COLUMN min_hops INTEGER NOT NULL DEFAULT 1"},
@@ -457,6 +467,22 @@ var columnMigrations = []columnMigration{
 	{"node_profiles", "geo_source", "ALTER TABLE node_profiles ADD COLUMN geo_source TEXT NOT NULL DEFAULT ''"},
 	{"node_profiles", "hosting", "ALTER TABLE node_profiles ADD COLUMN hosting INTEGER NOT NULL DEFAULT 0"},
 	{"node_profiles", "proxy", "ALTER TABLE node_profiles ADD COLUMN proxy INTEGER NOT NULL DEFAULT 0"},
+}
+
+// indexMigrations are indexes that depend on a column added by
+// columnMigrations, so they cannot live in an embedded migration file: that
+// migration runs before the column exists on an old database.
+var indexMigrations = []string{
+	"CREATE INDEX IF NOT EXISTS idx_entries_category ON entries (category_id)",
+}
+
+func ensureIndexes(ctx context.Context, db *sql.DB) error {
+	for _, ddl := range indexMigrations {
+		if _, err := db.ExecContext(ctx, ddl); err != nil {
+			return fmt.Errorf("store: create index: %w", err)
+		}
+	}
+	return nil
 }
 
 func ensureColumns(ctx context.Context, db *sql.DB) error {

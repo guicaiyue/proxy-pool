@@ -217,6 +217,14 @@ func run(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	// Seed the system category's single port before the first policy publish so
+	// the low-latency entry is part of the initial engine generation.
+	if created, err := a.Entries.EnsureSystemEntry(ctx); err != nil {
+		logger.Warn("ensure system low-latency entry failed", "error", err)
+	} else if created {
+		logger.Info("created system low-latency entry")
+	}
+
 	// Publish the persisted policy/health and compile the initial engine
 	// generation. Failure keeps the empty engine and is retried on the next
 	// policy change; it must not prevent the control plane from starting.
