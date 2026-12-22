@@ -1,6 +1,6 @@
 ---
 name: proxy-pool-ops
-description: 当用户要求查看/搜索 proxy-pool 节点、查看节点详情或出口画像、查看或新增端口（entry）、查看或新增链路（chain，含自动组合链）、探测节点/端口/链路、查看自动链候选，或排查 pp/URL/token 配置问题时使用。不用于修改项目代码、部署发布、管理来源/账户/密码/分区/设置、删除或 PATCH 修改资源、调用非 proxy-pool API，也不用于批量修改。
+description: 当用户要求查看/搜索 proxy-pool 节点、查看节点详情或出口画像、查看或新增端口（entry）、查看端口分类并新增/重命名/删除分类、查看某个端口此刻会用的候选节点、查看或新增链路（chain，含自动组合链）、探测节点/端口/链路、查看自动链候选，或排查 pp/URL/token 配置问题时使用。不用于修改项目代码、部署发布、管理来源/账户/密码/分区/设置、PATCH 或删除端口与链路、调用非 proxy-pool API，也不用于批量修改。
 ---
 
 # proxy-pool 运维命令（pp）
@@ -10,7 +10,7 @@ description: 当用户要求查看/搜索 proxy-pool 节点、查看节点详情
 约束：
 
 - 只通过 HTTP API 读取和操作；不读数据库、不直连代理端口、不绕过 API。
-- 不提供账户密码 reveal/rotate、来源/分区/设置管理、删除或 PATCH 修改命令；链路只提供 list/get/add/probe/candidates。
+- 不提供账户密码 reveal/rotate、来源/分区/设置管理、端口与链路的 PATCH/删除命令。分类是例外且受服务端规则约束：`categories rename` 走 If-Match，`categories delete` 必须带 `--yes`，系统分类在本地就拒绝删除（exit 6，不发请求）。链路只提供 list/get/add/probe/candidates。
 - “探测端口”指 `POST /api/v1/entries/{id}/probe`：通过条目监听器发起探测，不是裸 TCP 端口扫描。它依赖条目有运行中的 listener，且通常需要条目下有可用账号/目标；失败时服务端会返回相应 Problem，或 Operation 的 `result.ok=false`。
 - `ports add` 是写操作：只有用户明确要求新增端口时才执行；执行前可先加 `--dry-run` 核对请求体。
 - `chains add` 是写操作：只有用户明确要求新增链路时才执行；固定链需要显式 `--hops`，自动链需要显式 `--mode auto`，不要静默替用户选择模式；执行前可先加 `--dry-run`。
@@ -83,7 +83,7 @@ export PROXY_POOL_TOKEN_FILE=/abs/path/to/token
 .dsh/skills/proxy-pool-ops/scripts/install-quick-commands.sh --dir /custom/bin --uninstall
 ```
 
-- 安装：创建 `pp`、`pp-status`、`pp-nodes`、`pp-node`、`pp-node-probe`、`pp-node-profile`、`pp-chains`、`pp-chain`、`pp-chain-add`、`pp-chain-probe`、`pp-chain-candidates`、`pp-ports`、`pp-port`、`pp-port-add`、`pp-port-probe`、`pp-operation`。已指向本 `pp` 的软链会幂等跳过；普通文件或指向其他目标的软链会报错并且不覆盖。
+- 安装：创建 `pp`、`pp-status`、`pp-nodes`、`pp-node`、`pp-node-probe`、`pp-node-profile`、`pp-chains`、`pp-chain`、`pp-chain-add`、`pp-chain-probe`、`pp-chain-candidates`、`pp-ports`、`pp-port`、`pp-port-add`、`pp-port-probe`、`pp-port-candidates`、`pp-categories`、`pp-operation`。已指向本 `pp` 的软链会幂等跳过；普通文件或指向其他目标的软链会报错并且不覆盖。
 - `--uninstall`：只删除“软链且解析后指向当前 `pp`”的条目；其他文件和软链跳过并提示。
 - 安装器不修改 shell rc、token 或配置文件；请自行把目标目录加入 `PATH`。
 - 脚本里的相对路径基于 skill 目录定位；`pp` 在 `PATH` 中是什么名字就按什么名字分发（`pp-node` 等）。
@@ -148,9 +148,25 @@ pp [GLOBAL OPTIONS] <command> ...
 | `pp ports get ID` | `GET /api/v1/entries/{id}` | `pp-port` |
 | `pp ports add` | `POST /api/v1/entries` | `pp-port-add` |
 | `pp ports probe ID` | `POST /api/v1/entries/{id}/probe` | `pp-port-probe` |
+| `pp ports candidates ID` | `GET /api/v1/entries/{id}/candidates` | `pp-port-candidates` |
+| `pp categories list` | `GET /api/v1/entry-categories` | `pp-categories` |
+| `pp categories add` | `POST /api/v1/entry-categories` | — |
+| `pp categories rename ID` | `PATCH /api/v1/entry-categories/{id}` | — |
+| `pp categories delete ID` | `DELETE /api/v1/entry-categories/{id}` | — |
 | `pp operations get ID` | `GET /api/v1/operations/{id}` | `pp-operation` |
 
-字段以 `backend/api/openapi.yaml` 和 `docs/api.md` 为准；本 skill 只封装上述 API。
+字段以 `backend/api/openapi.yaml` 和 `docs/api.md` 为准。本 skill 只封装上表这些命令；**没封装不等于端点不存在**，下面这些组只走 API 或面板：
+
+| 没封装的组 | 端点 | 什么时候会需要 |
+| --- | --- | --- |
+| 账户 | `entries/{id}/accounts`（含 reveal/rotate-password） | 把 specify 口按账号钉到某个节点或链路 |
+| 来源 | `sources`（含 refresh、runs、runs/{id}/approve） | 导订阅、审批拉回来的候选节点 |
+| 端口/链路改删 | `PATCH`/`DELETE entries`、`PATCH`/`DELETE chains`、`chains/{id}/candidates/refresh` | 改端口名/过滤/分类、删端口、刷新自动链候选 |
+| 节点改写 | `PATCH nodes/{key}`、`POST nodes/bulk` | 标禁用、改国家/标签 |
+| 设置/分区 | `settings`、`zones` | 探测间隔、国家分区 |
+| 观测 | `events`、`logs`、`diagnostics`、`snapshot`、`node-status`、`engine`、`engine/reconcile`、`stream` | 排障、看事件流与引擎状态 |
+
+后端加了新端点到要用之前，要一起改三处：`backend/api/openapi.yaml`、`scripts/pp`、`scripts/ci/test_skill_pp.py`，最后同步这张表。
 
 为方便输入，也接受单数别名：`pp port ID` 等价于 `pp ports get ID`，`pp port add ...` 等价于 `pp ports add ...`，`pp port list` / `pp port get ID` / `pp port probe ID` 同理；`pp node KEY` 等价于 `pp nodes get KEY`；`pp chain ID` 等价于 `pp chains get ID`，`pp chain add/list/get/probe/candidates` 同理。快捷命令名（如 `pp-port-add`、`pp-chain-add`）不受影响。
 
@@ -367,6 +383,7 @@ pp-port 1 --human
 pp ports add --name NAME --port PORT --mode random|sticky|specify|chain
              [--listen-host HOST] [--enabled true|false]
              [--strategy rotate|random|least_conn] [--chain-id ID]
+             [--category-id ID] [--max-latency-ms MS]
              [--country CC]... [--protocol PROTO]... [--source-id ID]... [--tag TAG]...
              [--dry-run]
 ```
@@ -374,6 +391,9 @@ pp ports add --name NAME --port PORT --mode random|sticky|specify|chain
 - `POST /api/v1/entries`，成功返回 201 Entry。只有用户明确要求新增端口时才执行，尤其是真实环境。
 - 必填：`--name`（非空）、`--port`（1..65535）、`--mode`。
 - 可选：`--listen-host`（不传则由服务端使用默认 `127.0.0.1`）、`--enabled`（支持 `--enabled false` / `--enabled=false`）、`--strategy`、`--chain-id`（正整数）。未传的可选项不会出现在请求体中。
+- `--category-id`：把端口放进哪个分类（正整数；不传=未分类）。系统分类只挡住「删除该分类下的端口」和「把端口移出系统分类」，移入是允许的。
+- `--max-latency-ms`：延迟门限（1..600000）。带上它才会发送延迟轴，服务端只把「测过速且 `latency_ms ≤ MS`」的节点算候选；**没测过速的节点永远不匹配**。它和四个过滤数组一起构成 `filter`，只有传入任意一项时才发送 `filter`。
+  - 例：`--max-latency-ms 500` → `{"filter":{"countries":[],"protocols":[],"source_ids":[],"tags":[],"max_latency_ms":500}}`。
 - 过滤条件：
   - `--country`、`--protocol`、`--source-id`、`--tag` 都是可重复参数，每次一个值，不按逗号拆分（例如 `--country JP --country US --source-id 1 --source-id 2`）。
   - 只有传入至少一个过滤项才发送 `filter`；一旦发送，四个键全部存在：
@@ -389,6 +409,8 @@ pp ports add --name smoke --port 23999 --mode random --dry-run --json
 pp ports add --name my-port --port 24000 --mode sticky --enabled false \
   --strategy least_conn --listen-host 127.0.0.1 --country JP --country US --tag edge --json
 pp-port-add --name my-chain-port --port 24001 --mode chain --chain-id 3 --dry-run --json
+pp ports add --name low-latency --port 24002 --mode random --strategy least_conn \
+  --category-id 1 --max-latency-ms 500 --dry-run --json
 pp-port-add --name smoke --port 23999 --mode random --dry-run --human
 ```
 
@@ -409,6 +431,44 @@ pp ports probe 1 --wait --wait-timeout 60 --poll-interval 1 --json
 pp-port-probe 1 --wait --human
 ```
 
+### ports candidates
+
+`pp ports candidates ID [--json]`
+
+- `GET /api/v1/entries/{id}/candidates`：这个端口**此刻**会用的节点，服务端按请求现算（过滤 ∧ 健康 ∧ 引擎现有出站），不缓存、不定时刷新。两次调用结果可以不同，想再要一份就再调一次。
+- 返回 `entry_id`、`mode`、`generated_at`、`engine_checked`、`items[]`（`node_key`、`name`、`protocol`、`country`、`latency_ms`、`health_state`、`checked_at`，按延迟升序、未测速排最后）、`missing_outbound[]`。
+- `engine_checked=false`：运行时没提供出站视图，列表只按过滤与健康算，实际拨号还可能被引擎拒掉；`missing_outbound` 是「过滤和健康都过了、但引擎里还没有出站」的节点（下一个引擎重建后才进候选）。
+- `mode` 是 `specify`/`chain` 时 `items` 恒为空：这两个模式不走过滤（specify 按账号 target 钉、chain 走链路），要看钉在哪就看账号的 target 或链路的 `hops`。
+- 只读，不发写请求；节点没测过速时它不会出现在这里——那属于探测节奏（`settings.probe_interval_s`），不是这个命令的问题。
+
+```bash
+pp ports candidates 1 --json
+pp-port-candidates 1 --human
+```
+
+### categories list / add / rename / delete
+
+```
+pp categories list [--limit N] [--cursor C] [--all]
+pp categories add --name NAME [--dry-run]
+pp categories rename ID --name NAME [--dry-run]
+pp categories delete ID [--yes] [--dry-run]
+```
+
+- `list` → `GET /api/v1/entry-categories`：系统分类排最前；`system: true` 的那个不可删除。
+- `add` → `POST /api/v1/entry-categories`：`--name` 1..64 字符，重名返回 409（exit 6）。
+- `rename` → `PATCH /api/v1/entry-categories/{id}`：CLI 先从 list 读出该分类的 `revision` 再发 `If-Match`，不让你手抄 revision；分类不存在直接 exit 5，不发 PATCH。
+- `delete` → `DELETE /api/v1/entry-categories/{id}`：**必须带 `--yes`**，否则 exit 2 且不发请求——删普通分类不会删端口，只会让这些端口变成「未分类」；系统分类在本地就拒绝（exit 6），连请求都不发。
+- `--dry-run` 打印 method/path（rename 还打印 `If-Match`）后退出，不发请求；delete 的 dry-run 不做 `--yes` 检查。
+
+```bash
+pp categories list --human
+pp categories add --name 日本线 --json
+pp categories rename 2 --name JP --json
+pp categories delete 2 --yes --json
+pp categories delete 1 --yes --json      # 系统分类：exit 6，不发请求
+```
+
 ### operations get
 
 `pp operations get ID [--json]`
@@ -425,7 +485,9 @@ pp-operation 'OPERATION_ID' --human
 - 节点列表/详情字段：`key`、`name`、`protocol`、`server`、`port`、`country`、`disabled`、`tags`、`note`、`sources`、`health{state,latency_ms,last_error,checked_at,...}`、`profile`、`revision` 等。`health.state` 枚举：`unknown/healthy/degraded/down`。
 - 链路字段：`id`、`name`、`enabled`、`mode`（`fixed/auto`）、`hops`、`filter{countries,protocols,source_ids,tags}`、`min_hops`、`max_hops`、`candidate_limit`、`probe_url`、`health`、`revision`。固定链 `hops` 是显式配置（1..4 跳）；自动链 `hops` 是当前选中的候选路径，未选出时可为空。
 - 自动链候选字段：`id`、`chain_id`、`slot`、`hops`、`path_key`、`active`、`health`；候选健康包含 `state`、`latency_ms`、`ewma_ms`、`p95_ms`、`jitter_ms`、`success_count`、`failure_count`、`consecutive_failures`、`sample_count`、`last_error`、`checked_at`、`stale`、`source`、`cooldown_until`、`updated_at`。
-- 端口条目字段：`id`、`name`、`listen_host`、`port`、`enabled`、`mode`（`random/sticky/specify/chain`）、`strategy`（`rotate/random/least_conn`）、`filter{countries,protocols,source_ids,tags}`、`chain_id`、`listener{state,error,since,code?,addr?}`、`revision`。
+- 端口条目字段：`id`、`name`、`listen_host`、`port`、`enabled`、`mode`（`random/sticky/specify/chain`）、`strategy`（`rotate/random/least_conn`）、`filter{countries,protocols,source_ids,tags,max_latency_ms?}`、`chain_id`、`category_id`（可空=未分类）、`listener{state,error,since,code?,addr?}`、`revision`。
+- 端口分类字段：`id`、`name`（唯一，1..64）、`system`（系统分类不可删除）、`sort_order`、`revision`。删普通分类只把端口 `category_id` 置空，不删端口；系统分类下的端口不可删除、不可移出（409），可以移入。
+- 端口候选字段：`entry_id`、`mode`、`generated_at`、`engine_checked`、`items[]{node_key,name,protocol,country,latency_ms,health_state,checked_at}`、`missing_outbound[]`；语义见 `ports candidates` 一节。
 - Operation 字段：`id`、`kind`（如 `node.probe`、`entry.probe`、`chain.probe`）、`state`（`queued/running/succeeded/failed/canceled`）、`progress{done,total}`、`result`、`error{code,detail}`、时间戳。
 - 长操作 202 响应带 Operation JSON 和 `Location`；`Idempotency-Key` 在服务端按 24h 去重。
 - HTTP 错误为 `application/problem+json`（RFC 9457）；CLI 仅展示白名单字段 `status/code/title/detail/revision`（412 带 revision）。

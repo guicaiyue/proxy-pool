@@ -23,6 +23,8 @@ NAMES=(
   pp-port
   pp-port-add
   pp-port-probe
+  pp-port-candidates
+  pp-categories
   pp-operation
 )
 

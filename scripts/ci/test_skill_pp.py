@@ -51,6 +51,8 @@ QUICK_NAMES = [
     "pp-port",
     "pp-port-add",
     "pp-port-probe",
+    "pp-port-candidates",
+    "pp-categories",
     "pp-operation",
 ]
 
@@ -163,6 +165,43 @@ def entry_payload(entry_id=1, name="p1", port=23001):
     }
 
 
+def category_payload(cat_id=1, name="低延迟", system=True, sort_order=0, revision="1"):
+    return {
+        "id": cat_id,
+        "name": name,
+        "system": system,
+        "sort_order": sort_order,
+        "revision": revision,
+        "created_at": "2024-01-01T00:00:00Z",
+        "updated_at": "2024-01-01T00:00:00Z",
+    }
+
+
+def entry_candidates_payload(
+    entry_id=1, mode="random", engine_checked=True, items=None, missing=None
+):
+    return {
+        "entry_id": entry_id,
+        "mode": mode,
+        "engine_checked": engine_checked,
+        "generated_at": "2024-01-01T00:00:00Z",
+        "items": items if items is not None else [],
+        "missing_outbound": missing if missing is not None else [],
+    }
+
+
+def candidate_row(key="nk_a", name="A", country="JP", latency=120, state="healthy"):
+    return {
+        "node_key": key,
+        "name": name,
+        "protocol": "vmess",
+        "country": country,
+        "latency_ms": latency,
+        "health_state": state,
+        "checked_at": "2024-01-01T00:00:00Z",
+    }
+
+
 def chain_health_payload():
     return {
         "state": "healthy",
@@ -263,6 +302,12 @@ class MockHandler(BaseHTTPRequestHandler):
         self._handle()
 
     def do_POST(self):
+        self._handle()
+
+    def do_PATCH(self):
+        self._handle()
+
+    def do_DELETE(self):
         self._handle()
 
     def _handle(self):
@@ -2204,6 +2249,371 @@ class PortsTests(ServerTestCase):
 
 # ---------------------------------------------------------------------------
 # HTTP errors and network behavior
+
+
+class PortsCandidatesTests(ServerTestCase):
+    def _handler(self, payload=None, status=200, fail=None):
+        def handler(rec):
+            if not auth_ok(rec, self.token):
+                return 401, {}, problem(401, "unauthenticated", "Unauthorized", "bad token")
+            if fail is not None:
+                return fail
+            if rec["method"] == "GET" and rec["path"] == "/api/v1/entries/1/candidates":
+                if payload is not None:
+                    return status, {}, payload
+                return 200, {}, entry_candidates_payload(
+                    items=[
+                        candidate_row("nk_a", "A", "JP", 120),
+                        candidate_row("nk_b", "B", "HK", 430),
+                    ],
+                    missing=["nk_c"],
+                )
+            return 404, {}, problem(404, "not_found", "Not Found", "no route")
+
+        self.api.handler = handler
+
+    def test_candidates_json_passthrough(self):
+        self._handler()
+        result = self.run_pp(
+            ["ports", "candidates", "1", "--json"], env_extra=self.api_env()
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.api.requests[-1]["path"], "/api/v1/entries/1/candidates"
+        )
+        self.assertEqual(
+            json.loads(result.stdout),
+            entry_candidates_payload(
+                items=[
+                    candidate_row("nk_a", "A", "JP", 120),
+                    candidate_row("nk_b", "B", "HK", 430),
+                ],
+                missing=["nk_c"],
+            ),
+        )
+        self.assert_no_token(result)
+
+    def test_candidates_human_summary_and_shortcut(self):
+        self._handler()
+        link = os.path.join(self.tmp, "pp-port-candidates")
+        os.symlink(PP, link)
+        result = self.run_pp(
+            ["1", "--human"], env_extra=self.api_env(), executable=link
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("candidates: 2", result.stdout)
+        self.assertIn("missing_outbound: 1", result.stdout)
+        self.assertIn("nk_a", result.stdout)
+        self.assertIn("nk_c", result.stdout)
+
+    def test_candidates_empty_specify_entry(self):
+        self._handler(
+            payload=entry_candidates_payload(mode="specify", engine_checked=False)
+        )
+        result = self.run_pp(
+            ["ports", "candidates", "1", "--human"], env_extra=self.api_env()
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("candidates: 0", result.stdout)
+        self.assertIn("no candidates", result.stdout)
+        self.assertIn("engine_checked: false", result.stdout)
+
+    def test_candidates_errors(self):
+        self._handler(
+            fail=(404, {}, problem(404, "not_found", "Not Found", "entry not found"))
+        )
+        result = self.run_pp(
+            ["ports", "candidates", "9", "--json"], env_extra=self.api_env()
+        )
+        self.assertEqual(result.returncode, 5, result.stderr)
+        self.assertEqual(result.stdout, "")
+
+        for bad in ("0", "-1", "abc"):
+            result = self.run_pp(
+                ["ports", "candidates", bad, "--json"], env_extra=self.api_env()
+            )
+            self.assertEqual(result.returncode, 2, (bad, result.stderr))
+            self.assertEqual(result.stdout, "")
+
+    def test_ports_add_sends_category_and_latency_gate(self):
+        self._handler()
+        result = self.run_pp(
+            [
+                "ports",
+                "add",
+                "--name",
+                "low-latency",
+                "--port",
+                "24002",
+                "--mode",
+                "random",
+                "--strategy",
+                "least_conn",
+                "--category-id",
+                "1",
+                "--max-latency-ms",
+                "500",
+                "--dry-run",
+                "--json",
+            ],
+            env_extra=self.api_env(),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.api.requests, [], "dry-run must not hit the API")
+        body = json.loads(result.stdout)["body"]
+        self.assertEqual(body["category_id"], 1)
+        self.assertEqual(
+            body["filter"],
+            {
+                "countries": [],
+                "protocols": [],
+                "source_ids": [],
+                "tags": [],
+                "max_latency_ms": 500,
+            },
+        )
+
+        for flag, value in (
+            ("--max-latency-ms", "0"),
+            ("--max-latency-ms", "600001"),
+            ("--category-id", "0"),
+        ):
+            result = self.run_pp(
+                [
+                    "ports",
+                    "add",
+                    "--name",
+                    "x",
+                    "--port",
+                    "24002",
+                    "--mode",
+                    "random",
+                    flag,
+                    value,
+                    "--dry-run",
+                    "--json",
+                ],
+                env_extra=self.api_env(),
+            )
+            self.assertEqual(result.returncode, 2, (flag, value, result.stderr))
+
+
+class CategoriesTests(ServerTestCase):
+    def _handler(self, list_payload=None, on_write=None):
+        def handler(rec):
+            if not auth_ok(rec, self.token):
+                return 401, {}, problem(401, "unauthenticated", "Unauthorized", "bad token")
+            if rec["method"] == "GET" and rec["path"] == "/api/v1/entry-categories":
+                if callable(list_payload):
+                    return list_payload(rec)
+                payload = (
+                    list_payload
+                    if list_payload is not None
+                    else {
+                        "items": [
+                            category_payload(1, "低延迟", True, 0, "1"),
+                            category_payload(2, "日本线", False, 1, "7"),
+                        ],
+                        "next_cursor": None,
+                    }
+                )
+                return 200, {}, payload
+            if on_write is not None:
+                return on_write(rec)
+            return 404, {}, problem(404, "not_found", "Not Found", "no route")
+
+        self.api.handler = handler
+
+    def test_list_pagination_and_human(self):
+        def page_fn(rec):
+            cursor = dict(rec["query"]).get("cursor")
+            if cursor is None:
+                return 200, {}, {
+                    "items": [category_payload(1, "低延迟", True, 0, "1")],
+                    "next_cursor": "c2",
+                }
+            return 200, {}, {
+                "items": [category_payload(2, "日本线", False, 1, "7")],
+                "next_cursor": None,
+            }
+
+        self._handler(list_payload=page_fn)
+        result = self.run_pp(
+            ["categories", "list", "--limit", "1", "--all", "--json"],
+            env_extra=self.api_env(),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            [r["query"] for r in self.api.requests],
+            [[("limit", "1")], [("limit", "1"), ("cursor", "c2")]],
+        )
+        names = [item["name"] for item in json.loads(result.stdout)["items"]]
+        self.assertEqual(names, ["低延迟", "日本线"])
+
+        self.api.requests.clear()
+        link = os.path.join(self.tmp, "pp-categories")
+        os.symlink(PP, link)
+        result = self.run_pp(["--human"], env_extra=self.api_env(), executable=link)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("低延迟", result.stdout)
+        self.assertIn("SYSTEM", result.stdout)
+
+    def test_add_dry_run_then_create(self):
+        def on_write(rec):
+            self.assertEqual(rec["method"], "POST")
+            self.assertEqual(rec["path"], "/api/v1/entry-categories")
+            return 201, {}, category_payload(3, "日本线", False, 2, "1")
+
+        self._handler(on_write=on_write)
+        result = self.run_pp(
+            ["categories", "add", "--name", "日本线", "--dry-run", "--json"],
+            env_extra=self.api_env(),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.api.requests, [])
+        self.assertEqual(
+            json.loads(result.stdout),
+            {
+                "method": "POST",
+                "path": "/api/v1/entry-categories",
+                "body": {"name": "日本线"},
+            },
+        )
+
+        result = self.run_pp(
+            ["categories", "add", "--name", "日本线", "--json"],
+            env_extra=self.api_env(),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["id"], 3)
+        self.assertEqual(
+            json.loads(self.api.requests[-1]["body"]), {"name": "日本线"}
+        )
+
+        for args in (["--name", ""], ["--name", "  "]):
+            result = self.run_pp(
+                ["categories", "add"] + args + ["--json"], env_extra=self.api_env()
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertEqual(result.stdout, "")
+
+    def test_add_conflict_maps_to_exit_6(self):
+        self._handler(
+            on_write=lambda rec: (
+                409,
+                {},
+                problem(409, "conflict", "Conflict", "category name already exists"),
+            )
+        )
+        result = self.run_pp(
+            ["categories", "add", "--name", "低延迟", "--json"],
+            env_extra=self.api_env(),
+        )
+        self.assertEqual(result.returncode, 6, result.stderr)
+        payload = self.stderr_json(result)
+        self.assertEqual(payload["error"]["code"], "conflict")
+
+    def test_rename_reads_revision_and_sends_if_match(self):
+        def on_write(rec):
+            self.assertEqual(rec["method"], "PATCH")
+            self.assertEqual(rec["path"], "/api/v1/entry-categories/2")
+            self.assertEqual(rec["headers"].get("if-match"), '"7"')
+            self.assertEqual(json.loads(rec["body"]), {"name": "JP"})
+            return 200, {}, category_payload(2, "JP", False, 1, "8")
+
+        self._handler(on_write=on_write)
+        result = self.run_pp(
+            ["categories", "rename", "2", "--name", "JP", "--json"],
+            env_extra=self.api_env(),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["revision"], "8")
+        self.assertEqual([r["method"] for r in self.api.requests], ["GET", "PATCH"])
+
+        self.api.requests.clear()
+        result = self.run_pp(
+            ["categories", "rename", "2", "--name", "JP", "--dry-run", "--json"],
+            env_extra=self.api_env(),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([r["method"] for r in self.api.requests], ["GET"])
+        dry = json.loads(result.stdout)
+        self.assertEqual(dry["method"], "PATCH")
+        self.assertEqual(dry["path"], "/api/v1/entry-categories/2")
+        self.assertEqual(dry["headers"], {"If-Match": '"7"'})
+
+    def test_rename_unknown_id_and_missing_name(self):
+        self._handler()
+        result = self.run_pp(
+            ["categories", "rename", "9", "--name", "x", "--json"],
+            env_extra=self.api_env(),
+        )
+        self.assertEqual(result.returncode, 5, result.stderr)
+        self.assertEqual([r["method"] for r in self.api.requests], ["GET"])
+
+        self.api.requests.clear()
+        result = self.run_pp(
+            ["categories", "rename", "2", "--json"], env_extra=self.api_env()
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(self.api.requests, [])
+
+    def test_delete_guards_then_delete(self):
+        def on_write(rec):
+            self.assertEqual(rec["method"], "DELETE")
+            return 204, {}, None
+
+        self._handler(on_write=on_write)
+        # System category: refused locally, no DELETE at all.
+        result = self.run_pp(
+            ["categories", "delete", "1", "--yes", "--json"], env_extra=self.api_env()
+        )
+        self.assertEqual(result.returncode, 6, result.stderr)
+        self.assertEqual(self.stderr_json(result)["error"]["code"], "conflict")
+        self.assertEqual([r["method"] for r in self.api.requests], ["GET"])
+
+        # Without --yes: refused before any DELETE.
+        self.api.requests.clear()
+        result = self.run_pp(
+            ["categories", "delete", "2", "--json"], env_extra=self.api_env()
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual([r["method"] for r in self.api.requests], ["GET"])
+
+        # With --yes: DELETE goes out and the CLI reports it.
+        self.api.requests.clear()
+        result = self.run_pp(
+            ["categories", "delete", "2", "--yes", "--json"],
+            env_extra=self.api_env(),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([r["method"] for r in self.api.requests], ["GET", "DELETE"])
+        self.assertEqual(json.loads(result.stdout), {"deleted": 2, "status": 204})
+        self.assertEqual(self.api.requests[-1]["path"], "/api/v1/entry-categories/2")
+
+    def test_delete_unknown_and_dry_run(self):
+        self._handler()
+        result = self.run_pp(
+            ["categories", "delete", "9", "--yes", "--json"],
+            env_extra=self.api_env(),
+        )
+        self.assertEqual(result.returncode, 5, result.stderr)
+
+        self.api.requests.clear()
+        result = self.run_pp(
+            ["categories", "delete", "2", "--dry-run", "--json"],
+            env_extra=self.api_env(),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([r["method"] for r in self.api.requests], ["GET"])
+        self.assertEqual(
+            json.loads(result.stdout),
+            {
+                "method": "DELETE",
+                "path": "/api/v1/entry-categories/2",
+                "body": None,
+            },
+        )
 
 
 class HttpErrorTests(ServerTestCase):

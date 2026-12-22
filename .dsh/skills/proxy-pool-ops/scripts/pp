@@ -25,7 +25,7 @@ import urllib.request
 import uuid
 
 PROG = "pp"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 API_PREFIX = "/api/v1"
 MAX_BODY_BYTES = 8 * 1024 * 1024
 MAX_ALL_PAGES = 100
@@ -48,6 +48,8 @@ SHORTCUTS = {
     "pp-port": ["ports", "get"],
     "pp-port-add": ["ports", "add"],
     "pp-port-probe": ["ports", "probe"],
+    "pp-port-candidates": ["ports", "candidates"],
+    "pp-categories": ["categories", "list"],
     "pp-operation": ["operations", "get"],
 }
 
@@ -837,12 +839,19 @@ def human_entry(entry):
         "mode",
         "strategy",
         "chain_id",
+        "category_id",
     ):
         if key in entry:
             add_kv(lines, key, entry.get(key))
     flt = entry.get("filter")
     if isinstance(flt, dict):
-        for key in ("countries", "protocols", "source_ids", "tags"):
+        for key in (
+            "countries",
+            "protocols",
+            "source_ids",
+            "tags",
+            "max_latency_ms",
+        ):
             if key in flt:
                 add_kv(lines, "filter." + key, flt.get(key))
     elif "filter" in entry:
@@ -1087,6 +1096,101 @@ def human_chain_candidates(data):
         write_stdout("next_cursor: %s\n" % sanitize_text(nxt, 200))
 
 
+def human_entry_candidates(data):
+    items = _list_items(data)
+    if items is None:
+        human_fallback(data)
+        return
+    lines = []
+    for key in ("entry_id", "mode", "engine_checked"):
+        if key in data:
+            add_kv(lines, key, data.get(key))
+    if "generated_at" in data:
+        add_kv(lines, "generated_at", data.get("generated_at"))
+    add_kv(lines, "candidates", len(items))
+    missing = data.get("missing_outbound")
+    if isinstance(missing, list):
+        add_kv(lines, "missing_outbound", len(missing))
+        for key in missing:
+            add_kv(lines, "missing", key, 200)
+    for line in lines:
+        write_stdout(line + "\n")
+    if not items:
+        write_stdout("no candidates\n")
+        return
+    headers = [
+        "LATENCY_MS",
+        "NODE_KEY",
+        "NAME",
+        "COUNTRY",
+        "HEALTH",
+        "CHECKED_AT",
+    ]
+    rows = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        rows.append(
+            [
+                cell(item.get("latency_ms"), 12),
+                cell(item.get("node_key"), 40),
+                cell(item.get("name"), 40),
+                cell(item.get("country"), 8),
+                cell(item.get("health_state"), 10),
+                cell(item.get("checked_at"), 32),
+            ]
+        )
+    print_table(headers, rows)
+
+
+def human_category(data):
+    if not isinstance(data, dict):
+        human_fallback(data)
+        return
+    lines = []
+    for key in (
+        "id",
+        "name",
+        "system",
+        "sort_order",
+        "revision",
+        "created_at",
+        "updated_at",
+    ):
+        if key in data:
+            add_kv(lines, key, data.get(key))
+    for line in lines:
+        write_stdout(line + "\n")
+
+
+def human_categories_list(data):
+    items = _list_items(data)
+    if items is None:
+        human_fallback(data)
+        return
+    if not items:
+        write_stdout("no categories\n")
+    else:
+        headers = ["ID", "NAME", "SYSTEM", "SORT", "REVISION"]
+        rows = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            rows.append(
+                [
+                    cell(item.get("id"), 6),
+                    cell(item.get("name"), 40),
+                    cell(item.get("system"), 6),
+                    cell(item.get("sort_order"), 6),
+                    cell(item.get("revision"), 12),
+                ]
+            )
+        print_table(headers, rows)
+    nxt = data.get("next_cursor")
+    if isinstance(nxt, str) and nxt:
+        write_stdout("next_cursor: %s\n" % sanitize_text(nxt, 200))
+
+
 def _human_operation_result(lines, result):
     if isinstance(result, dict):
         health = result.get("health")
@@ -1190,6 +1294,8 @@ def output_list(data, kind):
         human_chains_list(data)
     elif kind == "chain-candidates":
         human_chain_candidates(data)
+    elif kind == "entry-categories":
+        human_categories_list(data)
     else:
         human_ports_list(data)
 
@@ -1198,14 +1304,22 @@ def sanitize_multiline(text):
     return "\n".join(sanitize_text(line) for line in str(text).split("\n"))
 
 
-def print_dry_run(method, path, body):
+def print_dry_run(method, path, body, headers=None):
+    body_text = json.dumps(body, ensure_ascii=False, indent=2)
     if STATE["mode"] == "json":
-        write_json_stdout({"method": method, "path": path, "body": body})
+        out = {"method": method, "path": path, "body": body}
+        if headers:
+            out["headers"] = dict(headers)
+        write_json_stdout(out)
     else:
-        body_text = json.dumps(body, ensure_ascii=False, indent=2)
+        extra = ""
+        if headers:
+            extra = "headers: %s\n" % sanitize_multiline(
+                json.dumps(headers, ensure_ascii=False)
+            )
         write_stdout(
-            "method: %s\npath: %s\nbody: %s\n"
-            % (method, path, sanitize_multiline(body_text))
+            "method: %s\npath: %s\n%sbody: %s\n"
+            % (method, path, extra, sanitize_multiline(body_text))
         )
 
 
@@ -1481,6 +1595,10 @@ def build_entry_create_body(ns):
     if ns.source_ids is not None:
         for value in ns.source_ids:
             validate_range(value, "--source-id", 1, None)
+    if ns.category_id is not None:
+        validate_range(ns.category_id, "--category-id", 1, None)
+    if ns.max_latency_ms is not None:
+        validate_range(ns.max_latency_ms, "--max-latency-ms", 1, 600000)
 
     body = {"name": ns.name}
     if ns.listen_host is not None:
@@ -1491,10 +1609,18 @@ def build_entry_create_body(ns):
     body["mode"] = ns.mode
     if ns.strategy is not None:
         body["strategy"] = ns.strategy
+    if ns.category_id is not None:
+        body["category_id"] = ns.category_id
 
     filter_requested = any(
         value is not None
-        for value in (ns.country, ns.protocol, ns.source_ids, ns.tag)
+        for value in (
+            ns.country,
+            ns.protocol,
+            ns.source_ids,
+            ns.tag,
+            ns.max_latency_ms,
+        )
     )
     if filter_requested:
         body["filter"] = {
@@ -1503,6 +1629,8 @@ def build_entry_create_body(ns):
             "source_ids": list(ns.source_ids) if ns.source_ids is not None else [],
             "tags": list(ns.tag) if ns.tag is not None else [],
         }
+        if ns.max_latency_ms is not None:
+            body["filter"]["max_latency_ms"] = ns.max_latency_ms
     if ns.chain_id is not None:
         body["chain_id"] = ns.chain_id
     return body
@@ -1527,6 +1655,123 @@ def cmd_ports_probe(ns, opts):
     entry_id = parse_positive_id(ns.id, "id")
     path = API_PREFIX + "/entries/%d/probe" % entry_id
     return _probe_command(ns, opts, path)
+
+
+def cmd_ports_candidates(ns, opts):
+    entry_id = parse_positive_id(ns.id, "id")
+    client = build_client(opts)
+    _status, data, _headers = api_request(
+        client, "GET", API_PREFIX + "/entries/%d/candidates" % entry_id
+    )
+    output_single(data, human_entry_candidates)
+    return 0
+
+
+def _fetch_category_items(client):
+    data = fetch_paginated(
+        client, API_PREFIX + "/entry-categories", [], 200, None, True
+    )
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        raise ProtocolFailure("unexpected category list response shape")
+    return data["items"]
+
+
+def _find_category(items, category_id):
+    for item in items:
+        if isinstance(item, dict) and item.get("id") == category_id:
+            return item
+    return None
+
+
+def cmd_categories_list(ns, opts):
+    limit = _validate_list_common(ns)
+    client = build_client(opts)
+    data = fetch_paginated(
+        client, API_PREFIX + "/entry-categories", [], limit, ns.cursor, ns.all
+    )
+    output_list(data, "entry-categories")
+    return 0
+
+
+def cmd_categories_add(ns, opts):
+    name = (ns.name or "").strip()
+    if not name:
+        raise UsageError("--name must not be empty")
+    body = {"name": name}
+    if ns.dry_run:
+        print_dry_run("POST", API_PREFIX + "/entry-categories", body)
+        return 0
+    client = build_client(opts)
+    _status, data, _headers = api_request(
+        client, "POST", API_PREFIX + "/entry-categories", body=body
+    )
+    output_single(data, human_category)
+    return 0
+
+
+def cmd_categories_rename(ns, opts):
+    category_id = parse_positive_id(ns.id, "id")
+    name = (ns.name or "").strip()
+    if not name:
+        raise UsageError("--name must not be empty")
+    client = build_client(opts)
+    current = _find_category(_fetch_category_items(client), category_id)
+    if current is None:
+        return emit_plain_failure(
+            "not_found", "category %d not found" % category_id, 5
+        )
+    revision = current.get("revision")
+    if not isinstance(revision, str) or not revision:
+        raise ProtocolFailure("category %d has no revision" % category_id)
+    headers = {"If-Match": '"%s"' % revision}
+    body = {"name": name}
+    if ns.dry_run:
+        print_dry_run(
+            "PATCH",
+            API_PREFIX + "/entry-categories/%d" % category_id,
+            body,
+            headers,
+        )
+        return 0
+    _status, data, _headers = api_request(
+        client,
+        "PATCH",
+        API_PREFIX + "/entry-categories/%d" % category_id,
+        body=body,
+        extra_headers=headers,
+    )
+    output_single(data, human_category)
+    return 0
+
+
+def cmd_categories_delete(ns, opts):
+    category_id = parse_positive_id(ns.id, "id")
+    client = build_client(opts)
+    current = _find_category(_fetch_category_items(client), category_id)
+    if current is None:
+        return emit_plain_failure(
+            "not_found", "category %d not found" % category_id, 5
+        )
+    if current.get("system"):
+        return emit_plain_failure(
+            "conflict", "system category cannot be deleted", 6
+        )
+    path = API_PREFIX + "/entry-categories/%d" % category_id
+    if ns.dry_run:
+        print_dry_run("DELETE", path, None)
+        return 0
+    if not ns.yes:
+        return emit_plain_failure(
+            "usage_error",
+            "refusing to delete without --yes: its entries become uncategorized",
+            2,
+        )
+    status, _raw, _headers = client.request("DELETE", path)
+    if STATE["mode"] == "json":
+        write_json_stdout({"deleted": category_id, "status": status})
+    else:
+        write_stdout("deleted category %d\n" % category_id)
+    return 0
 
 
 def cmd_chains_list(ns, opts):
@@ -1774,6 +2019,18 @@ def dispatch(ns, opts):
             return cmd_ports_add(ns, opts)
         if sub == "probe":
             return cmd_ports_probe(ns, opts)
+        if sub == "candidates":
+            return cmd_ports_candidates(ns, opts)
+    elif command == "categories":
+        sub = ns.categories_command
+        if sub == "list":
+            return cmd_categories_list(ns, opts)
+        if sub == "add":
+            return cmd_categories_add(ns, opts)
+        if sub == "rename":
+            return cmd_categories_rename(ns, opts)
+        if sub == "delete":
+            return cmd_categories_delete(ns, opts)
     elif command == "chains":
         sub = ns.chains_command
         if sub == "list":
@@ -2189,6 +2446,23 @@ def build_parser():
     )
     p.add_argument("--chain-id", metavar="ID", type=int_type, help="chain id (mode=chain)")
     p.add_argument(
+        "--category-id",
+        metavar="ID",
+        type=int_type,
+        dest="category_id",
+        help="port category id (omit to leave the entry uncategorized)",
+    )
+    p.add_argument(
+        "--max-latency-ms",
+        metavar="MS",
+        type=int_type,
+        dest="max_latency_ms",
+        help=(
+            "latency gate: only nodes measured at or below MS are candidates "
+            "(1..600000; unmeasured nodes never match)"
+        ),
+    )
+    p.add_argument(
         "--country",
         action="append",
         metavar="CC",
@@ -2233,6 +2507,103 @@ def build_parser():
     )
     p.add_argument("id", metavar="ID", help="port entry id (positive integer)")
     _add_wait_args(p)
+
+    p = ports_sub.add_parser(
+        "candidates",
+        parents=[g],
+        allow_abbrev=False,
+        help="list the nodes this port would route to right now",
+        description=(
+            "GET /api/v1/entries/{id}/candidates. Computed per request from the "
+            "filter, the health index and the active engine outbounds; nothing "
+            "is cached. specify and chain entries return an empty list because "
+            "they do not draw from the filter."
+        ),
+    )
+    p.add_argument("id", metavar="ID", help="port entry id (positive integer)")
+
+    categories = sub.add_parser(
+        "categories",
+        parents=[g],
+        allow_abbrev=False,
+        help="manage port entry categories",
+        description=(
+            "Port categories: GET/POST /api/v1/entry-categories and "
+            "PATCH/DELETE /api/v1/entry-categories/{id}"
+        ),
+    )
+    categories_sub = categories.add_subparsers(
+        dest="categories_command", metavar="SUBCOMMAND", required=True
+    )
+    p = categories_sub.add_parser(
+        "list",
+        parents=[g],
+        allow_abbrev=False,
+        help="list categories",
+        description="GET /api/v1/entry-categories (the system category comes first).",
+    )
+    p.add_argument("--limit", metavar="N", type=int_type, help="page size (1..200)")
+    p.add_argument("--cursor", metavar="CURSOR", help="pagination cursor")
+    p.add_argument(
+        "--all",
+        action="store_true",
+        help="follow next_cursor across pages (max 100 pages)",
+    )
+
+    p = categories_sub.add_parser(
+        "add",
+        parents=[g],
+        allow_abbrev=False,
+        help="create a category",
+        description="POST /api/v1/entry-categories",
+    )
+    p.add_argument("--name", metavar="NAME", help="category name (1..64 characters)")
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print method/path/JSON body without sending a request",
+    )
+
+    p = categories_sub.add_parser(
+        "rename",
+        parents=[g],
+        allow_abbrev=False,
+        help="rename a category (reads the current revision for If-Match)",
+        description=(
+            "PATCH /api/v1/entry-categories/{id}. The current revision is read "
+            "from the category list first and sent as If-Match."
+        ),
+    )
+    p.add_argument("id", metavar="ID", help="category id (positive integer)")
+    p.add_argument(
+        "--name", metavar="NAME", help="new category name (1..64 characters)"
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print method/path/headers/JSON body without sending a request",
+    )
+
+    p = categories_sub.add_parser(
+        "delete",
+        parents=[g],
+        allow_abbrev=False,
+        help="delete a category (its entries become uncategorized)",
+        description=(
+            "DELETE /api/v1/entry-categories/{id}. A system category is refused "
+            "locally (exit 6) before any request; deleting a normal category "
+            "needs --yes because its entries silently fall back to uncategorized."
+        ),
+    )
+    p.add_argument("id", metavar="ID", help="category id (positive integer)")
+    p.add_argument(
+        "--yes", action="store_true", help="confirm deleting a non-system category"
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print method/path without sending a request",
+    )
 
     operations = sub.add_parser(
         "operations",
