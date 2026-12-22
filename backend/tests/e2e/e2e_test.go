@@ -363,7 +363,7 @@ func TestVerticalSliceSubscribeRefreshEntryProxy(t *testing.T) {
 	}
 	bus := app.NewHub(clock, st)
 	mgr := runtime.NewManager(singbox.NewBuilder(), runtime.Options{})
-	entryMgr := entry.NewManager(mgr, mgr.Dial, entry.Options{})
+	entryMgr := entry.NewManager(mgr, entryDial(mgr), entry.Options{})
 	prober := &probe.Prober{Dialers: &probe.RuntimeDialers{Nodes: mgr, Chains: mgr, Tags: mgr}}
 	a, err := app.New(app.Deps{
 		Clock:     clock,
@@ -765,7 +765,7 @@ func TestAutoChainVerticalSlice(t *testing.T) {
 	}
 	bus := app.NewHub(clock, st)
 	mgr := runtime.NewManager(singbox.NewBuilder(), runtime.Options{})
-	entryMgr := entry.NewManager(mgr, mgr.Dial, entry.Options{})
+	entryMgr := entry.NewManager(mgr, entryDial(mgr), entry.Options{})
 	prober := &probe.Prober{Dialers: &probe.RuntimeDialers{Nodes: mgr, Chains: mgr, Tags: mgr}}
 	a, err := app.New(app.Deps{
 		Clock:     clock,
@@ -1090,5 +1090,17 @@ func TestAutoChainVerticalSlice(t *testing.T) {
 	}
 	if afterFixed := targetHits.Load(); afterFixed <= autoHits {
 		t.Fatalf("fixed chain probe did not reach the local target (hits %d -> %d)", autoHits, afterFixed)
+	}
+}
+
+// entryDial adapts runtime routing to the entry listener's DialFunc so the
+// listener can record which node/chain served each connection.
+func entryDial(m *runtime.Manager) entry.DialFunc {
+	return func(ctx context.Context, entryID int64, username, network, host string, port uint16) (entry.DialResult, error) {
+		conn, route, err := m.DialWithRoute(ctx, entryID, username, network, host, port)
+		if err != nil {
+			return entry.DialResult{}, err
+		}
+		return entry.DialResult{Conn: conn, Route: route}, nil
 	}
 }

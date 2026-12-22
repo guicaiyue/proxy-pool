@@ -452,6 +452,7 @@ type columnMigration struct {
 var columnMigrations = []columnMigration{
 	{"nodes", "dns_servers", "ALTER TABLE nodes ADD COLUMN dns_servers TEXT NOT NULL DEFAULT '[]'"},
 	{"entries", "category_id", "ALTER TABLE entries ADD COLUMN category_id INTEGER REFERENCES entry_categories(id) ON DELETE SET NULL"},
+	{"entries", "system_slot", "ALTER TABLE entries ADD COLUMN system_slot TEXT NOT NULL DEFAULT ''"},
 	{"chains", "mode", "ALTER TABLE chains ADD COLUMN mode TEXT NOT NULL DEFAULT 'fixed'"},
 	{"chains", "filter", "ALTER TABLE chains ADD COLUMN filter TEXT NOT NULL DEFAULT '{}'"},
 	{"chains", "min_hops", "ALTER TABLE chains ADD COLUMN min_hops INTEGER NOT NULL DEFAULT 1"},
@@ -474,6 +475,7 @@ var columnMigrations = []columnMigration{
 // migration runs before the column exists on an old database.
 var indexMigrations = []string{
 	"CREATE INDEX IF NOT EXISTS idx_entries_category ON entries (category_id)",
+	"CREATE UNIQUE INDEX IF NOT EXISTS idx_entries_system_slot ON entries (system_slot) WHERE system_slot <> ''",
 }
 
 func ensureIndexes(ctx context.Context, db *sql.DB) error {

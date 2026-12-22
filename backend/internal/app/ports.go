@@ -268,10 +268,13 @@ type EngineOutboundSource interface {
 
 // EntryCandidateRow is one node the entry would route to right now.
 type EntryCandidateRow struct {
-	NodeKey     domain.NodeKey     `json:"node_key"`
-	Name        string             `json:"name"`
-	Protocol    string             `json:"protocol"`
-	Country     string             `json:"country"`
+	NodeKey  domain.NodeKey `json:"node_key"`
+	Name     string         `json:"name"`
+	Protocol string         `json:"protocol"`
+	Country  string         `json:"country"`
+	// IPFamily is the family ("v4"/"v6") of the node's measured exit IP, or
+	// empty when the node was never profiled.
+	IPFamily    string             `json:"ip_family"`
 	LatencyMS   *int64             `json:"latency_ms"`
 	HealthState domain.HealthState `json:"health_state"`
 	CheckedAt   *time.Time         `json:"checked_at"`
@@ -348,6 +351,14 @@ type ListenerDetail struct {
 // adapts it to this interface.
 type ListenerDetailSource interface {
 	ListenerDetail(entryID int64) (ListenerDetail, bool)
+}
+
+// ConnectionRegistry is the live entry-connection source. Implementations keep
+// active connections and a bounded closed history; closing is best-effort and
+// must be safe for an already-ended connection.
+type ConnectionRegistry interface {
+	ListConnections() []domain.Connection
+	CloseConnection(id uint64) error
 }
 
 // ProbeTargetKind is what a probe dials.

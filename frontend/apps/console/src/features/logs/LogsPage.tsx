@@ -6,6 +6,10 @@ import {
   LogViewer,
   PageHeader,
   Select,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
   Toolbar,
   ToolbarSpacer,
 } from '@proxy-pool/ui';
@@ -26,6 +30,7 @@ import {
 } from './model';
 import { useLogsConnectionStatus } from './realtime';
 import { ConnectionStatusBadge, ProblemAlert } from './ui';
+import { ConnectionsView } from './ConnectionsView';
 
 const LEVEL_OPTIONS = [
   { value: 'all', label: '全部级别' },
@@ -235,34 +240,49 @@ function LogsFeed({
 export function LogsPage() {
   const [level, setLevel] = useState<LevelFilter>('all');
   const [paused, setPaused] = useState(false);
+  const [view, setView] = useState<'connections' | 'raw'>('connections');
   const statuses = useLogsConnectionStatus();
 
   useEffect(() => {
+    if (view !== 'raw') return;
     streamManager.startLogs();
     return () => {
       streamManager.stopLogs();
     };
-  }, []);
+  }, [view]);
 
   return (
     <div className="space-y-4">
       <PageHeader
         title="日志"
-        description="历史日志与实时日志流（channels=logs）。环形缓冲区最多保留最近 2000 行，ANSI 转义与级别着色由日志查看器处理。"
+        description="连接视图按连接列出主机、条目、出口、实时速率与流量，可逐条关闭；原始日志保留 channels=logs 的历史与实时流（最多 2000 行）。"
         actions={
           <div className="flex flex-wrap items-center gap-2">
-            <ConnectionStatusBadge label="日志流" status={statuses.logs} />
+            {view === 'raw' ? (
+              <ConnectionStatusBadge label="日志流" status={statuses.logs} />
+            ) : null}
             <ConnectionStatusBadge label="实时" status={statuses.core} />
           </div>
         }
       />
-      <LogsFeed
-        key={level}
-        level={level}
-        onLevelChange={setLevel}
-        paused={paused}
-        onPausedChange={setPaused}
-      />
+      <Tabs value={view} onValueChange={(next) => setView(next as 'connections' | 'raw')}>
+        <TabsList aria-label="日志视图">
+          <TabsTrigger value="connections">连接</TabsTrigger>
+          <TabsTrigger value="raw">原始日志</TabsTrigger>
+        </TabsList>
+        <TabsContent value="connections" className="mt-3">
+          <ConnectionsView />
+        </TabsContent>
+        <TabsContent value="raw" className="mt-3">
+          <LogsFeed
+            key={level}
+            level={level}
+            onLevelChange={setLevel}
+            paused={paused}
+            onPausedChange={setPaused}
+          />
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }

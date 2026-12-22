@@ -184,17 +184,18 @@ func (m *Manager) serveSOCKS5(ctx context.Context, entryID int64, conn net.Conn,
 		_ = writeSOCKS5Reply(conn, socks5ReplyGeneralFailure)
 		return
 	}
-	remote, err := m.dial(ctx, entryID, username, "tcp", host, port)
+	result, err := m.dial(ctx, entryID, username, "tcp", host, port)
 	if err != nil {
 		_ = writeSOCKS5Reply(conn, socks5ReplyForDialError(err))
 		m.notifyError(entryID, err)
 		return
 	}
-	defer func() { _ = remote.Close() }()
+	rec := m.registerConn(entryID, conn, username, "socks5", host, port, result)
+	defer m.finishConn(rec, nil)
 	if err := writeSOCKS5Reply(conn, socks5ReplySuccess); err != nil {
 		return
 	}
-	relay(conn, br, remote)
+	relay(conn, br, rec.wrapped)
 }
 
 func readUserPassAuth(br *bufio.Reader) (username, password string, err error) {
@@ -333,17 +334,18 @@ func (m *Manager) serveHTTP(ctx context.Context, entryID int64, conn net.Conn, b
 		writeHTTPStatus(conn, http.StatusBadGateway, "Bad Gateway", "", nil)
 		return
 	}
-	remote, err := m.dial(ctx, entryID, username, "tcp", host, port)
+	result, err := m.dial(ctx, entryID, username, "tcp", host, port)
 	if err != nil {
 		writeHTTPStatus(conn, http.StatusBadGateway, "Bad Gateway", "", nil)
 		m.notifyError(entryID, err)
 		return
 	}
-	defer func() { _ = remote.Close() }()
+	rec := m.registerConn(entryID, conn, username, "http", host, port, result)
+	defer m.finishConn(rec, nil)
 	if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
-	relay(conn, br, remote)
+	relay(conn, br, rec.wrapped)
 }
 
 func parseProxyBasicAuth(value string) (username, password string, ok bool) {

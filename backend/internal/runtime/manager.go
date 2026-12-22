@@ -278,10 +278,12 @@ func clonePolicySnapshot(in domain.PolicySnapshot) domain.PolicySnapshot {
 
 func cloneFilter(f domain.Filter) domain.Filter {
 	out := domain.Filter{
-		Countries: append([]string(nil), f.Countries...),
-		Protocols: append([]string(nil), f.Protocols...),
-		SourceIDs: append([]int64(nil), f.SourceIDs...),
-		Tags:      append([]string(nil), f.Tags...),
+		Countries:        append([]string(nil), f.Countries...),
+		ExcludeCountries: append([]string(nil), f.ExcludeCountries...),
+		Protocols:        append([]string(nil), f.Protocols...),
+		SourceIDs:        append([]int64(nil), f.SourceIDs...),
+		Tags:             append([]string(nil), f.Tags...),
+		IPFamilies:       append([]string(nil), f.IPFamilies...),
 	}
 	// Every filter axis must be copied here: a dropped axis silently widens the
 	// entry's candidate set at routing time.
@@ -725,35 +727,54 @@ func (m *Manager) acquireActive() (*EngineHandle, error) {
 // and tracks the connection on that engine generation. Domain destinations are
 // forwarded unchanged (FQDN preserved).
 func (m *Manager) Dial(ctx context.Context, entryID int64, username, network, host string, port uint16) (net.Conn, error) {
+	conn, _, err := m.DialWithRoute(ctx, entryID, username, network, host, port)
+	return conn, err
+}
+
+// DialWithRoute is Dial plus the routing decision behind it. Entry listeners
+// use the route to describe the connection (node/chain/country) without
+// duplicating the routing logic.
+func (m *Manager) DialWithRoute(ctx context.Context, entryID int64, username, network, host string, port uint16) (net.Conn, domain.DialRoute, error) {
 	if m.closed.Load() {
-		return nil, codedError(app.CodeInternal, "runtime closed", ErrClosed)
+		return nil, domain.DialRoute{}, codedError(app.CodeInternal, "runtime closed", ErrClosed)
 	}
 	if network == "" {
 		network = "tcp"
 	}
 	h, err := m.acquireActive()
 	if err != nil {
-		return nil, err
+		return nil, domain.DialRoute{}, err
 	}
 	decision, derr := m.decideWith(h, entryID, username)
 	if derr != nil {
 		if h != nil {
 			h.Release()
 		}
-		return nil, derr
+		return nil, domain.DialRoute{}, derr
 	}
 	if h == nil {
 		// decideWith returns an unavailable error when no engine is active;
 		// this is a defensive fallback.
-		return nil, codedError(app.CodeNoAvailableNode, "engine not ready", ErrNoAvailableNode)
+		return nil, domain.DialRoute{}, codedError(app.CodeNoAvailableNode, "engine not ready", ErrNoAvailableNode)
 	}
 	conn, err := h.engine.DialContext(ctx, decision.Tag, network, Dest{Host: host, Port: port})
 	if err != nil {
 		h.Release()
-		return nil, err
+		return nil, domain.DialRoute{}, err
 	}
 	m.addLoad(decision.Node, 1)
-	return h.track(conn, func() { m.addLoad(decision.Node, -1) }), nil
+	route := domain.DialRoute{
+		NodeKey: decision.Node,
+		ChainID: decision.ChainID,
+		PathKey: decision.PathKey,
+		Tag:     decision.Tag,
+	}
+	if p := m.policy.Load(); p != nil {
+		if nodeRoute, ok := findNodeRoute(p.Nodes, decision.Node); ok {
+			route.Country = nodeRoute.EffectiveCountry()
+		}
+	}
+	return h.track(conn, func() { m.addLoad(decision.Node, -1) }), route, nil
 }
 
 // DialTag dials an explicit outbound tag on the active engine, bypassing

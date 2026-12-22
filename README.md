@@ -9,11 +9,12 @@
 - 订阅来源：URL / 文件拉取、条件请求、Clash YAML / 分享链接解析（`github.com/xmdhs/clash2singbox`）、diff、历史、suspect 审批。
 - 节点：稳定 `node_key` 指纹、延迟/出口 IP/地理/ASN/网络类型（家宽/机房/移动/代理）/纯度、四态健康 + 冷却、单/批探测、启停、画像。
 - DNS：全局 / 来源 / 节点三级 DNS 服务器配置（system/udp/tcp/tls/https），节点域名解析随 EngineHash 重建。
-- 端口条目：`random`（rotate/random/least_conn）、`sticky`（按用户名 HRW，最小迁移）、`specify`、`chain`（sing-box `detour`）四模式；每端口自持 SOCKS5/HTTP CONNECT mixed 入口、账号认证、凭据 reveal/rotate。条目可按分类分组；分类只是面板标签，另有一个播种的**系统分类**（不可删除，其端口不可删除/不可移出）。启动时保证系统分类下恰有一个低延迟端口：`max_latency_ms=500`，只纳入最近一次测速不高于 500ms 的节点（未测速节点不计入），端口从 `20000-20999` 中取第一个空闲且可绑定的，监听 `127.0.0.1`。
+- 端口条目：`random`（rotate/random/least_conn）、`sticky`（按用户名 HRW，最小迁移）、`specify`、`chain`（sing-box `detour`）四模式；每端口自持 SOCKS5/HTTP CONNECT mixed 入口、账号认证、凭据 reveal/rotate。条目可按分类分组；分类只是面板标签，另有一个播种的**系统分类**（不可删除，其端口不可删除/不可移出）。系统分类下按 `system_slot` 播种七个永久端口：`low_latency`（低延迟）+ 六个地区口 `hk/sg/tw/us/jp/other`（香港/新加坡/台湾/美国/日本/其它）。每个槽位 `max_latency_ms=500`（未测速节点不计入），地区口用 `countries` 白名单，`other` 用 `exclude_countries` 排除前五个地区；端口从 `20000-20999` 中按槽位顺序取空闲且可绑定的，监听 `127.0.0.1`。槽位是稳定身份：改名/改过滤不会重复播种，停用后重启不重建。
+- 条目过滤（`EntryFilter`）：`countries`（配置国家优先，缺失时回落到实测出口国家）、`exclude_countries`、`protocols`、`source_ids`、`tags`、`max_latency_ms`、`ip_families`（按实测出口 IP 的 `v4/v6` 收口；不勾=不限，勾选后未测出出口 IP 的节点不计入）。
 - 链路：`fixed`（显式 1..4 跳）、`auto`（整路径自动组合，末跳可变，默认 opt-in）与 `node`（固定落地节点，只优化中转前缀）；auto/node 按过滤条件和跳数上限生成候选，通过端到端探测和候选健康统计选路，并用 `auto_chain_tolerance_ms` 滞回；估算只用于候选排序，单次 timeout 不删除候选。node 链支持 T1/T2/T3 质量分层与分层探测（60/300/900s），落地不可用时返回 `target_unavailable`、不换出口、不回落 auto。
 - 引擎：`Policy` 与 `Engine` 双快照；仅节点/链/配置 hash 变化才重建 sing-box Box；旧 Box 排空（30s）后关闭；监听层不随重建中断。
 - 状态：SQLite（`modernc.org/sqlite`，WAL）唯一权威；来源原文按 sha256 存 blob；无 sticky 映射表、无 outbox。
-- 面板：登录（Bearer token）、概览（合并原状态页 + 3D 节点地球仪，支持亮/暗/跟随系统主题）、来源、节点、链路、端口（按分类分组；每个口可查看「当前候选节点」——请求时现算的过滤 ∧ 健康 ∧ 引擎出站快照）、日志、事件、诊断、设置、API 接入。
+- 面板：登录（Bearer token）、概览（合并原状态页 + 3D 节点地球仪，支持亮/暗/跟随系统主题）、来源、节点、链路、端口（按分类分组；每个口可查看「当前候选节点」——请求时现算的过滤 ∧ 健康 ∧ 引擎出站快照，候选行显示国家与出口 IP 版本；账号管理里 specify 的目标节点显示出口 IP/国家/网络类型/延迟/健康/质量档/纯度）、日志（默认是连接表：主机/类型/条目/代理链/下载上传速度与总量/连接时长，可逐条关闭；「原始日志」页签保留 channels=logs 流）、事件、诊断、设置、API 接入。
 - 明确不做：rule-set/route 规则路由、旧数据迁移、CF-WS 本机节点、LLM 自愈、旧兼容层、Nx/Turbo/Bazel。
 
 ## 环境

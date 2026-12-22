@@ -14,23 +14,24 @@ import (
 
 // Entries -------------------------------------------------------------------
 
-const entryCols = `id, name, listen_host, port, enabled, mode, strategy, filter, category_id, chain_id,
+const entryCols = `id, name, listen_host, port, enabled, mode, strategy, filter, system_slot, category_id, chain_id,
 	listener_state, listener_error, listener_since, created_at, updated_at, revision`
 
 func scanEntry(sc interface{ Scan(...any) error }) (domain.Entry, int64, error) {
 	var e domain.Entry
 	var enabled int
-	var filterRaw, mode, strategy, listenerState, listenerError, created, updated string
+	var filterRaw, mode, strategy, systemSlot, listenerState, listenerError, created, updated string
 	var categoryID, chainID sql.NullInt64
 	var listenerSince sql.NullString
 	var rev int64
-	if err := sc.Scan(&e.ID, &e.Name, &e.ListenHost, &e.Port, &enabled, &mode, &strategy, &filterRaw, &categoryID, &chainID,
+	if err := sc.Scan(&e.ID, &e.Name, &e.ListenHost, &e.Port, &enabled, &mode, &strategy, &filterRaw, &systemSlot, &categoryID, &chainID,
 		&listenerState, &listenerError, &listenerSince, &created, &updated, &rev); err != nil {
 		return domain.Entry{}, 0, err
 	}
 	e.Enabled = enabled == 1
 	e.Mode = domain.EntryMode(mode)
 	e.Strategy = domain.Strategy(strategy)
+	e.SystemSlot = systemSlot
 	if strings.TrimSpace(filterRaw) != "" {
 		if err := decodeUseNumber([]byte(filterRaw), &e.Filter); err != nil {
 			return domain.Entry{}, 0, fmt.Errorf("store: decode entry %d filter: %w", e.ID, err)
@@ -111,11 +112,11 @@ func (s *Store) CreateEntry(ctx context.Context, entry domain.Entry) (domain.Ent
 	if ls.Since != nil {
 		since = fmtTime(*ls.Since)
 	}
-	res, err := s.w.ExecContext(ctx, `INSERT INTO entries (name, listen_host, port, enabled, mode, strategy, filter, category_id, chain_id,
+	res, err := s.w.ExecContext(ctx, `INSERT INTO entries (name, listen_host, port, enabled, mode, strategy, filter, system_slot, category_id, chain_id,
 		listener_state, listener_error, listener_since, created_at, updated_at, revision)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
 		entry.Name, entry.ListenHost, entry.Port, boolInt(entry.Enabled), string(entry.Mode), string(entry.Strategy),
-		string(filterRaw), entry.CategoryID, entry.ChainID, string(ls.State), ls.Error, since, fmtTime(created), fmtTime(updated))
+		string(filterRaw), entry.SystemSlot, entry.CategoryID, entry.ChainID, string(ls.State), ls.Error, since, fmtTime(created), fmtTime(updated))
 	if err != nil {
 		return domain.Entry{}, mapDBErr(err)
 	}

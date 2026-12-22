@@ -55,9 +55,17 @@ type PolicyView interface {
 	AccountPassword(entryID int64, username string) (password string, ok bool)
 }
 
+// DialResult is the outbound connection plus the route that produced it. Entry
+// listeners use the route only for connection tracking; routing itself stays
+// in the runtime.
+type DialResult struct {
+	Conn  net.Conn
+	Route domain.DialRoute
+}
+
 // DialFunc opens a connection for an entry through the runtime routing layer.
 // host is forwarded verbatim (FQDN preserved).
-type DialFunc func(ctx context.Context, entryID int64, username, network, host string, port uint16) (net.Conn, error)
+type DialFunc func(ctx context.Context, entryID int64, username, network, host string, port uint16) (DialResult, error)
 
 // Detail is the full listener status including failure code and bound address.
 type Detail struct {
@@ -136,6 +144,8 @@ type Manager struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
+
+	connections *connTracker
 }
 
 var _ app.ListenerManager = (*Manager)(nil)
@@ -145,13 +155,14 @@ func NewManager(policy PolicyView, dial DialFunc, opts Options) *Manager {
 	opts = opts.withDefaults()
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
-		policy:  policy,
-		dial:    dial,
-		opts:    opts,
-		entries: make(map[int64]*entryState),
-		conns:   make(map[net.Conn]struct{}),
-		ctx:     ctx,
-		cancel:  cancel,
+		policy:      policy,
+		dial:        dial,
+		opts:        opts,
+		entries:     make(map[int64]*entryState),
+		conns:       make(map[net.Conn]struct{}),
+		connections: newConnTracker(opts.Now, DefaultClosedConnectionLimit),
+		ctx:         ctx,
+		cancel:      cancel,
 	}
 }
 

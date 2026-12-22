@@ -1266,4 +1266,27 @@ func TestDNSResolutionPrecedenceAndProfileGeo(t *testing.T) {
 	if err != nil || node.Profile == nil || node.Profile.NetworkType != domain.NetworkTypeResidential || node.Profile.Latitude == nil {
 		t.Fatalf("joined node profile = %+v, %v", node.Profile, err)
 	}
+
+	// Routing configs carry the measured exit IP/country so country and
+	// IP-family filters can match without a manual country label.
+	cfgExit := func(key domain.NodeKey) (string, string) {
+		t.Helper()
+		cfgs, err := st.ListNodeConfigs(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range cfgs {
+			if c.Key == key {
+				return c.ExitIP, c.ExitCountry
+			}
+		}
+		t.Fatalf("node %s missing from configs", key)
+		return "", ""
+	}
+	if ip, country := cfgExit("nk_x"); ip != "118.167.211.143" || country != "TW" {
+		t.Fatalf("nk_x exit = %q/%q, want 118.167.211.143/TW", ip, country)
+	}
+	if ip, country := cfgExit("nk_y"); ip != "" || country != "" {
+		t.Fatalf("nk_y without profile exit = %q/%q, want empty", ip, country)
+	}
 }

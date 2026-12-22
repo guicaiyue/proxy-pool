@@ -109,6 +109,7 @@ const snapshotFixture: CatalogSnapshot = {
       mode: 'random',
       strategy: 'rotate',
       filter: { countries: [], protocols: [], source_ids: [], tags: [] },
+      system_slot: '',
       category_id: null,
     chain_id: null,
       listener: { state: 'running', error: '', since: '2026-12-18T05:00:00Z' },
@@ -125,6 +126,7 @@ const snapshotFixture: CatalogSnapshot = {
       mode: 'sticky',
       strategy: 'rotate',
       filter: { countries: [], protocols: [], source_ids: [], tags: [] },
+      system_slot: '',
       category_id: null,
     chain_id: null,
       listener: {

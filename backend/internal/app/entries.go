@@ -19,6 +19,9 @@ type EntryInput struct {
 	Filter     domain.Filter
 	CategoryID *int64
 	ChainID    *int64
+	// SystemSlot is set only by the system-port seeder; API callers cannot
+	// claim a slot.
+	SystemSlot string
 }
 
 // EntryPatch partially updates an entry. Nil fields are unchanged. Switching
@@ -107,6 +110,7 @@ func (s *EntryService) Create(ctx context.Context, in EntryInput) (domain.Entry,
 		Mode:       in.Mode,
 		Strategy:   strategy,
 		Filter:     in.Filter.Normalize(),
+		SystemSlot: in.SystemSlot,
 		CategoryID: in.CategoryID,
 		ChainID:    in.ChainID,
 		Listener:   domain.ListenerStatus{State: domain.ListenerStopped},
@@ -197,7 +201,7 @@ func (s *EntryService) Delete(ctx context.Context, id int64, expectRevision stri
 		return err
 	}
 	if category != nil && category.System {
-		return ConflictError("the system category always keeps one port entry; disable the entry instead of deleting it")
+		return ConflictError("the system category keeps its permanent ports (one per system_slot); disable the entry instead of deleting it")
 	}
 	if expectRevision == "" {
 		// If-Match is optional on DELETE; validate only when present.

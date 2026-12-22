@@ -91,16 +91,48 @@ const internalProblem: Problem = {
   trace_id: 'trace-logs-1',
 };
 
-async function renderLogsPage() {
+const snapshotFixture = {
+  revision: 'cat-1',
+  generated_at: '2026-12-22T00:00:00Z',
+  engine: {
+    hash: 'engine-1',
+    state: 'ready' as const,
+    generation: 1,
+    outbounds: 1,
+    since: '2026-12-22T00:00:00Z',
+  },
+  nodes: [],
+  entries: [],
+  chains: [],
+  zones: [],
+  counts: { nodes: 0, entries: 0, chains: 0, sources: 0, zones: 0 },
+};
+
+async function renderLogsPage(options: { view?: 'raw' | 'connections' } = {}) {
   const { LogsPage } = await import('./LogsPage');
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
-  return render(
+  const view = options.view ?? 'raw';
+  if (view === 'raw') {
+    // The connections tab mounts first; keep its request answered so the raw
+    // log tests do not depend on an unhandled request.
+    server.use(
+      mockHttp.get('/api/v1/connections', ({ response }) =>
+        response(200).json({ items: [], active: 0 }),
+      ),
+    );
+  }
+  const result = render(
     <QueryClientProvider client={client}>
       <LogsPage />
     </QueryClientProvider>,
   );
+  if (view === 'raw') {
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('tab', { name: '原始日志' }));
+  }
+  return result;
 }
 
 describe('LogsPage', () => {
@@ -290,5 +322,66 @@ describe('LogsPage', () => {
     expect(alert).toHaveTextContent('logs exploded');
     expect(alert).toHaveTextContent('code: internal');
     expect(alert).toHaveTextContent('trace-logs-1');
+  });
+
+  it('lists live connections with route, traffic and close', async () => {
+    const started = new Date(Date.now() - 5000).toISOString();
+    let closed = false;
+    server.use(
+      mockHttp.get('/api/v1/connections', ({ response }) =>
+        response(200).json({
+          items: [
+            {
+              id: 12,
+              entry_id: 3,
+              listen_addr: '127.0.0.1:20006',
+              client_addr: '127.0.0.1:5555',
+              username: 'team-xirizhi01',
+              protocol: 'socks5',
+              network: 'tcp',
+              host: 'www.google.com',
+              port: 443,
+              route: {
+                node_key: 'nk_jp',
+                chain_id: null,
+                path_key: '',
+                tag: 'nk_jp',
+                country: 'jp',
+              },
+              state: closed ? 'closed' : 'active',
+              error: closed ? 'closed by operator' : '',
+              started_at: started,
+              closed_at: closed ? new Date().toISOString() : null,
+              bytes_up: 1024,
+              bytes_down: 2048,
+            },
+          ],
+          active: closed ? 0 : 1,
+        }),
+      ),
+      mockHttp.get('/api/v1/snapshot', ({ response }) =>
+        response(200).json(snapshotFixture),
+      ),
+      mockHttp.post('/api/v1/connections/{id}/close', ({ response }) => {
+        closed = true;
+        return response(204).empty();
+      }),
+    );
+
+    await renderLogsPage({ view: 'connections' });
+    expect(await screen.findByText('www.google.com:443')).toBeInTheDocument();
+    expect(screen.getByText('账号 team-xirizhi01')).toBeInTheDocument();
+    expect(screen.getByText('JP')).toBeInTheDocument();
+    expect(screen.getByText('2.0 KiB')).toBeInTheDocument();
+    expect(screen.getByTestId('connections-count')).toHaveTextContent(
+      '进行中 1 个 · 历史 0 条',
+    );
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: '关闭连接 12' }));
+    await waitFor(() => expect(screen.getByText('已关闭')).toBeInTheDocument());
+    expect(screen.getByTestId('connections-count')).toHaveTextContent(
+      '进行中 0 个 · 历史 1 条',
+    );
   });
 });

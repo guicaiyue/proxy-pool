@@ -76,19 +76,25 @@ type testDialer struct {
 	calls    []dialRecord
 	echoAddr string
 	err      error
+	route    domain.DialRoute
 }
 
-func (d *testDialer) dial(ctx context.Context, entryID int64, username, network, host string, port uint16) (net.Conn, error) {
+func (d *testDialer) dial(ctx context.Context, entryID int64, username, network, host string, port uint16) (DialResult, error) {
 	d.mu.Lock()
 	d.calls = append(d.calls, dialRecord{EntryID: entryID, Username: username, Network: network, Host: host, Port: port})
 	err := d.err
 	addr := d.echoAddr
+	route := d.route
 	d.mu.Unlock()
 	if err != nil {
-		return nil, err
+		return DialResult{}, err
 	}
 	var nd net.Dialer
-	return nd.DialContext(ctx, "tcp", addr)
+	conn, dialErr := nd.DialContext(ctx, "tcp", addr)
+	if dialErr != nil {
+		return DialResult{}, dialErr
+	}
+	return DialResult{Conn: conn, Route: route}, nil
 }
 
 func (d *testDialer) callsCopy() []dialRecord {
@@ -797,5 +803,76 @@ func TestHTTPConnectDefaultPort(t *testing.T) {
 	calls := dialer.callsCopy()
 	if len(calls) != 1 || calls[0].Host != "no-port.example" || calls[0].Port != 443 {
 		t.Fatalf("calls = %+v", calls)
+	}
+}
+
+func TestConnectionsTrackRouteBytesAndClose(t *testing.T) {
+	echo := startEchoServer(t)
+	policy := newTestPolicy()
+	policy.setEntry(1, false)
+	dialer := &testDialer{
+		echoAddr: echo,
+		route:    domain.DialRoute{NodeKey: "nk_hk", ChainID: 7, PathKey: "path-1", Tag: "c:7:2", Country: "hk"},
+	}
+	port := freePort(t)
+	m := startEntryManager(t, policy, dialer.dial, Options{}, testEntry(1, port, true))
+	addr := m.runningAddr(t, 1)
+
+	conn, code, _, err := socks5Dial(t, addr, []byte{0x00}, "", "", "fqdn.example", 443, 0x01)
+	if err != nil || code != 0 {
+		t.Fatalf("socks5Dial: code=%d err=%v", code, err)
+	}
+	defer func() { _ = conn.Close() }()
+	echoRoundTrip(t, conn, conn, "hello-conns")
+
+	var tracked domain.Connection
+	if !waitUntil(t, 2*time.Second, func() bool {
+		list := m.ListConnections()
+		if len(list) == 0 {
+			return false
+		}
+		tracked = list[0]
+		return tracked.State == domain.ConnectionActive
+	}) {
+		t.Fatal("connection was not tracked")
+	}
+	if tracked.EntryID != 1 || tracked.Protocol != "socks5" || tracked.Host != "fqdn.example" || tracked.Port != 443 {
+		t.Fatalf("tracked connection = %+v", tracked)
+	}
+	if tracked.ListenAddr != addr || tracked.ClientAddr == "" {
+		t.Fatalf("listen/client addr = %q/%q", tracked.ListenAddr, tracked.ClientAddr)
+	}
+	if tracked.Route.NodeKey != "nk_hk" || tracked.Route.ChainID != 7 || tracked.Route.Country != "hk" {
+		t.Fatalf("route = %+v", tracked.Route)
+	}
+	if !waitUntil(t, 2*time.Second, func() bool {
+		for _, c := range m.ListConnections() {
+			if c.ID == tracked.ID {
+				return c.BytesUp >= int64(len("hello-conns")) && c.BytesDown >= int64(len("hello-conns"))
+			}
+		}
+		return false
+	}) {
+		t.Fatalf("byte counters did not advance: %+v", m.ListConnections())
+	}
+
+	if err := m.CloseConnection(tracked.ID); err != nil {
+		t.Fatalf("CloseConnection: %v", err)
+	}
+	if !waitUntil(t, 2*time.Second, func() bool {
+		for _, c := range m.ListConnections() {
+			if c.ID == tracked.ID {
+				return c.State == domain.ConnectionClosed && c.ClosedAt != nil
+			}
+		}
+		return false
+	}) {
+		t.Fatal("connection did not become closed")
+	}
+	if err := m.CloseConnection(tracked.ID); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("second close err = %v, want conflict", err)
+	}
+	if err := m.CloseConnection(9999); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("unknown close err = %v, want not found", err)
 	}
 }

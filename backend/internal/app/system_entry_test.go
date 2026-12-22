@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -180,52 +181,92 @@ func newEntryService(t *testing.T, st Store, bindable func(host string, port int
 	}
 }
 
-func TestEnsureSystemEntryCreatesOneLowLatencyPort(t *testing.T) {
+func TestEnsureSystemEntriesCreatesOnePortPerSlot(t *testing.T) {
 	st := newCatStore()
 	svc := newEntryService(t, st, func(string, int) bool { return true })
 	ctx := context.Background()
 
-	created, err := svc.EnsureSystemEntry(ctx)
+	created, err := svc.EnsureSystemEntries(ctx)
 	if err != nil {
-		t.Fatalf("EnsureSystemEntry: %v", err)
+		t.Fatalf("EnsureSystemEntries: %v", err)
 	}
-	if !created {
-		t.Fatal("first EnsureSystemEntry did not create the system port")
+	wantSlots := domain.SystemSlots()
+	if len(created) != len(wantSlots) {
+		t.Fatalf("created slots = %v, want %d", created, len(wantSlots))
 	}
 	entries, _ := st.ListEntries(ctx)
-	if len(entries) != 1 {
-		t.Fatalf("entries = %d, want 1", len(entries))
+	if len(entries) != len(wantSlots) {
+		t.Fatalf("entries = %d, want %d", len(entries), len(wantSlots))
 	}
-	entry := entries[0]
-	if entry.CategoryID == nil || *entry.CategoryID != 1 {
-		t.Fatalf("system entry category = %v, want 1", entry.CategoryID)
+	bySlot := make(map[string]domain.Entry, len(entries))
+	for _, entry := range entries {
+		bySlot[entry.SystemSlot] = entry
+		if entry.CategoryID == nil || *entry.CategoryID != 1 {
+			t.Fatalf("system entry %q category = %v, want 1", entry.SystemSlot, entry.CategoryID)
+		}
+		if entry.Filter.MaxLatencyMS == nil || *entry.Filter.MaxLatencyMS != domain.SystemCategoryLowLatencyMS {
+			t.Fatalf("system entry %q latency filter = %v", entry.SystemSlot, entry.Filter.MaxLatencyMS)
+		}
+		if entry.Mode != domain.EntryModeRandom || !entry.Enabled {
+			t.Fatalf("system entry %q = %+v", entry.SystemSlot, entry)
+		}
+		if entry.ListenHost != SystemEntryListenHost {
+			t.Fatalf("system entry %q listen host = %q, want loopback", entry.SystemSlot, entry.ListenHost)
+		}
 	}
-	if entry.Port != SystemEntryPortStart {
-		t.Fatalf("system entry port = %d, want %d", entry.Port, SystemEntryPortStart)
+	for i, slot := range wantSlots {
+		entry, ok := bySlot[slot.Key]
+		if !ok {
+			t.Fatalf("slot %q was not seeded (have %v)", slot.Key, created)
+		}
+		if entry.Port != SystemEntryPortStart+i {
+			t.Fatalf("slot %q port = %d, want %d", slot.Key, entry.Port, SystemEntryPortStart+i)
+		}
+		if len(slot.Countries) > 0 && len(entry.Filter.Countries) != len(slot.Countries) {
+			t.Fatalf("slot %q countries = %v, want %v", slot.Key, entry.Filter.Countries, slot.Countries)
+		}
+		if len(slot.ExcludeCountries) > 0 && len(entry.Filter.ExcludeCountries) != len(slot.ExcludeCountries) {
+			t.Fatalf("slot %q exclude countries = %v, want %v", slot.Key, entry.Filter.ExcludeCountries, slot.ExcludeCountries)
+		}
+		if want := fmt.Sprintf("系统 · %s ≤%dms", slot.Name, domain.SystemCategoryLowLatencyMS); entry.Name != want {
+			t.Fatalf("slot %q name = %q, want %q", slot.Key, entry.Name, want)
+		}
 	}
-	if entry.Filter.MaxLatencyMS == nil || *entry.Filter.MaxLatencyMS != domain.SystemCategoryLowLatencyMS {
-		t.Fatalf("system entry latency filter = %v", entry.Filter.MaxLatencyMS)
+	// The region buckets must partition the low-latency candidates: allow the
+	// five named regions, and route everything else to the catch-all.
+	regions := map[string]bool{}
+	for i := 0; i < 5; i++ {
+		for _, c := range wantSlots[i+1].Countries {
+			regions[c] = true
+		}
 	}
-	if entry.Mode != domain.EntryModeRandom || !entry.Enabled {
-		t.Fatalf("system entry = %+v", entry)
-	}
-	if entry.ListenHost != SystemEntryListenHost {
-		t.Fatalf("system entry listen host = %q, want loopback", entry.ListenHost)
+	other := bySlot[domain.SystemSlotOther]
+	for code := range regions {
+		isExcluded := false
+		for _, banned := range other.Filter.ExcludeCountries {
+			if banned == code {
+				isExcluded = true
+				break
+			}
+		}
+		if !isExcluded {
+			t.Fatalf("catch-all slot does not exclude %q", code)
+		}
 	}
 
-	again, err := svc.EnsureSystemEntry(ctx)
+	again, err := svc.EnsureSystemEntries(ctx)
 	if err != nil {
-		t.Fatalf("second EnsureSystemEntry: %v", err)
+		t.Fatalf("second EnsureSystemEntries: %v", err)
 	}
-	if again {
-		t.Fatal("second EnsureSystemEntry created a duplicate port")
+	if len(again) != 0 {
+		t.Fatalf("second EnsureSystemEntries created %v, want none", again)
 	}
-	if entries, _ := st.ListEntries(ctx); len(entries) != 1 {
-		t.Fatalf("entries after second ensure = %d, want 1", len(entries))
+	if entries, _ := st.ListEntries(ctx); len(entries) != len(wantSlots) {
+		t.Fatalf("entries after second ensure = %d, want %d", len(entries), len(wantSlots))
 	}
 }
 
-func TestEnsureSystemEntrySkipsUsedAndUnbindablePorts(t *testing.T) {
+func TestEnsureSystemEntriesSkipsUsedAndUnbindablePorts(t *testing.T) {
 	st := newCatStore()
 	latency := domain.SystemCategoryLowLatencyMS
 	other := int64(0)
@@ -243,16 +284,21 @@ func TestEnsureSystemEntrySkipsUsedAndUnbindablePorts(t *testing.T) {
 	svc := newEntryService(t, st, func(_ string, port int) bool {
 		return port != SystemEntryPortStart+1
 	})
-	if _, err := svc.EnsureSystemEntry(context.Background()); err != nil {
-		t.Fatalf("EnsureSystemEntry: %v", err)
+	if _, err := svc.EnsureSystemEntries(context.Background()); err != nil {
+		t.Fatalf("EnsureSystemEntries: %v", err)
 	}
 	entries, _ := st.ListEntries(context.Background())
-	if len(entries) != 2 {
-		t.Fatalf("entries = %d, want 2", len(entries))
+	wantCount := 1 + len(domain.SystemSlots())
+	if len(entries) != wantCount {
+		t.Fatalf("entries = %d, want %d", len(entries), wantCount)
 	}
-	want := SystemEntryPortStart + 2
-	if entries[1].Port != want {
-		t.Fatalf("system entry port = %d, want %d (used and unbindable ports skipped)", entries[1].Port, want)
+	// The manual entry holds 20000 and 20001 cannot be bound, so the first
+	// seeded slot starts at 20002 and the rest follow in slot order.
+	first := SystemEntryPortStart + 2
+	for _, entry := range entries {
+		if entry.SystemSlot == domain.SystemSlotLowLatency && entry.Port != first {
+			t.Fatalf("low-latency slot port = %d, want %d (used and unbindable ports skipped)", entry.Port, first)
+		}
 	}
 }
 
@@ -260,11 +306,14 @@ func TestSystemEntryCannotBeDeletedOrMovedOut(t *testing.T) {
 	st := newCatStore()
 	svc := newEntryService(t, st, func(string, int) bool { return true })
 	ctx := context.Background()
-	if _, err := svc.EnsureSystemEntry(ctx); err != nil {
-		t.Fatalf("EnsureSystemEntry: %v", err)
+	if _, err := svc.EnsureSystemEntries(ctx); err != nil {
+		t.Fatalf("EnsureSystemEntries: %v", err)
 	}
 	entries, _ := st.ListEntries(ctx)
 	entry := entries[0]
+	if entry.SystemSlot != domain.SystemSlotLowLatency {
+		t.Fatalf("first seeded entry slot = %q, want %q", entry.SystemSlot, domain.SystemSlotLowLatency)
+	}
 
 	if err := svc.Delete(ctx, entry.ID, entry.Revision); err == nil {
 		t.Fatal("system entry was deleted")

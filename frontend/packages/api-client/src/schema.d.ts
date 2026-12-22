@@ -191,6 +191,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/connections": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Live entry connections (active first, bounded closed history) */
+        get: operations["listConnections"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/connections/{id}/close": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Close one active connection */
+        post: operations["closeConnection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/logs": {
         parameters: {
             query?: never;
@@ -1079,6 +1115,10 @@ export interface components {
             tags: string[];
         };
         EntryFilter: components["schemas"]["Filter"] & {
+            /** @description ISO 3166 alpha-2 codes removed from the candidate set. The compared country is the node's configured country, else its measured exit country; a node with neither is not excluded by this list. An excluded code may not also appear in `countries`. */
+            exclude_countries?: string[];
+            /** @description Entry-only IP-family gate on the measured exit IP: a node is a candidate only when its exit IP belongs to one of the listed families. Nodes without a measured exit IP are excluded. Unset means no family constraint. Use `[v4]` for programs that cannot reach IPv6 exits. */
+            ip_families?: ("v4" | "v6")[];
             /**
              * Format: int64
              * @description Entry-only latency gate: a node is a candidate only when its last measured latency is at or below this value. Nodes without a measured latency are excluded. Unset means no latency constraint.
@@ -1110,6 +1150,8 @@ export interface components {
             mode: components["schemas"]["EntryMode"];
             strategy: components["schemas"]["Strategy"];
             filter: components["schemas"]["EntryFilter"];
+            /** @description Stable key of a permanent system port entry (low_latency, hk, sg, tw, us, jp, other). Empty for ordinary entries; read-only. */
+            system_slot: string;
             /** Format: int64 */
             category_id: number | null;
             /** Format: int64 */
@@ -1129,7 +1171,7 @@ export interface components {
             /** Format: int64 */
             id: number;
             name: string;
-            /** @description System categories are seeded by the server, cannot be deleted, and always keep at least one port entry. */
+            /** @description System categories are seeded by the server, cannot be deleted, and own the permanent system ports (one per system_slot); their entries cannot be deleted or moved out. */
             system: boolean;
             sort_order: number;
             revision: string;
@@ -1155,6 +1197,8 @@ export interface components {
             name: string;
             protocol: string;
             country: string;
+            /** @description Family of the node's measured exit IP; empty when the node has no exit profile yet. */
+            ip_family: string;
             /**
              * Format: int64
              * @description Last measured latency; null when the node was never measured.
@@ -1651,6 +1695,51 @@ export interface components {
             items: components["schemas"]["Event"][];
             /** Format: int64 */
             latest_seq: number;
+        };
+        /** @enum {string} */
+        ConnectionState: "active" | "closed";
+        DialRoute: {
+            node_key: string;
+            /**
+             * Format: int64
+             * @description Null when the connection did not route through a chain.
+             */
+            chain_id: number | null;
+            path_key: string;
+            tag: string;
+            /** @description Effective exit country (configured, else measured) at dial time. */
+            country: string;
+        };
+        Connection: {
+            /** Format: int64 */
+            id: number;
+            /** Format: int64 */
+            entry_id: number;
+            listen_addr: string;
+            client_addr: string;
+            /** @description Account username when the client supplied/authenticated one. */
+            username: string;
+            /** @enum {string} */
+            protocol: "socks5" | "http";
+            network: string;
+            host: string;
+            port: number;
+            route: components["schemas"]["DialRoute"];
+            state: components["schemas"]["ConnectionState"];
+            error: string;
+            /** Format: date-time */
+            started_at: string;
+            /** Format: date-time */
+            closed_at: string | null;
+            /** Format: int64 */
+            bytes_up: number;
+            /** Format: int64 */
+            bytes_down: number;
+        };
+        ConnectionList: {
+            items: components["schemas"]["Connection"][];
+            /** @description Number of items still active. */
+            active: number;
         };
         LogEntry: {
             /** Format: int64 */
@@ -2176,6 +2265,52 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    listConnections: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Connections */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectionList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    closeConnection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Closing */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             500: components["responses"]["InternalError"];
         };
     };

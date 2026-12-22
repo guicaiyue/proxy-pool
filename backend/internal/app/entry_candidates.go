@@ -57,11 +57,20 @@ func (s *EntryService) Candidates(ctx context.Context, id int64) (EntryCandidate
 			continue
 		}
 		h := health[key]
+		cfg := cfgByKey[key]
+		country := cfg.Country
+		if country == "" {
+			// Fall back to the measured exit country the country filter itself
+			// falls back to, so the drawer explains the same match the router
+			// made.
+			country = cfg.ExitCountry
+		}
 		row := EntryCandidateRow{
 			NodeKey:     key,
-			Protocol:    cfgByKey[key].Protocol,
-			Country:     cfgByKey[key].Country,
-			Name:        cfgByKey[key].Name,
+			Protocol:    cfg.Protocol,
+			Country:     country,
+			IPFamily:    domain.IPFamilyOf(cfg.ExitIP),
+			Name:        cfg.Name,
 			LatencyMS:   h.LatencyMS,
 			HealthState: h.State,
 			CheckedAt:   h.CheckedAt,

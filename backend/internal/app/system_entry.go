@@ -23,14 +23,19 @@ const (
 // not appear on a network interface without an explicit operator decision.
 const SystemEntryListenHost = "127.0.0.1"
 
-// EnsureSystemEntry guarantees that the system category owns exactly one port
-// entry: the low-latency entry, whose filter only admits nodes measured at or
-// below domain.SystemCategoryLowLatencyMS. It is idempotent (safe on every
-// start) and does nothing once any entry belongs to the system category.
-func (s *EntryService) EnsureSystemEntry(ctx context.Context) (bool, error) {
+// EnsureSystemEntries guarantees that the system category owns one port entry
+// per permanent system slot: the low-latency entry plus the six region buckets
+// (Hong Kong, Singapore, Taiwan, United States, Japan, other). Every slot is
+// gated at domain.SystemCategoryLowLatencyMS, so a region port only draws
+// nodes measured at or below 500ms. Seeding is idempotent per slot: an existing
+// slot is never duplicated, a disabled slot stays disabled, and a renamed slot
+// keeps its identity because the slot key, not the name, is matched.
+//
+// It returns the slot keys created by this call (empty when nothing changed).
+func (s *EntryService) EnsureSystemEntries(ctx context.Context) ([]string, error) {
 	categories, err := s.store.ListEntryCategories(ctx)
 	if err != nil {
-		return false, mapStoreErr(err)
+		return nil, mapStoreErr(err)
 	}
 	var system *domain.EntryCategory
 	for i := range categories {
@@ -40,44 +45,58 @@ func (s *EntryService) EnsureSystemEntry(ctx context.Context) (bool, error) {
 		}
 	}
 	if system == nil {
-		return false, nil
+		return nil, nil
 	}
 	entries, err := s.store.ListEntries(ctx)
 	if err != nil {
-		return false, mapStoreErr(err)
+		return nil, mapStoreErr(err)
 	}
+	used := make(map[int]struct{}, len(entries))
+	seeded := make(map[string]struct{}, len(domain.SystemEntrySlots))
 	for _, e := range entries {
-		if e.CategoryID != nil && *e.CategoryID == system.ID {
-			return false, nil
+		used[e.Port] = struct{}{}
+		if e.SystemSlot != "" {
+			seeded[e.SystemSlot] = struct{}{}
 		}
 	}
-	port, err := s.pickSystemEntryPort(entries)
-	if err != nil {
-		return false, err
+	created := make([]string, 0, len(domain.SystemEntrySlots))
+	for _, slot := range domain.SystemSlots() {
+		if _, ok := seeded[slot.Key]; ok {
+			continue
+		}
+		port, err := s.pickSystemEntryPort(used)
+		if err != nil {
+			return created, err
+		}
+		maxLatency := slot.LatencyMS
+		entry, err := s.Create(ctx, EntryInput{
+			Name:       fmt.Sprintf("系统 · %s ≤%dms", slot.Name, maxLatency),
+			ListenHost: SystemEntryListenHost,
+			Port:       port,
+			Enabled:    true,
+			Mode:       domain.EntryModeRandom,
+			Strategy:   domain.StrategyLeastConn,
+			Filter: domain.Filter{
+				Countries:        append([]string(nil), slot.Countries...),
+				ExcludeCountries: append([]string(nil), slot.ExcludeCountries...),
+				MaxLatencyMS:     &maxLatency,
+			},
+			CategoryID: &system.ID,
+			SystemSlot: slot.Key,
+		})
+		if err != nil {
+			return created, err
+		}
+		used[entry.Port] = struct{}{}
+		created = append(created, slot.Key)
 	}
-	maxLatency := domain.SystemCategoryLowLatencyMS
-	if _, err := s.Create(ctx, EntryInput{
-		Name:       fmt.Sprintf("系统 · 低延迟 ≤%dms", maxLatency),
-		ListenHost: SystemEntryListenHost,
-		Port:       port,
-		Enabled:    true,
-		Mode:       domain.EntryModeRandom,
-		Strategy:   domain.StrategyLeastConn,
-		Filter:     domain.Filter{MaxLatencyMS: &maxLatency},
-		CategoryID: &system.ID,
-	}); err != nil {
-		return false, err
-	}
-	return true, nil
+	return created, nil
 }
 
 // pickSystemEntryPort returns the first port in the system window that is not
-// claimed by an existing entry and that can actually be bound.
-func (s *EntryService) pickSystemEntryPort(entries []domain.Entry) (int, error) {
-	used := make(map[int]struct{}, len(entries))
-	for _, e := range entries {
-		used[e.Port] = struct{}{}
-	}
+// claimed by an existing or already-seeded entry and that can actually be
+// bound.
+func (s *EntryService) pickSystemEntryPort(used map[int]struct{}) (int, error) {
 	probe := s.bindProbe
 	if probe == nil {
 		probe = defaultBindProbe

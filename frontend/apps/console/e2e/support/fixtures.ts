@@ -205,6 +205,8 @@ export function entriesFixture(): Schemas['Entry'][] {
       mode: 'random',
       strategy: 'rotate',
       filter: { countries: [], protocols: [], source_ids: [], tags: [] },
+      system_slot: '',
+      category_id: null,
       chain_id: null,
       listener: { state: 'running', error: '', since: FIXTURE_TIME },
       revision: 'e1',

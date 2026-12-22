@@ -41,6 +41,9 @@ function CandidateRow({ row }: { row: EntryCandidate }) {
       <td className="px-3 py-2 text-xs text-text-muted">
         {row.country || '—'}
       </td>
+      <td className="px-3 py-2 text-xs text-text-muted">
+        {row.ip_family || '未测'}
+      </td>
       <td className="px-3 py-2 text-xs text-text-muted">{row.protocol}</td>
       <td className="px-3 py-2">
         <Badge tone={HEALTH_TONES[row.health_state] ?? 'neutral'}>
@@ -160,7 +163,7 @@ export function EntryCandidatesDrawer({
               {computedMode === 'random' || computedMode === 'sticky' ? (
                 items.length === 0 ? (
                   <p className="rounded-md border border-border bg-surface-muted px-3 py-2 text-sm text-text-muted">
-                    当前没有可用候选：可能节点都还没测过速、都超过延迟上限，或全部落在上面那批「未进引擎」里。
+                    当前没有可用候选：可能节点都还没测过速、都超过延迟上限、被国家或 IP 版本条件排除，或全部落在上面那批「未进引擎」里。
                   </p>
                 ) : (
                   <div className="overflow-x-auto rounded-md border border-border">
@@ -178,6 +181,9 @@ export function EntryCandidatesDrawer({
                           </th>
                           <th scope="col" className="px-3 py-2 font-medium">
                             国家
+                          </th>
+                          <th scope="col" className="px-3 py-2 font-medium">
+                            出口 IP
                           </th>
                           <th scope="col" className="px-3 py-2 font-medium">
                             协议

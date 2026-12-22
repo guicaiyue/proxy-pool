@@ -211,12 +211,14 @@ func autoChainConfigInt(v any) int {
 
 func autoChainNodeMatches(cfg domain.NodeConfig, filter domain.Filter) bool {
 	route := domain.NodeRoute{
-		Key:       cfg.Key,
-		Protocol:  cfg.Protocol,
-		Country:   cfg.Country,
-		SourceIDs: cfg.SourceIDs,
-		Tags:      cfg.Tags,
-		Disabled:  cfg.Disabled,
+		Key:         cfg.Key,
+		Protocol:    cfg.Protocol,
+		Country:     cfg.Country,
+		ExitCountry: cfg.ExitCountry,
+		ExitIP:      cfg.ExitIP,
+		SourceIDs:   cfg.SourceIDs,
+		Tags:        cfg.Tags,
+		Disabled:    cfg.Disabled,
 	}
 	// Unknown health is usable for Filter.Matches, so the filter only decides
 	// membership; actual health is a separate prior/runtime gate.
@@ -306,12 +308,14 @@ func nodeRoutesFromConfigs(configs []domain.NodeConfig) []domain.NodeRoute {
 	out := make([]domain.NodeRoute, 0, len(configs))
 	for _, cfg := range configs {
 		out = append(out, domain.NodeRoute{
-			Key:       cfg.Key,
-			Protocol:  cfg.Protocol,
-			Country:   cfg.Country,
-			SourceIDs: cfg.SourceIDs,
-			Tags:      cfg.Tags,
-			Disabled:  cfg.Disabled,
+			Key:         cfg.Key,
+			Protocol:    cfg.Protocol,
+			Country:     cfg.Country,
+			ExitCountry: cfg.ExitCountry,
+			ExitIP:      cfg.ExitIP,
+			SourceIDs:   cfg.SourceIDs,
+			Tags:        cfg.Tags,
+			Disabled:    cfg.Disabled,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })

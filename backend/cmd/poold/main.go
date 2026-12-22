@@ -157,7 +157,13 @@ func run(args []string) int {
 	mgr := runtime.NewManager(builder, rtOpts)
 
 	// --- entry listeners (SOCKS5 + HTTP CONNECT) ---
-	entryMgr := entry.NewManager(mgr, mgr.Dial, entry.Options{
+	entryMgr := entry.NewManager(mgr, func(ctx context.Context, entryID int64, username, network, host string, port uint16) (entry.DialResult, error) {
+		conn, route, err := mgr.DialWithRoute(ctx, entryID, username, network, host, port)
+		if err != nil {
+			return entry.DialResult{}, err
+		}
+		return entry.DialResult{Conn: conn, Route: route}, nil
+	}, entry.Options{
 		OnChange: func(d entry.Detail) {
 			logger.Info("entry listener changed", "entry_id", d.EntryID, "state", string(d.State), "code", d.Code, "error", d.Error)
 			publishLog(bus, clock, "info", "entry listener changed", map[string]any{
@@ -204,6 +210,7 @@ func run(args []string) int {
 		Geo:             geoResolver,
 		Scheduler:       sch,
 		Bus:             bus,
+		Connections:     entryMgr,
 		Logger:          logger,
 	})
 	if err != nil {
@@ -217,12 +224,13 @@ func run(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Seed the system category's single port before the first policy publish so
-	// the low-latency entry is part of the initial engine generation.
-	if created, err := a.Entries.EnsureSystemEntry(ctx); err != nil {
-		logger.Warn("ensure system low-latency entry failed", "error", err)
-	} else if created {
-		logger.Info("created system low-latency entry")
+	// Seed the system category's permanent ports (low latency plus the region
+	// buckets) before the first policy publish so they are part of the initial
+	// engine generation.
+	if created, err := a.Entries.EnsureSystemEntries(ctx); err != nil {
+		logger.Warn("ensure system port entries failed", "error", err, "created", created)
+	} else if len(created) > 0 {
+		logger.Info("created system port entries", "slots", created)
 	}
 
 	// Publish the persisted policy/health and compile the initial engine

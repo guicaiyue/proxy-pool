@@ -12,6 +12,7 @@ import type {
   EntryCategory,
   EntryCreate,
   NodeBase,
+  NodeDetail,
   Operation,
   Zone,
 } from '../api';
@@ -21,9 +22,11 @@ type CatalogSnapshot = components['schemas']['CatalogSnapshot'];
 
 const EMPTY_FILTER: Entry['filter'] = {
   countries: [],
+  exclude_countries: [],
   protocols: [],
   source_ids: [],
   tags: [],
+  ip_families: [],
 };
 
 const HEALTH = {
@@ -48,6 +51,7 @@ function makeEntry(overrides: Partial<Entry> = {}): Entry {
     mode: 'random',
     strategy: 'rotate',
     filter: EMPTY_FILTER,
+    system_slot: '',
     category_id: null,
     chain_id: null,
     listener: { state: 'running', error: '', since: '2026-12-18T00:00:00Z' },
@@ -115,6 +119,57 @@ function makeNode(overrides: Partial<NodeBase> = {}): NodeBase {
     first_seen_at: '2026-12-18T00:00:00Z',
     last_seen_at: '2026-12-18T00:00:00Z',
     revision: 'node-1',
+    ...overrides,
+  };
+}
+
+function makeNodeDetail(overrides: Partial<NodeDetail> = {}): NodeDetail {
+  return {
+    key: 'nk_tokyo',
+    name: '东京 01',
+    protocol: 'vmess',
+    server: '203.0.113.10',
+    port: 443,
+    transport: {
+      type: 'ws',
+      path: '/ws',
+      host: 'example.com',
+      service_name: '',
+    },
+    security: { type: 'tls', sni: 'example.com' },
+    sources: [{ source_id: 1, present: true }],
+    country: 'JP',
+    country_source: 'profile',
+    disabled: false,
+    tags: ['jp'],
+    note: '',
+    dns_servers: [],
+    first_seen_at: '2026-12-18T00:00:00Z',
+    last_seen_at: '2026-12-18T00:00:00Z',
+    revision: 'node-1',
+    health: { ...HEALTH, latency_ms: 120 },
+    profile: {
+      exit_ip: '118.167.211.143',
+      country: 'JP',
+      city: 'Tokyo',
+      asn: 2497,
+      org: 'Chunghwa Telecom',
+      network_type: 'residential',
+      geo_source: 'ip-api',
+      hosting: false,
+      proxy: false,
+      purity: {
+        score: 100,
+        label: 'clean',
+        factors: [],
+        rules_version: 'purity-v1',
+      },
+      updated_at: '2026-12-18T00:00:00Z',
+    },
+    quality_tier: 2,
+    quality_score: 87,
+    quality_reason: '稳定',
+    quality_updated_at: '2026-12-18T00:00:00Z',
     ...overrides,
   };
 }
@@ -358,6 +413,13 @@ describe('PortsPage', () => {
     const countries = within(dialog).getByLabelText('国家/地区');
     await user.click(countries);
     await user.type(countries, ', HK');
+    await user.type(
+      within(dialog).getByLabelText('排除国家/地区'),
+      'SG',
+    );
+    await user.click(
+      within(dialog).getByRole('checkbox', { name: '只纳入 IPv4 出口' }),
+    );
     await user.type(within(dialog).getByLabelText('协议'), 'vless');
     await user.type(within(dialog).getByLabelText('来源 ID'), '2, 3');
     await user.type(within(dialog).getByLabelText('标签'), 'edge, hk');
@@ -374,9 +436,11 @@ describe('PortsPage', () => {
       category_id: null,
       filter: {
         countries: ['JP', 'HK'],
+        exclude_countries: ['SG'],
         protocols: ['vless'],
         source_ids: [2, 3],
         tags: ['edge', 'hk'],
+        ip_families: ['v4'],
         max_latency_ms: null,
       },
     });
@@ -477,6 +541,9 @@ describe('PortsPage', () => {
           }),
         ),
       ),
+      mockHttp.get('/api/v1/nodes/{key}', ({ response }) =>
+        response(200).json(makeNodeDetail()),
+      ),
       mockHttp.post(
         '/api/v1/entries/{id}/accounts/{accountId}/reveal',
         ({ response }) =>
@@ -504,9 +571,15 @@ describe('PortsPage', () => {
       name: '账号管理 · 指定入口',
     });
     expect(await within(drawer).findByText('alice')).toBeInTheDocument();
-    expect(
-      await within(drawer).findByText(/东京 01（nk_tokyo）/),
-    ).toBeInTheDocument();
+    expect(await within(drawer).findByText('东京 01')).toBeInTheDocument();
+    expect(within(drawer).getByText('nk_tokyo')).toBeInTheDocument();
+    // The node resource fills in what the snapshot lacks: exit IP/country,
+    // current latency and quality.
+    expect(within(drawer).getByText('118.167.211.143')).toBeInTheDocument();
+    expect(within(drawer).getByText(/国家 JP/)).toBeInTheDocument();
+    expect(within(drawer).getByText('120 ms')).toBeInTheDocument();
+    expect(within(drawer).getByText('87 · T2')).toBeInTheDocument();
+    expect(within(drawer).getByText('100 干净')).toBeInTheDocument();
     expect(
       within(drawer).getByText(/specify 模式按账号的 target/),
     ).toBeInTheDocument();

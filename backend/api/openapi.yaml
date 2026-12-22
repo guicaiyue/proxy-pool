@@ -185,6 +185,44 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/InternalError'
+  /api/v1/connections:
+    get:
+      operationId: listConnections
+      summary: Live entry connections (active first, bounded closed history)
+      responses:
+        '200':
+          description: Connections
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConnectionList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/connections/{id}/close:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
+    post:
+      operationId: closeConnection
+      summary: Close one active connection
+      responses:
+        '204':
+          description: Closing
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
   /api/v1/logs:
     get:
       operationId: listLogs
@@ -2113,6 +2151,26 @@ components:
         - $ref: '#/components/schemas/Filter'
         - type: object
           properties:
+            exclude_countries:
+              type: array
+              items:
+                type: string
+              description: >-
+                ISO 3166 alpha-2 codes removed from the candidate set. The
+                compared country is the node's configured country, else its
+                measured exit country; a node with neither is not excluded by
+                this list. An excluded code may not also appear in `countries`.
+            ip_families:
+              type: array
+              items:
+                type: string
+                enum: [v4, v6]
+              description: >-
+                Entry-only IP-family gate on the measured exit IP: a node is a
+                candidate only when its exit IP belongs to one of the listed
+                families. Nodes without a measured exit IP are excluded. Unset
+                means no family constraint. Use `[v4]` for programs that cannot
+                reach IPv6 exits.
             max_latency_ms:
               type: integer
               format: int64
@@ -2162,6 +2220,7 @@ components:
         - revision
         - created_at
         - updated_at
+        - system_slot
       properties:
         id:
           type: integer
@@ -2182,6 +2241,11 @@ components:
           $ref: '#/components/schemas/Strategy'
         filter:
           $ref: '#/components/schemas/EntryFilter'
+        system_slot:
+          type: string
+          description: >-
+            Stable key of a permanent system port entry (low_latency, hk, sg,
+            tw, us, jp, other). Empty for ordinary entries; read-only.
         category_id:
           type: integer
           format: int64
@@ -2224,7 +2288,8 @@ components:
           type: boolean
           description: >-
             System categories are seeded by the server, cannot be deleted, and
-            always keep at least one port entry.
+            own the permanent system ports (one per system_slot); their entries
+            cannot be deleted or moved out.
         sort_order:
           type: integer
         revision:
@@ -2263,7 +2328,7 @@ components:
           description: Unique category name, 1..64 characters.
     EntryCandidate:
       type: object
-      required: [node_key, name, protocol, country, latency_ms, health_state, checked_at]
+      required: [node_key, name, protocol, country, ip_family, latency_ms, health_state, checked_at]
       properties:
         node_key:
           type: string
@@ -2273,6 +2338,11 @@ components:
           type: string
         country:
           type: string
+        ip_family:
+          type: string
+          description: >-
+            Family of the node's measured exit IP; empty when the node has no
+            exit profile yet.
         latency_ms:
           type: integer
           format: int64
@@ -3345,6 +3415,101 @@ components:
         latest_seq:
           type: integer
           format: int64
+    ConnectionState:
+      type: string
+      enum: [active, closed]
+    DialRoute:
+      type: object
+      required: [node_key, chain_id, path_key, tag, country]
+      properties:
+        node_key:
+          type: string
+        chain_id:
+          type: integer
+          format: int64
+          nullable: true
+          description: Null when the connection did not route through a chain.
+        path_key:
+          type: string
+        tag:
+          type: string
+        country:
+          type: string
+          description: Effective exit country (configured, else measured) at dial time.
+    Connection:
+      type: object
+      required:
+        - id
+        - entry_id
+        - listen_addr
+        - client_addr
+        - username
+        - protocol
+        - network
+        - host
+        - port
+        - route
+        - state
+        - error
+        - started_at
+        - closed_at
+        - bytes_up
+        - bytes_down
+      properties:
+        id:
+          type: integer
+          format: int64
+        entry_id:
+          type: integer
+          format: int64
+        listen_addr:
+          type: string
+        client_addr:
+          type: string
+        username:
+          type: string
+          description: Account username when the client supplied/authenticated one.
+        protocol:
+          type: string
+          enum: [socks5, http]
+        network:
+          type: string
+        host:
+          type: string
+        port:
+          type: integer
+          minimum: 0
+          maximum: 65535
+        route:
+          $ref: '#/components/schemas/DialRoute'
+        state:
+          $ref: '#/components/schemas/ConnectionState'
+        error:
+          type: string
+        started_at:
+          type: string
+          format: date-time
+        closed_at:
+          type: string
+          format: date-time
+          nullable: true
+        bytes_up:
+          type: integer
+          format: int64
+        bytes_down:
+          type: integer
+          format: int64
+    ConnectionList:
+      type: object
+      required: [items, active]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Connection'
+        active:
+          type: integer
+          description: Number of items still active.
     LogEntry:
       type: object
       required: [seq, at, level, message]

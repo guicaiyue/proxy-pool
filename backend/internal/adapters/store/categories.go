@@ -159,7 +159,10 @@ func (s *Store) ensureSystemCategory(ctx context.Context) error {
 	var id int64
 	err := s.w.QueryRowContext(ctx, `SELECT id FROM entry_categories WHERE system = 1`).Scan(&id)
 	if err == nil {
-		return nil
+		// Databases seeded before permanent system slots existed keep one
+		// unlabelled low-latency entry in the system category; adopt it as the
+		// low_latency slot so the first start does not add a second one.
+		return s.adoptLegacyLowLatencySlot(ctx, id)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("store: read system category: %w", mapDBErr(err))
@@ -185,4 +188,20 @@ func (s *Store) ensureSystemCategory(ctx context.Context) error {
 		}
 	}
 	return fmt.Errorf("store: seed system category: %w", seedErr)
+}
+
+// adoptLegacyLowLatencySlot labels the oldest unlabelled entry of the system
+// category as the low_latency slot. It is idempotent and does nothing once a
+// low_latency entry exists or the system category has no entries yet.
+func (s *Store) adoptLegacyLowLatencySlot(ctx context.Context, systemID int64) error {
+	_, err := s.w.ExecContext(ctx, `UPDATE entries SET system_slot = 'low_latency'
+		WHERE id = (
+			SELECT MIN(e.id) FROM entries e
+			WHERE e.category_id = ? AND e.system_slot = ''
+		)
+		AND NOT EXISTS (SELECT 1 FROM entries e2 WHERE e2.system_slot = 'low_latency')`, systemID)
+	if err != nil {
+		return fmt.Errorf("store: adopt legacy system entry: %w", mapDBErr(err))
+	}
+	return nil
 }

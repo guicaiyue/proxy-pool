@@ -43,11 +43,15 @@ interface EntryFormValues {
   chain_id: string;
   category_id: string;
   countries: string;
+  exclude_countries: string;
   protocols: string;
   source_ids: string;
   tags: string;
+  ip_families: IPFamily[];
   max_latency_ms: string;
 }
+
+type IPFamily = 'v4' | 'v6';
 
 function csvTokens(value: string): string[] {
   return [
@@ -95,9 +99,11 @@ const entryFormSchema = z
     chain_id: z.string(),
     category_id: z.string(),
     countries: z.string(),
+    exclude_countries: z.string(),
     protocols: z.string(),
     source_ids: z.string(),
     tags: z.string(),
+    ip_families: z.array(z.enum(['v4', 'v6'])),
     max_latency_ms: z.string(),
   })
   .superRefine((value, ctx) => {
@@ -133,6 +139,26 @@ const entryFormSchema = z
         message: '来源 ID 必须是用逗号分隔的正整数',
       });
     }
+    const allowed = csvTokens(value.countries).map((code) => code.toUpperCase());
+    const excluded = csvTokens(value.exclude_countries);
+    for (const code of excluded) {
+      if (code.length !== 2) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['exclude_countries'],
+          message: '排除国家/地区必须是用逗号分隔的两位国家代码',
+        });
+        break;
+      }
+      if (allowed.includes(code.toUpperCase())) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['exclude_countries'],
+          message: `${code.toUpperCase()} 同时出现在允许与排除列表里`,
+        });
+        break;
+      }
+    }
   });
 
 export interface EntryFormPreset {
@@ -156,9 +182,11 @@ function entryToFormValues(entry: Entry | null, preset?: EntryFormPreset): Entry
     category_id:
       entry?.category_id != null ? String(entry.category_id) : '',
     countries: entry?.filter.countries.join(', ') ?? '',
+    exclude_countries: (entry?.filter.exclude_countries ?? []).join(', '),
     protocols: entry?.filter.protocols.join(', ') ?? '',
     source_ids: entry?.filter.source_ids.join(', ') ?? '',
     tags: entry?.filter.tags.join(', ') ?? '',
+    ip_families: (entry?.filter.ip_families ?? []) as IPFamily[],
     max_latency_ms:
       entry?.filter.max_latency_ms != null
         ? String(entry.filter.max_latency_ms)
@@ -169,9 +197,11 @@ function entryToFormValues(entry: Entry | null, preset?: EntryFormPreset): Entry
 function buildFilter(values: EntryFormValues): EntryFilter {
   return {
     countries: csvTokens(values.countries),
+    exclude_countries: csvTokens(values.exclude_countries),
     protocols: csvTokens(values.protocols),
     source_ids: parseSourceIds(values.source_ids) ?? [],
     tags: csvTokens(values.tags),
+    ip_families: values.ip_families,
     max_latency_ms: parseLatencyLimit(values.max_latency_ms),
   };
 }
@@ -301,6 +331,13 @@ export function EntryFormDialog({
     const next = csvTokens(values.countries);
     if (!next.includes(code)) next.push(code);
     update('countries', next.join(', '));
+  }
+
+  function toggleFamily(family: IPFamily): void {
+    const next = values.ip_families.includes(family)
+      ? values.ip_families.filter((item) => item !== family)
+      : [...values.ip_families, family];
+    update('ip_families', next);
   }
 
   function handleSubmit(event: FormEvent<HTMLFormElement>): void {
@@ -630,6 +667,49 @@ export function EntryFormDialog({
                 </div>
                 <div>
                   <label
+                    htmlFor={`${idPrefix}-exclude-countries`}
+                    className={LABEL_CLASS}
+                  >
+                    排除国家/地区
+                  </label>
+                  <input
+                    id={`${idPrefix}-exclude-countries`}
+                    name="exclude_countries"
+                    type="text"
+                    value={values.exclude_countries}
+                    onChange={(event) =>
+                      update('exclude_countries', event.target.value)
+                    }
+                    aria-invalid={
+                      fieldErrors.exclude_countries ? true : undefined
+                    }
+                    aria-describedby={
+                      fieldErrors.exclude_countries
+                        ? `${idPrefix}-exclude-countries-error`
+                        : `${idPrefix}-exclude-countries-hint`
+                    }
+                    className={`${INPUT_CLASS} mt-1`}
+                    placeholder="例如：HK, SG"
+                    autoComplete="off"
+                  />
+                  {fieldErrors.exclude_countries ? (
+                    <p
+                      id={`${idPrefix}-exclude-countries-error`}
+                      className="mt-1 text-xs text-danger"
+                    >
+                      {fieldErrors.exclude_countries}
+                    </p>
+                  ) : (
+                    <p
+                      id={`${idPrefix}-exclude-countries-hint`}
+                      className="mt-1 text-xs text-text-muted"
+                    >
+                      命中的节点会被剔除；地区未知的节点不会被排除（「其它地区」口靠这一条收口）。
+                    </p>
+                  )}
+                </div>
+                <div>
+                  <label
                     htmlFor={`${idPrefix}-protocols`}
                     className={LABEL_CLASS}
                   >
@@ -725,6 +805,31 @@ export function EntryFormDialog({
                       只纳入最近一次测速不高于该值的节点（未测速的节点不计入）；留空不限制。
                     </p>
                   )}
+                </div>
+                <div>
+                  <span className={LABEL_CLASS}>出口 IP 版本</span>
+                  <div className="mt-1 flex flex-wrap items-center gap-4">
+                    {(['v4', 'v6'] as const).map((family) => (
+                      <label
+                        key={family}
+                        className="flex items-center gap-2 text-sm"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={values.ip_families.includes(family)}
+                          onChange={() => toggleFamily(family)}
+                          aria-label={
+                            family === 'v4' ? '只纳入 IPv4 出口' : '只纳入 IPv6 出口'
+                          }
+                          className="h-4 w-4 accent-primary"
+                        />
+                        {family === 'v4' ? 'IPv4（v4）' : 'IPv6（v6）'}
+                      </label>
+                    ))}
+                  </div>
+                  <p className="mt-1 text-xs text-text-muted">
+                    都不勾表示不限。只勾 IPv4 会剔除走 IPv6 出口的节点（有些程序用不了 IPv6）；勾选后未测出出口 IP 的节点也不计入。
+                  </p>
                 </div>
                 <div>
                   <label htmlFor={`${idPrefix}-tags`} className={LABEL_CLASS}>

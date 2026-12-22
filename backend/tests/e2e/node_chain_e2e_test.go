@@ -263,7 +263,7 @@ func newE2EStack(t *testing.T, clock app.Clock, wrap func(*probe.Prober) app.Pro
 	}
 	bus := app.NewHub(clock, st)
 	mgr := runtime.NewManager(singbox.NewBuilder(), runtime.Options{})
-	entryMgr := entry.NewManager(mgr, mgr.Dial, entry.Options{})
+	entryMgr := entry.NewManager(mgr, entryDial(mgr), entry.Options{})
 	baseProber := &probe.Prober{
 		Dialers: &probe.RuntimeDialers{Nodes: mgr, Chains: mgr, Tags: mgr},
 		Now:     clock.Now,

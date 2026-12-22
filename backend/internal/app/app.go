@@ -27,6 +27,8 @@ type Deps struct {
 	// Logger receives process debug logs (for example empty probe rounds that
 	// are deliberately not published to the durable log bus). Nil discards.
 	Logger *slog.Logger
+	// Connections exposes the live entry-connection tracker for the panel.
+	Connections ConnectionRegistry
 }
 
 // App is the composition root of the application services.
@@ -57,6 +59,7 @@ type App struct {
 	Sources       *SourceService
 	Operations    *OperationService
 	Probes        *ProbeService
+	Connections   *ConnectionService
 }
 
 // New wires the application services. It does not start background work;
@@ -102,6 +105,7 @@ func New(deps Deps) (*App, error) {
 	a.Sources = &SourceService{clock: a.clock, store: a.store, bus: a.bus, fetcher: a.fetcher, converter: a.converter, blobs: a.blobs, flight: a.flight, scheduler: a.scheduler, catalog: a.Catalog}
 	a.Operations = &OperationService{clock: a.clock, store: a.store, bus: a.bus}
 	a.Probes = &ProbeService{clock: a.clock, store: a.store, bus: a.bus, prober: a.prober, geo: a.geo, catalog: a.Catalog, nodeFlights: nodeFlights, logger: deps.Logger}
+	a.Connections = &ConnectionService{registry: deps.Connections}
 	return a, nil
 }
 

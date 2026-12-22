@@ -439,9 +439,20 @@ func (s *Store) ListNodeConfigs(ctx context.Context) ([]domain.NodeConfig, error
 	if err != nil {
 		return nil, err
 	}
+	// Exit profiles feed routing-only country and IP-family filters; a node
+	// without a profile keeps empty fields and is excluded by a set family gate.
+	profiles, err := s.nodeProfiles(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]domain.NodeConfig, 0, len(nodeRows))
 	for _, row := range nodeRows {
-		out = append(out, nodeConfigFromRow(row, sourceIDs[row.base.Key], srcDNS))
+		cfg := nodeConfigFromRow(row, sourceIDs[row.base.Key], srcDNS)
+		if p, ok := profiles[cfg.Key]; ok {
+			cfg.ExitIP = p.ExitIP
+			cfg.ExitCountry = p.Country
+		}
+		out = append(out, cfg)
 	}
 	return out, nil
 }

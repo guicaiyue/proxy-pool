@@ -8,13 +8,74 @@ import (
 )
 
 // SystemCategoryLowLatencyName is the seeded name of the system category that
-// groups low-latency ports. The name is only a default: the category is
-// identified by System, not by this string.
+// groups the permanent system ports (low latency and the region ports). The
+// name is only a default: the category is identified by System, not by this
+// string.
 const SystemCategoryLowLatencyName = "低延迟"
 
 // SystemCategoryLowLatencyMS is the latency ceiling of the system category's
-// seeded port entry: nodes measured at or below it are candidates.
+// seeded port entries: nodes measured at or below it are candidates.
 const SystemCategoryLowLatencyMS int64 = 500
+
+// System slot keys identify the permanent port entries seeded in the system
+// category. A slot is a stable identity: renaming or re-filtering an entry does
+// not make the server seed a duplicate, and a slot never moves to another
+// category. Region slots are the coarse country buckets handed to programs that
+// need one exit per region.
+const (
+	SystemSlotLowLatency   = "low_latency"
+	SystemSlotHongKong     = "hk"
+	SystemSlotSingapore    = "sg"
+	SystemSlotTaiwan       = "tw"
+	SystemSlotUnitedStates = "us"
+	SystemSlotJapan        = "jp"
+	SystemSlotOther        = "other"
+)
+
+// SystemSlot is one permanent system port: its stable key, its display name
+// fragment and the country filter it seeds. Countries is an allow list; when
+// empty, ExcludeCountries removes the region slots from the catch-all bucket
+// instead.
+type SystemSlot struct {
+	Key              string
+	Name             string
+	Countries        []string
+	ExcludeCountries []string
+	LatencyMS        int64
+}
+
+// SystemEntrySlots lists every permanent system port in seeding order. The
+// order also fixes the port allocation order on a fresh installation (the
+// lowest free port in the system window goes to the first missing slot).
+var SystemEntrySlots = []SystemSlot{
+	{Key: SystemSlotLowLatency, Name: SystemCategoryLowLatencyName, LatencyMS: SystemCategoryLowLatencyMS},
+	{Key: SystemSlotHongKong, Name: "香港", Countries: []string{"hk"}, LatencyMS: SystemCategoryLowLatencyMS},
+	{Key: SystemSlotSingapore, Name: "新加坡", Countries: []string{"sg"}, LatencyMS: SystemCategoryLowLatencyMS},
+	{Key: SystemSlotTaiwan, Name: "台湾", Countries: []string{"tw"}, LatencyMS: SystemCategoryLowLatencyMS},
+	{Key: SystemSlotUnitedStates, Name: "美国", Countries: []string{"us"}, LatencyMS: SystemCategoryLowLatencyMS},
+	{Key: SystemSlotJapan, Name: "日本", Countries: []string{"jp"}, LatencyMS: SystemCategoryLowLatencyMS},
+	{Key: SystemSlotOther, Name: "其它", ExcludeCountries: []string{"hk", "sg", "tw", "us", "jp"}, LatencyMS: SystemCategoryLowLatencyMS},
+}
+
+// SystemSlots returns the permanent system port definitions in seeding order.
+func SystemSlots() []SystemSlot {
+	out := make([]SystemSlot, len(SystemEntrySlots))
+	copy(out, SystemEntrySlots)
+	return out
+}
+
+// ValidSystemSlotKey reports whether key names a permanent system slot.
+func ValidSystemSlotKey(key string) bool {
+	if key == "" {
+		return true
+	}
+	for _, slot := range SystemEntrySlots {
+		if slot.Key == key {
+			return true
+		}
+	}
+	return false
+}
 
 // MaxEntryCategoryNameLen bounds a category name in characters.
 const MaxEntryCategoryNameLen = 64

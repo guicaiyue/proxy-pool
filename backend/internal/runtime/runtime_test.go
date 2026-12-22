@@ -628,6 +628,32 @@ func TestDialRoutesAndTracksLoad(t *testing.T) {
 	}
 }
 
+func TestDialWithRouteReportsDecisionAndCountry(t *testing.T) {
+	b := newFakeBuilder()
+	m := newTestManager(t, b, Options{})
+	p := basePolicy()
+	p.Nodes[0].Country = "jp"
+	p.Nodes[0].ExitCountry = "us"
+	m.SetPolicy(p)
+	applyBase(t, m)
+
+	conn, route, err := m.DialWithRoute(context.Background(), 1, "", "tcp", "x.example", 443)
+	if err != nil {
+		t.Fatalf("DialWithRoute: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	if route.NodeKey != "nk_a" || route.Tag != "n:nk_a" {
+		t.Fatalf("route = %+v", route)
+	}
+	// Configured country wins over the measured exit country.
+	if route.Country != "jp" {
+		t.Fatalf("route country = %q", route.Country)
+	}
+	if route.ChainID != 0 || route.PathKey != "" {
+		t.Fatalf("unexpected chain fields: %+v", route)
+	}
+}
+
 func TestApplyFailureKeepsOldEngine(t *testing.T) {
 	b := newFakeBuilder()
 	var events []EngineEvent

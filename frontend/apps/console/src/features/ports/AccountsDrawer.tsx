@@ -1,7 +1,13 @@
 import { useId, useState, type FormEvent } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Button, Badge, ErrorBanner } from './ui';
+import {
+  useMutation,
+  useQueries,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query';
+import { Button, Badge, ErrorBanner, type BadgeTone } from './ui';
 import { useEscapeKey } from './useEscapeKey';
+import { formatRelativeTime } from '../../shared/format/format';
 import {
   PORT_QUERY_KEYS,
   accountQueryOptions,
@@ -11,6 +17,7 @@ import {
   createAccount,
   deleteAccount,
   isPreconditionFailure,
+  nodeDetailQueryOptions,
   patchAccount,
   preconditionMessage,
   revealAccountPassword,
@@ -22,6 +29,7 @@ import {
   type AccountTarget,
   type Chain,
   type Entry,
+  type NodeDetail,
   type NodeBase,
 } from './api';
 import {
@@ -34,6 +42,180 @@ import {
 const INPUT_CLASS =
   'w-full rounded-md border border-border bg-surface px-3 py-1.5 text-sm text-text outline-none placeholder:text-text-muted/70 focus:border-primary focus:ring-2 focus:ring-primary/20 disabled:opacity-60';
 const LABEL_CLASS = 'block text-sm font-medium text-text';
+
+const NETWORK_TYPE_LABELS: Record<string, string> = {
+  residential: '家宽',
+  datacenter: '机房',
+  mobile: '移动',
+  proxy: '代理',
+  unknown: '未知',
+};
+
+const HEALTH_LABELS: Record<string, string> = {
+  healthy: '正常',
+  degraded: '降级',
+  unknown: '未知',
+  down: '不可用',
+};
+
+const HEALTH_TONES: Record<string, BadgeTone> = {
+  healthy: 'success',
+  degraded: 'warning',
+  unknown: 'neutral',
+  down: 'danger',
+};
+
+const PURITY_LABELS: Record<string, string> = {
+  clean: '干净',
+  moderate: '一般',
+  suspicious: '可疑',
+  poor: '差',
+};
+
+const TIER_LABELS: Record<number, string> = {
+  1: 'T1',
+  2: 'T2',
+  3: 'T3',
+};
+
+const TIER_TONES: Record<number, BadgeTone> = {
+  1: 'success',
+  2: 'info',
+  3: 'danger',
+};
+
+function ipFamilyOf(exitIp: string): string {
+  if (!exitIp) return '';
+  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(exitIp)) return 'IPv4';
+  if (exitIp.includes(':')) return 'IPv6';
+  return '';
+}
+
+function latencyTone(latencyMs: number | null): BadgeTone {
+  if (latencyMs == null) return 'neutral';
+  if (latencyMs <= 200) return 'success';
+  if (latencyMs <= 500) return 'info';
+  return 'warning';
+}
+
+function purityTone(score: number): BadgeTone {
+  if (score >= 80) return 'success';
+  if (score >= 60) return 'info';
+  if (score >= 40) return 'warning';
+  return 'danger';
+}
+
+/**
+ * Target node card for one specify account. The node detail carries the exit
+ * IP/country, health latency and quality tier; the snapshot only has the name,
+ * so the caller fetches one detail per distinct target node key.
+ */
+function NodeTargetSummary({
+  nodeKey,
+  label = '目标',
+  fallbackName,
+  node,
+  pending,
+  failed,
+}: {
+  nodeKey: string;
+  label?: string;
+  fallbackName?: string;
+  node?: NodeDetail;
+  pending: boolean;
+  failed: boolean;
+}) {
+  const name = node?.name || fallbackName;
+  const profile = node?.profile ?? null;
+  const exitIp = profile?.exit_ip ?? '';
+  const family = ipFamilyOf(exitIp);
+  const country = profile?.country || node?.country || '';
+  const network = profile?.network_type ?? '';
+  const latency = node?.health?.latency_ms ?? null;
+  const healthState = node?.health?.state ?? 'unknown';
+  const checkedAt = node?.health?.checked_at ?? null;
+  const tier = node?.quality_tier ?? null;
+  const qualityScore = node?.quality_score ?? null;
+  const qualityReason = node?.quality_reason ?? '';
+  const purity = profile?.purity;
+  const asn = profile?.asn ?? 0;
+  const org = profile?.org ?? '';
+
+  return (
+    <div className="mt-1 space-y-1">
+      <p className="break-words text-xs text-text-muted">
+        {label}：
+        <span className="text-text">{name || '节点'}</span>
+        <span className="ml-1 font-mono">{nodeKey}</span>
+        {node?.disabled ? (
+          <Badge tone="warning" className="ml-1">
+            节点已停用
+          </Badge>
+        ) : null}
+      </p>
+      {node ? (
+        <>
+          <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-text-muted">
+            <span>
+              出口{' '}
+              <span className="font-mono text-text">{exitIp || '未测出'}</span>
+              {family ? ` · ${family}` : ''}
+            </span>
+            <span>国家 {country || '未测出'}</span>
+            {network ? (
+              <span>{NETWORK_TYPE_LABELS[network] ?? network}</span>
+            ) : null}
+            {asn ? (
+              <span className="max-w-full truncate" title={`AS${asn} ${org}`}>
+                AS{asn}
+                {org ? ` ${org}` : ''}
+              </span>
+            ) : null}
+          </p>
+          <p className="flex flex-wrap items-center gap-1.5 text-xs">
+            <Badge tone={latencyTone(latency)}>
+              {latency == null ? '未测速' : `${latency} ms`}
+            </Badge>
+            <Badge tone={HEALTH_TONES[healthState] ?? 'neutral'}>
+              {HEALTH_LABELS[healthState] ?? healthState}
+            </Badge>
+            {checkedAt ? (
+              <span className="text-text-muted">
+                测于 {formatRelativeTime(checkedAt)}
+              </span>
+            ) : null}
+            <span className="text-text-muted">质量</span>
+            <span title={qualityReason || undefined}>
+              <Badge tone={tier != null ? (TIER_TONES[tier] ?? 'neutral') : 'neutral'}>
+                {qualityScore != null
+                  ? `${Math.round(qualityScore)}${
+                      tier != null ? ` · ${TIER_LABELS[tier] ?? `T${tier}`}` : ''
+                    }`
+                  : '未评'}
+              </Badge>
+            </span>
+            {purity ? (
+              <>
+                <span className="text-text-muted">纯度</span>
+                <Badge tone={purityTone(purity.score)}>
+                  {purity.score} {PURITY_LABELS[purity.label] ?? purity.label}
+                </Badge>
+              </>
+            ) : null}
+          </p>
+        </>
+      ) : (
+        <p className="text-xs text-text-muted">
+          {pending
+            ? '节点信息加载中…'
+            : failed
+              ? '节点信息不可用（节点可能已被移出或删除）'
+              : '节点信息不可用'}
+        </p>
+      )}
+    </div>
+  );
+}
 
 interface ShownSecret {
   accountId: number;
@@ -448,6 +630,45 @@ export function AccountsDrawer({
   const nodeNames = new Map(nodes.map((node) => [node.key, node.name]));
   const chainById = new Map(chains.map((chain) => [chain.id, chain]));
 
+  // One detail request per distinct specify target node: the snapshot only has
+  // the name, while the exit IP/country, latency and quality live on the node
+  // resource.
+  const targetNodeKeys: string[] = [];
+  if (entry.mode === 'specify') {
+    const seen = new Set<string>();
+    for (const account of accounts) {
+      let key = '';
+      const target = account.target;
+      if (target?.kind === 'node') {
+        key = target.node_key ?? '';
+      } else if (target?.kind === 'chain' && target.chain_id != null) {
+        const chain = chainById.get(target.chain_id);
+        if (chain && (chain.mode ?? 'fixed') === 'node') {
+          key = chain.landing_node_key ?? '';
+        }
+      }
+      if (key && !seen.has(key)) {
+        seen.add(key);
+        targetNodeKeys.push(key);
+      }
+    }
+  }
+  const targetNodeQueries = useQueries({
+    queries: targetNodeKeys.map((key) => nodeDetailQueryOptions(key)),
+  });
+  const targetNodeState = new Map<
+    string,
+    { node?: NodeDetail; pending: boolean; failed: boolean }
+  >();
+  targetNodeKeys.forEach((key, index) => {
+    const result = targetNodeQueries[index];
+    targetNodeState.set(key, {
+      node: result?.data,
+      pending: result?.isPending ?? false,
+      failed: result?.isError ?? false,
+    });
+  });
+
   useEscapeKey(onClose);
 
   function formatTarget(target: AccountTarget | null): string {
@@ -673,6 +894,27 @@ export function AccountsDrawer({
           <ul className="space-y-2">
             {accounts.map((account) => {
               const rowBusy = secretBusyId === account.id;
+              const targetNodeKey =
+                account.target?.kind === 'node'
+                  ? (account.target.node_key ?? '')
+                  : '';
+              const targetNode = targetNodeKey
+                ? targetNodeState.get(targetNodeKey)
+                : undefined;
+              const chainTarget =
+                account.target?.kind === 'chain' &&
+                account.target.chain_id != null
+                  ? chainById.get(account.target.chain_id)
+                  : undefined;
+              const landingNodeKey =
+                !targetNodeKey &&
+                chainTarget &&
+                (chainTarget.mode ?? 'fixed') === 'node'
+                  ? (chainTarget.landing_node_key ?? '')
+                  : '';
+              const landingNode = landingNodeKey
+                ? targetNodeState.get(landingNodeKey)
+                : undefined;
               return (
                 <li
                   key={account.id}
@@ -691,12 +933,34 @@ export function AccountsDrawer({
                           <Badge tone="warning">缺少 target</Badge>
                         ) : null}
                       </div>
-                      <p className="mt-1 break-words text-xs text-text-muted">
-                        目标：{formatTarget(account.target)}
-                        {entry.mode === 'specify' && !account.target
-                          ? '（specify 模式缺少 target，账号不可用）'
-                          : ''}
-                      </p>
+                      {targetNodeKey ? (
+                        <NodeTargetSummary
+                          nodeKey={targetNodeKey}
+                          fallbackName={nodeNames.get(targetNodeKey)}
+                          node={targetNode?.node}
+                          pending={targetNode?.pending ?? false}
+                          failed={targetNode?.failed ?? false}
+                        />
+                      ) : (
+                        <>
+                          <p className="mt-1 break-words text-xs text-text-muted">
+                            目标：{formatTarget(account.target)}
+                            {entry.mode === 'specify' && !account.target
+                              ? '（specify 模式缺少 target，账号不可用）'
+                              : ''}
+                          </p>
+                          {landingNodeKey ? (
+                            <NodeTargetSummary
+                              label="落地节点"
+                              nodeKey={landingNodeKey}
+                              fallbackName={nodeNames.get(landingNodeKey)}
+                              node={landingNode?.node}
+                              pending={landingNode?.pending ?? false}
+                              failed={landingNode?.failed ?? false}
+                            />
+                          ) : null}
+                        </>
+                      )}
                     </div>
                     <div className="flex flex-wrap gap-1.5">
                       <Button

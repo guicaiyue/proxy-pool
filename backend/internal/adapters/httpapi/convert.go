@@ -261,6 +261,13 @@ func entryFilterToGen(f domain.Filter) gen.EntryFilter {
 		SourceIds: base.SourceIds,
 		Tags:      base.Tags,
 	}
+	exclude := append([]string{}, f.ExcludeCountries...)
+	out.ExcludeCountries = &exclude
+	families := make([]gen.EntryFilterIpFamilies, 0, len(f.IPFamilies))
+	for _, family := range f.IPFamilies {
+		families = append(families, gen.EntryFilterIpFamilies(family))
+	}
+	out.IpFamilies = &families
 	if f.MaxLatencyMS != nil {
 		latency := *f.MaxLatencyMS
 		out.MaxLatencyMs = &latency
@@ -277,6 +284,14 @@ func entryFilterFromGen(f *gen.EntryFilter) *domain.Filter {
 		Protocols: append([]string(nil), f.Protocols...),
 		SourceIDs: append([]int64(nil), f.SourceIds...),
 		Tags:      append([]string(nil), f.Tags...),
+	}
+	if f.ExcludeCountries != nil {
+		out.ExcludeCountries = append([]string(nil), (*f.ExcludeCountries)...)
+	}
+	if f.IpFamilies != nil {
+		for _, family := range *f.IpFamilies {
+			out.IPFamilies = append(out.IPFamilies, string(family))
+		}
 	}
 	if f.MaxLatencyMs != nil {
 		latency := *f.MaxLatencyMs
@@ -297,6 +312,7 @@ func entryToGen(e domain.Entry) gen.Entry {
 		Mode:       mode,
 		Strategy:   strategy,
 		Filter:     entryFilterToGen(e.Filter),
+		SystemSlot: e.SystemSlot,
 		CategoryId: e.CategoryID,
 		ChainId:    e.ChainID,
 		Listener:   listenerToGen(e.Listener),
@@ -318,6 +334,7 @@ func entryCandidatesToGen(c app.EntryCandidates) gen.EntryCandidates {
 			Name:        row.Name,
 			Protocol:    row.Protocol,
 			Country:     row.Country,
+			IpFamily:    row.IPFamily,
 			LatencyMs:   row.LatencyMS,
 			HealthState: state,
 			CheckedAt:   row.CheckedAt,

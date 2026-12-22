@@ -43,8 +43,9 @@ type testEnv struct {
 }
 
 type envOptions struct {
-	deps func(*Deps)
-	bus  app.EventBus
+	deps        func(*Deps)
+	bus         app.EventBus
+	connections app.ConnectionRegistry
 }
 
 func newTestEnv(t *testing.T, opts ...func(*envOptions)) *testEnv {
@@ -60,7 +61,7 @@ func newTestEnv(t *testing.T, opts ...func(*envOptions)) *testEnv {
 	if o.bus != nil {
 		bus = o.bus
 	}
-	a, err := app.New(app.Deps{Clock: clock, Store: st, Bus: bus})
+	a, err := app.New(app.Deps{Clock: clock, Store: st, Bus: bus, Connections: o.connections})
 	if err != nil {
 		t.Fatalf("app.New: %v", err)
 	}

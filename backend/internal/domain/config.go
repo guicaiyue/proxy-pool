@@ -12,8 +12,13 @@ type NodeConfig struct {
 	Transport Transport
 	Security  Security
 	Country   string
-	Tags      []string
-	Disabled  bool
+	// ExitCountry and ExitIP come from the node's last measured exit profile.
+	// They are read-only routing inputs: country filters fall back to
+	// ExitCountry when Country is empty, and IP-family filters read ExitIP.
+	ExitCountry string
+	ExitIP      string
+	Tags        []string
+	Disabled    bool
 	// DNSServers is the effective DNS server list for this node (node
 	// override, else the first present source with a non-empty list, else
 	// empty to inherit the global setting).

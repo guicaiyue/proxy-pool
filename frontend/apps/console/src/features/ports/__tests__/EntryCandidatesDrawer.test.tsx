@@ -9,9 +9,11 @@ import { EntryCandidatesDrawer } from '../EntryCandidatesDrawer';
 
 const EMPTY_FILTER: Entry['filter'] = {
   countries: [],
+  exclude_countries: [],
   protocols: [],
   source_ids: [],
   tags: [],
+  ip_families: [],
 };
 
 function makeEntry(overrides: Partial<Entry> = {}): Entry {
@@ -24,6 +26,7 @@ function makeEntry(overrides: Partial<Entry> = {}): Entry {
     mode: 'random',
     strategy: 'least_conn',
     filter: EMPTY_FILTER,
+    system_slot: '',
     category_id: null,
     chain_id: null,
     listener: { state: 'running', error: '', since: null },
@@ -73,6 +76,7 @@ describe('EntryCandidatesDrawer', () => {
           name: 'Fast 01',
           protocol: 'vless',
           country: 'JP',
+          ip_family: 'v4',
           latency_ms: 120,
           health_state: 'healthy',
           checked_at: '2026-12-21T00:00:00Z',
@@ -82,6 +86,7 @@ describe('EntryCandidatesDrawer', () => {
           name: 'Mid 01',
           protocol: 'ss',
           country: 'HK',
+          ip_family: 'v6',
           latency_ms: 430,
           health_state: 'degraded',
           checked_at: null,

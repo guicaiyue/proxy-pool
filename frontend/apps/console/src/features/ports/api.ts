@@ -24,6 +24,8 @@ export type AccountSecret = components['schemas']['AccountSecret'];
 export type Chain = components['schemas']['Chain'];
 export type Zone = components['schemas']['Zone'];
 export type NodeBase = components['schemas']['NodeBase'];
+/** Full node record: health, exit profile and quality fields. */
+export type NodeDetail = components['schemas']['Node'];
 export type Operation = components['schemas']['Operation'];
 export type OperationState = components['schemas']['OperationState'];
 export type CatalogSnapshot = components['schemas']['CatalogSnapshot'];
@@ -41,6 +43,7 @@ export const PORT_QUERY_KEYS = {
   account: (entryId: number, accountId: number) =>
     ['ports', 'account', entryId, accountId] as const,
   operation: (operationId: string) => ['ports', 'operation', operationId] as const,
+  node: (key: string) => ['ports', 'node', key] as const,
 };
 
 const PAGE_LIMIT = 200;
@@ -183,6 +186,26 @@ export const snapshotQueryOptions = queryOptions({
   queryFn: fetchSnapshot,
   staleTime: 30_000,
 });
+
+export async function fetchNodeDetail(key: string): Promise<NodeDetail> {
+  const result = await apiClient.raw.GET('/api/v1/nodes/{key}', {
+    params: { path: { key } },
+  });
+  return apiClient.unwrap(result);
+}
+
+/**
+ * Per-node detail for account targets. A 404 is expected when a target node
+ * was removed, so failed lookups are not retried; callers render a fallback.
+ */
+export function nodeDetailQueryOptions(key: string) {
+  return queryOptions({
+    queryKey: PORT_QUERY_KEYS.node(key),
+    queryFn: () => fetchNodeDetail(key),
+    staleTime: 10_000,
+    retry: false,
+  });
+}
 
 export function accountsQueryOptions(entryId: number) {
   return queryOptions({

@@ -2,6 +2,7 @@ package domain
 
 import (
 	"fmt"
+	"net/netip"
 	"sort"
 	"strings"
 	"time"
@@ -47,9 +48,18 @@ func (s Strategy) Valid() bool {
 // Filter restricts the candidate nodes of an entry.
 type Filter struct {
 	Countries []string
-	Protocols []string
-	SourceIDs []int64
-	Tags      []string
+	// ExcludeCountries removes nodes whose effective country (configured
+	// country, else the measured exit country) is in the list. A node with an
+	// unknown country is not excluded: only a positive match removes it.
+	ExcludeCountries []string
+	Protocols        []string
+	SourceIDs        []int64
+	Tags             []string
+	// IPFamilies restricts candidates to the listed families of the measured
+	// exit IP ("v4", "v6"). Empty means no family constraint; a set value also
+	// excludes nodes whose exit IP is unknown, for the same reason the latency
+	// gate does: "only IPv4 exits" cannot be answered without a measurement.
+	IPFamilies []string
 	// MaxLatencyMS gates candidates by their last measured latency. Nil means
 	// no latency constraint. A set value also excludes nodes whose latency is
 	// unknown: "below 500ms" cannot be answered without a measurement.
@@ -59,15 +69,46 @@ type Filter struct {
 // MaxLatencyLimitMS is the largest accepted MaxLatencyMS value (10 minutes).
 const MaxLatencyLimitMS int64 = 600000
 
+// IP family values used by Filter.IPFamilies and node exit profiles.
+const (
+	IPFamilyV4 = "v4"
+	IPFamilyV6 = "v6"
+)
+
+// ValidIPFamily reports whether s is an accepted IP family value.
+func ValidIPFamily(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case IPFamilyV4, IPFamilyV6:
+		return true
+	}
+	return false
+}
+
+// IPFamilyOf returns the family ("v4" or "v6") of a literal IP address, or ""
+// when the input is not an IP. IPv4-mapped IPv6 addresses count as v4: a
+// program that cannot speak IPv6 can still use them.
+func IPFamilyOf(ip string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil {
+		return ""
+	}
+	if addr.Is4() || addr.Is4In6() {
+		return IPFamilyV4
+	}
+	return IPFamilyV6
+}
+
 // Normalize returns a canonical copy of the filter: countries and protocols
-// are trimmed and lowercased, tags trimmed, duplicates removed, source ids
-// sorted, and every slice non-nil.
+// are trimmed and lowercased, IP families lowercased, tags trimmed, duplicates
+// removed, source ids sorted, and every slice non-nil.
 func (f Filter) Normalize() Filter {
 	out := Filter{
-		Countries: normalizeStringSet(f.Countries, true),
-		Protocols: normalizeStringSet(f.Protocols, true),
-		SourceIDs: normalizeInt64Set(f.SourceIDs),
-		Tags:      normalizeStringSet(f.Tags, false),
+		Countries:        normalizeStringSet(f.Countries, true),
+		ExcludeCountries: normalizeStringSet(f.ExcludeCountries, true),
+		Protocols:        normalizeStringSet(f.Protocols, true),
+		SourceIDs:        normalizeInt64Set(f.SourceIDs),
+		Tags:             normalizeStringSet(f.Tags, false),
+		IPFamilies:       normalizeStringSet(f.IPFamilies, true),
 	}
 	if f.MaxLatencyMS != nil {
 		v := *f.MaxLatencyMS
@@ -141,14 +182,17 @@ type ListenerStatus struct {
 
 // Entry is one listening port entry.
 type Entry struct {
-	ID         int64          `json:"id"`
-	Name       string         `json:"name"`
-	ListenHost string         `json:"listen_host"`
-	Port       int            `json:"port"`
-	Enabled    bool           `json:"enabled"`
-	Mode       EntryMode      `json:"mode"`
-	Strategy   Strategy       `json:"strategy"`
-	Filter     Filter         `json:"filter"`
+	ID         int64     `json:"id"`
+	Name       string    `json:"name"`
+	ListenHost string    `json:"listen_host"`
+	Port       int       `json:"port"`
+	Enabled    bool      `json:"enabled"`
+	Mode       EntryMode `json:"mode"`
+	Strategy   Strategy  `json:"strategy"`
+	Filter     Filter    `json:"filter"`
+	// SystemSlot is the stable key of a permanent system port entry. Empty for
+	// ordinary entries; the store keeps it immutable and unique.
+	SystemSlot string         `json:"system_slot,omitempty"`
 	CategoryID *int64         `json:"category_id"`
 	ChainID    *int64         `json:"chain_id"`
 	Listener   ListenerStatus `json:"listener"`
@@ -196,6 +240,19 @@ func (e Entry) Validate() error {
 			return fmt.Errorf("%w: country filter must use ISO 3166 alpha-2 codes", ErrInvalid)
 		}
 	}
+	for _, c := range e.Filter.ExcludeCountries {
+		if len(c) != 2 {
+			return fmt.Errorf("%w: excluded country must use ISO 3166 alpha-2 codes", ErrInvalid)
+		}
+		if blockedCountry(e.Filter.Countries, c) {
+			return fmt.Errorf("%w: excluded country %q is also an allowed country", ErrInvalid, c)
+		}
+	}
+	for _, f := range e.Filter.IPFamilies {
+		if !ValidIPFamily(f) {
+			return fmt.Errorf("%w: ip family must be v4 or v6", ErrInvalid)
+		}
+	}
 	if e.Filter.MaxLatencyMS != nil {
 		if *e.Filter.MaxLatencyMS < 1 || *e.Filter.MaxLatencyMS > MaxLatencyLimitMS {
 			return fmt.Errorf("%w: max_latency_ms must be 1..%d", ErrInvalid, MaxLatencyLimitMS)
@@ -204,18 +261,46 @@ func (e Entry) Validate() error {
 	if e.CategoryID != nil && *e.CategoryID <= 0 {
 		return fmt.Errorf("%w: category_id must be positive", ErrInvalid)
 	}
+	if !ValidSystemSlotKey(e.SystemSlot) {
+		return fmt.Errorf("%w: unknown system_slot %q", ErrInvalid, e.SystemSlot)
+	}
 	return nil
+}
+
+func blockedCountry(allowed []string, country string) bool {
+	for _, c := range allowed {
+		if strings.EqualFold(strings.TrimSpace(c), strings.TrimSpace(country)) {
+			return true
+		}
+	}
+	return false
 }
 
 // NodeRoute is the routing-relevant description of a node. Health is kept out
 // of this record so health updates never invalidate the policy snapshot.
 type NodeRoute struct {
-	Key       NodeKey
-	Protocol  string
-	Country   string
+	Key      NodeKey
+	Protocol string
+	Country  string
+	// ExitCountry is the country measured from the node's exit IP. It fills in
+	// for Country when no configured country exists, so a country filter can
+	// match nodes that were never manually labeled.
+	ExitCountry string
+	// ExitIP is the last measured exit IP literal; IPFamilyOf derives the
+	// family used by Filter.IPFamilies.
+	ExitIP    string
 	SourceIDs []int64
 	Tags      []string
 	Disabled  bool
+}
+
+// EffectiveCountry returns the configured country when present, else the
+// measured exit country. Both are returned lowercased for comparisons.
+func (r NodeRoute) EffectiveCountry() string {
+	if c := strings.ToLower(strings.TrimSpace(r.Country)); c != "" {
+		return c
+	}
+	return strings.ToLower(strings.TrimSpace(r.ExitCountry))
 }
 
 // Matches reports whether a route satisfies the filter and is usable.
@@ -231,8 +316,21 @@ func (f Filter) Matches(r NodeRoute, h Health) bool {
 			return false
 		}
 	}
+	if len(f.IPFamilies) > 0 {
+		family := IPFamilyOf(r.ExitIP)
+		found := false
+		for _, want := range f.IPFamilies {
+			if strings.EqualFold(strings.TrimSpace(want), family) && family != "" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
 	if len(f.Countries) > 0 {
-		country := strings.ToLower(strings.TrimSpace(r.Country))
+		country := r.EffectiveCountry()
 		found := false
 		for _, c := range f.Countries {
 			if strings.ToLower(strings.TrimSpace(c)) == country && country != "" {
@@ -242,6 +340,14 @@ func (f Filter) Matches(r NodeRoute, h Health) bool {
 		}
 		if !found {
 			return false
+		}
+	}
+	if len(f.ExcludeCountries) > 0 {
+		country := r.EffectiveCountry()
+		for _, c := range f.ExcludeCountries {
+			if country != "" && strings.ToLower(strings.TrimSpace(c)) == country {
+				return false
+			}
 		}
 	}
 	if len(f.Protocols) > 0 {

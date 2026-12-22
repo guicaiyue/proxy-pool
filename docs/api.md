@@ -65,16 +65,25 @@
   `POST /entries/{id}/probe`（202）。
 - Entry 模式 `random|sticky|specify|chain`；random 策略
   `rotate|random|least_conn`；条目过滤
-  `EntryFilter{countries,protocols,source_ids,tags,max_latency_ms}`
+  `EntryFilter{countries,exclude_countries,protocols,source_ids,tags,max_latency_ms,ip_families}`
   （`max_latency_ms` 只纳入最近一次测速不高于该值的节点，未测速节点不计入；
-  链的 `filter` 仍是 `Filter`，没有延迟轴）。
+  `countries` 先比节点配置国家，空时回落到实测出口国家；`exclude_countries`
+  剔除命中这两个来源任一的国家，国家未知的节点不会被排除（「其它地区」口靠它收口，
+  同一代码不能同时出现在允许与排除列表）；
+  `ip_families` 取 `[v4]` / `[v6]` / `[v4,v6]`，按**实测出口 IP** 的版本收口，
+  勾选后未测出出口 IP 的节点不计入，不传表示不限；链的 `filter` 仍是 `Filter`，
+  没有 `max_latency_ms`/`exclude_countries`/`ip_families` 轴（链的 `countries` 同样先比
+  配置国家、缺失时回落实测出口国家）。
 - 分类：`GET/POST /entry-categories`（系统分类固定排第一）、
   `PATCH/DELETE /entry-categories/{id}`。条目用 `category_id` 归类，
   `null` 表示未分类；`PATCH` 省略该字段表示不改，显式 `null` 表示清空。
   系统分类（`system:true`）由服务端播种、不可删除，其下端口不可删除、不可移出
-  （删除分类只把条目变成未分类，不删端口）。
+  （删除分类只把条目变成未分类，不删端口）。系统分类按 `system_slot` 播种七个永久口
+  （`low_latency`、`hk`、`sg`、`tw`、`us`、`jp`、`other`），槽位只读、不可由 API 指定；
+  `other` 用 `exclude_countries` 排除其余五个地区。
 - `GET /entries/{id}/candidates`：按请求现算的候选节点（过滤 ∧ 健康 ∧ 引擎现有出站），按延迟升序，带
-  `latency_ms/health_state/checked_at`；`engine_checked=false` 表示运行时没提供出站视图（列表只按过滤与健康算），
+  `latency_ms/health_state/checked_at/ip_family`（`ip_family` 为空表示还没测出出口 IP）；
+  `engine_checked=false` 表示运行时没提供出站视图（列表只按过滤与健康算），
   `missing_outbound` 是符合条件但引擎里还没有出站的节点（拨不通，等下一次重建）。specify/chain 入口返回空列表：
   它们不走过滤（specify 按账号目标、chain 走链路）。
 - `listener{state,error,since}` 由 listener 管理回写，不改变 entry revision；
@@ -100,6 +109,11 @@
   （pepper 永不下发）。`auto_chain_tolerance_ms`（默认 50，范围 0..5000）控制自动链切换滞回：当前候选仍可用且新最优分数没有超过容差时保持当前候选。`auto_chain_probe_interval_s`（默认 0，范围 0..86400）：0 复用节点 probe sweep，>0 由独立调度 job 按周期探测自动链。
 - `Node` 增加只读可选字段 `quality_tier`（1/2/3）、`quality_score`、`quality_reason`、`quality_updated_at`、`next_probe_at`；事件新增 `chain.node_switched` 与 `node.tier_changed`。
 - `GET /operations/{id}`、`GET /operations?state=&kind=`。
+
+### 连接（进程内）
+
+- `GET /connections`：`items` 按「进行中优先、时间倒序」返回，附 `active` 计数；每项含 `host/port`、`protocol`（socks5/http）、`listen_addr/client_addr`、`username`、`entry_id`、`route`（`node_key/chain_id/path_key/tag/country`）、`bytes_up/down`（客户端→目标 / 目标→客户端）、`state`（active/closed）、`started_at/closed_at`、`error`。全部在内存里，重启清空；关闭记录最多留最近 200 条，不走 SSE。
+- `POST /connections/{id}/close`：关闭一条活动连接（同时关闭客户端侧，让 relay 退出）；未知 id 返回 404，已关闭返回 409。
 
 ### 事件与流
 

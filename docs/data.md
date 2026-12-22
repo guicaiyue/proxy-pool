@@ -25,6 +25,7 @@
 - `0002_dns_geo.sql` 之后由 `ensureColumns` 幂等补齐旧库缺失列（`nodes.dns_servers` 与 `node_profiles` 的 `latitude/longitude/network_type/geo_source/hosting/proxy`），因此部分升级过的旧库也能安全打开。
 - `0003_auto_chain.sql` 后由 `ensureColumns` 幂等补齐 `chains.mode/filter/min_hops/max_hops/candidate_limit/probe_url`；新增 `chain_candidates` 与 `chain_candidate_health` 表（`IF NOT EXISTS`）。node 链新增 `chains.landing_node_key`、`chains.candidates_updated_at`（`ensureColumns`），以及 `0004_node_quality.sql` 的 `node_quality_state` 表。
 - `0005_entry_categories.sql` 建 `entry_categories` 表与「系统分类唯一」的部分唯一索引；`entries.category_id` 由 `ensureColumns` 幂等补列（`REFERENCES entry_categories(id) ON DELETE SET NULL`），索引由 `ensureIndexes` 建。库打开后 `ensureSystemCategory` 幂等播种系统分类（按 `system = 1` 认，不按名字）。
+- 永久系统口：`entries.system_slot` 由 `ensureColumns` 幂等补列（`TEXT NOT NULL DEFAULT ''`），`system_slot <> ''` 的部分唯一索引由 `ensureIndexes` 建；旧库打开时 `ensureSystemCategory` 把系统分类里最早的一条无槽位条目认成 `low_latency`（只认一次，已有 `low_latency` 时不再动）。七个槽位由 `EntryService.EnsureSystemEntries` 在启动时按槽位幂等补齐。
 - `0001_init.sql` 表清单：
 
 | 表 | 关键列 / 约束 |
@@ -39,7 +40,7 @@
 | `chain_candidate_health` | PK `(chain_id,path_key)` FK→chains ON DELETE CASCADE；`state IN (unknown,healthy,degraded,down)`；`latency_ms/ewma_ms/p95_ms/jitter_ms/success_count/failure_count/consecutive_failures/sample_count/last_error/checked_at/stale/source/cooldown_until/recent_samples/updated_at`；`recent_samples` 为最近 20 次探测 `{at,latency_ms,ok}` JSON（`ensureColumns` 补列） |
 | `node_quality_state` | PK `node_key` FK→nodes ON DELETE CASCADE；`tier`（1/2/3，T1 高价值/T2 普通/T3 不可用）、`quality_score`、`purity_norm`、`stability_norm`、`bandwidth_mbps`（可空，当前未采集）、`last_probe_at`、`last_tier_change_at`、`reason`、`updated_at` |
 | `entry_categories` | `name` UNIQUE，`system`（0/1，`system = 1` 部分唯一索引保证只有一个），`sort_order`，`revision`；系统分类删不掉，删普通分类只把条目置为未分类 |
-| `entries` | `port` 1..65535，`mode IN (random,sticky,specify,chain)`，`strategy`，`filter` JSON（`countries/protocols/source_ids/tags/max_latency_ms`），`category_id` FK→entry_categories ON DELETE SET NULL，`chain_id` FK→chains ON DELETE SET NULL，`listener_state/listener_error/listener_since`，`revision` |
+| `entries` | `port` 1..65535，`mode IN (random,sticky,specify,chain)`，`strategy`，`filter` JSON（`countries/exclude_countries/protocols/source_ids/tags/ip_families/max_latency_ms`），`system_slot`（`low_latency/hk/sg/tw/us/jp/other`，普通条目为空，非空值部分唯一），`category_id` FK→entry_categories ON DELETE SET NULL，`chain_id` FK→chains ON DELETE SET NULL，`listener_state/listener_error/listener_since`，`revision` |
 | `accounts` | `entry_id` FK→entries ON DELETE CASCADE，`username`，`password`（明文列，仅 Reveal/认证用），`enabled`，`target_kind/target_node_key/target_chain_id`，UNIQUE `(entry_id,username)`，`revision` |
 | `target_health` | PK `(target_kind,target_id)`，`target_kind IN (node,chain)`，`state IN (unknown,healthy,degraded,down)`，`latency_ms/checked_at/success_streak/fail_streak/last_error/stale/source/cooldown_until` |
 | `node_profiles` | `node_key` PK FK→nodes ON DELETE CASCADE；`exit_ip/country/city/asn/org`、`latitude/longitude`（可空）、`network_type`（residential/datacenter/mobile/proxy/unknown）、`geo_source`、`hosting/proxy`，`purity_score/purity_label/purity_factors/purity_rules_version`，`updated_at` |

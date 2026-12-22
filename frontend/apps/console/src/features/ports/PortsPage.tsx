@@ -53,6 +53,9 @@ function formatFilterSummary(filter: EntryFilter): string {
   if (filter.countries.length > 0) {
     parts.push(`国家 ${filter.countries.join(', ')}`);
   }
+  if ((filter.exclude_countries ?? []).length > 0) {
+    parts.push(`排除 ${(filter.exclude_countries ?? []).join(', ')}`);
+  }
   if (filter.protocols.length > 0) {
     parts.push(`协议 ${filter.protocols.join(', ')}`);
   }
@@ -64,6 +67,12 @@ function formatFilterSummary(filter: EntryFilter): string {
   }
   if (filter.max_latency_ms != null) {
     parts.push(`延迟 ≤ ${filter.max_latency_ms}ms`);
+  }
+  const families = filter.ip_families ?? [];
+  if (families.length === 1) {
+    parts.push(families[0] === 'v4' ? '仅 IPv4 出口' : '仅 IPv6 出口');
+  } else if (families.length > 1) {
+    parts.push('IPv4/IPv6 出口');
   }
   return parts.length > 0 ? parts.join(' · ') : '未过滤（全部候选）';
 }
@@ -434,7 +443,12 @@ export function PortsPage() {
                   {group.entries.map((entry) => (
                     <tr key={entry.id} className="align-top">
                       <td className="px-4 py-3">
-                        <div className="font-medium">{entry.name}</div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-medium">{entry.name}</span>
+                          {entry.system_slot ? (
+                            <Badge tone="neutral">系统</Badge>
+                          ) : null}
+                        </div>
                         <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-xs text-text-muted">
                           <span>#{entry.id}</span>
                           <span
