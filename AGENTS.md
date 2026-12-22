@@ -30,6 +30,6 @@
 
 - `v2026.12.22`（commit `5f6d0b6`）已提交、打 tag 并推送，且部署到 NAS：容器 `proxy-pool:v2026.12.22`，`/healthz`、`/readyz` 均 200，engine ready；12 个条目全部 running（20000 + 6 个系统地区口 20001-20006 + 24110/24111/24113/24114/24116），289 节点 / 2 来源与 4 个 specify 账号保留。
 - 连接表已端到端实测：经 24110 的 HTTPS 连接被记录（出口国家 tw、双向字节），`POST /connections/{id}/close` 返回 204 且状态转 `closed by operator`。
-- 升级前备份在 NAS：`data.backup-20261222-1613`、`.env.bak-20261222-1613`；回滚把 `.env` 的 `PROXY_POOL_TAG` 改回 `v2026.12.21` 后 `docker compose --env-file .env -f docker-compose.yaml up -d`。
+- 升级前备份在 NAS：`data.backup-20261222-1613`、`.env.bak-20261222-1613`；回滚先恢复该数据备份为 `data`（新版本已加 `entries.system_slot` 列），再把 `.env` 的 `PROXY_POOL_TAG` 改回 `v2026.12.21`，最后 `docker compose --env-file .env -f docker-compose.yaml up -d`；旧镜像仍在 NAS 本地。
 - 已跑门禁：`make check`、`make e2e`、`make check-api`、`make check-skill`、`make check-build-config`、`make image-smoke`。
 - 待办：确认 tag 触发的 GitHub Actions 全绿与 GHCR 镜像；长稳观察（连接表只保留最近 200 条已关闭记录，重启清空）。
