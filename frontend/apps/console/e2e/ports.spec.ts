@@ -1,4 +1,4 @@
-import { MOCK_TOKEN } from './support/fixtures';
+import { MOCK_TOKEN, NODE_KEYS } from './support/fixtures';
 import { expect, isMockMode, seedSession, test } from './support/test';
 
 /** Ports page against the mocked entries/accounts API. Mock mode only. */
@@ -91,7 +91,7 @@ test.describe('端口页', () => {
     await dialog.getByRole('button', { name: '取消', exact: true }).click();
   });
 
-  test('specify 账号的链路 target 按模式分组并显示 node 落地', async ({ page, mockApi }) => {
+  test('账号表单只挑节点：选项带地区、延迟、质量，没有链路入口', async ({ page, mockApi }) => {
     mockApi.entries.push({
       ...mockApi.entries[0],
       id: 2,
@@ -106,9 +106,67 @@ test.describe('端口页', () => {
     await expect(drawer).toBeVisible();
     await drawer.getByRole('button', { name: '新建账号' }).click();
     const form = drawer.getByRole('form', { name: '新建账号' });
-    await form.getByLabel('目标类型').selectOption('chain');
-    const chainSelect = form.getByLabel('目标链路');
-    await expect(chainSelect.locator('optgroup[label="节点链路优化（落地固定）"]')).toHaveCount(1);
-    await expect(chainSelect.locator('option[value="3"]')).toContainText('落地固定：nk_healthy');
+    // 账号目标只有节点：旧的「节点/链路」下拉不见了。
+    await expect(form.getByLabel('目标类型')).toHaveCount(0);
+    await expect(form.getByLabel('目标链路')).toHaveCount(0);
+
+    await form.getByRole('combobox', { name: '目标节点' }).click();
+    const options = form
+      .getByRole('listbox', { name: '目标节点选项' })
+      .getByRole('option');
+    const healthy = options.filter({ hasText: '节点-健康' });
+    await expect(healthy).toContainText('HK');
+    await expect(healthy).toContainText('88 ms');
+    const unmeasured = options.filter({ hasText: '节点-不可用' });
+    await expect(unmeasured).toContainText('US');
+    await expect(unmeasured).toContainText('未测速');
+  });
+
+  test('窄屏下点编辑就地展开账号表单，并在表单里换节点', async ({ page, mockApi }) => {
+    mockApi.entries.push({
+      ...mockApi.entries[0],
+      id: 2,
+      name: '指定入口',
+      port: 18082,
+      mode: 'specify',
+      revision: 'e-specify',
+    });
+    // Four accounts: on a phone-sized drawer the last one sits below the fold,
+    // which is exactly where "点编辑没有反应" used to happen — the form opened
+    // at the top of the scroll container, off-screen.
+    mockApi.accounts = ['u1', 'u2', 'u3', 'u4'].map((username, index) => ({
+      id: index + 1,
+      entry_id: 2,
+      username,
+      enabled: true,
+      target: { kind: 'node', node_key: NODE_KEYS.healthy },
+      revision: `a${index + 1}`,
+    }));
+    await page.setViewportSize({ width: 390, height: 560 });
+    await page.reload();
+
+    await page.getByRole('button', { name: '管理 指定入口 的账号' }).click();
+    const drawer = page.getByRole('dialog', { name: '账号管理 · 指定入口' });
+    await expect(drawer).toBeVisible();
+
+    const edit = drawer.getByRole('button', { name: '编辑账号 u4' });
+    await edit.scrollIntoViewIfNeeded();
+    await edit.click();
+    const form = drawer.getByRole('form', { name: '编辑账号 u4' });
+    await expect(form).toBeVisible();
+    await expect(form).toBeInViewport({ ratio: 0.5 });
+
+    // The node is adjustable right here: search, pick, save.
+    const picker = form.getByRole('combobox', { name: '目标节点' });
+    await picker.click();
+    await form
+      .getByRole('listbox', { name: '目标节点选项' })
+      .getByRole('option')
+      .filter({ hasText: '节点-不可用' })
+      .click();
+    await expect(picker).toContainText('节点-不可用');
+    await form.getByRole('button', { name: '保存账号' }).click();
+    await expect(drawer.getByText('账号 u4 已更新')).toBeVisible();
+    await expect(drawer.getByRole('listitem').last()).toContainText('节点-不可用');
   });
 });

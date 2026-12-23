@@ -44,6 +44,7 @@ export const PORT_QUERY_KEYS = {
     ['ports', 'account', entryId, accountId] as const,
   operation: (operationId: string) => ['ports', 'operation', operationId] as const,
   node: (key: string) => ['ports', 'node', key] as const,
+  nodeIndex: ['ports', 'node-index'] as const,
 };
 
 const PAGE_LIMIT = 200;
@@ -193,6 +194,25 @@ export async function fetchNodeDetail(key: string): Promise<NodeDetail> {
   });
   return apiClient.unwrap(result);
 }
+
+/**
+ * All nodes with health and quality fields, used by the account target picker
+ * so every option can show latency/quality without one request per node.
+ */
+export async function fetchNodeIndex(): Promise<NodeDetail[]> {
+  return fetchAllPages(async (cursor) => {
+    const result = await apiClient.raw.GET('/api/v1/nodes', {
+      params: { query: pageQuery(cursor) },
+    });
+    return apiClient.unwrap(result);
+  });
+}
+
+export const nodeIndexQueryOptions = queryOptions({
+  queryKey: PORT_QUERY_KEYS.nodeIndex,
+  queryFn: fetchNodeIndex,
+  staleTime: 30_000,
+});
 
 /**
  * Per-node detail for account targets. A 404 is expected when a target node

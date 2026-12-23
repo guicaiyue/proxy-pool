@@ -1345,6 +1345,10 @@ export class MockApi {
       await this.notFound(route, url, `account ${s3}`);
       return;
     }
+    if (s4 === undefined && method === 'GET') {
+      await this.respond(route, 200, account);
+      return;
+    }
     if (s4 === 'reveal' && method === 'POST') {
       this.revealCount += 1;
       await this.respond(
@@ -1374,6 +1378,12 @@ export class MockApi {
         ...account,
         username: typeof body.username === 'string' ? body.username : account.username,
         enabled: typeof body.enabled === 'boolean' ? body.enabled : account.enabled,
+        // specify 账号的全部意义就在 target：夹具不落这个字段，前端换节点后会
+        // 假装成功（列表仍是旧节点），测试就抓不到“改了没生效”。
+        target:
+          body.target !== undefined
+            ? (body.target as Schemas['Account']['target'])
+            : account.target,
         revision: `${account.revision}-next`,
       };
       this.accounts = this.accounts.map((item) => (item.id === account.id ? updated : item));

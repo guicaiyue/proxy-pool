@@ -518,6 +518,13 @@ describe('PortsPage', () => {
           target: { kind: 'node', node_key: 'nk_tokyo' },
           revision: 'acc-1',
         }),
+        makeAccount({
+          id: 12,
+          entry_id: 1,
+          username: 'bob',
+          target: null,
+          revision: 'acc-2',
+        }),
       ],
     };
     installReferenceHandlers([makeChain({ id: 7, name: '链一' })]);
@@ -531,8 +538,14 @@ describe('PortsPage', () => {
           next_cursor: null,
         }),
       ),
-      mockHttp.get('/api/v1/entries/{id}/accounts/{accountId}', ({ response }) =>
-        response(200).json(accountsState.items[0]!),
+      mockHttp.get(
+        '/api/v1/entries/{id}/accounts/{accountId}',
+        ({ params, response }) =>
+          response(200).json(
+            accountsState.items.find(
+              (item) => String(item.id) === params.accountId,
+            )!,
+          ),
       ),
       mockHttp.get('/api/v1/snapshot', ({ response }) =>
         response(200).json(
@@ -543,6 +556,12 @@ describe('PortsPage', () => {
       ),
       mockHttp.get('/api/v1/nodes/{key}', ({ response }) =>
         response(200).json(makeNodeDetail()),
+      ),
+      mockHttp.get('/api/v1/nodes', ({ response }) =>
+        response(200).json({
+          items: [makeNodeDetail()],
+          next_cursor: null,
+        }),
       ),
       mockHttp.post(
         '/api/v1/entries/{id}/accounts/{accountId}/reveal',
@@ -605,7 +624,18 @@ describe('PortsPage', () => {
       name: '编辑账号 alice',
     });
     expect(within(editForm).getByLabelText('用户名')).toHaveValue('alice');
-    expect(within(editForm).getByLabelText('目标节点')).toHaveValue('nk_tokyo');
+    expect(
+      within(editForm).getByRole('combobox', { name: '目标节点' }),
+    ).toHaveTextContent('东京 01（nk_tokyo）');
+    // The form takes over the edited account's own row, not a slot above the
+    // list: a tap on 编辑 has to be visible where the row was, even when the
+    // drawer is scrolled on a phone. The other account stays listed.
+    const accountRows = within(
+      within(drawer).getByRole('list'),
+    ).getAllByRole('listitem');
+    expect(accountRows).toHaveLength(2);
+    expect(accountRows[0]).toContainElement(editForm);
+    expect(accountRows[1]).toHaveTextContent('bob');
     await user.click(within(editForm).getByRole('button', { name: '取消' }));
 
     await user.click(
@@ -625,6 +655,117 @@ describe('PortsPage', () => {
     );
     expect(screen.queryByDisplayValue('rotated-pass-2')).toBeNull();
     expect(screen.queryByDisplayValue('reveal-pass-1')).toBeNull();
+  });
+
+  it('shows node latency and quality in the picker and a detail tooltip on hover', async () => {
+    const entry = makeEntry({ id: 1, name: '指定入口', mode: 'specify' });
+    const nodes = [
+      makeNode({ key: 'nk_tokyo', name: '东京 01', country: 'JP' }),
+      makeNode({
+        key: 'nk_osaka',
+        name: '大阪 02',
+        country: 'JP',
+        revision: 'node-2',
+      }),
+    ];
+    const defaultDetail = makeNodeDetail();
+    const details = [
+      defaultDetail,
+      makeNodeDetail({
+        key: 'nk_osaka',
+        name: '大阪 02',
+        revision: 'node-2',
+        health: { ...HEALTH, latency_ms: 420 },
+        profile: {
+          ...defaultDetail.profile!,
+          exit_ip: '203.0.113.77',
+          city: 'Osaka',
+        },
+        quality_tier: 3,
+        quality_score: 55,
+        quality_reason: '近期失败较多',
+      }),
+    ];
+    let createdBody: unknown;
+    server.use(
+      mockHttp.get('/api/v1/entries', ({ response }) =>
+        response(200).json({ items: [entry], next_cursor: null }),
+      ),
+      mockHttp.get('/api/v1/entries/{id}/accounts', ({ response }) =>
+        response(200).json({ items: [], next_cursor: null }),
+      ),
+      mockHttp.get('/api/v1/snapshot', ({ response }) =>
+        response(200).json(makeSnapshot({ nodes })),
+      ),
+      mockHttp.get('/api/v1/nodes', ({ response }) =>
+        response(200).json({ items: details, next_cursor: null }),
+      ),
+      mockHttp.post('/api/v1/entries/{id}/accounts', async ({ request, response }) => {
+        createdBody = await request.json();
+        return response(201).json(
+          makeAccount({
+            id: 12,
+            username: 'bob',
+            target: { kind: 'node', node_key: 'nk_osaka' },
+            revision: 'acc-2',
+          }),
+        );
+      }),
+    );
+
+    const { user } = await renderPortsPage();
+    expect(await screen.findByText('指定入口')).toBeInTheDocument();
+    await user.click(
+      screen.getByRole('button', { name: '管理 指定入口 的账号' }),
+    );
+    const drawer = await screen.findByRole('dialog', {
+      name: '账号管理 · 指定入口',
+    });
+    await user.click(within(drawer).getByRole('button', { name: '新建账号' }));
+    const form = await within(drawer).findByRole('form', { name: '新建账号' });
+    // Node targets only: the old 节点/链路 selector is gone, so the picker is
+    // the single target control.
+    expect(within(form).getAllByRole('combobox')).toHaveLength(1);
+    expect(within(form).queryByLabelText('目标链路')).toBeNull();
+    const picker = within(form).getByRole('combobox', { name: '目标节点' });
+
+    await user.click(picker);
+    const listbox = await within(form).findByRole('listbox', {
+      name: '目标节点选项',
+    });
+    const options = within(listbox).getAllByRole('option');
+    // Faster node first; every option carries region, latency and quality.
+    expect(options.map((option) => option.textContent)).toEqual([
+      expect.stringContaining('东京 01'),
+      expect.stringContaining('大阪 02'),
+    ]);
+    expect(within(options[0]!).getByText('JP')).toBeInTheDocument();
+    expect(within(options[0]!).getByText('120 ms')).toBeInTheDocument();
+    expect(within(options[0]!).getByText('87 · T2')).toBeInTheDocument();
+    expect(within(options[1]!).getByText('420 ms')).toBeInTheDocument();
+    expect(within(options[1]!).getByText('55 · T3')).toBeInTheDocument();
+
+    await user.hover(within(options[1]!).getByText('大阪 02'));
+    const tooltip = await screen.findByRole('tooltip');
+    expect(tooltip).toHaveTextContent('大阪 02');
+    expect(tooltip).toHaveTextContent('203.0.113.77');
+    expect(tooltip).toHaveTextContent('国家 JP');
+    expect(tooltip).toHaveTextContent('55 · T3');
+
+    await user.click(options[1]!);
+    expect(picker).toHaveTextContent('大阪 02（nk_osaka）');
+    expect(picker).toHaveTextContent('420 ms');
+    expect(picker).toHaveTextContent('55 · T3');
+
+    await user.type(within(form).getByLabelText('用户名'), 'bob');
+    await user.click(within(form).getByRole('button', { name: '保存账号' }));
+    await waitFor(() =>
+      expect(createdBody).toEqual({
+        username: 'bob',
+        enabled: true,
+        target: { kind: 'node', node_key: 'nk_osaka' },
+      }),
+    );
   });
 
   it('probes an entry (202 Operation), polls progress and shows the result', async () => {

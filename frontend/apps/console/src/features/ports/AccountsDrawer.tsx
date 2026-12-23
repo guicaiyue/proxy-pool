@@ -5,9 +5,8 @@ import {
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query';
-import { Button, Badge, ErrorBanner, type BadgeTone } from './ui';
+import { Button, Badge, ErrorBanner } from './ui';
 import { useEscapeKey } from './useEscapeKey';
-import { formatRelativeTime } from '../../shared/format/format';
 import {
   PORT_QUERY_KEYS,
   accountQueryOptions,
@@ -18,6 +17,7 @@ import {
   deleteAccount,
   isPreconditionFailure,
   nodeDetailQueryOptions,
+  nodeIndexQueryOptions,
   patchAccount,
   preconditionMessage,
   revealAccountPassword,
@@ -27,83 +27,17 @@ import {
   type AccountCreate,
   type AccountPatch,
   type AccountTarget,
-  type Chain,
   type Entry,
   type NodeDetail,
   type NodeBase,
 } from './api';
-import {
-  ENTRY_ACCOUNT_HINTS,
-  ENTRY_MODE_LABELS,
-  chainOptionLabel,
-  groupChainsByMode,
-} from './labels';
+import { ENTRY_ACCOUNT_HINTS, ENTRY_MODE_LABELS } from './labels';
+import { NodeInfoFields } from './nodeInfo';
+import { NodePicker } from './NodePicker';
 
 const INPUT_CLASS =
   'w-full rounded-md border border-border bg-surface px-3 py-1.5 text-sm text-text outline-none placeholder:text-text-muted/70 focus:border-primary focus:ring-2 focus:ring-primary/20 disabled:opacity-60';
 const LABEL_CLASS = 'block text-sm font-medium text-text';
-
-const NETWORK_TYPE_LABELS: Record<string, string> = {
-  residential: '家宽',
-  datacenter: '机房',
-  mobile: '移动',
-  proxy: '代理',
-  unknown: '未知',
-};
-
-const HEALTH_LABELS: Record<string, string> = {
-  healthy: '正常',
-  degraded: '降级',
-  unknown: '未知',
-  down: '不可用',
-};
-
-const HEALTH_TONES: Record<string, BadgeTone> = {
-  healthy: 'success',
-  degraded: 'warning',
-  unknown: 'neutral',
-  down: 'danger',
-};
-
-const PURITY_LABELS: Record<string, string> = {
-  clean: '干净',
-  moderate: '一般',
-  suspicious: '可疑',
-  poor: '差',
-};
-
-const TIER_LABELS: Record<number, string> = {
-  1: 'T1',
-  2: 'T2',
-  3: 'T3',
-};
-
-const TIER_TONES: Record<number, BadgeTone> = {
-  1: 'success',
-  2: 'info',
-  3: 'danger',
-};
-
-function ipFamilyOf(exitIp: string): string {
-  if (!exitIp) return '';
-  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(exitIp)) return 'IPv4';
-  if (exitIp.includes(':')) return 'IPv6';
-  return '';
-}
-
-function latencyTone(latencyMs: number | null): BadgeTone {
-  if (latencyMs == null) return 'neutral';
-  if (latencyMs <= 200) return 'success';
-  if (latencyMs <= 500) return 'info';
-  return 'warning';
-}
-
-function purityTone(score: number): BadgeTone {
-  if (score >= 80) return 'success';
-  if (score >= 60) return 'info';
-  if (score >= 40) return 'warning';
-  return 'danger';
-}
 
 /**
  * Target node card for one specify account. The node detail carries the exit
@@ -126,20 +60,6 @@ function NodeTargetSummary({
   failed: boolean;
 }) {
   const name = node?.name || fallbackName;
-  const profile = node?.profile ?? null;
-  const exitIp = profile?.exit_ip ?? '';
-  const family = ipFamilyOf(exitIp);
-  const country = profile?.country || node?.country || '';
-  const network = profile?.network_type ?? '';
-  const latency = node?.health?.latency_ms ?? null;
-  const healthState = node?.health?.state ?? 'unknown';
-  const checkedAt = node?.health?.checked_at ?? null;
-  const tier = node?.quality_tier ?? null;
-  const qualityScore = node?.quality_score ?? null;
-  const qualityReason = node?.quality_reason ?? '';
-  const purity = profile?.purity;
-  const asn = profile?.asn ?? 0;
-  const org = profile?.org ?? '';
 
   return (
     <div className="mt-1 space-y-1">
@@ -154,56 +74,7 @@ function NodeTargetSummary({
         ) : null}
       </p>
       {node ? (
-        <>
-          <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-text-muted">
-            <span>
-              出口{' '}
-              <span className="font-mono text-text">{exitIp || '未测出'}</span>
-              {family ? ` · ${family}` : ''}
-            </span>
-            <span>国家 {country || '未测出'}</span>
-            {network ? (
-              <span>{NETWORK_TYPE_LABELS[network] ?? network}</span>
-            ) : null}
-            {asn ? (
-              <span className="max-w-full truncate" title={`AS${asn} ${org}`}>
-                AS{asn}
-                {org ? ` ${org}` : ''}
-              </span>
-            ) : null}
-          </p>
-          <p className="flex flex-wrap items-center gap-1.5 text-xs">
-            <Badge tone={latencyTone(latency)}>
-              {latency == null ? '未测速' : `${latency} ms`}
-            </Badge>
-            <Badge tone={HEALTH_TONES[healthState] ?? 'neutral'}>
-              {HEALTH_LABELS[healthState] ?? healthState}
-            </Badge>
-            {checkedAt ? (
-              <span className="text-text-muted">
-                测于 {formatRelativeTime(checkedAt)}
-              </span>
-            ) : null}
-            <span className="text-text-muted">质量</span>
-            <span title={qualityReason || undefined}>
-              <Badge tone={tier != null ? (TIER_TONES[tier] ?? 'neutral') : 'neutral'}>
-                {qualityScore != null
-                  ? `${Math.round(qualityScore)}${
-                      tier != null ? ` · ${TIER_LABELS[tier] ?? `T${tier}`}` : ''
-                    }`
-                  : '未评'}
-              </Badge>
-            </span>
-            {purity ? (
-              <>
-                <span className="text-text-muted">纯度</span>
-                <Badge tone={purityTone(purity.score)}>
-                  {purity.score} {PURITY_LABELS[purity.label] ?? purity.label}
-                </Badge>
-              </>
-            ) : null}
-          </p>
-        </>
+        <NodeInfoFields node={node} />
       ) : (
         <p className="text-xs text-text-muted">
           {pending
@@ -310,7 +181,6 @@ function AccountForm({
   nodes,
   nodesLoading,
   nodesError,
-  chains,
   onSaved,
   onCancel,
 }: {
@@ -319,7 +189,6 @@ function AccountForm({
   nodes: NodeBase[];
   nodesLoading: boolean;
   nodesError: string | null;
-  chains: Chain[];
   onSaved: (saved: Account, created: boolean) => void;
   onCancel: () => void;
 }) {
@@ -327,16 +196,8 @@ function AccountForm({
   const idPrefix = useId();
   const [username, setUsername] = useState(account?.username ?? '');
   const [enabled, setEnabled] = useState(account?.enabled ?? true);
-  const [targetKind, setTargetKind] = useState<'node' | 'chain'>(
-    account?.target?.kind ?? 'node',
-  );
   const [nodeKey, setNodeKey] = useState(
     account?.target?.kind === 'node' ? account.target.node_key ?? '' : '',
-  );
-  const [chainId, setChainId] = useState(
-    account?.target?.kind === 'chain' && account.target.chain_id != null
-      ? String(account.target.chain_id)
-      : '',
   );
   const [fieldError, setFieldError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -378,9 +239,20 @@ function AccountForm({
 
   const saving = mutation.isPending;
   const title = account ? `编辑账号 ${account.username}` : '新建账号';
-  const nodeKeyInList = nodes.some((node) => node.key === nodeKey);
-  const chainIdInList = chains.some((chain) => String(chain.id) === chainId);
-  const chainGroups = groupChainsByMode(chains);
+  // Account targets are nodes only: a specify account pins one exit node. An
+  // account saved by an older build with a chain target is called out here so
+  // saving it as a node target is a deliberate choice, never a silent swap.
+  const legacyChainId =
+    account?.target?.kind === 'chain'
+      ? (account.target.chain_id ?? null)
+      : null;
+  const nodeIndexQuery = useQuery({
+    ...nodeIndexQueryOptions,
+    enabled: entry.mode === 'specify',
+  });
+  const nodeDetails = new Map(
+    (nodeIndexQuery.data ?? []).map((node) => [node.key, node]),
+  );
 
   function handleSubmit(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
@@ -393,20 +265,11 @@ function AccountForm({
     }
     let target: AccountTarget | undefined;
     if (entry.mode === 'specify') {
-      if (targetKind === 'node') {
-        if (!nodeKey) {
-          setFieldError('请选择目标节点');
-          return;
-        }
-        target = { kind: 'node', node_key: nodeKey };
-      } else {
-        const id = Number(chainId);
-        if (!chainId || !Number.isSafeInteger(id) || id <= 0) {
-          setFieldError('请选择目标链路');
-          return;
-        }
-        target = { kind: 'chain', chain_id: id };
+      if (!nodeKey) {
+        setFieldError('请选择目标节点');
+        return;
       }
+      target = { kind: 'node', node_key: nodeKey };
     }
     mutation.mutate({
       username: trimmed,
@@ -450,65 +313,32 @@ function AccountForm({
       </div>
 
       {entry.mode === 'specify' ? (
-        <fieldset className="space-y-2">
+        // min-w-0: a fieldset defaults to min-width: min-content, so a long
+        // node name in the picker would widen the whole form past the drawer
+        // and push the latency/quality badges off-screen on a phone.
+        <fieldset className="min-w-0 space-y-2">
           <legend className="text-xs font-medium text-text-muted">
-            目标（specify 模式必选）
+            目标节点（specify 模式必选）
           </legend>
-          <div className="grid gap-2 sm:grid-cols-2">
-            <select
-              aria-label="目标类型"
-              value={targetKind}
-              onChange={(event) =>
-                setTargetKind(event.target.value as 'node' | 'chain')
-              }
-              className={INPUT_CLASS}
-            >
-              <option value="node">节点</option>
-              <option value="chain">链路</option>
-            </select>
-            {targetKind === 'node' ? (
-              <select
-                aria-label="目标节点"
-                value={nodeKey}
-                onChange={(event) => setNodeKey(event.target.value)}
-                className={INPUT_CLASS}
-                disabled={nodesLoading}
-              >
-                <option value="">
-                  {nodesLoading ? '节点加载中…' : '请选择节点'}
-                </option>
-                {nodeKey && !nodeKeyInList ? (
-                  <option value={nodeKey}>当前：{nodeKey}</option>
-                ) : null}
-                {nodes.map((node) => (
-                  <option key={node.key} value={node.key}>
-                    {node.name}（{node.key}）
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <select
-                aria-label="目标链路"
-                value={chainId}
-                onChange={(event) => setChainId(event.target.value)}
-                className={INPUT_CLASS}
-              >
-                <option value="">请选择链路</option>
-                {chainId && !chainIdInList ? (
-                  <option value={chainId}>当前：#{chainId}</option>
-                ) : null}
-                {chainGroups.map((group) => (
-                  <optgroup key={group.mode} label={group.label}>
-                    {group.chains.map((chain) => (
-                      <option key={chain.id} value={String(chain.id)}>
-                        {chainOptionLabel(chain)}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-              </select>
-            )}
-          </div>
+          {legacyChainId != null ? (
+            <p className="text-xs text-warning">
+              当前目标是链路 #{legacyChainId}
+              ；保存本表单会把目标改为下面所选节点。
+            </p>
+          ) : null}
+          <NodePicker
+            nodes={nodes}
+            details={nodeDetails}
+            value={nodeKey}
+            onChange={setNodeKey}
+            nodesLoading={nodesLoading}
+            detailsLoading={nodeIndexQuery.isPending}
+            detailsError={
+              nodeIndexQuery.isError
+                ? apiErrorMessage(nodeIndexQuery.error)
+                : null
+            }
+          />
           {nodesError ? (
             <p className="text-xs text-danger">节点列表加载失败：{nodesError}</p>
           ) : null}
@@ -544,7 +374,6 @@ function AccountEditPanel({
   nodes,
   nodesLoading,
   nodesError,
-  chains,
   onSaved,
   onCancel,
 }: {
@@ -553,7 +382,6 @@ function AccountEditPanel({
   nodes: NodeBase[];
   nodesLoading: boolean;
   nodesError: string | null;
-  chains: Chain[];
   onSaved: (saved: Account, created: boolean) => void;
   onCancel: () => void;
 }) {
@@ -592,7 +420,6 @@ function AccountEditPanel({
       nodes={nodes}
       nodesLoading={nodesLoading}
       nodesError={nodesError}
-      chains={chains}
       onSaved={onSaved}
       onCancel={onCancel}
     />
@@ -670,6 +497,17 @@ export function AccountsDrawer({
   });
 
   useEscapeKey(onClose);
+
+  // Both forms report the saved account the same way: close the form and show
+  // a notice (a created account's password is never returned here).
+  function handleSaved(saved: Account, created: boolean): void {
+    setFormState(null);
+    setNotice(
+      created
+        ? `账号 ${saved.username} 已创建；密码未返回，请使用「显示密码」或「轮换密码」获取。`
+        : `账号 ${saved.username} 已更新`,
+    );
+  }
 
   function formatTarget(target: AccountTarget | null): string {
     if (!target) return '未指定';
@@ -815,54 +653,27 @@ export function AccountsDrawer({
             </Button>
           </div>
 
-          {formState ? (
-            formState.mode === 'edit' ? (
-              <AccountEditPanel
-                key={`edit-panel-${formState.account.id}`}
-                entry={entry}
-                account={formState.account}
-                nodes={nodes}
-                nodesLoading={snapshotQuery.isPending}
-                nodesError={
-                  snapshotQuery.isError
-                    ? apiErrorMessage(snapshotQuery.error)
-                    : null
-                }
-                chains={chains}
-                onSaved={(saved, created) => {
-                  setFormState(null);
-                  setNotice(
-                    created
-                      ? `账号 ${saved.username} 已创建；密码未返回，请使用「显示密码」或「轮换密码」获取。`
-                      : `账号 ${saved.username} 已更新`,
-                  );
-                }}
-                onCancel={() => setFormState(null)}
-              />
-            ) : (
-              <AccountForm
-                key="create"
-                entry={entry}
-                account={null}
-                nodes={nodes}
-                nodesLoading={snapshotQuery.isPending}
-                nodesError={
-                  snapshotQuery.isError
-                    ? apiErrorMessage(snapshotQuery.error)
-                    : null
-                }
-                chains={chains}
-                onSaved={(saved, created) => {
-                  setFormState(null);
-                  setNotice(
-                    created
-                      ? `账号 ${saved.username} 已创建；密码未返回，请使用「显示密码」或「轮换密码」获取。`
-                      : `账号 ${saved.username} 已更新`,
-                  );
-                }}
-                onCancel={() => setFormState(null)}
-              />
-            )
+          {/*
+            The create form sits here, right under the button that opens it. The
+            edit form is rendered inside the account's own row instead: on a
+            phone (or any scrolled drawer) a form inserted at the top of the
+            list is off-screen, so tapping 编辑 looked like nothing happened.
+          */}
+          {formState?.mode === 'create' ? (
+            <AccountForm
+              key="create"
+              entry={entry}
+              account={null}
+              nodes={nodes}
+              nodesLoading={snapshotQuery.isPending}
+              nodesError={
+                snapshotQuery.isError
+                  ? apiErrorMessage(snapshotQuery.error)
+                  : null
+              }
+              onSaved={handleSaved}
+              onCancel={() => setFormState(null)}
+            />
           ) : null}
 
           {accountsQuery.isPending ? (
@@ -893,6 +704,31 @@ export function AccountsDrawer({
 
           <ul className="space-y-2">
             {accounts.map((account) => {
+              const editing =
+                formState?.mode === 'edit' &&
+                formState.account.id === account.id;
+              // The edit form replaces its own row: the reaction to a tap on
+              // 编辑 then appears exactly where the user looked, instead of at
+              // the top of a drawer that may be scrolled away from it.
+              if (editing) {
+                return (
+                  <li key={account.id}>
+                    <AccountEditPanel
+                      entry={entry}
+                      account={account}
+                      nodes={nodes}
+                      nodesLoading={snapshotQuery.isPending}
+                      nodesError={
+                        snapshotQuery.isError
+                          ? apiErrorMessage(snapshotQuery.error)
+                          : null
+                      }
+                      onSaved={handleSaved}
+                      onCancel={() => setFormState(null)}
+                    />
+                  </li>
+                );
+              }
               const rowBusy = secretBusyId === account.id;
               const targetNodeKey =
                 account.target?.kind === 'node'
