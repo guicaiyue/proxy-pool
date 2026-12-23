@@ -26,10 +26,10 @@
 - 旧目录 `bin/`、`configs/`、`runtime/`、`tests/`、`tools/`、`.local/`、`.venv/` 与 `dev-screens/` 是旧实现残留/验证截图，不是本分支代码；不要删除或纳入构建（`.gitignore`/`.dockerignore` 已处理）。
 - 数据库/设置变更必须兼容迁移；DNS 优先级为节点 > 第一个非空来源 > 全局 > local，变更需使 `EngineHash` 改变。
 
-## 当前状态（2026-12-22）
+## 当前状态（2026-12-24）
 
-- `v2026.12.22`（commit `5f6d0b6`）已提交、打 tag 并推送，且部署到 NAS：容器 `proxy-pool:v2026.12.22`，`/healthz`、`/readyz` 均 200，engine ready；12 个条目全部 running（20000 + 6 个系统地区口 20001-20006 + 24110/24111/24113/24114/24116），289 节点 / 2 来源与 4 个 specify 账号保留。
-- 连接表已端到端实测：经 24110 的 HTTPS 连接被记录（出口国家 tw、双向字节），`POST /connections/{id}/close` 返回 204 且状态转 `closed by operator`。
-- 升级前备份在 NAS：`data.backup-20261222-1613`、`.env.bak-20261222-1613`；回滚先恢复该数据备份为 `data`（新版本已加 `entries.system_slot` 列），再把 `.env` 的 `PROXY_POOL_TAG` 改回 `v2026.12.21`，最后 `docker compose --env-file .env -f docker-compose.yaml up -d`；旧镜像仍在 NAS 本地。
-- 已跑门禁：`make check`、`make e2e`、`make check-api`、`make check-skill`、`make check-build-config`、`make image-smoke`。
-- 待办：确认 tag 触发的 GitHub Actions 全绿与 GHCR 镜像；长稳观察（连接表只保留最近 200 条已关闭记录，重启清空）。
+- `v2026.12.23`（commit `294c838`）已提交、打 tag 并推送，且部署到 NAS：容器 `proxy-pool:v2026.12.23`，`/healthz` 200（version=v2026.12.23）、`/readyz` 200，`/api/v1/status` commit `294c838…`、engine ready；13 个条目全部 running，294 节点 / 2 来源，账号与 target 保留。
+- 本次上线内容：端口页账号侧边栏——编辑表单改为在被编辑账号自己的行里就地展开（原先插在列表上方，窄屏/滚动后点「编辑」表单位于视口外）；节点选择改为可搜索选择器，选项带地区/延迟/质量徽标、按延迟升序，悬停出详情；specify 账号目标只保留节点，去掉节点/链路选择。线上 584 宽实测选项显示 `JP/TW/HK` + `181 ms` + `95 · T1`，无链路控件、无横向溢出。
+- 升级前备份在 NAS：`data.backup-20261224-0155`、`.env.bak-20261224-0155`；回滚把 `.env` 的 `PROXY_POOL_TAG` 改回 `v2026.12.22`（必要时恢复数据备份），再 `docker compose --env-file .env -f docker-compose.yaml up -d`；旧镜像仍在 NAS 本地。
+- 已跑门禁：`make check`、`pnpm e2e`（23 passed / 2 skipped）、`make check-api`、`make check-build-config`、`make image-smoke`。
+- 待办：确认 tag 触发的 GitHub Actions 与 GHCR 镜像；长稳观察（连接表只保留最近 200 条已关闭记录，重启清空）。
