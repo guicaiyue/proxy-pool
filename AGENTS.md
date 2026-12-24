@@ -33,3 +33,4 @@
 - 升级前备份在 NAS：`data.backup-20261224-0155`、`.env.bak-20261224-0155`；回滚把 `.env` 的 `PROXY_POOL_TAG` 改回 `v2026.12.22`（必要时恢复数据备份），再 `docker compose --env-file .env -f docker-compose.yaml up -d`；旧镜像仍在 NAS 本地。
 - 已跑门禁：`make check`、`pnpm e2e`（23 passed / 2 skipped）、`make check-api`、`make check-build-config`、`make image-smoke`。
 - 待办：确认 tag 触发的 GitHub Actions 与 GHCR 镜像；长稳观察（连接表只保留最近 200 条已关闭记录，重启清空）。
+- 另有一组**未发布**改动已提交在 `rewrite/go`（未打 tag、未部署）：高质量 T1 系统口与 `quality_tiers` 轴、常规探测回退（`probe_latency_urls` / `probe_ip_urls`）、候选视图与运行时一致性（`view_source` / `quality_state`、503 `quality_unavailable`、出口画像变化才重发策略）、按需 AI 入口可达性（`0006_node_reachability`、`/nodes/{key}/reachability(-check)`）。方案与验收见 `docs/plans/node-quality-and-reachability.md`（§8 实施状态）；发布与回滚按 `docs/deploy.md`。

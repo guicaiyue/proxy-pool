@@ -15,6 +15,9 @@ const (
 	DefaultProbeGeoTTLS        = 21600
 )
 
+// MaxProbeURLs caps one ordered probe target group.
+const MaxProbeURLs = 8
+
 // Settings is the typed control-plane settings document. Secrets (Pepper,
 // source headers, account passwords, admin token) are never part of the API
 // view and never logged.
@@ -24,8 +27,13 @@ type Settings struct {
 	// every serialized view.
 	Pepper []byte `json:"-"`
 
+	// ProbeLatencyURLs is the authoritative ordered heartbeat target list;
+	// ProbeLatencyURL mirrors its first item for older clients. The same rule
+	// applies to ProbeIPURLs / ProbeIPURL for the exit-profile targets.
 	ProbeLatencyURL           string   `json:"probe_latency_url"`
+	ProbeLatencyURLs          []string `json:"probe_latency_urls"`
 	ProbeIPURL                string   `json:"probe_ip_url"`
+	ProbeIPURLs               []string `json:"probe_ip_urls"`
 	ProbeTimeoutMS            int      `json:"probe_timeout_ms"`
 	ProbeConcurrency          int      `json:"probe_concurrency"`
 	ProbeIntervalS            int      `json:"probe_interval_s"`
@@ -52,7 +60,9 @@ type Settings struct {
 func DefaultSettings() Settings {
 	return Settings{
 		ProbeLatencyURL:           "https://www.gstatic.com/generate_204",
+		ProbeLatencyURLs:          []string{"https://www.gstatic.com/generate_204"},
 		ProbeIPURL:                "https://api.ipify.org?format=json",
+		ProbeIPURLs:               []string{"https://api.ipify.org?format=json"},
 		ProbeTimeoutMS:            8000,
 		ProbeConcurrency:          16,
 		ProbeIntervalS:            300,
@@ -82,6 +92,12 @@ func (s Settings) Validate() error {
 	}
 	if u, err := url.Parse(s.ProbeIPURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("%w: probe_ip_url must be http or https", ErrInvalid)
+	}
+	if err := ValidateProbeURLs("probe_latency_urls", NormalizeProbeURLs(s.ProbeLatencyURLs, s.ProbeLatencyURL)); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	if err := ValidateProbeURLs("probe_ip_urls", NormalizeProbeURLs(s.ProbeIPURLs, s.ProbeIPURL)); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
 	if s.ProbeTimeoutMS < 500 || s.ProbeTimeoutMS > 60000 {
 		return fmt.Errorf("%w: probe_timeout_ms must be 500..60000", ErrInvalid)
@@ -149,6 +165,67 @@ func (s Settings) Validate() error {
 		return fmt.Errorf("%w: log_level must be debug, info, warn or error", ErrInvalid)
 	}
 	return nil
+}
+
+// NormalizeProbeURLs returns the authoritative ordered candidate list of one
+// probe target group. The list is authoritative and the single-value mirror is
+// only consulted when the list yields no target, so a stored custom address is
+// never replaced by a newly introduced default list.
+//
+// Entries are trimmed, blank entries are dropped and duplicates are removed
+// keeping the first occurrence, which preserves the configured priority order.
+// It never truncates: callers that accept user input validate the result with
+// ValidateProbeURLs and reject too many targets instead of silently dropping
+// them.
+func NormalizeProbeURLs(list []string, mirror string) []string {
+	var out []string
+	seen := make(map[string]struct{}, len(list)+1)
+	add := func(raw string) {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			return
+		}
+		if _, ok := seen[v]; ok {
+			return
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	for _, raw := range list {
+		add(raw)
+	}
+	if len(out) == 0 {
+		add(mirror)
+	}
+	return out
+}
+
+// ValidateProbeURLs validates one normalized probe target group: 1..MaxProbeURLs
+// ordered http(s) URLs, each with a host. Error messages carry the field and
+// the zero-based index but never the full URL, because a probe target may hold
+// credentials or query parameters.
+func ValidateProbeURLs(field string, urls []string) error {
+	if len(urls) == 0 {
+		return fmt.Errorf("%s must contain at least 1 target", field)
+	}
+	if len(urls) > MaxProbeURLs {
+		return fmt.Errorf("%s must contain at most %d targets, got %d", field, MaxProbeURLs, len(urls))
+	}
+	for i, raw := range urls {
+		if !validProbeURL(raw) {
+			return fmt.Errorf("%s[%d] must be an http or https URL with a host", field, i)
+		}
+	}
+	return nil
+}
+
+// validProbeURL reports whether raw is an absolute http(s) URL with a host.
+func validProbeURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	return (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
 }
 
 // GeneratePepper returns a fresh 32-byte HMAC pepper as hex text.

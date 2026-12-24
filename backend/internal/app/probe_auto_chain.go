@@ -122,13 +122,9 @@ func (s *ProbeService) probeAutoChainLocked(ctx context.Context, chain domain.Ch
 	routes := nodeRoutesFromConfigs(configs)
 	oldSelection := selectAutoChainForEvent(candidates, oldHealth, routes, nodeHealth, settings.AutoChainToleranceMS)
 
-	opts := s.probeOptions(settings)
-	if chain.ProbeURL != "" {
-		opts.LatencyURL = chain.ProbeURL
-	}
-	// Candidate measurements are end-to-end latency/TTFB only; skip the extra
-	// exit-profile request.
-	opts.IPURL = ""
+	// Candidate measurements use the chain's probe_url (or only the first global
+	// target when it is empty) and skip the extra exit-profile request.
+	opts := s.chainCandidateProbeOptions(settings, chain)
 	concurrency := settings.ProbeConcurrency
 	if concurrency <= 0 {
 		concurrency = 8

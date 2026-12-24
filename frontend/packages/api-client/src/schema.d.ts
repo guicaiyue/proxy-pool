@@ -497,6 +497,44 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/nodes/{key}/reachability": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                key: string;
+            };
+            cookie?: never;
+        };
+        /** Get the latest AI-entry reachability result of one node */
+        get: operations["getNodeReachability"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/nodes/{key}/reachability-check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                key: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Check the four AI entries through one node (202 Operation) */
+        post: operations["checkNodeReachability"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/entry-categories": {
         parameters: {
             query?: never;
@@ -941,7 +979,7 @@ export interface components {
             title: string;
             status: number;
             /** @enum {string} */
-            code: "validation_failed" | "not_found" | "conflict" | "precondition_failed" | "unauthenticated" | "forbidden" | "source_suspect" | "conversion_empty" | "engine_build_failed" | "no_available_node" | "target_unavailable" | "chain_unavailable" | "port_in_use" | "listener_failed" | "operation_failed" | "internal";
+            code: "validation_failed" | "not_found" | "conflict" | "precondition_failed" | "unauthenticated" | "forbidden" | "source_suspect" | "conversion_empty" | "engine_build_failed" | "no_available_node" | "target_unavailable" | "quality_unavailable" | "chain_unavailable" | "port_in_use" | "listener_failed" | "operation_failed" | "internal";
             detail: string;
             instance: string;
             errors?: components["schemas"]["FieldError"][];
@@ -1124,6 +1162,8 @@ export interface components {
              * @description Entry-only latency gate: a node is a candidate only when its last measured latency is at or below this value. Nodes without a measured latency are excluded. Unset means no latency constraint.
              */
             max_latency_ms?: number | null;
+            /** @description Entry-only quality-tier gate on the node's persisted quality state: a node is a candidate only when its evaluated tier (1 = T1 high value, 2 = T2 normal, 3 = T3 bad) is in the list. Nodes that were never evaluated carry no tier and are excluded. Unset means no tier constraint. The seeded `high_quality` system port uses `[1]`, i.e. T1 nodes only. */
+            quality_tiers?: (1 | 2 | 3)[];
         };
         /** @enum {string} */
         ListenerState: "starting" | "running" | "stopped" | "error";
@@ -1150,7 +1190,7 @@ export interface components {
             mode: components["schemas"]["EntryMode"];
             strategy: components["schemas"]["Strategy"];
             filter: components["schemas"]["EntryFilter"];
-            /** @description Stable key of a permanent system port entry (low_latency, hk, sg, tw, us, jp, other). Empty for ordinary entries; read-only. */
+            /** @description Stable key of a permanent system port entry (low_latency, hk, sg, tw, us, jp, other, high_quality). Empty for ordinary entries; read-only. */
             system_slot: string;
             /** Format: int64 */
             category_id: number | null;
@@ -1199,6 +1239,8 @@ export interface components {
             country: string;
             /** @description Family of the node's measured exit IP; empty when the node has no exit profile yet. */
             ip_family: string;
+            /** @description Persisted quality tier of the node (1 = T1 high value, 2 = T2 normal, 3 = T3 bad); null when the node was never evaluated. */
+            quality_tier?: number | null;
             /**
              * Format: int64
              * @description Last measured latency; null when the node was never measured.
@@ -1217,6 +1259,23 @@ export interface components {
             missing_outbound: string[];
             /** @description Only meaningful for random/sticky entries. False when the runtime could not be asked, so items rest on filter and health only. */
             engine_checked: boolean;
+            /**
+             * @description Where this view was read from. runtime = the routing state the runtime has published right now; store = the persisted snapshot used only when the runtime view cannot be read.
+             * @enum {string}
+             */
+            view_source: "runtime" | "store";
+            /**
+             * @description Quality data health for this entry. ok = readable and current; stale = publishing failed and the last successful snapshot is used; unavailable = no usable snapshot at all; not_applicable = the entry has no quality condition, so tiers do not gate its candidates.
+             * @enum {string}
+             */
+            quality_state: "ok" | "stale" | "unavailable" | "not_applicable";
+            /** @enum {string} */
+            quality_source: "runtime" | "store" | "none";
+            /**
+             * Format: date-time
+             * @description Time of the last successful quality read; null when unknown.
+             */
+            quality_updated_at: string | null;
             /** Format: date-time */
             generated_at: string;
         };
@@ -1548,7 +1607,11 @@ export interface components {
         Settings: {
             revision: string;
             probe_latency_url: string;
+            /** @description Ordered heartbeat targets. The list is authoritative and the first item mirrors probe_latency_url; a later target is only tried after the earlier ones failed. */
+            probe_latency_urls: string[];
             probe_ip_url: string;
+            /** @description Ordered exit-IP lookup targets. The list is authoritative and the first item mirrors probe_ip_url; a later target is only tried after the earlier ones failed or returned no usable IP. */
+            probe_ip_urls: string[];
             probe_timeout_ms: number;
             probe_concurrency: number;
             probe_interval_s: number;
@@ -1580,7 +1643,11 @@ export interface components {
         };
         SettingsPatch: {
             probe_latency_url?: string;
+            /** @description Replaces the whole heartbeat target list; probe_latency_url is rewritten to the first item. Sending probe_latency_url alone replaces the list with that single value. */
+            probe_latency_urls?: string[];
             probe_ip_url?: string;
+            /** @description Replaces the whole exit-IP target list; probe_ip_url is rewritten to the first item. Sending probe_ip_url alone replaces the list with that single value. */
+            probe_ip_urls?: string[];
             probe_timeout_ms?: number;
             probe_concurrency?: number;
             probe_interval_s?: number;
@@ -1900,6 +1967,50 @@ export interface components {
             attrs?: {
                 [key: string]: unknown;
             };
+        };
+        /**
+         * @description Result of one AI-entry probe. pass = the expected response arrived, warn = a response arrived but the intent is inconclusive or throttled, fail = refused, unreachable or 5xx, challenge = an explicit anti-bot challenge was returned, unknown = no usable result (disabled runtime, cancelled, or locally unsupported).
+         * @enum {string}
+         */
+        ReachabilityStatus: "pass" | "warn" | "fail" | "challenge" | "unknown";
+        ReachabilityItem: {
+            /** @description Stable target key (openai, anthropic, gemini, grok). */
+            target: string;
+            /** @description Human-readable target name. */
+            name: string;
+            status: components["schemas"]["ReachabilityStatus"];
+            /** @description HTTP status code of the response; null when no response arrived. */
+            http_status: number | null;
+            /**
+             * Format: int64
+             * @description Time to response headers; null when the request never completed.
+             */
+            latency_ms: number | null;
+            /** @description Short, credential-free explanation of the classification. */
+            message: string;
+            /** @description Cloudflare ray id when the response carried one. */
+            cf_ray: string | null;
+        };
+        NodeReachability: {
+            node_key: string;
+            /**
+             * Format: date-time
+             * @description When the underlying probe actually ran.
+             */
+            checked_at: string;
+            status: components["schemas"]["ReachabilityStatus"];
+            items: components["schemas"]["ReachabilityItem"][];
+            /** @description True when the stored result is no longer current, for example the node's exit IP or routed exit country changed after the check. The result is still returned so the panel can show it next to a "re-check recommended" hint instead of pretending nothing was measured. */
+            stale: boolean;
+            /** @description Why the result is stale; currently exit_changed. Null when stale is false. */
+            stale_reason?: string | null;
+        };
+        ReachabilityCheckRequest: {
+            /**
+             * @description Bypass the 600s result cache. The per-node 10s start cooldown still applies, so a forced check may return the previous result.
+             * @default false
+             */
+            force: boolean;
         };
     };
     responses: {
@@ -2790,6 +2901,56 @@ export interface operations {
             500: components["responses"]["InternalError"];
         };
     };
+    getNodeReachability: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Latest reachability result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NodeReachability"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    checkNodeReachability: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Deduplicates long-running operations for 24h. */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ReachabilityCheckRequest"];
+            };
+        };
+        responses: {
+            202: components["responses"]["AcceptedOperation"];
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
     listEntryCategories: {
         parameters: {
             query?: {
@@ -3089,6 +3250,15 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
             500: components["responses"]["InternalError"];
+            /** @description The entry enables a quality condition but the quality data is unavailable (no published snapshot and the persisted read failed), so the candidate set cannot be computed without relaxing the filter. The problem code is quality_unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     listAccounts: {

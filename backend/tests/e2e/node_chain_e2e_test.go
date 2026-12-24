@@ -253,8 +253,9 @@ type e2eStack struct {
 
 // newE2EStack composes the same real adapters as cmd/poold. wrap, when set,
 // receives the real probe.Prober (already wired to the runtime manager) and
-// returns the Prober the app uses.
-func newE2EStack(t *testing.T, clock app.Clock, wrap func(*probe.Prober) app.Prober) *e2eStack {
+// returns the Prober the app uses. opts may adjust the app dependencies before
+// wiring (for example to inject local reachability targets).
+func newE2EStack(t *testing.T, clock app.Clock, wrap func(*probe.Prober) app.Prober, opts ...func(*app.Deps)) *e2eStack {
 	t.Helper()
 	dataDir := t.TempDir()
 	st, err := store.Open(dataDir)
@@ -272,7 +273,7 @@ func newE2EStack(t *testing.T, clock app.Clock, wrap func(*probe.Prober) app.Pro
 	if wrap != nil {
 		prober = wrap(baseProber)
 	}
-	a, err := app.New(app.Deps{
+	deps := app.Deps{
 		Clock:     clock,
 		Store:     st,
 		Fetcher:   &source.Fetcher{AllowFiles: true},
@@ -281,7 +282,11 @@ func newE2EStack(t *testing.T, clock app.Clock, wrap func(*probe.Prober) app.Pro
 		Listeners: entryMgr,
 		Prober:    prober,
 		Bus:       bus,
-	})
+	}
+	for _, opt := range opts {
+		opt(&deps)
+	}
+	a, err := app.New(deps)
 	if err != nil {
 		t.Fatalf("app.New: %v", err)
 	}

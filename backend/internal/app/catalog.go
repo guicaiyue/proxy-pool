@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -58,6 +60,54 @@ type CatalogService struct {
 
 	nodeRefreshMu sync.Mutex
 	nodeCatalogFP string
+
+	// Runtime-state pushes: health, quality and path health fail independently,
+	// so each concern keeps its own rate-limited warning/recovery state.
+	concernMu    sync.Mutex
+	concernState map[string]*concernFailure
+
+	// The outcome of the most recent node-quality read. Probe rounds read that
+	// table on every push; candidate views report how trustworthy the tiers are
+	// from here.
+	qualityMu   sync.Mutex
+	qualityRead domain.QualityRead
+	qualityHave bool
+
+	// Exit-profile publishing: the (exit IP, route country) signature of every
+	// node in the last published policy, plus the keys a failed publish still
+	// owes so the next round retries them.
+	exitMu      sync.Mutex
+	exitSnap    map[domain.NodeKey]exitSignature
+	exitPending map[domain.NodeKey]struct{}
+}
+
+// Concerns of a runtime-state push, used to keep their warnings independent.
+const (
+	concernHealth  = "health"
+	concernQuality = "quality"
+	concernPath    = "path_health"
+	concernExit    = "exit_profile"
+)
+
+// concernWarnInterval is the minimum interval between repeated warnings for the
+// same failing concern. The first failure always warns; while it persists the
+// warning repeats at most once per interval, and one recovery entry marks the
+// end of the outage.
+const concernWarnInterval = 5 * time.Minute
+
+// concernFailure is the warning state of one runtime-state concern.
+type concernFailure struct {
+	failing    bool
+	lastWarn   time.Time
+	suppressed int
+}
+
+// exitSignature is the exit-profile state that routing can see: the measured
+// exit IP (which the ip_families filter reads) and the country the country
+// filter uses (the configured country, else the measured exit country).
+type exitSignature struct {
+	ExitIP       string
+	RouteCountry string
 }
 
 // BuildPolicy builds the policy snapshot from the store.
@@ -273,21 +323,29 @@ func (c *CatalogService) Refresh(ctx context.Context) error {
 		return err
 	}
 	c.engine.SetPolicy(snap)
-	if health, err := c.store.GetHealthIndex(ctx); err == nil {
-		c.engine.SetHealth(health)
-	}
+	c.recordExitSnapshot(snap)
+	// The three state pushes below fail independently: a quality-table failure
+	// must not skip path health, the auto-chain tolerance update or node-chain
+	// selection evaluation. Their errors are reported through the rate-limited
+	// warning and recovery log and never turn into a failed refresh — a stale
+	// snapshot keeps routing on the last one, so a caller that edited the
+	// catalog must not see an error for a read-only quality table.
+	_ = c.pushHealth(ctx)
+	_ = c.pushQuality(ctx)
 	// Publish path health/tolerance before reconciling so the builder sees the
 	// latest policy, but defer node-chain selection evaluation until after the
 	// reconcile so a synchronous rebuild has the new outbound tags in place.
-	_ = c.pushAutoChainRuntimeStateWithEval(ctx, false)
+	_ = c.pushPathHealthState(ctx, false)
+	var reconcileErr error
 	if c.engineSvc != nil {
-		_, err = c.engineSvc.Reconcile(ctx)
-		if err != nil {
-			return err
-		}
+		// Refresh has just pushed health and quality, so the reconcile skips
+		// reading them a second time.
+		_, reconcileErr = c.engineSvc.reconcile(ctx, false)
 	}
 	c.evaluateNodeChainSelectionsForStore(ctx)
-	return nil
+	// Only build/apply failures fail a refresh: they mean the runtime is not
+	// carrying the new catalog.
+	return reconcileErr
 }
 
 // HealthSummary aggregates node health counts for status/diagnostics views.
@@ -299,19 +357,186 @@ func (c *CatalogService) HealthSummary(ctx context.Context) (domain.HealthCounts
 	return domain.SummarizeHealth(idx), nil
 }
 
-// PushHealth publishes the current health index to the runtime without
-// rebuilding the engine.
+// PushHealth publishes the current health index, the quality index and the
+// auto-chain runtime state to the runtime without rebuilding the engine.
+//
+// The three concerns are independent: health, quality and path health each run
+// to completion, so a quality-table failure never skips path health, the
+// auto-chain tolerance update or node-chain selection evaluation. Each failure
+// gets a rate-limited warning (and one recovery entry when it works again); the
+// errors are reported together once every step ran. Probe rounds (single node
+// and sweep) call this and ignore the returned error: the warnings are how they
+// report.
 func (c *CatalogService) PushHealth(ctx context.Context) error {
 	if c.engine == nil {
 		return nil
 	}
+	healthErr := c.pushHealth(ctx)
+	qualityErr := c.pushQuality(ctx)
+	pathErr := c.pushPathHealthState(ctx, true)
+	return errors.Join(healthErr, qualityErr, pathErr)
+}
+
+// pushHealth publishes the node health index without rebuilding the engine.
+func (c *CatalogService) pushHealth(ctx context.Context) error {
 	health, err := c.store.GetHealthIndex(ctx)
 	if err != nil {
+		c.noteFailure(ctx, concernHealth, err)
 		return mapStoreErr(err)
 	}
+	c.noteRecovery(ctx, concernHealth)
 	c.engine.SetHealth(health)
-	_ = c.pushAutoChainRuntimeState(ctx)
 	return nil
+}
+
+// pushQuality publishes the persisted node quality tiers to the runtime, when
+// it supports that optional capability. It is deliberately independent of the
+// policy snapshot: tiers change during probe rounds, and a quality-tier entry
+// filter must route on the current evaluation rather than on the last policy
+// build. Reading the quality table is skipped when the runtime cannot accept
+// the index (test fakes and other runtimes).
+//
+// A failed read is recorded (stale while a snapshot exists, unavailable when
+// none ever succeeded) and the runtime keeps routing on the last index it was
+// handed. A successful read of an empty table is a valid empty snapshot and
+// clears the published tiers.
+func (c *CatalogService) pushQuality(ctx context.Context) error {
+	states, err := c.store.ListNodeQualityStates(ctx)
+	if err != nil {
+		c.noteQualityRead(c.clock.Now(), err)
+		c.noteFailure(ctx, concernQuality, err)
+		return mapStoreErr(err)
+	}
+	index := domain.NewQualityIndex(states)
+	c.noteQualityRead(c.clock.Now(), nil)
+	c.noteRecovery(ctx, concernQuality)
+	if setter, ok := c.engine.(QualityIndexSetter); ok {
+		setter.SetQuality(index)
+	}
+	return nil
+}
+
+// pushPathHealthState publishes auto-chain candidate health and tolerance and
+// evaluates node-chain selection, recording the failure/recovery of that
+// concern. evaluate=false only publishes (Refresh defers the evaluation until
+// after the reconcile).
+func (c *CatalogService) pushPathHealthState(ctx context.Context, evaluate bool) error {
+	err := c.pushAutoChainRuntimeStateWithEval(ctx, evaluate)
+	if err != nil {
+		c.noteFailure(ctx, concernPath, err)
+		return err
+	}
+	c.noteRecovery(ctx, concernPath)
+	return nil
+}
+
+// noteFailure records that one concern of a runtime-state push failed and
+// publishes a rate-limited warning: the first failure warns immediately,
+// further failures warn at most once per concernWarnInterval, and the recovery
+// is logged by noteRecovery.
+func (c *CatalogService) noteFailure(ctx context.Context, concern string, err error) {
+	if err == nil {
+		return
+	}
+	now := c.clock.Now()
+	c.concernMu.Lock()
+	if c.concernState == nil {
+		c.concernState = map[string]*concernFailure{}
+	}
+	state := c.concernState[concern]
+	if state == nil {
+		state = &concernFailure{}
+		c.concernState[concern] = state
+	}
+	state.failing = true
+	warn := state.lastWarn.IsZero() || now.Sub(state.lastWarn) >= concernWarnInterval
+	suppressed := 0
+	if warn {
+		suppressed = state.suppressed
+		state.suppressed = 0
+		state.lastWarn = now
+	} else {
+		state.suppressed++
+	}
+	c.concernMu.Unlock()
+	if !warn {
+		return
+	}
+	attrs := map[string]any{"concern": concern, "error": err.Error()}
+	if suppressed > 0 {
+		attrs["suppressed"] = suppressed
+	}
+	c.publishLog(ctx, "warn", "runtime state push failed", attrs)
+}
+
+// noteRecovery publishes one recovery entry when a failing concern works
+// again. It is a no-op when the concern was not failing, so a healthy system
+// logs nothing.
+func (c *CatalogService) noteRecovery(ctx context.Context, concern string) {
+	c.concernMu.Lock()
+	state := c.concernState[concern]
+	if state == nil || !state.failing {
+		c.concernMu.Unlock()
+		return
+	}
+	suppressed := state.suppressed
+	state.failing = false
+	state.lastWarn = time.Time{}
+	state.suppressed = 0
+	c.concernMu.Unlock()
+	attrs := map[string]any{"concern": concern}
+	if suppressed > 0 {
+		attrs["suppressed"] = suppressed
+	}
+	c.publishLog(ctx, "info", "runtime state push recovered", attrs)
+}
+
+// publishLog writes one operator-facing log entry to the durable log bus.
+func (c *CatalogService) publishLog(ctx context.Context, level, message string, attrs map[string]any) {
+	if c.bus == nil {
+		return
+	}
+	c.bus.PublishLog(ctx, domain.LogEntry{
+		At:      c.clock.Now(),
+		Level:   level,
+		Message: message,
+		Attrs:   attrs,
+	})
+}
+
+// noteQualityRead records the outcome of one node-quality read: ok with the
+// read time on success, stale while a snapshot exists on failure, unavailable
+// when no read ever succeeded.
+func (c *CatalogService) noteQualityRead(at time.Time, err error) {
+	c.qualityMu.Lock()
+	defer c.qualityMu.Unlock()
+	if err != nil {
+		c.qualityRead.Error = err.Error()
+		if c.qualityHave {
+			c.qualityRead.State = domain.QualityStateStale
+		} else {
+			c.qualityRead.State = domain.QualityStateUnavailable
+		}
+		return
+	}
+	c.qualityHave = true
+	c.qualityRead.State = domain.QualityStateOK
+	c.qualityRead.Error = ""
+	c.qualityRead.UpdatedAt = &at
+}
+
+// QualityRead returns the outcome of the most recent node-quality read: its
+// state (ok / stale / unavailable), the time of the last successful read and
+// the last error. The zero value means no read has been recorded yet.
+func (c *CatalogService) QualityRead() domain.QualityRead {
+	c.qualityMu.Lock()
+	defer c.qualityMu.Unlock()
+	out := c.qualityRead
+	if c.qualityRead.UpdatedAt != nil {
+		at := *c.qualityRead.UpdatedAt
+		out.UpdatedAt = &at
+	}
+	return out
 }
 
 // PublishPolicy publishes the current policy snapshot only.
@@ -324,8 +549,133 @@ func (c *CatalogService) PublishPolicy(ctx context.Context) error {
 		return err
 	}
 	c.engine.SetPolicy(snap)
-	_ = c.pushAutoChainRuntimeState(ctx)
+	c.recordExitSnapshot(snap)
+	_ = c.pushPathHealthState(ctx, true)
 	return nil
+}
+
+// PublishPolicyForExitChange publishes the policy snapshot only when the exit
+// profile routing can see (the measured exit IP or the country used for the
+// country filter) changed for one of the given nodes. Probe rounds persist exit
+// profiles on every node; republishing the policy for an unchanged profile would
+// churn the runtime and the engine for nothing.
+//
+// A failed publish is remembered: the keys stay pending, so the next call
+// publishes them even though the profile is already stored and the caller has
+// nothing new to report. Batch callers pass every node whose profile was
+// refreshed in the round in one call.
+func (c *CatalogService) PublishPolicyForExitChange(ctx context.Context, keys ...domain.NodeKey) error {
+	if c.engine == nil {
+		return nil
+	}
+	pending := c.pendingExitKeys(keys)
+	if len(pending) == 0 {
+		return nil
+	}
+	changed := false
+	for key := range pending {
+		cfg, err := c.store.GetNodeConfig(ctx, key)
+		if err != nil {
+			if errors.Is(err, domain.ErrNotFound) {
+				// The node is gone; dropping it from the policy is the
+				// catalog's job, not an exit-profile publish.
+				continue
+			}
+			c.markExitPending(pending)
+			c.noteFailure(ctx, concernExit, err)
+			return mapStoreErr(err)
+		}
+		if c.exitSignature(key) != exitSignatureOfConfig(cfg) {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		// Everything the caller named is already published.
+		c.clearExitPending(pending)
+		return nil
+	}
+	if err := c.PublishPolicy(ctx); err != nil {
+		c.markExitPending(pending)
+		c.noteFailure(ctx, concernExit, err)
+		return err
+	}
+	c.clearExitPending(pending)
+	c.noteRecovery(ctx, concernExit)
+	return nil
+}
+
+// pendingExitKeys returns the union of the keys a caller named and the keys a
+// previous failed publish still owes.
+func (c *CatalogService) pendingExitKeys(keys []domain.NodeKey) map[domain.NodeKey]struct{} {
+	c.exitMu.Lock()
+	defer c.exitMu.Unlock()
+	pending := make(map[domain.NodeKey]struct{}, len(c.exitPending)+len(keys))
+	for key := range c.exitPending {
+		pending[key] = struct{}{}
+	}
+	for _, key := range keys {
+		pending[key] = struct{}{}
+	}
+	return pending
+}
+
+// markExitPending remembers keys whose publish failed so the next round
+// retries them.
+func (c *CatalogService) markExitPending(keys map[domain.NodeKey]struct{}) {
+	c.exitMu.Lock()
+	defer c.exitMu.Unlock()
+	if c.exitPending == nil {
+		c.exitPending = map[domain.NodeKey]struct{}{}
+	}
+	for key := range keys {
+		c.exitPending[key] = struct{}{}
+	}
+}
+
+// clearExitPending drops the keys a publish (or a no-op comparison) settled.
+func (c *CatalogService) clearExitPending(keys map[domain.NodeKey]struct{}) {
+	c.exitMu.Lock()
+	defer c.exitMu.Unlock()
+	for key := range keys {
+		delete(c.exitPending, key)
+	}
+}
+
+// exitSignature returns the signature recorded for one node by the last
+// published policy.
+func (c *CatalogService) exitSignature(key domain.NodeKey) exitSignature {
+	c.exitMu.Lock()
+	defer c.exitMu.Unlock()
+	return c.exitSnap[key]
+}
+
+// recordExitSnapshot remembers the exit profile of every node in a policy
+// snapshot the runtime has just been handed. The map is replaced, never
+// mutated, so a concurrent reader of the previous snapshot stays valid.
+func (c *CatalogService) recordExitSnapshot(snap domain.PolicySnapshot) {
+	next := make(map[domain.NodeKey]exitSignature, len(snap.Nodes))
+	for _, route := range snap.Nodes {
+		next[route.Key] = exitSignature{ExitIP: route.ExitIP, RouteCountry: route.EffectiveCountry()}
+	}
+	c.exitMu.Lock()
+	c.exitSnap = next
+	c.exitMu.Unlock()
+}
+
+// exitSignatureOfConfig is the signature a node's stored config carries now.
+func exitSignatureOfConfig(cfg domain.NodeConfig) exitSignature {
+	return exitSignature{ExitIP: cfg.ExitIP, RouteCountry: routeCountryOf(cfg.Country, cfg.ExitCountry)}
+}
+
+// routeCountryOf returns the country the country filter compares: the
+// configured country when present, else the measured exit country, lowercased
+// like NodeRoute.EffectiveCountry.
+func routeCountryOf(country, exitCountry string) string {
+	if configured := strings.ToLower(strings.TrimSpace(country)); configured != "" {
+		return configured
+	}
+	return strings.ToLower(strings.TrimSpace(exitCountry))
 }
 
 // PushPathHealth publishes auto-chain candidate health and tolerance to the

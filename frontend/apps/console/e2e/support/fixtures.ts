@@ -615,7 +615,9 @@ export function settingsFixture(): Schemas['Settings'] {
   return {
     revision: 'rev-1',
     probe_latency_url: 'https://www.gstatic.com/generate_204',
+    probe_latency_urls: ['https://www.gstatic.com/generate_204'],
     probe_ip_url: 'https://api.example.invalid/ip',
+    probe_ip_urls: ['https://api.example.invalid/ip'],
     probe_timeout_ms: 5000,
     probe_concurrency: 8,
     probe_interval_s: 900,

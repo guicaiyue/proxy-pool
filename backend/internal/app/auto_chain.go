@@ -221,8 +221,9 @@ func autoChainNodeMatches(cfg domain.NodeConfig, filter domain.Filter) bool {
 		Disabled:    cfg.Disabled,
 	}
 	// Unknown health is usable for Filter.Matches, so the filter only decides
-	// membership; actual health is a separate prior/runtime gate.
-	return filter.Matches(route, domain.Health{State: domain.HealthUnknown})
+	// membership; actual health is a separate prior/runtime gate. Chain filters
+	// carry no quality-tier axis (it is entry-only), so no tier is passed.
+	return filter.Matches(route, domain.Health{State: domain.HealthUnknown}, 0)
 }
 
 func autoChainNodePrior(key domain.NodeKey, health domain.HealthIndex) float64 {

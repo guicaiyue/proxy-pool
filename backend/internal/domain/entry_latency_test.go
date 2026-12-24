@@ -24,7 +24,7 @@ func TestFilterMaxLatencyAdmitsOnlyMeasuredFastNodes(t *testing.T) {
 	}
 	for _, tc := range cases {
 		health := Health{State: tc.state, LatencyMS: tc.lat}
-		if got := filter.Matches(route, health); got != tc.want {
+		if got := filter.Matches(route, health, 0); got != tc.want {
 			t.Errorf("%s: Matches = %v, want %v", tc.name, got, tc.want)
 		}
 	}
@@ -32,7 +32,7 @@ func TestFilterMaxLatencyAdmitsOnlyMeasuredFastNodes(t *testing.T) {
 
 func TestFilterWithoutLatencyKeepsUnknownLatencyUsable(t *testing.T) {
 	route := NodeRoute{Key: "nk_a"}
-	if !(Filter{}).Matches(route, Health{State: HealthUnknown}) {
+	if !(Filter{}).Matches(route, Health{State: HealthUnknown}, 0) {
 		t.Fatal("unbounded filter rejected an unmeasured node")
 	}
 }
@@ -44,7 +44,7 @@ func TestSelectCandidatesAppliesLatencyGate(t *testing.T) {
 		"nk_slow":       {State: HealthHealthy, LatencyMS: int64Ptr(900)},
 		"nk_unmeasured": {State: HealthUnknown},
 	}
-	got := SelectCandidates(routes, health, Filter{MaxLatencyMS: int64Ptr(SystemCategoryLowLatencyMS)})
+	got := SelectCandidates(routes, health, nil, Filter{MaxLatencyMS: int64Ptr(SystemCategoryLowLatencyMS)})
 	if len(got) != 1 || got[0] != "nk_fast" {
 		t.Fatalf("candidates = %v, want [nk_fast]", got)
 	}

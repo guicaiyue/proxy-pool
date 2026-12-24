@@ -29,6 +29,11 @@ type Deps struct {
 	Logger *slog.Logger
 	// Connections exposes the live entry-connection tracker for the panel.
 	Connections ConnectionRegistry
+	// ReachabilityTargets overrides the four built-in AI-entry targets used by
+	// the on-demand reachability check. Nil or empty keeps
+	// domain.DefaultReachabilityTargets(); tests and e2e point the same target
+	// keys at local servers instead of the real providers.
+	ReachabilityTargets []domain.ReachabilityTarget
 }
 
 // App is the composition root of the application services.
@@ -60,6 +65,11 @@ type App struct {
 	Operations    *OperationService
 	Probes        *ProbeService
 	Connections   *ConnectionService
+	// Reachability is the on-demand AI-entry reachability check. It is nil
+	// when the store, the prober or the engine runtime lacks the optional
+	// capability it needs; the HTTP handler then answers 503
+	// target_unavailable instead of pretending the services are unreachable.
+	Reachability *ReachabilityService
 }
 
 // New wires the application services. It does not start background work;
@@ -106,6 +116,25 @@ func New(deps Deps) (*App, error) {
 	a.Operations = &OperationService{clock: a.clock, store: a.store, bus: a.bus}
 	a.Probes = &ProbeService{clock: a.clock, store: a.store, bus: a.bus, prober: a.prober, geo: a.geo, catalog: a.Catalog, nodeFlights: nodeFlights, logger: deps.Logger}
 	a.Connections = &ConnectionService{registry: deps.Connections}
+	// Optional capability wiring: the reachability check needs the persisted
+	// result store (adapters/store), the per-target prober
+	// (adapters/probe) and a runtime that reports node outbounds. app.Store,
+	// app.Prober and app.EngineRuntime stay unchanged for every other service.
+	if rs, ok := deps.Store.(reachabilityStore); ok {
+		if _, ok := deps.Prober.(reachabilityTargetProber); ok {
+			if re, ok := deps.Engine.(reachabilityEngine); ok {
+				a.Reachability = &ReachabilityService{
+					clock:   a.clock,
+					store:   rs,
+					nodes:   a.store,
+					bus:     a.bus,
+					engine:  re,
+					prober:  a.Probes,
+					targets: append([]domain.ReachabilityTarget(nil), deps.ReachabilityTargets...),
+				}
+			}
+		}
+	}
 	return a, nil
 }
 

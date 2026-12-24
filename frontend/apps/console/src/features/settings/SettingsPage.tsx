@@ -12,7 +12,22 @@ import {
 import { Banner, Button, INPUT_CLASS } from './ui';
 
 type SettingKey = Exclude<keyof Settings, 'revision'>;
-type ValueKind = 'string' | 'number' | 'select' | 'lines' | 'boolean';
+type ValueKind = 'string' | 'number' | 'select' | 'lines' | 'url-lines' | 'boolean';
+
+type UrlListKey = 'probe_latency_urls' | 'probe_ip_urls';
+type UrlMirrorKey = 'probe_latency_url' | 'probe_ip_url';
+
+/**
+ * 每组探测地址都有「有序列表 + 单值镜像」两个字段：列表权威，单值仅供旧客户端兼容。
+ * PATCH 同一组同时提交单值和列表会被后端判 400，因此前端只提交列表字段。
+ */
+const PROBE_URL_MIRRORS: Record<UrlListKey, UrlMirrorKey> = {
+  probe_latency_urls: 'probe_latency_url',
+  probe_ip_urls: 'probe_ip_url',
+};
+
+/** 每组探测地址最多 8 项，与 OpenAPI 的 maxItems 保持一致。 */
+const MAX_PROBE_URLS = 8;
 
 interface FieldDef {
   key: SettingKey;
@@ -20,6 +35,9 @@ interface FieldDef {
   kind: ValueKind;
   group: string;
   hint?: string;
+  placeholder?: string;
+  /** 仅 url-lines：列表为空时回落到该单值字段（兼容旧响应）。 */
+  mirror?: UrlMirrorKey;
   integer?: boolean;
   min?: number;
   max?: number;
@@ -27,25 +45,79 @@ interface FieldDef {
   options?: readonly string[];
 }
 
+function isHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname !== '';
+  } catch {
+    return false;
+  }
+}
+
+/** 按行拆分、去空白、按原顺序去重；空行忽略。 */
+function splitUrlLines(raw: string): string[] {
+  const seen = new Set<string>();
+  const list: string[] = [];
+  for (const line of raw.split('\n')) {
+    const value = line.trim();
+    if (value === '' || seen.has(value)) continue;
+    seen.add(value);
+    list.push(value);
+  }
+  return list;
+}
+
+function validateUrlLines(
+  label: string,
+  raw: string,
+): { list?: string[]; error?: string } {
+  const list = splitUrlLines(raw);
+  if (list.length === 0) return { error: `${label} 至少需要 1 个地址` };
+  if (list.length > MAX_PROBE_URLS) {
+    return { error: `${label} 最多 ${MAX_PROBE_URLS} 个地址` };
+  }
+  for (let index = 0; index < list.length; index += 1) {
+    const item = list[index] ?? '';
+    if (!isHttpUrl(item)) {
+      return { error: `${label} 第 ${index + 1} 个地址不是合法的 HTTP(S) 地址` };
+    }
+  }
+  return { list };
+}
+
+/** 回显/比较用的当前有效列表：优先列表字段，空列表时回落到单值镜像。 */
+function effectiveUrlList(settings: Settings, field: FieldDef): string[] {
+  const current = settings[field.key];
+  if (Array.isArray(current) && current.length > 0) return current;
+  const mirror = field.mirror ? settings[field.mirror] : undefined;
+  const single = typeof mirror === 'string' ? mirror.trim() : '';
+  return single === '' ? [] : [single];
+}
+
 /**
  * Settings whitelist mirrors `components.schemas.Settings` in the OpenAPI
- * contract. The v1 settings schema has no secret/boolean fields; `string`,
- * `number` and `select` (enum) are the only value shapes it defines.
+ * contract. The single-value mirrors `probe_latency_url` / `probe_ip_url` are
+ * deliberately absent: the ordered `*_urls` lists are authoritative and the
+ * backend rewrites the mirrors from each list's first item.
  */
 const FIELDS: FieldDef[] = [
   {
-    key: 'probe_latency_url',
-    label: '延迟探测 URL',
-    kind: 'string',
+    key: 'probe_latency_urls',
+    label: '探测心跳地址',
+    kind: 'url-lines',
     group: '探测',
-    hint: '返回 200/204 视为可达。',
+    mirror: 'probe_latency_url',
+    placeholder: 'https://www.gstatic.com/generate_204\nhttps://cp.cloudflare.com/generate_204',
+    hint: '按顺序尝试，首选失败时按顺序回退，只要有一个成功本轮心跳即成功；返回 200/204 视为可达。每行一个，1–8 个 HTTP(S) 地址。',
   },
   {
-    key: 'probe_ip_url',
-    label: '出口画像 API URL',
-    kind: 'string',
+    key: 'probe_ip_urls',
+    label: '出口 IP 查询地址',
+    kind: 'url-lines',
     group: '探测',
-    hint: '返回 JSON，用于提取 ip / country / city / asn / org 等画像字段。',
+    mirror: 'probe_ip_url',
+    placeholder: 'https://api.ipify.org?format=json\nhttps://ipwho.is/',
+    hint: '按顺序尝试，首选失败时按顺序回退，直到取得可用 IP；返回 JSON 或纯文本 IP，用于提取 ip / country / city / asn / org 等画像字段。每行一个，1–8 个 HTTP(S) 地址。',
   },
   {
     key: 'probe_timeout_ms',
@@ -247,13 +319,18 @@ export function SettingsPage() {
     },
   });
 
-  function valueOf(key: SettingKey): string {
-    if (Object.prototype.hasOwnProperty.call(draft, key)) {
-      return draft[key] ?? '';
+  function valueOf(field: FieldDef): string {
+    if (Object.prototype.hasOwnProperty.call(draft, field.key)) {
+      return draft[field.key] ?? '';
     }
     if (!settings) return '';
-    const current = settings[key];
-    if (Array.isArray(current)) return current.join('\n');
+    const current = settings[field.key];
+    if (Array.isArray(current)) {
+      if (current.length > 0) return current.join('\n');
+      // 旧响应可能只带单值镜像；列表为空时回落到单值字段。
+      const mirror = field.mirror ? settings[field.mirror] : undefined;
+      return typeof mirror === 'string' ? mirror : '';
+    }
     if (typeof current === 'boolean') return current ? 'true' : 'false';
     return current === undefined || current === null ? '' : String(current);
   }
@@ -286,32 +363,39 @@ export function SettingsPage() {
         if (field.max !== undefined && value > field.max) {
           return { error: `${field.label} 不能大于 ${field.max}` };
         }
-      if (value !== original) patch[field.key] = value;
+        if (value !== original) patch[field.key] = value;
+      } else if (field.kind === 'lines') {
+        const list = raw
+          .split('\n')
+          .map((line) => line.trim())
+          .filter((line) => line !== '');
+        const originalList = Array.isArray(original) ? original : [];
+        if (JSON.stringify(list) !== JSON.stringify(originalList)) {
+          patch[field.key] = list;
+        }
+      } else if (field.kind === 'url-lines') {
+        const checked = validateUrlLines(field.label, raw);
+        if (checked.error || !checked.list) {
+          return { error: checked.error ?? `${field.label} 校验失败` };
+        }
+        const originalList = effectiveUrlList(settings, field);
+        if (JSON.stringify(checked.list) !== JSON.stringify(originalList)) {
+          patch[field.key] = checked.list;
+        }
+      } else if (field.kind === 'boolean') {
+        const boolValue = raw === 'true';
+        if (boolValue !== Boolean(original)) {
+          patch[field.key] = boolValue;
+        }
       } else {
-        if (field.kind === 'lines') {
-          const list = raw
-            .split('\n')
-            .map((line) => line.trim())
-            .filter((line) => line !== '');
-          const originalList = Array.isArray(original) ? original : [];
-          if (JSON.stringify(list) !== JSON.stringify(originalList)) {
-            patch[field.key] = list;
-          }
-          continue;
-        }
-        if (field.kind === 'boolean') {
-          const boolValue = raw === 'true';
-          if (boolValue !== Boolean(original)) {
-            patch[field.key] = boolValue;
-          }
-          continue;
-        }
         if (field.kind === 'select' && field.options && !field.options.includes(raw)) {
           return { error: `${field.label} 的取值不在允许范围内` };
         }
         if (raw !== original) patch[field.key] = raw;
       }
     }
+    // 单值镜像绝不随包发出：与同组列表同时提交会被后端判 400，列表本身已能写回单值。
+    for (const mirror of Object.values(PROBE_URL_MIRRORS)) delete patch[mirror];
     if (Object.keys(patch).length === 0) {
       return { error: '没有需要保存的修改' };
     }
@@ -404,7 +488,7 @@ export function SettingsPage() {
               <div className="grid gap-3 sm:grid-cols-2">
                 {FIELDS.filter((field) => field.group === group).map((field) => {
                   const id = `setting-${field.key}`;
-                  const value = valueOf(field.key);
+                  const value = valueOf(field);
                   return (
                     <div key={field.key} className="space-y-1">
                       <label
@@ -429,14 +513,17 @@ export function SettingsPage() {
                             </option>
                           ))}
                         </select>
-                      ) : field.kind === 'lines' ? (
+                      ) : field.kind === 'lines' || field.kind === 'url-lines' ? (
                         <textarea
                           id={id}
                           rows={3}
                           className={`${INPUT_CLASS} font-mono text-xs`}
                           value={value}
                           spellCheck={false}
-                          placeholder={'https://dns.alidns.com/dns-query\nudp://223.5.5.5'}
+                          placeholder={
+                            field.placeholder ??
+                            'https://dns.alidns.com/dns-query\nudp://223.5.5.5'
+                          }
                           onChange={(event) =>
                             handleFieldChange(field.key, event.target.value)
                           }

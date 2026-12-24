@@ -42,7 +42,7 @@
 - **Docker 端口映射**：只映射实际使用的入口端口。NAS 上常用一段连续区间（例如 `21000-21099`），在 compose 的 `ports` 中按需取消注释。映射区间内的每个端口都要在条目里真实创建；未使用的端口会白占宿主端口。
 - **IPv6**：`listen_host` 填 `0.0.0.0` 只监听 IPv4；需要双栈时给条目用 `::`（或分别建 IPv4/IPv6 条目），容器需启用 IPv6 网络。
 - **时间同步**：健康冷却/退避与来源 `next_attempt_at` 依赖系统时钟，确保 NTP 正常。
-- **DNS**：节点域名由 sing-box outbound 远端解析，poold 本机只需能解析订阅 URL 与探测 URL（`probe.latency_url`/`probe_ip_url`）。
+- **DNS**：节点域名由 sing-box outbound 远端解析，poold 本机只需能解析订阅 URL 与探测地址（`settings.probe_latency_urls` 与 `settings.probe_ip_urls` 里的全部目标；单值 `probe_latency_url`/`probe_ip_url` 只是首项镜像）。
 
 ---
 

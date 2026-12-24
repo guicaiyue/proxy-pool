@@ -25,7 +25,8 @@
 - `0002_dns_geo.sql` 之后由 `ensureColumns` 幂等补齐旧库缺失列（`nodes.dns_servers` 与 `node_profiles` 的 `latitude/longitude/network_type/geo_source/hosting/proxy`），因此部分升级过的旧库也能安全打开。
 - `0003_auto_chain.sql` 后由 `ensureColumns` 幂等补齐 `chains.mode/filter/min_hops/max_hops/candidate_limit/probe_url`；新增 `chain_candidates` 与 `chain_candidate_health` 表（`IF NOT EXISTS`）。node 链新增 `chains.landing_node_key`、`chains.candidates_updated_at`（`ensureColumns`），以及 `0004_node_quality.sql` 的 `node_quality_state` 表。
 - `0005_entry_categories.sql` 建 `entry_categories` 表与「系统分类唯一」的部分唯一索引；`entries.category_id` 由 `ensureColumns` 幂等补列（`REFERENCES entry_categories(id) ON DELETE SET NULL`），索引由 `ensureIndexes` 建。库打开后 `ensureSystemCategory` 幂等播种系统分类（按 `system = 1` 认，不按名字）。
-- 永久系统口：`entries.system_slot` 由 `ensureColumns` 幂等补列（`TEXT NOT NULL DEFAULT ''`），`system_slot <> ''` 的部分唯一索引由 `ensureIndexes` 建；旧库打开时 `ensureSystemCategory` 把系统分类里最早的一条无槽位条目认成 `low_latency`（只认一次，已有 `low_latency` 时不再动）。七个槽位由 `EntryService.EnsureSystemEntries` 在启动时按槽位幂等补齐。
+- 永久系统口：`entries.system_slot` 由 `ensureColumns` 幂等补列（`TEXT NOT NULL DEFAULT ''`），`system_slot <> ''` 的部分唯一索引由 `ensureIndexes` 建；旧库打开时 `ensureSystemCategory` 把系统分类里最早的一条无槽位条目认成 `low_latency`（只认一次，已有 `low_latency` 时不再动）。八个槽位由 `EntryService.EnsureSystemEntries` 在启动时按槽位幂等补齐（旧库升级只补缺失的槽位，已有槽位的名称/过滤/端口不动；`high_quality` 追加在槽位末尾，拿到系统窗口里第一个空闲端口）。
+- `0006_node_reachability.sql` 建 `node_reachability` 表（`IF NOT EXISTS`，无 `ensureColumns` 补列）。它只存按需「检测 AI 入口」的最新结果，不参与选路；表结构与语义见下方 `node_reachability` 小节。
 - `0001_init.sql` 表清单：
 
 | 表 | 关键列 / 约束 |
@@ -40,7 +41,7 @@
 | `chain_candidate_health` | PK `(chain_id,path_key)` FK→chains ON DELETE CASCADE；`state IN (unknown,healthy,degraded,down)`；`latency_ms/ewma_ms/p95_ms/jitter_ms/success_count/failure_count/consecutive_failures/sample_count/last_error/checked_at/stale/source/cooldown_until/recent_samples/updated_at`；`recent_samples` 为最近 20 次探测 `{at,latency_ms,ok}` JSON（`ensureColumns` 补列） |
 | `node_quality_state` | PK `node_key` FK→nodes ON DELETE CASCADE；`tier`（1/2/3，T1 高价值/T2 普通/T3 不可用）、`quality_score`、`purity_norm`、`stability_norm`、`bandwidth_mbps`（可空，当前未采集）、`last_probe_at`、`last_tier_change_at`、`reason`、`updated_at` |
 | `entry_categories` | `name` UNIQUE，`system`（0/1，`system = 1` 部分唯一索引保证只有一个），`sort_order`，`revision`；系统分类删不掉，删普通分类只把条目置为未分类 |
-| `entries` | `port` 1..65535，`mode IN (random,sticky,specify,chain)`，`strategy`，`filter` JSON（`countries/exclude_countries/protocols/source_ids/tags/ip_families/max_latency_ms`），`system_slot`（`low_latency/hk/sg/tw/us/jp/other`，普通条目为空，非空值部分唯一），`category_id` FK→entry_categories ON DELETE SET NULL，`chain_id` FK→chains ON DELETE SET NULL，`listener_state/listener_error/listener_since`，`revision` |
+| `entries` | `port` 1..65535，`mode IN (random,sticky,specify,chain)`，`strategy`，`filter` JSON（`countries/exclude_countries/protocols/source_ids/tags/ip_families/max_latency_ms/quality_tiers`），`system_slot`（`low_latency/hk/sg/tw/us/jp/other/high_quality`，普通条目为空，非空值部分唯一），`category_id` FK→entry_categories ON DELETE SET NULL，`chain_id` FK→chains ON DELETE SET NULL，`listener_state/listener_error/listener_since`，`revision` |
 | `accounts` | `entry_id` FK→entries ON DELETE CASCADE，`username`，`password`（明文列，仅 Reveal/认证用），`enabled`，`target_kind/target_node_key/target_chain_id`，UNIQUE `(entry_id,username)`，`revision` |
 | `target_health` | PK `(target_kind,target_id)`，`target_kind IN (node,chain)`，`state IN (unknown,healthy,degraded,down)`，`latency_ms/checked_at/success_streak/fail_streak/last_error/stale/source/cooldown_until` |
 | `node_profiles` | `node_key` PK FK→nodes ON DELETE CASCADE；`exit_ip/country/city/asn/org`、`latitude/longitude`（可空）、`network_type`（residential/datacenter/mobile/proxy/unknown）、`geo_source`、`hosting/proxy`，`purity_score/purity_label/purity_factors/purity_rules_version`，`updated_at` |
@@ -50,6 +51,21 @@
 | `zones` | `country` PK，`zone`，`updated_at` |
 
 时间统一存固定宽度 UTC 文本 `2006-01-02T15:04:05.000000000Z`，可直接按字典序比较；Go 侧暴露 `time.Time`/`*time.Time`。
+
+#### `node_reachability`（`0006_node_reachability.sql`）
+
+| 列 | 约束 / 语义 |
+| --- | --- |
+| `node_key` | PK，`REFERENCES nodes(node_key) ON DELETE CASCADE`；每节点只有一条最新结果（重测覆盖，无历史表） |
+| `checked_at` | 探测实际完成的时间；缓存复用（600s）按它判断，所以重启后仍可复用 |
+| `status` | `CHECK (status IN ('pass','warn','fail','challenge','unknown'))`，是 `items` 的聚合结果 |
+| `items` | JSON 数组（`DEFAULT '[]'`），元素为 `domain.ReachabilityItem`：`target`、`name`、`status`、`http_status`、`latency_ms`、`message`、`cf_ray`；无实测值时 `http_status`/`latency_ms` 是 JSON `null`（不写 0），`cf_ray` 缺失时省略 |
+| `exit_ip` / `exit_country` | 检测时的出口 IP 与**选路用出口国家**（配置国家优先，缺失时用实测国家）；读取时与节点当前出口比较，不同则结果标记 `stale=true` / `stale_reason=exit_changed`，不删除行、不改写列 |
+| `updated_at` | 行写入时间（store 时钟）；domain 记录里没有这个字段 |
+
+- 写入用 `ON CONFLICT(node_key) DO UPDATE` 覆盖（`PutNodeReachability`），`items` 以规范化 JSON 存，空 `status` 落为 `unknown`。
+- 节点删除级联清掉结果；节点列表不联表，不新增列表请求。
+- **不落库的字段**：`stale`、`stale_reason` 是读取时计算的；`exit_ip`/`exit_country` 落库但不下发 API。该表与节点健康、`node_profiles`、`node_quality_state` 无写入关系，也不进周期 sweep。
 
 ### 1.3 与 app/domain 对齐的语义
 
@@ -71,7 +87,7 @@
 - 自动链候选：`ReplaceChainCandidates` 按 `chain_id` 替换候选行并保留同一 `(chain_id,path_key)` 的健康；`ListChainCandidates` 返回候选及其 `ChainCandidateHealth`；`GetChainCandidateHealth` 返回 `PathHealthIndex`，`SetChainCandidateHealth` 按 `(chain_id,path_key)` upsert 并保留累计计数；删除 chain 时级联清理。候选 `PathKey` 由 hop 序列规范化哈希得出，候选替换/重排不应丢失同一路径的统计。
 - 密码：`accounts.password` 明文列；`domain.Account` 无密码字段；`SetAccountPassword` 不改 revision；`RevealAccountPassword` 仅返回密码字符串（审计事件由 app 发布）。
 - `PutZones` 为整表替换（保留传入集合，删除未传入的 country）。
-- `Settings`：`GetSettings` 返回含 Response 隐藏 pepper 的文档；`UpdateSettings` 精确比对 revision（不匹配返回 `*domain.PreconditionError`），mutate 返回错误则不落盘；revision 为文档规范化 JSON 的 sha256 截断（`set_` 前缀），未改动时保持稳定。
+- `Settings`：`GetSettings` 返回含 Response 隐藏 pepper 的文档；`UpdateSettings` 精确比对 revision（不匹配返回 `*domain.PreconditionError`），mutate 返回错误则不落盘；revision 为文档规范化 JSON 的 sha256 截断（`set_` 前缀），未改动时保持稳定。探测地址列表与单值镜像的存储规则：`probe_latency_urls` / `probe_ip_urls` 是权威列表，`probe_latency_url` / `probe_ip_url` 是首项镜像；`normalizeProbeDoc` 在读、写和 revision 计算前统一规范化（列表去空白、按原顺序去重，列表为空才回落到单值），所以 revision 与返回的文档始终一致。**旧库升级**：`decodeSettings` 先把列表置空再解码，旧文档只有单值时用原单值构造单元素列表，不会被新默认列表覆盖；没有单值的极旧文档才回落到默认。PATCH 的组冲突（同组列表与单值同时提交）在 `SettingsService.Patch` 里先于写入拒绝（400），只改其它设置时列表保持不变。
 - `Operations`：`ListOperations` 使用 offset 游标（`base64url("off:"+n)`），按 `created_at DESC, id DESC`；`FindOperationByIdempotencyKey` 空 key 返回 `false`；`result/error` 以 JSON 持久化（`json.Number` 解码）。
 - `Events/Logs`：`AppendEvent` 返回带 `Seq` 与默认 `{}` Data 的事件；`ListEvents` 按 `seq ASC`；`LatestEventSeq` 空表返回 0；`ListLogs` 支持 `level` 过滤与 `after` 排他游标。
 - 维护辅助方法（非接口）：`PruneOperationsBefore/PruneEventsBefore/PruneLogsBefore`。
@@ -150,12 +166,15 @@
   - `probe.RuntimeDialers{Nodes, Chains, Tags}` 适配 `internal/runtime.Manager` 的 `DialNode` / `DialChain` / `DialTag`（接口定义在本包以避免 adapters 互导；main 直接 `&probe.Prober{Dialers: &probe.RuntimeDialers{Nodes: mgr, Chains: mgr, Tags: mgr}}`）。
   - 自动链候选探测目标 `ProbeTargetChainCandidate` 使用调用方给出的 engine outbound `Tag`（`ac:<chainID>:<slot>:<hop>` 终端 tag），经 `DialTag` 拨号；固定链继续用 `ProbeTargetChain`。
   - 入口目标（`ProbeTargetEntry`）不需要 provider：Prober 直连 `entry.ListenHost:Port`（`0.0.0.0`/`::` 归一为 loopback），用内置 SOCKS5 客户端握手（无认证或 RFC 1929 用户名/密码）建立到 `LatencyURL` 的隧道；`Target.Username/Password` 只在内存中使用，不进日志/错误。
-- `Probe`：
-  - 超时 `ProbeOptions.TimeoutMS`（0 → 8000ms）；`LatencyURL` 空则回落 `https://www.gstatic.com/generate_204`；非法 URL/未知 target kind 返回 error。
-  - 延迟：经 dial 建 HTTP(S) 连接 GET `LatencyURL`，计时到响应头（成功最小记 1ms）；仅 200/204 为 `OK=true`；非 200/204、超时、拨号失败均为 `OK=false` 且返回 nil error（`Error` 文本，脱敏）。
-- 出口画像：延迟成功后（且配置了 `IPURL`）经同一 dial 取 JSON（≤64KiB，独立超时）；`domain.ParseExitProfile` 兼容 ipify、ipinfo.io、ip-api.com、ipapi.co、ipwho.is、ipapi.is 字段别名（ip/query/origin、country_code/countryCode、city、org/isp/asn/as/connection.*/location.*、lat/lon/loc、hosting/proxy/vpn/mobile 及 security/privacy 嵌套），ASN 从 `AS<num> ...` 或数字解析；按 provider 标记分类 `network_type`（hosting→datacenter、proxy/vpn/tor→proxy、mobile→mobile、明确全 false→residential、无标记→org 关键词或 unknown），并记录 `geo_source`。画像获取失败不否定延迟成功（`ExitProfile=nil`）。
+- `Probe`（心跳 + 出口画像，两组目标各按序回退）：
+  - 目标来源：`ProbeOptions.LatencyURLs` / `IPURLs` 为有序列表且权威，为空时回落到单值 `LatencyURL` / `IPURL`（`domain.NormalizeProbeURLs` 去空白、按原顺序去重；心跳列表全空才用内置 `https://www.gstatic.com/generate_204`，画像列表全空表示不查画像，没有默认出口 IP 服务）。非法 URL/未知 target kind 返回 error。
+  - 预算：`ProbeOptions.TimeoutMS`（0 → 8000ms）是**每组各一份**的总预算，不是单目标超时；每次尝试按 `attemptBudget(deadline, 剩余目标数)` 即「剩余预算 ÷ 剩余目标数」分配，末项用完剩余预算，上层取消立即停止。短预算下不保证每个目标都拿到足够时间。
+  - 心跳：经 dial 建 HTTP(S) 连接按序 GET，计时到响应头（成功最小记 1ms）；仅 200/204 为 `OK=true`，首个成功即停、之后不再请求备用目标；非 200/204、超时、拨号失败都继续下一个目标。整组跑完仍失败时只报一次 `OK=false`（失败等待时间不计入延迟），返回 nil error（`Error` 文本脱敏）。
+  - 出口画像：心跳成功后经同一 dial 按序取 JSON（≤64KiB，独立预算），`domain.ParseExitProfile` 兼容 ipify、ipinfo.io、ip-api.com、ipapi.co、ipwho.is、ipapi.is 字段别名（ip/query/origin、country_code/countryCode、city、org/isp/asn/as/connection.*/location.*、lat/lon/loc、hosting/proxy/vpn/mobile 及 security/privacy 嵌套），ASN 从 `AS<num> ...` 或数字解析；按 provider 标记分类 `network_type`（hosting→datacenter、proxy/vpn/tor→proxy、mobile→mobile、明确全 false→residential、无标记→org 关键词或 unknown），并记录 `geo_source`。JSON 解析失败时接受**单个纯文本 IP**，统一用 `netip.ParseAddr` 校验；没有有效 IP（错误页、HTML、空体、非法 IP）继续下一个目标。整组失败不抹掉上一次有效画像、不更新其时间、也不抵消心跳成功（`ExitProfile=nil`，`FailedStage=profile`）。
+  - 单目标调用方：固定链探测与入口探测用 `singleTargetOptions` 把两组都收敛成各自首项（列表 `[0]`，列表为空时单值），保持原有单目标行为，不发明默认目标。auto/node 链候选测量用链的 `probe_url`，为空时只取全局首项（绝不展开整组），以免同轮候选测的是不同站点；候选测量跳过画像（`withoutProfile`，必须同时清空单值与列表）。
+  - 日志字段（只进结构化日志，不新增 API 字段）：单次探测 `latency_target_index`（1-based，0=没有成功项）、`latency_attempts`、`latency_fallbacks`、`latency_fallback_used`、`latency_exhausted`、`latency_elapsed_ms`、`profile_target_index/attempts/fallbacks`、`profile_fallback_used`、`profile_exhausted`、`profile_elapsed_ms`、`failed_stage`（`latency`/`profile`），以及 `latency_target`/`profile_target`——只记 `scheme://host/path`，绝不记 query（可能带 token）、凭据或响应正文。整轮 sweep 的 `node probe sweep finished` 另汇总 `latency_fallback_succeeded`、`latency_exhausted`、`profile_fallback_succeeded`、`profile_exhausted`。
 - 地理补全：控制面 `app.GeoResolver`（`internal/adapters/geo`）对所有节点只做一轮批量查询：收集本轮唯一出口 IP → `probe_geo_url`（ip-api batch，一次 ≤100 IP）→ 失败/缺失走 `probe_geo_fallback_url`（`{ip}` 模板，限制并发）→ 按 IP 缓存 `probe_geo_ttl_s`。节点已有同 exit_ip 且未过 TTL 的画像时复用，不重复请求；地理查询失败只留空/unknown，不影响健康与延迟。单节点探测与整轮 sweep 走同一路径。
-- 节点 sweep 的 profile 跳过：仅当既有 profile 完整（`exit_ip` 非空、`network_type` 非空且非 `unknown`、`country`/`asn`/`latitude` 至少一项）且 `updated_at` 非零、不在未来、年龄小于 `min(probe_geo_ttl_s, 1h)` 时才跳过出口 IP/profile/geo 请求（`probe_geo_ttl_s<=0` 时总是完整探测）；跳过时只测延迟、保留既有 profile、不写 `node_profiles`、不发 `node.profile_updated`，健康/tier 照常更新。down/T3 节点使用 `IPURL=""` 的快速恢复探测（`min(probe_timeout_ms, 2000ms)`），每 4 次恢复探测用一次完整超时，历史 `latency_ms` 大于短超时时立即用完整超时；仍走真实代理延迟探测。sweep 观测只写结构化日志（`node probe sweep finished`，含分段耗时、profile 取/跳过计数、recovery 计数与配置快照），不新增表/列或 API 字段；空 tier 轮次与 scheduler tier 成功日志只进进程 debug logger，不写 `logs` 表/SSE。
+- 节点 sweep 的 profile 跳过：仅当既有 profile 完整（`exit_ip` 非空、`network_type` 非空且非 `unknown`、`country`/`asn`/`latitude` 至少一项）且 `updated_at` 非零、不在未来、年龄小于 `min(probe_geo_ttl_s, 1h)` 时才跳过出口 IP/profile/geo 请求（`probe_geo_ttl_s<=0` 时总是完整探测）；跳过时只测延迟、保留既有 profile、不写 `node_profiles`、不发 `node.profile_updated`，健康/tier 照常更新。down/T3 节点使用关闭画像目标的快速恢复探测（`withoutProfile` 同时清空单值与列表，避免列表仍然生效；超时 `min(probe_timeout_ms, 2000ms)`），每 4 次恢复探测用一次完整超时，历史 `latency_ms` 大于短超时时立即用完整超时；仍走真实代理延迟探测。sweep 观测只写结构化日志（`node probe sweep finished`，含分段耗时、profile 取/跳过计数、recovery 计数、回退计数与配置快照），不新增表/列或 API 字段；空 tier 轮次与 scheduler tier 成功日志只进进程 debug logger，不写 `logs` 表/SSE。
 - 状态机/纯度规则**已在 `internal/domain` 实现并测试**，probe 适配器不再重复：`domain.ApplyProbe/ApplyDialFailure/MarkStale/NextCooldown/ProbeRoundSuspect/HealthState.Usable`、`domain.ScorePurity/DefaultPurityRules/PurityLabel`；app 的 `ProbeService` 负责调用并持久化（`UpdateNodeHealth/PutNodeProfile/SetChainHealth`）。
 - 自动链/node 链候选健康独立于 `target_health` 存储；单次探测 timeout/失败只更新该候选的 `failure_count/consecutive_failures/state` 并追加一条失败样本，不会删除候选或改写链 hops。每次探测（成功/失败）追加到 `recent_samples`（保留最近 20 条）；成功样本以 alpha=0.3 更新 EWMA，`p95_ms` 为最近成功样本的 nearest-rank 真实分位数（成功样本 <5 时为 0，选路回退 EWMA）；连续失败达到阈值才进入 `down` 并在选路时跳过，后续探测成功可恢复。链级 `health` 是该轮选中最优候选的汇总视图，不参与候选选路。自动链选中路径变化时发布 `chain.auto_switched`；node 链选中前缀变化时发布 `chain.node_switched`；节点 tier 变化发布 `node.tier_changed`。node 链的落地节点不可用时不换出口、不回落 auto；路径探测不回写节点健康。
 

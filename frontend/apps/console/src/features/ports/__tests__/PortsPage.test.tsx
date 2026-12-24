@@ -27,6 +27,7 @@ const EMPTY_FILTER: Entry['filter'] = {
   source_ids: [],
   tags: [],
   ip_families: [],
+  quality_tiers: [],
 };
 
 const HEALTH = {
@@ -420,6 +421,9 @@ describe('PortsPage', () => {
     await user.click(
       within(dialog).getByRole('checkbox', { name: '只纳入 IPv4 出口' }),
     );
+    await user.click(
+      within(dialog).getByRole('checkbox', { name: '只纳入T1 高价值节点' }),
+    );
     await user.type(within(dialog).getByLabelText('协议'), 'vless');
     await user.type(within(dialog).getByLabelText('来源 ID'), '2, 3');
     await user.type(within(dialog).getByLabelText('标签'), 'edge, hk');
@@ -441,6 +445,7 @@ describe('PortsPage', () => {
         source_ids: [2, 3],
         tags: ['edge', 'hk'],
         ip_families: ['v4'],
+        quality_tiers: [1],
         max_latency_ms: null,
       },
     });
@@ -913,5 +918,32 @@ describe('PortsPage', () => {
 
     await waitFor(() => expect(createdBody).toEqual({ name: '香港' }));
     expect(await screen.findByText('分类「香港」已创建')).toBeInTheDocument();
+  });
+
+  it('shows the quality tier gate in the filter summary', async () => {
+    installReferenceHandlers();
+    server.use(
+      mockHttp.get('/api/v1/entries', ({ response }) =>
+        response(200).json({
+          items: [
+            makeEntry({
+              id: 5,
+              name: '高质量端口',
+              port: 22000,
+              filter: {
+                ...EMPTY_FILTER,
+                max_latency_ms: 1000,
+                quality_tiers: [1],
+              },
+            }),
+          ],
+          next_cursor: null,
+        }),
+      ),
+    );
+
+    await renderPortsPage();
+    expect(await screen.findByText('高质量端口')).toBeInTheDocument();
+    expect(screen.getByText('延迟 ≤ 1000ms · 质量 T1')).toBeInTheDocument();
   });
 });

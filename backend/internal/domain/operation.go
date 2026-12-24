@@ -78,6 +78,11 @@ const (
 	// Audit-only event types (not part of the documented SSE event list).
 	EventAccountPasswordRevealed = "account.password_revealed"
 	EventAccountPasswordRotated  = "account.password_rotated"
+
+	// EventNodeReachabilityChecked is published once per completed on-demand
+	// AI-entry reachability check. It is informational only: it must never
+	// drive health, quality/tier state or routing.
+	EventNodeReachabilityChecked = "node.reachability_checked"
 )
 
 // Event channels accepted by the SSE stream endpoint.

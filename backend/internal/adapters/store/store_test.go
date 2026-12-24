@@ -200,6 +200,8 @@ func TestSettingsUpdateAndPrecondition(t *testing.T) {
 	}
 	updated, err := st.UpdateSettings(ctx, cur.Revision, func(s *domain.Settings) error {
 		s.ProbeLatencyURL = "https://probe.example/204"
+		// The list is authoritative; the single value only mirrors list[0].
+		s.ProbeLatencyURLs = []string{"https://probe.example/204"}
 		s.ProbeTimeoutMS = 5000
 		s.LogLevel = "debug"
 		return s.Validate()

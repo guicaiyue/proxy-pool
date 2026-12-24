@@ -272,6 +272,11 @@ func entryFilterToGen(f domain.Filter) gen.EntryFilter {
 		latency := *f.MaxLatencyMS
 		out.MaxLatencyMs = &latency
 	}
+	tiers := make([]gen.EntryFilterQualityTiers, 0, len(f.QualityTiers))
+	for _, tier := range f.QualityTiers {
+		tiers = append(tiers, gen.EntryFilterQualityTiers(tier))
+	}
+	out.QualityTiers = &tiers
 	return out
 }
 
@@ -296,6 +301,11 @@ func entryFilterFromGen(f *gen.EntryFilter) *domain.Filter {
 	if f.MaxLatencyMs != nil {
 		latency := *f.MaxLatencyMs
 		out.MaxLatencyMS = &latency
+	}
+	if f.QualityTiers != nil {
+		for _, tier := range *f.QualityTiers {
+			out.QualityTiers = append(out.QualityTiers, domain.NodeTier(tier))
+		}
 	}
 	return &out
 }
@@ -329,7 +339,7 @@ func entryCandidatesToGen(c app.EntryCandidates) gen.EntryCandidates {
 		if !state.Valid() {
 			state = gen.HealthStateUnknown
 		}
-		items = append(items, gen.EntryCandidate{
+		item := gen.EntryCandidate{
 			NodeKey:     string(row.NodeKey),
 			Name:        row.Name,
 			Protocol:    row.Protocol,
@@ -338,7 +348,12 @@ func entryCandidatesToGen(c app.EntryCandidates) gen.EntryCandidates {
 			LatencyMs:   row.LatencyMS,
 			HealthState: state,
 			CheckedAt:   row.CheckedAt,
-		})
+		}
+		if row.QualityTier != nil && row.QualityTier.Valid() {
+			tier := int(*row.QualityTier)
+			item.QualityTier = &tier
+		}
+		items = append(items, item)
 	}
 	missing := make([]string, 0, len(c.MissingOutbound))
 	for _, key := range c.MissingOutbound {
@@ -348,13 +363,32 @@ func entryCandidatesToGen(c app.EntryCandidates) gen.EntryCandidates {
 	if !mode.Valid() {
 		mode = gen.EntryModeRandom
 	}
+	// The four provenance fields are required by the contract: fall back to the
+	// conservative reading (view from the store, no quality data) when the app
+	// left one empty, so an unknown value can never claim the runtime's state.
+	viewSource := gen.EntryCandidatesViewSource(c.ViewSource)
+	if !viewSource.Valid() {
+		viewSource = gen.EntryCandidatesViewSourceStore
+	}
+	qualityState := gen.EntryCandidatesQualityState(c.QualityState)
+	if !qualityState.Valid() {
+		qualityState = gen.NotApplicable
+	}
+	qualitySource := gen.EntryCandidatesQualitySource(c.QualitySource)
+	if !qualitySource.Valid() {
+		qualitySource = gen.EntryCandidatesQualitySourceNone
+	}
 	return gen.EntryCandidates{
-		EntryId:         c.EntryID,
-		Mode:            mode,
-		Items:           items,
-		MissingOutbound: missing,
-		EngineChecked:   c.EngineChecked,
-		GeneratedAt:     c.GeneratedAt,
+		EntryId:          c.EntryID,
+		Mode:             mode,
+		Items:            items,
+		MissingOutbound:  missing,
+		EngineChecked:    c.EngineChecked,
+		ViewSource:       viewSource,
+		QualityState:     qualityState,
+		QualitySource:    qualitySource,
+		QualityUpdatedAt: c.QualityUpdatedAt,
+		GeneratedAt:      c.GeneratedAt,
 	}
 }
 
@@ -582,11 +616,15 @@ func settingsToGen(s domain.Settings) gen.Settings {
 	if dnsServers == nil {
 		dnsServers = []string{}
 	}
+	latencyURLs := probeURLsToGen(s.ProbeLatencyURLs, s.ProbeLatencyURL, domain.DefaultSettings().ProbeLatencyURL)
+	ipURLs := probeURLsToGen(s.ProbeIPURLs, s.ProbeIPURL, domain.DefaultSettings().ProbeIPURL)
 	autoChainProbeIntervalS := s.AutoChainProbeIntervalS
 	return gen.Settings{
 		Revision:                  s.Revision,
-		ProbeLatencyUrl:           s.ProbeLatencyURL,
-		ProbeIpUrl:                s.ProbeIPURL,
+		ProbeLatencyUrl:           latencyURLs[0],
+		ProbeLatencyUrls:          latencyURLs,
+		ProbeIpUrl:                ipURLs[0],
+		ProbeIpUrls:               ipURLs,
 		ProbeTimeoutMs:            s.ProbeTimeoutMS,
 		ProbeConcurrency:          s.ProbeConcurrency,
 		ProbeIntervalS:            s.ProbeIntervalS,
@@ -608,6 +646,18 @@ func settingsToGen(s domain.Settings) gen.Settings {
 		AutoChainProbeIntervalS:   &autoChainProbeIntervalS,
 		LogLevel:                  level,
 	}
+}
+
+// probeURLsToGen renders one ordered probe target group for the API view. The
+// list is authoritative and the single-value field mirrors its first item; the
+// contract requires minItems 1, so an unconfigured group falls back to the
+// documented default instead of serializing an empty list.
+func probeURLsToGen(list []string, mirror, fallback string) []string {
+	urls := domain.NormalizeProbeURLs(list, mirror)
+	if len(urls) == 0 {
+		urls = []string{fallback}
+	}
+	return urls
 }
 
 func eventToGen(e domain.Event) gen.Event {
@@ -967,6 +1017,12 @@ func settingsPatchToMap(in gen.SettingsPatch) map[string]any {
 	}
 	if in.ProbeIpUrl != nil {
 		m["probe_ip_url"] = *in.ProbeIpUrl
+	}
+	if in.ProbeLatencyUrls != nil {
+		m["probe_latency_urls"] = append([]string{}, (*in.ProbeLatencyUrls)...)
+	}
+	if in.ProbeIpUrls != nil {
+		m["probe_ip_urls"] = append([]string{}, (*in.ProbeIpUrls)...)
 	}
 	if in.ProbeTimeoutMs != nil {
 		m["probe_timeout_ms"] = *in.ProbeTimeoutMs

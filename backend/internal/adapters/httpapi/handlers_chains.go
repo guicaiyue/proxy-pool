@@ -43,8 +43,12 @@ func (s *Server) ListChains(w http.ResponseWriter, r *http.Request, params gen.L
 
 // CreateChain implements POST /api/v1/chains.
 func (s *Server) CreateChain(w http.ResponseWriter, r *http.Request) {
-	body, err := decodeJSON[gen.ChainCreate](w, r, false)
+	body, fields, err := decodeJSONWithKeys[gen.ChainCreate](w, r)
 	if err != nil {
+		s.writeProblem(w, r, err)
+		return
+	}
+	if err := rejectEntryOnlyFilterAxes(fields); err != nil {
 		s.writeProblem(w, r, err)
 		return
 	}
@@ -103,6 +107,9 @@ func decodeChainPatch(w http.ResponseWriter, r *http.Request) (gen.ChainPatch, e
 	}
 	if _, ok := fields["landing_node_key"]; ok {
 		return out, app.ConflictError("landing_node_key is immutable; create a new chain instead")
+	}
+	if err := rejectEntryOnlyFilterAxes(fields); err != nil {
+		return out, err
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return out, app.InvalidError("invalid JSON request body: " + err.Error())

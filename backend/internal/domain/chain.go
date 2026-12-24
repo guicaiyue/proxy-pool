@@ -111,6 +111,17 @@ func validateChainFilter(f Filter) error {
 			return fmt.Errorf("%w: filter country must use ISO 3166 alpha-2 codes", ErrInvalid)
 		}
 	}
+	// The latency and quality gates are entry-only axes: an entry answers
+	// "which nodes may carry this account's traffic", while a chain builds its
+	// own candidate paths and never reads them. Rejecting them here keeps an
+	// accidental write from looking like a constraint the chain runtime would
+	// honor.
+	if f.MaxLatencyMS != nil {
+		return fmt.Errorf("%w: filter max_latency_ms only applies to entries", ErrInvalid)
+	}
+	if len(f.QualityTiers) > 0 {
+		return fmt.Errorf("%w: filter quality_tiers only applies to entries", ErrInvalid)
+	}
 	return nil
 }
 

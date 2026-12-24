@@ -19,6 +19,7 @@ const (
 	CodeConversionEmpty    = "conversion_empty"
 	CodeEngineBuildFailed  = "engine_build_failed"
 	CodeNoAvailableNode    = "no_available_node"
+	CodeQualityUnavailable = "quality_unavailable"
 	CodeTargetUnavailable  = "target_unavailable"
 	CodeChainUnavailable   = "chain_unavailable"
 	CodePortInUse          = "port_in_use"
@@ -73,7 +74,7 @@ func (e *Error) HTTPStatus() int {
 		return 403
 	case CodeConversionEmpty:
 		return 422
-	case CodeNoAvailableNode, CodeTargetUnavailable, CodeChainUnavailable:
+	case CodeNoAvailableNode, CodeQualityUnavailable, CodeTargetUnavailable, CodeChainUnavailable:
 		return 503
 	case CodeEngineBuildFailed, CodeListenerFailed, CodeOperationFailed, CodeInternal:
 		return 500

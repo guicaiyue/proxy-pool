@@ -41,7 +41,7 @@ tools/archtest           依赖方向 + 直接调用断言
 1. **Store 是唯一权威**：SQLite（WAL、单写连接 + 只读池、`busy_timeout=5000`、
   外键开）保存 settings、sources、source runs、source_nodes、nodes、entries、
    accounts、chains、chain_candidates、chain_candidate_health、target_health、
-   node_profiles、zones、operations、events。
+   node_profiles、node_reachability、zones、operations、events。
    订阅原文按 sha256 存 `data/blobs/sha256/...`。
 2. **Source 刷新**（`app.SourceService.Refresh`）：抓取 → 转换 → 与上一轮
    source 节点做 diff → 节点数骤降（默认 `< prev * 0.6` 或 0）判为 suspect，
@@ -65,11 +65,23 @@ tools/archtest           依赖方向 + 直接调用断言
      出口 IP 批量补齐并缓存（TTL 见 `probe_geo_ttl_s`）。
      `domain.EngineHash` 对 builder/sing-box 版本与规范化 outbound 求哈希，
      与 map 键序、outbound 顺序无关。
-   - 映射/策略/健康变化只推送 `EngineRuntime.SetPolicy`/`SetHealth`；自动链
-     候选健康通过可选的 `PathHealthSetter` 推送 `PathHealthIndex`（并按设置
-     推送 `auto_chain_tolerance_ms`），不改变 `EngineHash`、不重建引擎。
+   - 映射/策略/健康变化只推送 `EngineRuntime.SetPolicy`/`SetHealth`；节点质量
+     层级通过可选的 `QualityIndexSetter`（`SetQuality`）单独发布，自动链候选健康
+     通过可选的 `PathHealthSetter` 推送 `PathHealthIndex`（并按设置推送
+     `auto_chain_tolerance_ms`），都不改变 `EngineHash`、不重建引擎。健康、质量、
+     路径健康三类推送彼此独立：质量表读取失败只记限频告警，不会跳过路径健康、
+     容差更新和 node 链选路评估（每 concern 首次即 warn，持续期间每 5 分钟至多一次
+     并带 `suppressed` 计数，恢复时记 `runtime state push recovered`）。
      只有 `EngineService.Reconcile` 发现 `EngineHash` 变化才调用
      `EngineRuntime.Apply`。
+   - 候选视图与选路共用运行时已发布的状态（`RoutingView`：节点路由、健康、质量、
+     活动代节点出站）；运行时视图读不到才回查存储并标 `view_source=store`。出口画像
+     只在「实测出口 IP 或选路用出口国家」变化时通过 `PublishPolicy` 重发策略
+     （单节点探测后及时发、批量 sweep 每轮至多一次，发送失败留待下一轮重试），
+     不改变 `EngineHash`。
+   - **AI 入口可达性**（`ReachabilityService`）是按需只读能力：经节点出站探测四个
+     内置目标、每节点只留最新一条结果（`node_reachability`），不写健康/画像/质量、
+     不参与选路与周期 sweep，结果变化不触发策略或引擎变更。
    - **node 链（节点链路优化）**：`Chain.Mode=node` 固定 `landing_node_key`，候选恒为
      `前缀 + [landing]`，只优化中转前缀；节点质量/层级（T1/T2/T3）由节点探测后评估，
      语义探测周期为 T1 60s / T2 300s / T3 900s（T3 跳过候选优化，节点恢复依赖节点
@@ -96,12 +108,13 @@ tools/archtest           依赖方向 + 直接调用断言
    - **节点健康 sweep 稳态降耗（v3 Phase A）**：`ProbeService.Sweep` 按节点现有
      profile 选择探测选项。profile 新鲜且完整（`exit_ip` 非空、`network_type` 非空
      且非 `unknown`、至少一个 geo 标识 `country`/`asn`/`latitude`、`updated_at`
-     非零且不在未来）时跳过出口 IP/profile/geo 请求（`IPURL=""`），只测延迟；
+     非零且不在未来）时跳过出口 IP/profile/geo 请求（`withoutProfile` 同时清空单值与
+     列表），只测延迟；
      既有 profile 保留、不写 `node_profiles`、不发 `node.profile_updated`，健康与
      tier 仍正常更新。新鲜度上限为 `min(probe_geo_ttl_s, 1h)`（`probe_geo_ttl_s<=0`
      视为总是刷新）；profile 缺失、不完整（例如 geo 失败导致 `network_type=unknown`
      或缺少 geo 标识）、过期、`updated_at` 为零/未来时仍走完整探测。down/T3 节点
-     使用 `IPURL=""` 的快速恢复探测：超时 `min(probe_timeout_ms, 2000ms)`；每个
+     使用关闭画像目标的快速恢复探测：超时 `min(probe_timeout_ms, 2000ms)`；每个
      节点每 4 次恢复探测使用一次完整 `probe_timeout_ms`，且历史 `latency_ms` 大于
      短超时时立即使用完整超时，避免慢节点被短超时永久挡住（仍走真实代理延迟探测）。
      空 `exit_ip` 的探测结果不会

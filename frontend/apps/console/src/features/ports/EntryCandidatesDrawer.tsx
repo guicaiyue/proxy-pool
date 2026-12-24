@@ -1,7 +1,16 @@
 import { useId } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Badge, Button, ErrorBanner, type BadgeTone } from './ui';
-import { candidatesQueryOptions, apiErrorMessage, type Entry, type EntryCandidate } from './api';
+import {
+  candidatesQueryOptions,
+  apiErrorDetail,
+  apiErrorMessage,
+  isQualityUnavailable,
+  type Entry,
+  type EntryCandidate,
+  type EntryCandidates,
+} from './api';
+import { TIER_LABELS, qualityTone } from './nodeLabels';
 import { formatTimestamp } from '../../shared/format/format';
 import { useEscapeKey } from './useEscapeKey';
 
@@ -26,7 +35,41 @@ function latencyTone(latencyMs: number | null): BadgeTone {
   return 'warning';
 }
 
-function CandidateRow({ row }: { row: EntryCandidate }) {
+/**
+ * Quality cell. `quality_state` decides what a missing tier means: with
+ * `unavailable` there is no snapshot at all, so an empty tier must read
+ * 「暂不可用」, not 「未评」; with `not_applicable` the entry has no quality
+ * condition, so tiers do not gate anything and the cell is a plain dash.
+ */
+function CandidateQuality({
+  row,
+  qualityState,
+}: {
+  row: EntryCandidate;
+  qualityState: EntryCandidates['quality_state'];
+}) {
+  if (qualityState === 'unavailable') {
+    return <span className="text-xs text-text-muted">暂不可用</span>;
+  }
+  if (qualityState === 'not_applicable') {
+    return <span className="text-xs text-text-muted">—</span>;
+  }
+  return (
+    <Badge tone={qualityTone(row.quality_tier)}>
+      {row.quality_tier != null
+        ? (TIER_LABELS[row.quality_tier] ?? `T${row.quality_tier}`)
+        : '未评'}
+    </Badge>
+  );
+}
+
+function CandidateRow({
+  row,
+  qualityState,
+}: {
+  row: EntryCandidate;
+  qualityState: EntryCandidates['quality_state'];
+}) {
   return (
     <tr className="align-top">
       <td className="px-3 py-2">
@@ -43,6 +86,9 @@ function CandidateRow({ row }: { row: EntryCandidate }) {
       </td>
       <td className="px-3 py-2 text-xs text-text-muted">
         {row.ip_family || '未测'}
+      </td>
+      <td className="px-3 py-2">
+        <CandidateQuality row={row} qualityState={qualityState} />
       </td>
       <td className="px-3 py-2 text-xs text-text-muted">{row.protocol}</td>
       <td className="px-3 py-2">
@@ -74,6 +120,13 @@ export function EntryCandidatesDrawer({
   const items = data?.items ?? [];
   const missing = data?.missing_outbound ?? [];
   const computedMode = data?.mode ?? entry.mode;
+  const qualityState = data?.quality_state;
+  const qualityUpdatedAt = data?.quality_updated_at ?? null;
+  const viewSource = data?.view_source;
+  const errorDetail = apiErrorDetail(query.error);
+  // A 503 quality_unavailable means the server refused to compute candidates.
+  // Never render that as an empty list: it is an error, not zero candidates.
+  const qualityUnavailable = isQualityUnavailable(query.error);
 
   return (
     <div className="fixed inset-0 z-40">
@@ -122,7 +175,22 @@ export function EntryCandidatesDrawer({
             </p>
           ) : null}
 
-          {query.isError ? (
+          {query.isError && qualityUnavailable ? (
+            <div
+              role="alert"
+              className="space-y-2 rounded-md border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger"
+            >
+              <p className="font-medium">质量数据不可用，无法计算候选</p>
+              <p>该端口启用了质量条件；质量数据不可用时不会放宽筛选条件，所以这里不列出候选，也不代表候选为零。</p>
+              <p>请先恢复质量数据，再点「重试」重新计算。</p>
+              {errorDetail ? (
+                <p className="text-xs break-words">服务端说明：{errorDetail}</p>
+              ) : null}
+              <Button onClick={() => void query.refetch()}>重试</Button>
+            </div>
+          ) : null}
+
+          {query.isError && !qualityUnavailable ? (
             <div className="space-y-2">
               <ErrorBanner
                 message={`计算候选失败：${apiErrorMessage(query.error)}`}
@@ -131,8 +199,27 @@ export function EntryCandidatesDrawer({
             </div>
           ) : null}
 
-          {data ? (
+          {data && !query.isError ? (
             <>
+              {qualityState === 'stale' ? (
+                <p className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning">
+                  质量数据更新失败，正按上次成功快照选路；上次成功读取：
+                  {qualityUpdatedAt ? formatTimestamp(qualityUpdatedAt) : '未知'}
+                </p>
+              ) : null}
+
+              {qualityState === 'unavailable' ? (
+                <p className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning">
+                  质量数据暂不可用（普通端口仍可按健康与过滤展示，质量列显示「暂不可用」）。
+                </p>
+              ) : null}
+
+              {viewSource === 'store' ? (
+                <p className="rounded-md border border-border bg-surface-muted px-3 py-2 text-xs text-text-muted">
+                  运行时状态不可读，候选来自已保存数据，可能与本机实际选路有差异。
+                </p>
+              ) : null}
+
               <div className="flex flex-wrap items-center gap-2 text-sm">
                 <Badge tone={items.length > 0 ? 'success' : 'warning'}>
                   当前候选 {items.length} 个
@@ -186,6 +273,9 @@ export function EntryCandidatesDrawer({
                             出口 IP
                           </th>
                           <th scope="col" className="px-3 py-2 font-medium">
+                            质量
+                          </th>
+                          <th scope="col" className="px-3 py-2 font-medium">
                             协议
                           </th>
                           <th scope="col" className="px-3 py-2 font-medium">
@@ -195,7 +285,11 @@ export function EntryCandidatesDrawer({
                       </thead>
                       <tbody className="divide-y divide-border">
                         {items.map((row) => (
-                          <CandidateRow key={row.node_key} row={row} />
+                          <CandidateRow
+                            key={row.node_key}
+                            row={row}
+                            qualityState={qualityState ?? 'ok'}
+                          />
                         ))}
                       </tbody>
                     </table>

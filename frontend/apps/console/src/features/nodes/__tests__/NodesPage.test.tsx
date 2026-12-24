@@ -289,6 +289,11 @@ function installBaseHandlers(overrides?: {
       if (params.key === 'nk_singapore') return response(200).json(singaporeProfile);
       return response(404).json(notFoundProblem);
     }),
+    // The detail drawer also asks for the AI-entry reachability row; these
+    // page-level tests only need the "never checked" default.
+    mockHttp.get('/api/v1/nodes/{key}/reachability', ({ response }) =>
+      response(404).json(notFoundProblem),
+    ),
   );
   return calls;
 }

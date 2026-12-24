@@ -89,3 +89,90 @@ func TestDecideHonoursCountryAndIPFamilyAxes(t *testing.T) {
 		t.Fatal("family-gated entry routed without a measured exit IP")
 	}
 }
+
+// TestDecideHonoursQualityTierAxis pins the routing side of the quality-tier
+// axis: the policy snapshot the manager is handed must keep quality_tiers
+// (cloneFilter), and the pushed quality index decides membership, so a
+// dropped axis or a stale tier cannot silently route a T1-only port to a
+// non-T1 node. The index is pushed separately from the policy because tiers
+// change during probe rounds without a policy rebuild.
+func TestDecideHonoursQualityTierAxis(t *testing.T) {
+	b := newFakeBuilder()
+	m := newTestManager(t, b, Options{})
+	applyBase(t, m, "nk_t1", "nk_t2", "nk_unevaluated")
+
+	fast := int64(100)
+	healthy := domain.HealthIndex{
+		"nk_t1":          {State: domain.HealthHealthy, LatencyMS: &fast},
+		"nk_t2":          {State: domain.HealthHealthy, LatencyMS: &fast},
+		"nk_unevaluated": {State: domain.HealthHealthy, LatencyMS: &fast},
+	}
+	limit := domain.SystemCategoryHighQualityMS
+	m.SetHealth(healthy)
+	m.SetQuality(domain.QualityIndex{
+		"nk_t1": domain.NodeTierHigh,
+		"nk_t2": domain.NodeTierNormal,
+		// nk_unevaluated stays absent: never evaluated.
+	})
+	m.SetPolicy(domain.PolicySnapshot{
+		Entries: []domain.Entry{{
+			ID: 1, Enabled: true, Mode: domain.EntryModeRandom, Strategy: domain.StrategyLeastConn,
+			Filter: domain.Filter{
+				MaxLatencyMS: &limit,
+				QualityTiers: []domain.NodeTier{domain.NodeTierHigh},
+			},
+		}},
+		Nodes: []domain.NodeRoute{{Key: "nk_t1"}, {Key: "nk_t2"}, {Key: "nk_unevaluated"}},
+	})
+	for i := 0; i < 8; i++ {
+		decision, err := m.Decide(1, "")
+		if err != nil {
+			t.Fatalf("decide %d: %v", i, err)
+		}
+		if decision.Node != "nk_t1" {
+			t.Fatalf("decide %d picked %q, want nk_t1 (T1 only)", i, decision.Node)
+		}
+	}
+
+	// The policy snapshot still carries the tier gate after cloning: a second
+	// entry with no tier gate may pick any fast node.
+	m.SetPolicy(domain.PolicySnapshot{
+		Entries: []domain.Entry{{
+			ID: 2, Enabled: true, Mode: domain.EntryModeRandom, Strategy: domain.StrategyRotate,
+			Filter: domain.Filter{MaxLatencyMS: &limit},
+		}},
+		Nodes: []domain.NodeRoute{{Key: "nk_t1"}, {Key: "nk_t2"}, {Key: "nk_unevaluated"}},
+	})
+	seen := map[domain.NodeKey]bool{}
+	for i := 0; i < 12; i++ {
+		decision, err := m.Decide(2, "")
+		if err != nil {
+			t.Fatalf("ungated decide %d: %v", i, err)
+		}
+		seen[decision.Node] = true
+	}
+	if !seen["nk_t2"] || !seen["nk_unevaluated"] {
+		t.Fatalf("ungated entry never selected T2/unevaluated nodes: %v", seen)
+	}
+
+	// Demotion reaches routing through the pushed index, not the policy
+	// snapshot: once the only T1 node drops to T2 the T1-only entry has no
+	// candidate.
+	m.SetPolicy(domain.PolicySnapshot{
+		Entries: []domain.Entry{{
+			ID: 1, Enabled: true, Mode: domain.EntryModeRandom, Strategy: domain.StrategyLeastConn,
+			Filter: domain.Filter{
+				MaxLatencyMS: &limit,
+				QualityTiers: []domain.NodeTier{domain.NodeTierHigh},
+			},
+		}},
+		Nodes: []domain.NodeRoute{{Key: "nk_t1"}, {Key: "nk_t2"}, {Key: "nk_unevaluated"}},
+	})
+	m.SetQuality(domain.QualityIndex{
+		"nk_t1": domain.NodeTierNormal,
+		"nk_t2": domain.NodeTierNormal,
+	})
+	if _, err := m.Decide(1, ""); err == nil {
+		t.Fatal("T1-only entry routed after its only T1 node was demoted")
+	}
+}

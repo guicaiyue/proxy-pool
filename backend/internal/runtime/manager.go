@@ -15,9 +15,10 @@ import (
 
 // Manager implements app.EngineRuntime and the entry routing/auth ports.
 //
-// It holds two independent atomic snapshots: the cheap policy snapshot
-// (domain.PolicySnapshot) and the health index (domain.HealthIndex). Updating
-// either never rebuilds the box. The engine (a compiled EngineSpec) is
+// It holds independent atomic snapshots: the cheap policy snapshot
+// (domain.PolicySnapshot), the health index (domain.HealthIndex) and the
+// quality index (domain.QualityIndex). Updating any of them never rebuilds the
+// box. The engine (a compiled EngineSpec) is
 // rebuilt only when Apply/RequestReconcile receives a spec whose canonical
 // hash differs from the active generation.
 type Manager struct {
@@ -26,6 +27,7 @@ type Manager struct {
 
 	policy     atomic.Pointer[domain.PolicySnapshot]
 	health     atomic.Pointer[domain.HealthIndex]
+	quality    atomic.Pointer[domain.QualityIndex]
 	pathHealth atomic.Pointer[domain.PathHealthIndex]
 	pathMu     sync.Mutex
 	active     atomic.Pointer[EngineHandle]
@@ -63,6 +65,7 @@ type Manager struct {
 
 var _ app.EngineRuntime = (*Manager)(nil)
 var _ app.PathHealthUpdater = (*Manager)(nil)
+var _ app.RoutingViewSource = (*Manager)(nil)
 
 // NewManager creates a Manager and starts its debounced reconciliation worker.
 // Call Close to stop it. builder must be non-nil for builds to succeed.
@@ -148,6 +151,47 @@ func (m *Manager) Health() domain.HealthIndex {
 		return domain.HealthIndex{}
 	}
 	return *h
+}
+
+// SetQuality atomically publishes the persisted node quality tiers. It never
+// triggers a box rebuild. A quality-tier entry filter reads this index at
+// routing time, so tiers stay current between policy rebuilds.
+func (m *Manager) SetQuality(index domain.QualityIndex) {
+	cp := index.Clone()
+	m.quality.Store(&cp)
+}
+
+// Quality returns a copy of the published quality index, so a reader that is
+// not on the connection path (the candidate view) can hold it without ever
+// seeing a concurrent publish. The connection decision path deliberately does
+// not use this: Decide reads the published index directly and never copies the
+// whole table per connection.
+func (m *Manager) Quality() domain.QualityIndex {
+	q := m.quality.Load()
+	if q == nil {
+		return domain.QualityIndex{}
+	}
+	return q.Clone()
+}
+
+// RoutingView returns the routing state the runtime has published right now:
+// the node routes of the policy snapshot, the health index, the quality index
+// and the node outbounds of the active engine generation. Health and quality
+// are copies; the route slice is shared with the immutable policy snapshot. It
+// never rebuilds the engine and never mutates published state.
+func (m *Manager) RoutingView() app.RoutingView {
+	p := m.policy.Load()
+	view := app.RoutingView{Loaded: p != nil, Quality: m.Quality()}
+	if hp := m.health.Load(); hp != nil {
+		view.Health = cloneHealthIndex(*hp)
+	}
+	if p != nil {
+		view.Nodes = p.Nodes
+	}
+	if outbounds, err := m.NodeOutbounds(); err == nil {
+		view.Outbounds = outbounds
+	}
+	return view
 }
 
 // SetPathHealth atomically publishes auto-chain candidate measurements. It
@@ -284,6 +328,7 @@ func cloneFilter(f domain.Filter) domain.Filter {
 		SourceIDs:        append([]int64(nil), f.SourceIDs...),
 		Tags:             append([]string(nil), f.Tags...),
 		IPFamilies:       append([]string(nil), f.IPFamilies...),
+		QualityTiers:     append([]domain.NodeTier(nil), f.QualityTiers...),
 	}
 	// Every filter axis must be copied here: a dropped axis silently widens the
 	// entry's candidate set at routing time.
@@ -889,8 +934,9 @@ func (m *Manager) ActiveHandle() *EngineHandle { return m.active.Load() }
 // Routing decisions
 // ---------------------------------------------------------------------------
 
-// Decide resolves the route for entryID/username using the live policy and
-// health snapshots and the active engine's outbound tags.
+// Decide resolves the route for entryID/username using the live policy, health
+// and quality snapshots and the active engine's outbound tags. It reads the
+// published indexes directly: a connection never copies the quality table.
 func (m *Manager) Decide(entryID int64, username string) (RouteDecision, error) {
 	return m.decideWith(m.active.Load(), entryID, username)
 }
@@ -908,9 +954,16 @@ func (m *Manager) decideWith(h *EngineHandle, entryID int64, username string) (R
 	if hp := m.health.Load(); hp != nil {
 		health = *hp
 	}
+	var quality domain.QualityIndex
+	if qp := m.quality.Load(); qp != nil {
+		// The published index is immutable; reading it here (instead of going
+		// through Quality(), which copies) keeps a connection decision O(1) in
+		// table size.
+		quality = *qp
+	}
 	hasTag := func(tag string) bool { return h != nil && h.engine.HasTag(tag) }
 	candidates := func() []domain.NodeKey {
-		all := domain.SelectCandidates(p.Nodes, health, entry.Filter)
+		all := domain.SelectCandidates(p.Nodes, health, quality, entry.Filter)
 		out := make([]domain.NodeKey, 0, len(all))
 		for _, k := range all {
 			if hasTag(NodeTag(k)) {

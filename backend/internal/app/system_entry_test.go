@@ -204,9 +204,6 @@ func TestEnsureSystemEntriesCreatesOnePortPerSlot(t *testing.T) {
 		if entry.CategoryID == nil || *entry.CategoryID != 1 {
 			t.Fatalf("system entry %q category = %v, want 1", entry.SystemSlot, entry.CategoryID)
 		}
-		if entry.Filter.MaxLatencyMS == nil || *entry.Filter.MaxLatencyMS != domain.SystemCategoryLowLatencyMS {
-			t.Fatalf("system entry %q latency filter = %v", entry.SystemSlot, entry.Filter.MaxLatencyMS)
-		}
 		if entry.Mode != domain.EntryModeRandom || !entry.Enabled {
 			t.Fatalf("system entry %q = %+v", entry.SystemSlot, entry)
 		}
@@ -228,8 +225,43 @@ func TestEnsureSystemEntriesCreatesOnePortPerSlot(t *testing.T) {
 		if len(slot.ExcludeCountries) > 0 && len(entry.Filter.ExcludeCountries) != len(slot.ExcludeCountries) {
 			t.Fatalf("slot %q exclude countries = %v, want %v", slot.Key, entry.Filter.ExcludeCountries, slot.ExcludeCountries)
 		}
-		if want := fmt.Sprintf("系统 · %s ≤%dms", slot.Name, domain.SystemCategoryLowLatencyMS); entry.Name != want {
+		if entry.Filter.MaxLatencyMS == nil || *entry.Filter.MaxLatencyMS != slot.LatencyMS {
+			t.Fatalf("slot %q latency filter = %v, want %d", slot.Key, entry.Filter.MaxLatencyMS, slot.LatencyMS)
+		}
+		if len(entry.Filter.QualityTiers) != len(slot.QualityTiers) {
+			t.Fatalf("slot %q quality tiers = %v, want %v", slot.Key, entry.Filter.QualityTiers, slot.QualityTiers)
+		}
+		for i := range slot.QualityTiers {
+			if entry.Filter.QualityTiers[i] != slot.QualityTiers[i] {
+				t.Fatalf("slot %q quality tiers = %v, want %v", slot.Key, entry.Filter.QualityTiers, slot.QualityTiers)
+			}
+		}
+		if want := fmt.Sprintf("系统 · %s ≤%dms", slot.Name, slot.LatencyMS); entry.Name != want {
 			t.Fatalf("slot %q name = %q, want %q", slot.Key, entry.Name, want)
+		}
+	}
+	// The high-quality slot is T1-only with the 1000ms ceiling; every other
+	// slot keeps the 500ms low-latency ceiling and no tier gate.
+	high := bySlot[domain.SystemSlotHighQuality]
+	if len(high.Filter.QualityTiers) != 1 || high.Filter.QualityTiers[0] != domain.NodeTierHigh {
+		t.Fatalf("high_quality quality tiers = %v, want [T1]", high.Filter.QualityTiers)
+	}
+	if high.Filter.MaxLatencyMS == nil || *high.Filter.MaxLatencyMS != domain.SystemCategoryHighQualityMS {
+		t.Fatalf("high_quality latency filter = %v, want %d", high.Filter.MaxLatencyMS, domain.SystemCategoryHighQualityMS)
+	}
+	if len(high.Filter.Countries) != 0 || len(high.Filter.ExcludeCountries) != 0 {
+		t.Fatalf("high_quality carries a country gate: %+v", high.Filter)
+	}
+	for _, slot := range wantSlots {
+		if slot.Key == domain.SystemSlotHighQuality {
+			continue
+		}
+		entry := bySlot[slot.Key]
+		if entry.Filter.MaxLatencyMS == nil || *entry.Filter.MaxLatencyMS != domain.SystemCategoryLowLatencyMS {
+			t.Fatalf("slot %q latency filter = %v, want %d", slot.Key, entry.Filter.MaxLatencyMS, domain.SystemCategoryLowLatencyMS)
+		}
+		if len(entry.Filter.QualityTiers) != 0 {
+			t.Fatalf("slot %q carries an unexpected quality gate: %v", slot.Key, entry.Filter.QualityTiers)
 		}
 	}
 	// The region buckets must partition the low-latency candidates: allow the

@@ -16,6 +16,10 @@ export type HealthState = components['schemas']['HealthState'];
 export type Chain = components['schemas']['Chain'];
 export type ChainCandidate = components['schemas']['ChainCandidate'];
 export type NodeList = components['schemas']['NodeList'];
+export type NodeReachability = components['schemas']['NodeReachability'];
+export type ReachabilityItem = components['schemas']['ReachabilityItem'];
+export type ReachabilityStatus = components['schemas']['ReachabilityStatus'];
+export type ReachabilityCheckRequest = components['schemas']['ReachabilityCheckRequest'];
 
 /** PATCH requires the opaque revision quoted per the API contract. */
 export function quoteRevision(revision: string): string {
@@ -154,6 +158,33 @@ export async function probeNode(key: string): Promise<Operation> {
   return apiClient.unwrap(result);
 }
 
+/** Latest AI-entry reachability result; 404 means the node was never checked. */
+export async function fetchNodeReachability(key: string): Promise<NodeReachability> {
+  const result = await apiClient.raw.GET('/api/v1/nodes/{key}/reachability', {
+    params: { path: { key } },
+  });
+  return apiClient.unwrap(result);
+}
+
+/**
+ * Start an on-demand reachability check (202 + pollable operation).
+ * `force` bypasses the 600s result cache; the per-node start cooldown still
+ * applies, so a forced check may return the previous result.
+ */
+export async function checkNodeReachability(
+  key: string,
+  force = false,
+): Promise<Operation> {
+  const result = await apiClient.raw.POST('/api/v1/nodes/{key}/reachability-check', {
+    params: {
+      path: { key },
+      header: { 'Idempotency-Key': idempotencyKey() },
+    },
+    body: { force } satisfies ReachabilityCheckRequest,
+  });
+  return apiClient.unwrap(result);
+}
+
 export async function probeNodes(keys?: string[]): Promise<Operation> {
   const result = await apiClient.raw.POST('/api/v1/nodes/probe', {
     params: {
@@ -199,4 +230,14 @@ export function isUnauthorizedError(error: unknown): boolean {
 
 export function isPreconditionFailedError(error: unknown): boolean {
   return isApiError(error) && error.status === 412;
+}
+
+/** Missing reachability row: "never checked", not a failure. */
+export function isNotFoundError(error: unknown): boolean {
+  return isApiError(error) && error.status === 404;
+}
+
+/** Service capability missing (no runtime outbound / local probe support). */
+export function isServiceUnavailableError(error: unknown): boolean {
+  return isApiError(error) && error.status === 503;
 }

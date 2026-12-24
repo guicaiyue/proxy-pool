@@ -266,6 +266,46 @@ type EngineOutboundSource interface {
 	NodeOutbounds() (map[domain.NodeKey]bool, error)
 }
 
+// QualityIndexSetter is an optional EngineRuntime capability: the persisted
+// quality tier of every evaluated node, published alongside health so an
+// entry's quality-tier gate routes on the current evaluation instead of the
+// last policy build. Tiers change during probe rounds, and probes never rebuild
+// the policy snapshot, so without this push a T1 port would keep routing on
+// stale tiers until the next source refresh.
+type QualityIndexSetter interface {
+	SetQuality(index domain.QualityIndex)
+}
+
+// RoutingView is the routing state the runtime has published right now: the
+// node routes of the policy snapshot, the health index, the quality index and
+// the node outbounds of the active engine generation. Candidate views are
+// computed from it so a stable system lists exactly the nodes a connection
+// would draw from.
+type RoutingView struct {
+	// Loaded reports whether a policy snapshot has been published. A runtime
+	// that has not published one cannot route anything yet, so its view must
+	// not be used as the routing source.
+	Loaded bool
+	// Nodes are the routing-relevant node routes of the published policy. The
+	// slice is immutable and shared with the published snapshot.
+	Nodes []domain.NodeRoute
+	// Health and Quality are copies the caller owns.
+	Health  domain.HealthIndex
+	Quality domain.QualityIndex
+	// Outbounds reports which node outbounds the active engine generation
+	// contains.
+	Outbounds map[domain.NodeKey]bool
+}
+
+// RoutingViewSource is the single optional EngineRuntime capability the
+// candidate view reads its routing state from. It never rebuilds the engine and
+// never mutates published state. A runtime that does not implement it (test
+// fakes, minimal runtimes) makes the candidate view fall back to the persisted
+// snapshot and report that through view_source.
+type RoutingViewSource interface {
+	RoutingView() RoutingView
+}
+
 // EntryCandidateRow is one node the entry would route to right now.
 type EntryCandidateRow struct {
 	NodeKey  domain.NodeKey `json:"node_key"`
@@ -274,7 +314,10 @@ type EntryCandidateRow struct {
 	Country  string         `json:"country"`
 	// IPFamily is the family ("v4"/"v6") of the node's measured exit IP, or
 	// empty when the node was never profiled.
-	IPFamily    string             `json:"ip_family"`
+	IPFamily string `json:"ip_family"`
+	// QualityTier is the persisted quality tier (1 = T1 high value), or nil
+	// when the node was never evaluated.
+	QualityTier *domain.NodeTier   `json:"quality_tier,omitempty"`
 	LatencyMS   *int64             `json:"latency_ms"`
 	HealthState domain.HealthState `json:"health_state"`
 	CheckedAt   *time.Time         `json:"checked_at"`
@@ -295,6 +338,19 @@ type EntryCandidates struct {
 	// come from filter and health only.
 	EngineChecked bool      `json:"engine_checked"`
 	GeneratedAt   time.Time `json:"generated_at"`
+	// ViewSource says whether the view was computed from the routing state the
+	// runtime published (runtime) or from the persisted snapshot used only when
+	// that view cannot be read (store).
+	ViewSource domain.ViewSource `json:"view_source"`
+	// QualityState says how trustworthy the quality tiers behind the view are:
+	// ok / stale / unavailable, or not_applicable when the entry's routing
+	// carries no quality condition while the data is healthy.
+	QualityState domain.QualityState `json:"quality_state"`
+	// QualitySource says where those tiers came from: runtime, store or none.
+	QualitySource domain.QualitySource `json:"quality_source"`
+	// QualityUpdatedAt is the time of the last successful quality read, nil
+	// when unknown.
+	QualityUpdatedAt *time.Time `json:"quality_updated_at"`
 }
 
 // RequestReconciler is an optional EngineRuntime capability implemented by
@@ -389,9 +445,17 @@ type ProbeTarget struct {
 // ProbeOptions configures how a probe measures latency and the exit profile.
 type ProbeOptions struct {
 	LatencyURL string
-	IPURL      string
-	TimeoutMS  int
-	Source     string
+	// LatencyURLs is the ordered heartbeat target list. When it is non-empty it
+	// is authoritative and LatencyURL mirrors its first item; an empty list
+	// falls back to LatencyURL and then to the adapter default.
+	LatencyURLs []string
+	IPURL       string
+	// IPURLs is the ordered exit-profile target list with the same
+	// list-authoritative rule. An empty list falls back to IPURL; no target at
+	// all means no profile request.
+	IPURLs    []string
+	TimeoutMS int
+	Source    string
 }
 
 // GeoOptions configures the control-plane geo lookup for exit IPs. The lookup
@@ -420,7 +484,43 @@ type ProbeOutcome struct {
 	LatencyMS   int64
 	Error       string
 	ExitProfile *domain.ExitProfile
+
+	// The fields below are log-only fallback diagnostics. They are never
+	// persisted and never serialized into an API view.
+	//
+	// LatencyURL is the heartbeat target that succeeded (empty when none) and
+	// LatencyTargetIndex is its 1-based position in the ordered list; 0 means no
+	// target succeeded. LatencyFallbacks counts the earlier targets that failed
+	// before that success and LatencyExhausted is 1 when the group ran out of
+	// targets or budget. LatencyAttempts is the number of targets tried and
+	// LatencyElapsedMS is the wall time of the whole heartbeat group.
+	LatencyURL         string
+	LatencyTargetIndex int
+	LatencyAttempts    int
+	LatencyFallbacks   int
+	LatencyExhausted   int
+	LatencyElapsedMS   int64
+	// ProfileURL/ProfileTargetIndex/ProfileAttempts/ProfileFallbacks describe
+	// the exit-profile group the same way, and ProfileExhausted is 1 when every
+	// profile target failed or returned no valid exit IP.
+	ProfileURL         string
+	ProfileTargetIndex int
+	ProfileAttempts    int
+	ProfileFallbacks   int
+	ProfileExhausted   int
+	ProfileElapsedMS   int64
+	// FailedStage names the stage that failed: ProbeStageLatency when no
+	// heartbeat target succeeded, ProbeStageProfile when the heartbeat
+	// succeeded but no profile target yielded a valid exit IP, and empty when
+	// nothing failed. A profile failure never clears OK.
+	FailedStage string
 }
+
+// Probe failure stages reported in ProbeOutcome.FailedStage (log-only).
+const (
+	ProbeStageLatency = "latency"
+	ProbeStageProfile = "profile"
+)
 
 // Prober is implemented by adapters/probe. It dials through the runtime.
 type Prober interface {

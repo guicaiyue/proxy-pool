@@ -431,6 +431,20 @@ export function apiErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : '请求失败';
 }
 
+/** Server-supplied explanation for a problem response, when present. */
+export function apiErrorDetail(error: unknown): string | undefined {
+  return isApiError(error) ? error.detail : undefined;
+}
+
+/**
+ * 503 `quality_unavailable`: the entry gates its candidates on quality data and
+ * no usable snapshot exists. The server refuses to relax the quality condition,
+ * so callers must show an explicit error instead of an empty candidate list.
+ */
+export function isQualityUnavailable(error: unknown): boolean {
+  return isApiError(error) && error.code === 'quality_unavailable';
+}
+
 export function preconditionMessage(subject: string, error: unknown): string {
   const revision = conflictRevision(error);
   const current = revision ? `，当前 revision：${revision}` : '';

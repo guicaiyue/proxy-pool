@@ -1468,6 +1468,14 @@ export class MockApi {
     }
     const patch: Partial<Schemas['Settings']> = { ...(body as Partial<Schemas['Settings']>) };
     delete patch.revision;
+    // Mirror the real backend rule: the list is authoritative and the first
+    // item is written back into the single-value field.
+    if (Array.isArray(patch.probe_latency_urls) && patch.probe_latency_urls.length > 0) {
+      patch.probe_latency_url = patch.probe_latency_urls[0] ?? patch.probe_latency_url;
+    }
+    if (Array.isArray(patch.probe_ip_urls) && patch.probe_ip_urls.length > 0) {
+      patch.probe_ip_url = patch.probe_ip_urls[0] ?? patch.probe_ip_url;
+    }
     this.settings = {
       ...this.settings,
       ...patch,

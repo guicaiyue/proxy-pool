@@ -3,10 +3,13 @@ import {
   fetchChainCandidates,
   fetchLandingChains,
   fetchNodeProfile,
+  fetchNodeReachability,
   fetchNodeStatus,
   fetchNodes,
   fetchOperation,
   fetchSnapshot,
+  isNotFoundError,
+  type NodeReachability,
 } from './api';
 import { isTerminalOperationState } from './model';
 
@@ -16,6 +19,7 @@ export const nodeQueryKeys = {
   list: ['nodes', 'list'] as const,
   profiles: ['nodes', 'profile'] as const,
   profile: (key: string) => ['nodes', 'profile', key] as const,
+  reachability: (key: string) => ['nodes', 'reachability', key] as const,
   landingChains: (key: string) => ['nodes', 'landing-chains', key] as const,
   chainCandidates: (chainId: number) => ['nodes', 'chain-candidates', chainId] as const,
   operations: ['nodes', 'operation'] as const,
@@ -63,6 +67,28 @@ export function profileQueryOptions(key: string) {
     queryKey: nodeQueryKeys.profile(key),
     queryFn: () => fetchNodeProfile(key),
     staleTime: 15_000,
+  });
+}
+
+/**
+ * Latest AI-entry reachability result. A 404 means "never checked", so it is
+ * modelled as `null` data instead of an error (same idea as the untested
+ * profile state). Other failures (503 capability missing) stay errors so the
+ * section can explain them and keep the last valid result on screen.
+ */
+export function nodeReachabilityQueryOptions(key: string) {
+  return queryOptions({
+    queryKey: nodeQueryKeys.reachability(key),
+    queryFn: async (): Promise<NodeReachability | null> => {
+      try {
+        return await fetchNodeReachability(key);
+      } catch (error) {
+        if (isNotFoundError(error)) return null;
+        throw error;
+      }
+    },
+    staleTime: 15_000,
+    enabled: key !== '',
   });
 }
 

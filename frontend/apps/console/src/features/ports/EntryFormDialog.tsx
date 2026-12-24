@@ -49,9 +49,18 @@ interface EntryFormValues {
   tags: string;
   ip_families: IPFamily[];
   max_latency_ms: string;
+  quality_tiers: QualityTier[];
 }
 
 type IPFamily = 'v4' | 'v6';
+/** Node quality tier: 1 = T1 high value, 2 = T2 normal, 3 = T3 bad. */
+type QualityTier = 1 | 2 | 3;
+
+const QUALITY_TIER_OPTIONS: Array<{ tier: QualityTier; label: string }> = [
+  { tier: 1, label: 'T1 高价值' },
+  { tier: 2, label: 'T2 普通' },
+  { tier: 3, label: 'T3 不可用' },
+];
 
 function csvTokens(value: string): string[] {
   return [
@@ -105,6 +114,7 @@ const entryFormSchema = z
     tags: z.string(),
     ip_families: z.array(z.enum(['v4', 'v6'])),
     max_latency_ms: z.string(),
+    quality_tiers: z.array(z.union([z.literal(1), z.literal(2), z.literal(3)])),
   })
   .superRefine((value, ctx) => {
     if (value.mode === 'chain' && !value.chain_id) {
@@ -191,6 +201,7 @@ function entryToFormValues(entry: Entry | null, preset?: EntryFormPreset): Entry
       entry?.filter.max_latency_ms != null
         ? String(entry.filter.max_latency_ms)
         : '',
+    quality_tiers: (entry?.filter.quality_tiers ?? []) as QualityTier[],
   };
 }
 
@@ -203,6 +214,7 @@ function buildFilter(values: EntryFormValues): EntryFilter {
     tags: csvTokens(values.tags),
     ip_families: values.ip_families,
     max_latency_ms: parseLatencyLimit(values.max_latency_ms),
+    quality_tiers: values.quality_tiers,
   };
 }
 
@@ -338,6 +350,13 @@ export function EntryFormDialog({
       ? values.ip_families.filter((item) => item !== family)
       : [...values.ip_families, family];
     update('ip_families', next);
+  }
+
+  function toggleQualityTier(tier: QualityTier): void {
+    const next = values.quality_tiers.includes(tier)
+      ? values.quality_tiers.filter((item) => item !== tier)
+      : [...values.quality_tiers, tier];
+    update('quality_tiers', next);
   }
 
   function handleSubmit(event: FormEvent<HTMLFormElement>): void {
@@ -829,6 +848,29 @@ export function EntryFormDialog({
                   </div>
                   <p className="mt-1 text-xs text-text-muted">
                     都不勾表示不限。只勾 IPv4 会剔除走 IPv6 出口的节点（有些程序用不了 IPv6）；勾选后未测出出口 IP 的节点也不计入。
+                  </p>
+                </div>
+                <div>
+                  <span className={LABEL_CLASS}>质量层级</span>
+                  <div className="mt-1 flex flex-wrap items-center gap-4">
+                    {QUALITY_TIER_OPTIONS.map(({ tier, label }) => (
+                      <label
+                        key={tier}
+                        className="flex items-center gap-2 text-sm"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={values.quality_tiers.includes(tier)}
+                          onChange={() => toggleQualityTier(tier)}
+                          aria-label={`只纳入${label}节点`}
+                          className="h-4 w-4 accent-primary"
+                        />
+                        {label}
+                      </label>
+                    ))}
+                  </div>
+                  <p className="mt-1 text-xs text-text-muted">
+                    都不勾表示不限。按节点的质量评估层级筛选，未评估过质量的节点不计入（系统「高质量 T1」口就是只勾 T1）。
                   </p>
                 </div>
                 <div>

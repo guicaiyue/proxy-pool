@@ -32,6 +32,7 @@ import { EntryCandidatesDrawer } from './EntryCandidatesDrawer';
 import { ConfirmDialog } from './ConfirmDialog';
 import { EntryProbeControl } from './EntryProbeControl';
 import { groupEntriesByCategory } from './grouping';
+import { TIER_LABELS } from './nodeLabels';
 import { streamManager } from '../../shared/realtime';
 
 const LISTENER_LABELS: Record<ListenerState, string> = {
@@ -73,6 +74,12 @@ function formatFilterSummary(filter: EntryFilter): string {
     parts.push(families[0] === 'v4' ? '仅 IPv4 出口' : '仅 IPv6 出口');
   } else if (families.length > 1) {
     parts.push('IPv4/IPv6 出口');
+  }
+  const tiers = filter.quality_tiers ?? [];
+  if (tiers.length > 0) {
+    parts.push(
+      `质量 ${tiers.map((tier) => TIER_LABELS[tier] ?? `T${tier}`).join('/')}`,
+    );
   }
   return parts.length > 0 ? parts.join(' · ') : '未过滤（全部候选）';
 }

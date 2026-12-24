@@ -19,6 +19,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -91,24 +92,38 @@ func (p *Prober) dialerFor(ctx context.Context, target app.ProbeTarget) (DialFun
 	}
 }
 
-// Probe measures latency to opts.LatencyURL (200/204 = reachable) and, when
-// opts.IPURL is set and latency succeeded, collects the exit profile. A failed
-// measurement is returned as OK=false with a nil error; only unusable inputs
-// (unknown target kind, invalid URLs) return an error.
+// Probe measures latency through the first reachable heartbeat target (200/204
+// only) and, when the heartbeat succeeded, collects the exit profile through the
+// first target that returns a valid exit IP.
+//
+// Candidates come from opts.LatencyURLs (ordered, authoritative) and fall back to
+// the single-value opts.LatencyURL when that list is empty; opts.IPURLs /
+// opts.IPURL follow the same rule, and no profile target at all means no profile
+// request.
+//
+// The heartbeat and the profile lookup each own an independent budget of
+// opts.TimeoutMS (default DefaultTimeoutMS). Inside a group every attempt gets
+// "remaining budget / remaining targets", so a target that fails fast leaves
+// more time for the next one and the last target spends whatever is left. Only
+// one heartbeat failure is reported for a whole group, failed wait time is never
+// counted as latency, and a failed profile lookup neither clears OK nor touches
+// the previously stored profile. A measured failure is returned as OK=false with
+// a nil error; only unusable inputs (unknown target kind, invalid URLs) return an
+// error.
 func (p *Prober) Probe(ctx context.Context, target app.ProbeTarget, opts app.ProbeOptions) (app.ProbeOutcome, error) {
 	timeout := time.Duration(opts.TimeoutMS) * time.Millisecond
 	if timeout <= 0 {
 		timeout = DefaultTimeoutMS * time.Millisecond
 	}
-	latencyURL := strings.TrimSpace(opts.LatencyURL)
-	if latencyURL == "" {
-		latencyURL = DefaultLatencyURL
+	latencyURLs := latencyTargets(opts)
+	for _, raw := range latencyURLs {
+		if _, err := parseHTTPURL(raw); err != nil {
+			return app.ProbeOutcome{}, fmt.Errorf("probe: latency url: %w", err)
+		}
 	}
-	if _, err := parseHTTPURL(latencyURL); err != nil {
-		return app.ProbeOutcome{}, fmt.Errorf("probe: latency url: %w", err)
-	}
-	if ipURL := strings.TrimSpace(opts.IPURL); ipURL != "" {
-		if _, err := parseHTTPURL(ipURL); err != nil {
+	profileURLs := profileTargets(opts)
+	for _, raw := range profileURLs {
+		if _, err := parseHTTPURL(raw); err != nil {
 			return app.ProbeOutcome{}, fmt.Errorf("probe: ip url: %w", err)
 		}
 	}
@@ -118,40 +133,172 @@ func (p *Prober) Probe(ctx context.Context, target app.ProbeTarget, opts app.Pro
 	default:
 		return app.ProbeOutcome{}, fmt.Errorf("probe: unknown target kind %q", target.Kind)
 	}
-	pctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	at := p.now()
 	out := app.ProbeOutcome{Target: target, At: at}
 
-	dial, err := p.dialerFor(pctx, target)
+	heartbeatCtx, heartbeatCancel := context.WithTimeout(ctx, timeout)
+	defer heartbeatCancel()
+	dial, err := p.dialerFor(heartbeatCtx, target)
 	if err != nil {
-		out.OK = false
 		out.Error = "dialer unavailable: " + err.Error()
-		return out, nil
-	}
-
-	latencyMS, _, err := measureLatency(pctx, dial, latencyURL, timeout)
-	if err != nil {
-		out.OK = false
-		out.Error = sanitizeError(err)
+		out.LatencyExhausted = 1
+		out.FailedStage = app.ProbeStageLatency
 		out.At = p.now()
 		return out, nil
 	}
-	out.OK = true
-	out.LatencyMS = latencyMS
 
-	if ipURL := strings.TrimSpace(opts.IPURL); ipURL != "" && ipURL != latencyURL {
-		// Profile fetch uses a fresh timeout so a slow geo API does not erase a
-		// successful latency measurement.
-		ictx, icancel := context.WithTimeout(ctx, timeout)
-		profile, perr := fetchExitProfile(ictx, dial, ipURL, timeout)
-		icancel()
-		if perr == nil {
-			out.ExitProfile = &profile
+	// Heartbeat: the first 200/204 wins and no backup is requested after it. A
+	// target is only skipped by budget exhaustion or caller cancellation, so an
+	// exhausted group is reported as exactly one node failure.
+	heartbeatDeadline, _ := heartbeatCtx.Deadline()
+	heartbeatStart := time.Now()
+	var lastErr error
+	for i, raw := range latencyURLs {
+		if ctx.Err() != nil || heartbeatCtx.Err() != nil {
+			lastErr = context.Cause(heartbeatCtx)
+			break
 		}
+		budget := attemptBudget(heartbeatDeadline, len(latencyURLs)-i)
+		if budget <= 0 {
+			lastErr = context.DeadlineExceeded
+			break
+		}
+		attemptCtx, attemptCancel := context.WithTimeout(heartbeatCtx, budget)
+		latencyMS, _, reqErr := measureLatency(attemptCtx, dial, raw, budget)
+		attemptCancel()
+		out.LatencyAttempts = i + 1
+		if reqErr == nil {
+			out.OK = true
+			out.LatencyMS = latencyMS
+			out.LatencyURL = raw
+			out.LatencyTargetIndex = i + 1
+			out.LatencyFallbacks = i
+			lastErr = nil
+			break
+		}
+		lastErr = reqErr
+	}
+	out.LatencyElapsedMS = time.Since(heartbeatStart).Milliseconds()
+	if !out.OK {
+		if lastErr == nil {
+			lastErr = errors.New("no heartbeat target")
+		}
+		out.Error = sanitizeError(lastErr)
+		out.LatencyExhausted = 1
+		out.FailedStage = app.ProbeStageLatency
+		out.At = p.now()
+		return out, nil
+	}
+
+	// A profile target that is the heartbeat that just succeeded answered
+	// 200/204 without an exit IP, so it cannot contribute a profile.
+	targets := make([]string, 0, len(profileURLs))
+	for _, raw := range profileURLs {
+		if raw == out.LatencyURL {
+			continue
+		}
+		targets = append(targets, raw)
+	}
+	if len(targets) == 0 {
+		out.At = p.now()
+		return out, nil
+	}
+	// The profile lookup has its own budget: a slow geo API must not consume the
+	// heartbeat budget or erase a successful latency measurement.
+	profileCtx, profileCancel := context.WithTimeout(ctx, timeout)
+	defer profileCancel()
+	profileDeadline, _ := profileCtx.Deadline()
+	profileStart := time.Now()
+	for i, raw := range targets {
+		if ctx.Err() != nil || profileCtx.Err() != nil {
+			break
+		}
+		budget := attemptBudget(profileDeadline, len(targets)-i)
+		if budget <= 0 {
+			break
+		}
+		attemptCtx, attemptCancel := context.WithTimeout(profileCtx, budget)
+		profile, reqErr := fetchExitProfile(attemptCtx, dial, raw, budget)
+		attemptCancel()
+		out.ProfileAttempts = i + 1
+		if reqErr == nil {
+			if ip, ok := normalizeExitIP(profile.ExitIP); ok {
+				profile.ExitIP = ip
+				out.ExitProfile = &profile
+				out.ProfileURL = raw
+				out.ProfileTargetIndex = i + 1
+				out.ProfileFallbacks = i
+				break
+			}
+			// A reachable target without a valid exit IP (error page, HTML body,
+			// JSON without an address) keeps the old profile: try the next one.
+		}
+	}
+	out.ProfileElapsedMS = time.Since(profileStart).Milliseconds()
+	if out.ExitProfile == nil {
+		out.ProfileExhausted = 1
+		out.FailedStage = app.ProbeStageProfile
 	}
 	out.At = p.now()
 	return out, nil
+}
+
+// latencyTargets returns the ordered heartbeat candidates: the configured list
+// when non-empty, else the single-value mirror, else DefaultLatencyURL.
+func latencyTargets(opts app.ProbeOptions) []string {
+	urls := domain.NormalizeProbeURLs(opts.LatencyURLs, opts.LatencyURL)
+	if len(urls) == 0 {
+		return []string{DefaultLatencyURL}
+	}
+	return urls
+}
+
+// profileTargets returns the ordered exit-profile candidates. No configured
+// target means no profile request; there is no default exit-IP service.
+func profileTargets(opts app.ProbeOptions) []string {
+	return domain.NormalizeProbeURLs(opts.IPURLs, opts.IPURL)
+}
+
+// attemptBudget splits the remaining group budget across the remaining targets.
+// The last target gets everything that is left.
+func attemptBudget(deadline time.Time, remainingTargets int) time.Duration {
+	if remainingTargets < 1 {
+		remainingTargets = 1
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return 0
+	}
+	budget := remaining / time.Duration(remainingTargets)
+	if budget <= 0 {
+		return remaining
+	}
+	return budget
+}
+
+// normalizeExitIP validates an exit IP and returns its canonical text. Only a
+// real IP address is accepted, so a provider error page, an HTML body or a JSON
+// error object never replaces a previously known profile.
+func normalizeExitIP(raw string) (string, bool) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+	if err != nil {
+		return "", false
+	}
+	if addr.Is4In6() {
+		addr = addr.Unmap()
+	}
+	return addr.String(), true
+}
+
+// plainTextExitIP accepts a response body that is exactly one plain-text IP
+// address (optionally quoted, as some services return a JSON string).
+func plainTextExitIP(body []byte) (string, bool) {
+	text := strings.TrimSpace(string(body))
+	text = strings.Trim(text, `"`)
+	if text == "" || len(text) > 64 {
+		return "", false
+	}
+	return normalizeExitIP(text)
 }
 
 func parseHTTPURL(raw string) (*url.URL, error) {
@@ -240,7 +387,15 @@ func fetchExitProfile(ctx context.Context, dial DialFunc, ipURL string, timeout 
 	if int64(len(body)) > MaxProfileBytes {
 		return domain.ExitProfile{}, errors.New("profile response too large")
 	}
-	return ParseExitProfile(body)
+	profile, err := ParseExitProfile(body)
+	if err != nil {
+		// Some exit-IP services answer a bare IP as text/plain.
+		if ip, ok := plainTextExitIP(body); ok {
+			return domain.ExitProfile{ExitIP: ip}, nil
+		}
+		return domain.ExitProfile{}, err
+	}
+	return profile, nil
 }
 
 // ParseExitProfile maps common IP/geo JSON responses into domain.ExitProfile.
@@ -253,6 +408,12 @@ func ParseExitProfile(data []byte) (domain.ExitProfile, error) {
 func sanitizeError(err error) string {
 	if err == nil {
 		return ""
+	}
+	// url.Error embeds the full request URL, which may carry credentials or
+	// query parameters; keep only the underlying cause.
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		err = ue.Err
 	}
 	msg := err.Error()
 	if len(msg) > 200 {

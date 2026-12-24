@@ -64,6 +64,13 @@ type Filter struct {
 	// no latency constraint. A set value also excludes nodes whose latency is
 	// unknown: "below 500ms" cannot be answered without a measurement.
 	MaxLatencyMS *int64
+	// QualityTiers gates candidates by their persisted quality tier (1 = T1
+	// high value, 2 = T2 normal, 3 = T3 bad). Empty means no tier constraint. A
+	// set value also excludes nodes that were never evaluated, for the same
+	// reason the latency gate does: "only T1" cannot be answered without an
+	// evaluation. Unlike the country/latency axes this one is entry-only; the
+	// chain filter schema does not expose it.
+	QualityTiers []NodeTier
 }
 
 // MaxLatencyLimitMS is the largest accepted MaxLatencyMS value (10 minutes).
@@ -109,6 +116,7 @@ func (f Filter) Normalize() Filter {
 		SourceIDs:        normalizeInt64Set(f.SourceIDs),
 		Tags:             normalizeStringSet(f.Tags, false),
 		IPFamilies:       normalizeStringSet(f.IPFamilies, true),
+		QualityTiers:     normalizeTierSet(f.QualityTiers),
 	}
 	if f.MaxLatencyMS != nil {
 		v := *f.MaxLatencyMS
@@ -119,6 +127,26 @@ func (f Filter) Normalize() Filter {
 
 // LatencyBounded reports whether the filter carries a latency constraint.
 func (f Filter) LatencyBounded() bool { return f.MaxLatencyMS != nil }
+
+// QualityBounded reports whether the filter carries a quality-tier constraint.
+func (f Filter) QualityBounded() bool { return len(f.QualityTiers) > 0 }
+
+// normalizeTierSet dedupes and sorts the tier list. Invalid values are kept so
+// Validate can reject them: dropping them here would turn a bad request into a
+// silently unbounded filter.
+func normalizeTierSet(in []NodeTier) []NodeTier {
+	out := make([]NodeTier, 0, len(in))
+	seen := make(map[NodeTier]struct{}, len(in))
+	for _, t := range in {
+		if _, ok := seen[t]; ok {
+			continue
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
 
 func normalizeStringSet(in []string, lower bool) []string {
 	out := make([]string, 0, len(in))
@@ -258,6 +286,11 @@ func (e Entry) Validate() error {
 			return fmt.Errorf("%w: max_latency_ms must be 1..%d", ErrInvalid, MaxLatencyLimitMS)
 		}
 	}
+	for _, tier := range e.Filter.QualityTiers {
+		if !tier.Valid() {
+			return fmt.Errorf("%w: quality tier must be 1 (T1), 2 (T2) or 3 (T3)", ErrInvalid)
+		}
+	}
 	if e.CategoryID != nil && *e.CategoryID <= 0 {
 		return fmt.Errorf("%w: category_id must be positive", ErrInvalid)
 	}
@@ -303,8 +336,11 @@ func (r NodeRoute) EffectiveCountry() string {
 	return strings.ToLower(strings.TrimSpace(r.ExitCountry))
 }
 
-// Matches reports whether a route satisfies the filter and is usable.
-func (f Filter) Matches(r NodeRoute, h Health) bool {
+// Matches reports whether a route satisfies the filter and is usable. tier is
+// the node's persisted quality tier; pass 0 (NodeTier's zero value) when the
+// caller has no quality index, which only matters for a filter with a
+// QualityTiers gate.
+func (f Filter) Matches(r NodeRoute, h Health, tier NodeTier) bool {
 	if r.Disabled {
 		return false
 	}
@@ -313,6 +349,18 @@ func (f Filter) Matches(r NodeRoute, h Health) bool {
 	}
 	if f.MaxLatencyMS != nil {
 		if h.LatencyMS == nil || *h.LatencyMS > *f.MaxLatencyMS {
+			return false
+		}
+	}
+	if len(f.QualityTiers) > 0 {
+		found := false
+		for _, want := range f.QualityTiers {
+			if tier.Valid() && tier == want {
+				found = true
+				break
+			}
+		}
+		if !found {
 			return false
 		}
 	}
@@ -401,8 +449,10 @@ func (f Filter) Matches(r NodeRoute, h Health) bool {
 }
 
 // SelectCandidates returns the usable node keys matching the filter, sorted by
-// node_key. Routing functions expect this order.
-func SelectCandidates(routes []NodeRoute, health HealthIndex, f Filter) []NodeKey {
+// node_key. Routing functions expect this order. quality supplies the persisted
+// tier per node; nil means no node has been evaluated yet (a quality-gated
+// filter then selects nothing).
+func SelectCandidates(routes []NodeRoute, health HealthIndex, quality QualityIndex, f Filter) []NodeKey {
 	out := make([]NodeKey, 0, len(routes))
 	for _, r := range routes {
 		h := Health{}
@@ -411,7 +461,7 @@ func SelectCandidates(routes []NodeRoute, health HealthIndex, f Filter) []NodeKe
 				h = v
 			}
 		}
-		if f.Matches(r, h) {
+		if f.Matches(r, h, quality.Tier(r.Key)) {
 			out = append(out, r.Key)
 		}
 	}

@@ -733,6 +733,58 @@ paths:
           $ref: '#/components/responses/NotFound'
         '500':
           $ref: '#/components/responses/InternalError'
+  /api/v1/nodes/{key}/reachability:
+    parameters:
+      - name: key
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getNodeReachability
+      summary: Get the latest AI-entry reachability result of one node
+      responses:
+        '200':
+          description: Latest reachability result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NodeReachability'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /api/v1/nodes/{key}/reachability-check:
+    parameters:
+      - name: key
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      operationId: checkNodeReachability
+      summary: Check the four AI entries through one node (202 Operation)
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReachabilityCheckRequest'
+      responses:
+        '202':
+          $ref: '#/components/responses/AcceptedOperation'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /api/v1/entry-categories:
     get:
       operationId: listEntryCategories
@@ -993,6 +1045,16 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '503':
+          description: >-
+            The entry enables a quality condition but the quality data is
+            unavailable (no published snapshot and the persisted read failed),
+            so the candidate set cannot be computed without relaxing the
+            filter. The problem code is quality_unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '500':
           $ref: '#/components/responses/InternalError'
   /api/v1/entries/{id}/accounts:
@@ -1751,6 +1813,7 @@ components:
             - engine_build_failed
             - no_available_node
             - target_unavailable
+            - quality_unavailable
             - chain_unavailable
             - port_in_use
             - listener_failed
@@ -2181,6 +2244,18 @@ components:
                 Entry-only latency gate: a node is a candidate only when its last
                 measured latency is at or below this value. Nodes without a
                 measured latency are excluded. Unset means no latency constraint.
+            quality_tiers:
+              type: array
+              items:
+                type: integer
+                enum: [1, 2, 3]
+              description: >-
+                Entry-only quality-tier gate on the node's persisted quality
+                state: a node is a candidate only when its evaluated tier
+                (1 = T1 high value, 2 = T2 normal, 3 = T3 bad) is in the list.
+                Nodes that were never evaluated carry no tier and are excluded.
+                Unset means no tier constraint. The seeded `high_quality` system
+                port uses `[1]`, i.e. T1 nodes only.
     ListenerState:
       type: string
       enum: [starting, running, stopped, error]
@@ -2245,7 +2320,8 @@ components:
           type: string
           description: >-
             Stable key of a permanent system port entry (low_latency, hk, sg,
-            tw, us, jp, other). Empty for ordinary entries; read-only.
+            tw, us, jp, other, high_quality). Empty for ordinary entries;
+            read-only.
         category_id:
           type: integer
           format: int64
@@ -2343,6 +2419,14 @@ components:
           description: >-
             Family of the node's measured exit IP; empty when the node has no
             exit profile yet.
+        quality_tier:
+          type: integer
+          minimum: 1
+          maximum: 3
+          nullable: true
+          description: >-
+            Persisted quality tier of the node (1 = T1 high value, 2 = T2
+            normal, 3 = T3 bad); null when the node was never evaluated.
         latency_ms:
           type: integer
           format: int64
@@ -2356,7 +2440,7 @@ components:
           nullable: true
     EntryCandidates:
       type: object
-      required: [entry_id, mode, items, missing_outbound, engine_checked, generated_at]
+      required: [entry_id, mode, items, missing_outbound, engine_checked, view_source, quality_state, quality_source, quality_updated_at, generated_at]
       properties:
         entry_id:
           type: integer
@@ -2379,6 +2463,29 @@ components:
           description: >-
             Only meaningful for random/sticky entries. False when the runtime
             could not be asked, so items rest on filter and health only.
+        view_source:
+          type: string
+          enum: [runtime, store]
+          description: >-
+            Where this view was read from. runtime = the routing state the
+            runtime has published right now; store = the persisted snapshot
+            used only when the runtime view cannot be read.
+        quality_state:
+          type: string
+          enum: [ok, stale, unavailable, not_applicable]
+          description: >-
+            Quality data health for this entry. ok = readable and current;
+            stale = publishing failed and the last successful snapshot is used;
+            unavailable = no usable snapshot at all; not_applicable = the entry
+            has no quality condition, so tiers do not gate its candidates.
+        quality_source:
+          type: string
+          enum: [runtime, store, none]
+        quality_updated_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Time of the last successful quality read; null when unknown.
         generated_at:
           type: string
           format: date-time
@@ -3094,7 +3201,9 @@ components:
       required:
         - revision
         - probe_latency_url
+        - probe_latency_urls
         - probe_ip_url
+        - probe_ip_urls
         - probe_timeout_ms
         - probe_concurrency
         - probe_interval_s
@@ -3119,8 +3228,28 @@ components:
           type: string
         probe_latency_url:
           type: string
+        probe_latency_urls:
+          type: array
+          minItems: 1
+          maxItems: 8
+          items:
+            type: string
+          description: >-
+            Ordered heartbeat targets. The list is authoritative and the first
+            item mirrors probe_latency_url; a later target is only tried after
+            the earlier ones failed.
         probe_ip_url:
           type: string
+        probe_ip_urls:
+          type: array
+          minItems: 1
+          maxItems: 8
+          items:
+            type: string
+          description: >-
+            Ordered exit-IP lookup targets. The list is authoritative and the
+            first item mirrors probe_ip_url; a later target is only tried after
+            the earlier ones failed or returned no usable IP.
         probe_timeout_ms:
           type: integer
         probe_concurrency:
@@ -3179,8 +3308,28 @@ components:
       properties:
         probe_latency_url:
           type: string
+        probe_latency_urls:
+          type: array
+          minItems: 1
+          maxItems: 8
+          items:
+            type: string
+          description: >-
+            Replaces the whole heartbeat target list; probe_latency_url is
+            rewritten to the first item. Sending probe_latency_url alone
+            replaces the list with that single value.
         probe_ip_url:
           type: string
+        probe_ip_urls:
+          type: array
+          minItems: 1
+          maxItems: 8
+          items:
+            type: string
+          description: >-
+            Replaces the whole exit-IP target list; probe_ip_url is rewritten
+            to the first item. Sending probe_ip_url alone replaces the list
+            with that single value.
         probe_timeout_ms:
           type: integer
         probe_concurrency:
@@ -3809,3 +3958,80 @@ components:
         attrs:
           type: object
           additionalProperties: true
+    ReachabilityStatus:
+      type: string
+      enum: [pass, warn, fail, challenge, unknown]
+      description: >-
+        Result of one AI-entry probe. pass = the expected response arrived,
+        warn = a response arrived but the intent is inconclusive or throttled,
+        fail = refused, unreachable or 5xx, challenge = an explicit anti-bot
+        challenge was returned, unknown = no usable result (disabled runtime,
+        cancelled, or locally unsupported).
+    ReachabilityItem:
+      type: object
+      required: [target, name, status, http_status, latency_ms, message, cf_ray]
+      properties:
+        target:
+          type: string
+          description: Stable target key (openai, anthropic, gemini, grok).
+        name:
+          type: string
+          description: Human-readable target name.
+        status:
+          $ref: '#/components/schemas/ReachabilityStatus'
+        http_status:
+          type: integer
+          nullable: true
+          description: HTTP status code of the response; null when no response arrived.
+        latency_ms:
+          type: integer
+          format: int64
+          nullable: true
+          description: Time to response headers; null when the request never completed.
+        message:
+          type: string
+          description: Short, credential-free explanation of the classification.
+        cf_ray:
+          type: string
+          nullable: true
+          description: Cloudflare ray id when the response carried one.
+    NodeReachability:
+      type: object
+      required: [node_key, checked_at, status, items, stale]
+      properties:
+        node_key:
+          type: string
+        checked_at:
+          type: string
+          format: date-time
+          description: When the underlying probe actually ran.
+        status:
+          $ref: '#/components/schemas/ReachabilityStatus'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReachabilityItem'
+        stale:
+          type: boolean
+          description: >-
+            True when the stored result is no longer current, for example the
+            node's exit IP or routed exit country changed after the check. The
+            result is still returned so the panel can show it next to a
+            "re-check recommended" hint instead of pretending nothing was
+            measured.
+        stale_reason:
+          type: string
+          nullable: true
+          description: >-
+            Why the result is stale; currently exit_changed. Null when stale is
+            false.
+    ReachabilityCheckRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        force:
+          type: boolean
+          default: false
+          description: >-
+            Bypass the 600s result cache. The per-node 10s start cooldown still
+            applies, so a forced check may return the previous result.

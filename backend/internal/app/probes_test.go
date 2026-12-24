@@ -284,6 +284,18 @@ func (s *tierTestStore) AppendLog(_ context.Context, entry domain.LogEntry) (dom
 	return entry, nil
 }
 
+// A probe round that persists an exit profile republishes the policy snapshot
+// (catalog PublishPolicyForExitChange), which reads entries, zones and node
+// configs. This fake seeds none of them, so the empty reads below are what the
+// tests mean; without them the embedded nil Store would panic.
+func (s *tierTestStore) ListEntries(context.Context) ([]domain.Entry, error) { return nil, nil }
+
+func (s *tierTestStore) ListZones(context.Context) ([]domain.Zone, error) { return nil, nil }
+
+func (s *tierTestStore) ListNodeConfigs(context.Context) ([]domain.NodeConfig, error) {
+	return nil, nil
+}
+
 // scriptedNodeProber returns configured outcomes per node key: thresholds and
 // health transitions stay deterministic without real dialing.
 type scriptedNodeProber struct {

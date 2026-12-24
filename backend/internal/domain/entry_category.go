@@ -8,14 +8,19 @@ import (
 )
 
 // SystemCategoryLowLatencyName is the seeded name of the system category that
-// groups the permanent system ports (low latency and the region ports). The
-// name is only a default: the category is identified by System, not by this
-// string.
+// groups the permanent system ports (low latency, high quality and the region
+// ports). The name is only a default: the category is identified by System, not
+// by this string.
 const SystemCategoryLowLatencyName = "低延迟"
 
-// SystemCategoryLowLatencyMS is the latency ceiling of the system category's
-// seeded port entries: nodes measured at or below it are candidates.
+// SystemCategoryLowLatencyMS is the latency ceiling of the low-latency port and
+// the region ports: nodes measured at or below it are candidates.
 const SystemCategoryLowLatencyMS int64 = 500
+
+// SystemCategoryHighQualityMS is the latency ceiling of the high-quality port.
+// It is wider than the low-latency ceiling because the tier gate is what makes
+// the port "high quality"; the latency gate only drops slow T1 nodes.
+const SystemCategoryHighQualityMS int64 = 1000
 
 // System slot keys identify the permanent port entries seeded in the system
 // category. A slot is a stable identity: renaming or re-filtering an entry does
@@ -30,18 +35,21 @@ const (
 	SystemSlotUnitedStates = "us"
 	SystemSlotJapan        = "jp"
 	SystemSlotOther        = "other"
+	SystemSlotHighQuality  = "high_quality"
 )
 
 // SystemSlot is one permanent system port: its stable key, its display name
-// fragment and the country filter it seeds. Countries is an allow list; when
-// empty, ExcludeCountries removes the region slots from the catch-all bucket
-// instead.
+// fragment and the filter it seeds. Countries is an allow list; when empty,
+// ExcludeCountries removes the region slots from the catch-all bucket instead.
+// QualityTiers restricts the slot to nodes evaluated at those quality tiers
+// (empty means no tier gate).
 type SystemSlot struct {
 	Key              string
 	Name             string
 	Countries        []string
 	ExcludeCountries []string
 	LatencyMS        int64
+	QualityTiers     []NodeTier
 }
 
 // SystemEntrySlots lists every permanent system port in seeding order. The
@@ -55,12 +63,21 @@ var SystemEntrySlots = []SystemSlot{
 	{Key: SystemSlotUnitedStates, Name: "美国", Countries: []string{"us"}, LatencyMS: SystemCategoryLowLatencyMS},
 	{Key: SystemSlotJapan, Name: "日本", Countries: []string{"jp"}, LatencyMS: SystemCategoryLowLatencyMS},
 	{Key: SystemSlotOther, Name: "其它", ExcludeCountries: []string{"hk", "sg", "tw", "us", "jp"}, LatencyMS: SystemCategoryLowLatencyMS},
+	{Key: SystemSlotHighQuality, Name: "高质量 T1", LatencyMS: SystemCategoryHighQualityMS, QualityTiers: []NodeTier{NodeTierHigh}},
 }
 
 // SystemSlots returns the permanent system port definitions in seeding order.
+// The result is a deep copy: a caller may reorder the slice or edit a slot's
+// countries and quality tiers without corrupting the seeding table every other
+// call reads.
 func SystemSlots() []SystemSlot {
 	out := make([]SystemSlot, len(SystemEntrySlots))
-	copy(out, SystemEntrySlots)
+	for i, slot := range SystemEntrySlots {
+		slot.Countries = append([]string(nil), slot.Countries...)
+		slot.ExcludeCountries = append([]string(nil), slot.ExcludeCountries...)
+		slot.QualityTiers = append([]NodeTier(nil), slot.QualityTiers...)
+		out[i] = slot
+	}
 	return out
 }
 

@@ -35,7 +35,19 @@ func (s *EngineService) Status() EngineStatus {
 // Reconcile builds the desired EngineSpec from the current policy and node
 // configs, compares its EngineHash with the active generation, and applies it
 // only when it differs. Policy/health updates alone never reach Apply.
+//
+// The health and quality indexes are published before the build. Those two
+// pushes are independent and never fail the reconcile: a failed read of either
+// one leaves routing on the last snapshot it published, which is exactly what
+// the stale quality state describes. Only build/apply failures are returned.
 func (s *EngineService) Reconcile(ctx context.Context) (EngineStatus, error) {
+	return s.reconcile(ctx, true)
+}
+
+// reconcile is Reconcile with an explicit choice of whether to publish the
+// health and quality indexes. Refresh has just pushed both, so it passes false
+// instead of reading them twice.
+func (s *EngineService) reconcile(ctx context.Context, pushState bool) (EngineStatus, error) {
 	if s.engine == nil {
 		return EngineStatus{State: EngineStateEmpty}, InternalError("engine runtime is not configured", nil)
 	}
@@ -52,9 +64,19 @@ func (s *EngineService) Reconcile(ctx context.Context) (EngineStatus, error) {
 		return s.engine.Status(), mapStoreErr(err)
 	}
 	s.engine.SetPolicy(snap)
-	if health, herr := s.store.GetHealthIndex(ctx); herr == nil {
-		s.engine.SetHealth(health)
+	s.catalog.recordExitSnapshot(snap)
+	if pushState {
+		// Both concerns run even when the other one fails; their failures are
+		// logged (rate-limited) and do not fail the reconcile.
+		_ = s.catalog.pushHealth(ctx)
+		_ = s.catalog.pushQuality(ctx)
 	}
+	return s.applySpec(ctx, snap, configs, settings)
+}
+
+// applySpec builds the engine spec for the current policy and applies it when
+// its hash differs from the active generation.
+func (s *EngineService) applySpec(ctx context.Context, snap domain.PolicySnapshot, configs []domain.NodeConfig, settings domain.Settings) (EngineStatus, error) {
 	spec, err := s.engine.BuildSpec(EngineInput{Revision: snap.Revision, Policy: snap, Nodes: configs, Settings: &settings})
 	if err != nil {
 		status := s.engine.Status()

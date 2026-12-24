@@ -62,3 +62,101 @@ type NodeQualityState struct {
 	Reason           string     `json:"reason,omitempty"`
 	UpdatedAt        time.Time  `json:"updated_at"`
 }
+
+// QualityIndex maps nodes to their persisted quality tier. A node missing from
+// the index (or carrying an invalid tier) was never evaluated, so Tier reports
+// 0 for it. Routing reads the index for the quality-tier entry filter: an
+// unevaluated node cannot satisfy "only T1".
+type QualityIndex map[NodeKey]NodeTier
+
+// NewQualityIndex builds the routing quality index from persisted quality
+// states. A missing or invalid tier means "never evaluated" and stays out of
+// the index, so Tier reports 0 for it; when the same node key appears twice the
+// later state wins. This is the one place that turns persisted rows into the
+// routing index, so every caller treats unevaluated nodes the same way.
+func NewQualityIndex(states []NodeQualityState) QualityIndex {
+	index := make(QualityIndex, len(states))
+	for _, state := range states {
+		if state.NodeKey == "" || !state.Tier.Valid() {
+			continue
+		}
+		index[state.NodeKey] = state.Tier
+	}
+	return index
+}
+
+// Clone returns a copy of the index that shares no map storage with q. The
+// published index is immutable, so a caller that wants to change an index must
+// clone it first; a caller that only reads one must not clone it.
+func (q QualityIndex) Clone() QualityIndex {
+	out := make(QualityIndex, len(q))
+	for key, tier := range q {
+		out[key] = tier
+	}
+	return out
+}
+
+// Tier returns the persisted quality tier of one node, or 0 (unknown) when the
+// node was never evaluated.
+func (q QualityIndex) Tier(key NodeKey) NodeTier {
+	if t, ok := q[key]; ok && t.Valid() {
+		return t
+	}
+	return 0
+}
+
+// QualityState says how much trust a candidate view can place in the quality
+// tiers it was computed from.
+type QualityState string
+
+const (
+	// QualityStateOK: the quality table was read successfully and the tiers are
+	// current.
+	QualityStateOK QualityState = "ok"
+	// QualityStateStale: the last read failed, so the last successful snapshot
+	// is still in use.
+	QualityStateStale QualityState = "stale"
+	// QualityStateUnavailable: no usable snapshot exists at all, so the tiers
+	// are unknown.
+	QualityStateUnavailable QualityState = "unavailable"
+	// QualityStateNotApplicable: the entry's routing carries no quality
+	// condition, so tiers do not gate its candidates.
+	QualityStateNotApplicable QualityState = "not_applicable"
+)
+
+// QualitySource says where a view's tier data came from.
+type QualitySource string
+
+const (
+	// QualitySourceRuntime: the index the runtime published.
+	QualitySourceRuntime QualitySource = "runtime"
+	// QualitySourceStore: the persisted quality table, read because the runtime
+	// could not be asked.
+	QualitySourceStore QualitySource = "store"
+	// QualitySourceNone: no tier data was read at all.
+	QualitySourceNone QualitySource = "none"
+)
+
+// ViewSource says where a candidate view was read from.
+type ViewSource string
+
+const (
+	// ViewSourceRuntime: the routing state the runtime has published right now.
+	ViewSourceRuntime ViewSource = "runtime"
+	// ViewSourceStore: the persisted snapshot, used only when the runtime view
+	// cannot be read.
+	ViewSourceStore ViewSource = "store"
+)
+
+// QualityRead is the outcome of the most recent node-quality read. The zero
+// value means "no read recorded yet".
+type QualityRead struct {
+	// State is ok / stale / unavailable. It never carries not_applicable: that
+	// depends on the entry, not on the data.
+	State QualityState `json:"state"`
+	// UpdatedAt is the time of the last successful read, nil when none has
+	// succeeded.
+	UpdatedAt *time.Time `json:"updated_at,omitempty"`
+	// Error is the last read error, empty when the read succeeded.
+	Error string `json:"error,omitempty"`
+}

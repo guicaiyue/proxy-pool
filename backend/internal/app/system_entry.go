@@ -24,12 +24,13 @@ const (
 const SystemEntryListenHost = "127.0.0.1"
 
 // EnsureSystemEntries guarantees that the system category owns one port entry
-// per permanent system slot: the low-latency entry plus the six region buckets
-// (Hong Kong, Singapore, Taiwan, United States, Japan, other). Every slot is
-// gated at domain.SystemCategoryLowLatencyMS, so a region port only draws
-// nodes measured at or below 500ms. Seeding is idempotent per slot: an existing
-// slot is never duplicated, a disabled slot stays disabled, and a renamed slot
-// keeps its identity because the slot key, not the name, is matched.
+// per permanent system slot: the low-latency entry, the six region buckets
+// (Hong Kong, Singapore, Taiwan, United States, Japan, other) and the
+// high-quality entry (T1 nodes at or below 1000ms). Each slot carries its own
+// latency ceiling and optional quality-tier gate. Seeding is idempotent per
+// slot: an existing slot is never duplicated, a disabled slot stays disabled,
+// and a renamed slot keeps its identity because the slot key, not the name, is
+// matched.
 //
 // It returns the slot keys created by this call (empty when nothing changed).
 func (s *EntryService) EnsureSystemEntries(ctx context.Context) ([]string, error) {
@@ -80,6 +81,7 @@ func (s *EntryService) EnsureSystemEntries(ctx context.Context) ([]string, error
 				Countries:        append([]string(nil), slot.Countries...),
 				ExcludeCountries: append([]string(nil), slot.ExcludeCountries...),
 				MaxLatencyMS:     &maxLatency,
+				QualityTiers:     append([]domain.NodeTier(nil), slot.QualityTiers...),
 			},
 			CategoryID: &system.ID,
 			SystemSlot: slot.Key,

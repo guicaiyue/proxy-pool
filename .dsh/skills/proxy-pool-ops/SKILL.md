@@ -163,6 +163,7 @@ pp [GLOBAL OPTIONS] <command> ...
 | 来源 | `sources`（含 refresh、runs、runs/{id}/approve） | 导订阅、审批拉回来的候选节点 |
 | 端口/链路改删 | `PATCH`/`DELETE entries`、`PATCH`/`DELETE chains`、`chains/{id}/candidates/refresh` | 改端口名/过滤/分类、删端口、刷新自动链候选 |
 | 节点改写 | `PATCH nodes/{key}`、`POST nodes/bulk` | 标禁用、改国家/标签 |
+| AI 入口可达性 | `GET nodes/{key}/reachability`、`POST nodes/{key}/reachability-check` | 看某个节点此刻能否到达 OpenAI / Anthropic / Gemini / Grok 的公共入口；`pp` 没有封装，用 HTTP API 或面板，长操作照常用 `pp operations get` 轮询 |
 | 设置/分区 | `settings`、`zones` | 探测间隔、国家分区 |
 | 观测 | `events`、`logs`、`diagnostics`、`snapshot`、`node-status`、`engine`、`engine/reconcile`、`stream` | 排障、看事件流与引擎状态 |
 
@@ -302,6 +303,7 @@ pp chains add --name NAME --mode fixed|auto|node
 - node 链：`--landing-node-key` 必填，且不接受 `--hops`；`--filter-*` 只作用于中转，不作用于落地；`--min-hops`/`--max-hops` 含落地（1=直连），`--candidate-limit` 2..16；其余规则同 auto。
 - `--probe-url` 可选，必须是 http/https URL；为空或不传则使用全局 `probe_latency_url`。
 - `--enabled` 支持 `--enabled false` / `--enabled=false`；未传则不出现在请求体中（服务端默认启用）。
+- 链的 `filter` 只认 `countries/protocols/source_ids/tags`；`max_latency_ms`、`quality_tiers` 是端口专用过滤轴，出现在链路 create/patch 里服务端会返回 400（`errors[].path` 为 `filter.max_latency_ms` / `filter.quality_tiers`），`pp chains add` 不会发送它们。
 - `--dry-run`：只校验参数并打印将要发送的 method/path/JSON body，不发网络请求，也不需要 URL/token；JSON 模式输出 `{"method":"POST","path":"/api/v1/chains","body":{...}}`。
 - 不发送 `Idempotency-Key`；不会自动重试。服务端返回 5xx 时请求可能已产生效果也可能没有，手动重试前先用 `pp chains list` 核对。
 - 自动链的候选由服务端生成并做端到端探测；`--filter-*` 和 hop 上限只影响候选生成，最终选路由服务端实测结果决定。单次 timeout 不会删除候选，服务端按候选健康与容差选路。
@@ -394,6 +396,7 @@ pp ports add --name NAME --port PORT --mode random|sticky|specify|chain
 - `--category-id`：把端口放进哪个分类（正整数；不传=未分类）。系统分类只挡住「删除该分类下的端口」和「把端口移出系统分类」，移入是允许的。
 - `--max-latency-ms`：延迟门限（1..600000）。带上它才会发送延迟轴，服务端只把「测过速且 `latency_ms ≤ MS`」的节点算候选；**没测过速的节点永远不匹配**。它和四个过滤数组一起构成 `filter`，只有传入任意一项时才发送 `filter`。
   - 例：`--max-latency-ms 500` → `{"filter":{"countries":[],"protocols":[],"source_ids":[],"tags":[],"max_latency_ms":500}}`。
+- `pp` 只暴露四个过滤数组和 `--max-latency-ms`；端口过滤的其余轴（`quality_tiers`、`exclude_countries`、`ip_families`）不在 CLI 参数里，需要时直接用 HTTP API 或面板。
 - 过滤条件：
   - `--country`、`--protocol`、`--source-id`、`--tag` 都是可重复参数，每次一个值，不按逗号拆分（例如 `--country JP --country US --source-id 1 --source-id 2`）。
   - 只有传入至少一个过滤项才发送 `filter`；一旦发送，四个键全部存在：
@@ -436,8 +439,10 @@ pp-port-probe 1 --wait --human
 `pp ports candidates ID [--json]`
 
 - `GET /api/v1/entries/{id}/candidates`：这个端口**此刻**会用的节点，服务端按请求现算（过滤 ∧ 健康 ∧ 引擎现有出站），不缓存、不定时刷新。两次调用结果可以不同，想再要一份就再调一次。
-- 返回 `entry_id`、`mode`、`generated_at`、`engine_checked`、`items[]`（`node_key`、`name`、`protocol`、`country`、`latency_ms`、`health_state`、`checked_at`，按延迟升序、未测速排最后）、`missing_outbound[]`。
+- 返回 `entry_id`、`mode`、`generated_at`、`engine_checked`、`view_source`、`quality_state`、`quality_source`、`quality_updated_at`、`items[]`（`node_key`、`name`、`protocol`、`country`、`ip_family`、`quality_tier`、`latency_ms`、`health_state`、`checked_at`，按延迟升序、未测速排最后）、`missing_outbound[]`。
 - `engine_checked=false`：运行时没提供出站视图，列表只按过滤与健康算，实际拨号还可能被引擎拒掉；`missing_outbound` 是「过滤和健康都过了、但引擎里还没有出站」的节点（下一个引擎重建后才进候选）。
+- `view_source`：`runtime` 表示用了运行时已发布的节点路由/健康/质量/出站，`store` 表示运行时视图读不到、回查了存储快照。`quality_state`：`ok`（质量数据可读且当前）、`stale`（最近一次读取失败，继续用上次快照，`quality_updated_at` 给上次成功时间）、`unavailable`（没有任何可用质量快照）、`not_applicable`（该端口没配质量条件）。`quality_source` 为 `runtime/store/none`。`quality_tier` 为 `null` 表示该节点还没评估过质量。
+- **503 空态**：端口启用了质量条件而质量数据完全不可用时，接口返回 503 `quality_unavailable`，不是空候选列表，也不会放宽质量筛选；CLI 按 5xx 处理（exit 8），stderr 错误 JSON 里 `code=quality_unavailable`。
 - `mode` 是 `specify`/`chain` 时 `items` 恒为空：这两个模式不走过滤（specify 按账号 target 钉、chain 走链路），要看钉在哪就看账号的 target 或链路的 `hops`。
 - 只读，不发写请求；节点没测过速时它不会出现在这里——那属于探测节奏（`settings.probe_interval_s`），不是这个命令的问题。
 
@@ -482,12 +487,14 @@ pp-operation 'OPERATION_ID' --human
 
 ## 字段与协议要点
 
-- 节点列表/详情字段：`key`、`name`、`protocol`、`server`、`port`、`country`、`disabled`、`tags`、`note`、`sources`、`health{state,latency_ms,last_error,checked_at,...}`、`profile`、`revision` 等。`health.state` 枚举：`unknown/healthy/degraded/down`。
+- 节点列表/详情字段：`key`、`name`、`protocol`、`server`、`port`、`country`、`disabled`、`tags`、`note`、`sources`、`health{state,latency_ms,last_error,checked_at,...}`、`profile`、`quality_tier`、`quality_score`、`quality_reason`、`quality_updated_at`、`next_probe_at`（后五个只读可选）、`revision` 等。`health.state` 枚举：`unknown/healthy/degraded/down`。
 - 链路字段：`id`、`name`、`enabled`、`mode`（`fixed/auto`）、`hops`、`filter{countries,protocols,source_ids,tags}`、`min_hops`、`max_hops`、`candidate_limit`、`probe_url`、`health`、`revision`。固定链 `hops` 是显式配置（1..4 跳）；自动链 `hops` 是当前选中的候选路径，未选出时可为空。
 - 自动链候选字段：`id`、`chain_id`、`slot`、`hops`、`path_key`、`active`、`health`；候选健康包含 `state`、`latency_ms`、`ewma_ms`、`p95_ms`、`jitter_ms`、`success_count`、`failure_count`、`consecutive_failures`、`sample_count`、`last_error`、`checked_at`、`stale`、`source`、`cooldown_until`、`updated_at`。
-- 端口条目字段：`id`、`name`、`listen_host`、`port`、`enabled`、`mode`（`random/sticky/specify/chain`）、`strategy`（`rotate/random/least_conn`）、`filter{countries,protocols,source_ids,tags,max_latency_ms?}`、`chain_id`、`category_id`（可空=未分类）、`listener{state,error,since,code?,addr?}`、`revision`。
+- 端口条目字段：`id`、`name`、`listen_host`、`port`、`enabled`、`mode`（`random/sticky/specify/chain`）、`strategy`（`rotate/random/least_conn`）、`filter{countries,exclude_countries?,protocols,source_ids,tags,ip_families?,max_latency_ms?,quality_tiers?}`、`system_slot`（系统口稳定 key，普通条目为空）、`chain_id`、`category_id`（可空=未分类）、`listener{state,error,since,code?,addr?}`、`revision`。
 - 端口分类字段：`id`、`name`（唯一，1..64）、`system`（系统分类不可删除）、`sort_order`、`revision`。删普通分类只把端口 `category_id` 置空，不删端口；系统分类下的端口不可删除、不可移出（409），可以移入。
-- 端口候选字段：`entry_id`、`mode`、`generated_at`、`engine_checked`、`items[]{node_key,name,protocol,country,latency_ms,health_state,checked_at}`、`missing_outbound[]`；语义见 `ports candidates` 一节。
+- 端口候选字段：`entry_id`、`mode`、`generated_at`、`engine_checked`、`view_source`、`quality_state`、`quality_source`、`quality_updated_at`、`items[]{node_key,name,protocol,country,ip_family,quality_tier,latency_ms,health_state,checked_at}`、`missing_outbound[]`；语义见 `ports candidates` 一节。`quality_tier` 为 `null` 表示该节点还没评估过质量；启用了质量条件而质量数据完全不可用时接口返回 503 `quality_unavailable`。
+- 节点可达性字段（`GET /api/v1/nodes/{key}/reachability`）：`node_key`、`checked_at`、`status`（`pass/warn/fail/challenge/unknown`）、`items[]{target,name,status,http_status,latency_ms,message,cf_ray}`、`stale`、`stale_reason`（当前只有 `exit_changed`）。`target` 为 `openai/anthropic/gemini/grok`；`http_status`/`latency_ms`/`cf_ray` 无实测值时为 `null`。`stale=true` 表示结果是按旧出口测的、建议重测。尚无结果返回 404（面板显示「尚未检测」）；服务未装配该能力返回 503 `target_unavailable`。检测结果只供人工判断，不写健康/画像/质量、不参与选路；`pass` 不代表任何账号、API Key 或套餐可用。`POST .../reachability-check` 可选 body `{"force":true}`，返回 202 Operation（`kind=node.reachability`，`result={node_key, reachability}`）；结果复用 600s，`force` 只绕过缓存，同节点 10 秒冷却仍生效。
+- 设置项：`probe_latency_urls`（心跳地址）与 `probe_ip_urls`（出口 IP 查询地址）各是 1–8 个有序地址，列表权威，`probe_latency_url`/`probe_ip_url` 只是首项镜像；PATCH 只发列表=整组替换并写回首项，只发单值=用该值替换整组，同组两者一起提交返回 400，只改其它设置时保留列表。`pp` 不提供设置管理，改这些值用 HTTP API 或面板。
 - Operation 字段：`id`、`kind`（如 `node.probe`、`entry.probe`、`chain.probe`）、`state`（`queued/running/succeeded/failed/canceled`）、`progress{done,total}`、`result`、`error{code,detail}`、时间戳。
 - 长操作 202 响应带 Operation JSON 和 `Location`；`Idempotency-Key` 在服务端按 24h 去重。
 - HTTP 错误为 `application/problem+json`（RFC 9457）；CLI 仅展示白名单字段 `status/code/title/detail/revision`（412 带 revision）。
@@ -499,6 +506,6 @@ pp-operation 'OPERATION_ID' --human
 3. exit 4：token 无效或缺失；重新确认 token 文件/配置内容（不要把 token 贴到命令或日志里）。
 4. exit 5：key、entry id、chain id 或 operation id 不存在或已失效；先 `pp nodes list` / `pp ports list` / `pp chains list` 核对。
 5. exit 6：冲突或 revision 不匹配（409/412）；查看 stderr 中的 Problem `revision`。
-6. exit 8：网络、TLS、超时、重定向或 5xx；检查 URL、服务状态与网络，再手动重试。
+6. exit 8：网络、TLS、超时、重定向或 5xx；检查 URL、服务状态与网络，再手动重试。`ports candidates` 返回 503 `quality_unavailable` 属于服务端质量数据不可用（不是端口配置错），等下一轮探测或检查质量表读取；`nodes/{key}/reachability` 返回 503 `target_unavailable` 表示进程没装配可达性能力或引擎/出站条件不满足。
 7. exit 9：等待的 Operation failed/canceled 或等待超时；用 `pp operations get <id> --json` 查看最终状态/错误，超时后也可继续轮询。
 8. 配置权限过宽只产生 stderr 警告，不影响请求；请尽快修正权限。

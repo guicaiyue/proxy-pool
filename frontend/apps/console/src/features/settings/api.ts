@@ -14,7 +14,13 @@ export function isPreconditionFailed(error: unknown): boolean {
 
 export function describeError(error: unknown): string {
   if (isApiError(error)) {
-    return error.detail || error.title || `HTTP ${error.status}`;
+    const base = error.detail || error.title || `HTTP ${error.status}`;
+    // 400 validation problems carry per-field messages in `errors`; surface them
+    // when `detail` alone does not already spell them out (e.g. "validation failed").
+    const fieldErrors = (error.errors ?? [])
+      .map((item) => (item.path ? `${item.path}：${item.message}` : item.message))
+      .filter((text) => text !== '' && !base.includes(text));
+    return fieldErrors.length > 0 ? `${base}（${fieldErrors.join('；')}）` : base;
   }
   if (error instanceof Error) return error.message;
   return '未知错误';

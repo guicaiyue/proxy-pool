@@ -97,9 +97,11 @@ sing-box DNS 选项与每个 `domain_resolver`；DoH/DoT 服务器主机名自�
 
 - `SetPolicy(domain.PolicySnapshot)` / `Policy()`：`atomic.Pointer`，写入时深拷贝 Entries/Accounts/Chains/Nodes/Filter 等切片与指针，调用方修改原对象不影响快照。
 - `SetHealth(domain.HealthIndex)` / `Health()`：`atomic.Pointer`，写入时拷贝 map。
+- `SetQuality(domain.QualityIndex)` / `Quality()`：可选接口方法（`app.QualityIndexSetter`），发布节点质量层级索引；写入时 `Clone()`，`Quality()` 返回副本供候选视图使用，连接决策路径（`Decide`）直接读已发布索引、不逐连接复制整表。质量层级与 `PolicySnapshot` 相互独立，单独升降级不触发策略或 Box 重建，也不改变 `EngineHash`。
 - `SetPathHealth(domain.PathHealthIndex)` / `SetAutoChainTolerance(ms int)`：可选接口方法（`app.PathHealthSetter`、`app.AutoChainToleranceSetter`），用于推送自动链候选健康与容差；同样不触发 Box 重建，也不改变 `EngineHash`。
+- `RoutingView()`（`app.RoutingViewSource`）：一次返回已发布的节点路由、健康、质量与活动代节点出站集合（健康与质量是副本，路由切片与不可变策略快照共享），供 `GET /entries/{id}/candidates` 与选路共用同一份视图；运行时视图不可用时候选接口才回查存储并标 `view_source=store`。它不重建引擎、不修改已发布状态。
 - node 链候选与 auto 共用 `PathHealthIndex`（node 的 path_key 带 `nodev1` 命名空间）；`EvaluateNodeChainSelection(chainID)` 由 runtime 持有链级选择状态，app 在推送后调用并发布 `chain.node_switched`。
-- 这些状态变化都不触发 Box 重建，也不改变 EngineHash。
+- 这些状态变化（健康、质量、路径健康/容差、策略重发）都不触发 Box 重建，也不改变 EngineHash。
 
 ### 1.2 EngineSpec 与 BuildSpec
 
@@ -140,7 +142,7 @@ sing-box DNS 选项与每个 `domain_resolver`；DoH/DoT 服务器主机名自�
 ### 1.5 路由（四模式）
 
 - `Decide(entryID, username)` 读当前 Policy/Health 与活动 Engine 的 outbound tag 集合（无活动 Engine 视为无出站）。入口不存在/禁用 → `target_unavailable`。
-- `random`：`domain.SelectCandidates(policy.Nodes, health, entry.Filter)` 再按 `NodeTag` 是否在 Engine 中过滤；排序由 SelectCandidates 保证。
+- `random`：`domain.SelectCandidates(policy.Nodes, health, entry.Filter)`（质量条件读已发布的 `QualityIndex`，未评估节点不通过已启用的质量条件）再按 `NodeTag` 是否在 Engine 中过滤；排序由 SelectCandidates 保证。
   - `rotate`：每 entry 独立的原子计数器（首个请求计数 0），`domain.RotatePick`。
   - `random`：`domain.RandomPick`；支持注入 `Options.Rand`（测试可复现），未注入用 `math/rand/v2` 全局源。
   - `least_conn`：按当前节点活跃连接数（Manager 维护 `loads`，任意通过路由/DialNode/DialChain 建立的连接在打开期间 +1，关闭/强制关闭时 -1）选最少，平局随机（`domain.LeastConnPick`）。
@@ -220,6 +222,9 @@ golangci-lint run ./internal/adapters/singbox/... ./internal/runtime/... ./inter
 4. **同步 vs 防抖**：`app.EngineRuntime.Apply` 仍是同步单飞；`runtime.Manager.RequestReconcile`（300ms 防抖 + 失败退避重试）通过可选的 `app.RequestReconciler` 接口被 `EngineService.Reconcile` 检测并优先使用，运行时事件由 `OnEvent` 发出，旧 Engine 在失败时保留。
 5. **entry 持久化**：`EntryService` 在 listener 同步后调用 `store.SetEntryListenerStatus` 保存状态；启动时 `cmd/poold` 对已持久化 entries 调用 `entryMgr.Sync` 并回写状态。
 6. **自动链健康推送**：`CatalogService.PushPathHealth` 读取各自动链的 `chain_candidate_health`，汇总为 `PathHealthIndex` 推给 runtime 的 `PathHealthSetter`，并推送 `auto_chain_tolerance_ms`；该路径不调用 engine reconcile，不触发重建。
+7. **质量索引推送**：`CatalogService.PushHealth` 独立读取 `node_quality_state`，经 `domain.NewQualityIndex` 归一后推给 `QualityIndexSetter`（`Manager.SetQuality`）；读取失败只记限频告警并按「上次快照仍在用（stale）/没有可用快照（unavailable）」记录，不中断路径健康推送、容差更新与 node 链选路评估，成功读取空表是有效空快照并清除已发布层级。该路径不调用 engine reconcile、不改变 `EngineHash`。
+8. **出口画像变化重发策略**：`CatalogService.PublishPolicyForExitChange` 比较「实测出口 IP + 选路用出口国家」与上次已发布快照，只有变化时才 `PublishPolicy`；单节点探测结束后调用一次，整轮 sweep 合并为每轮至多一次，发送失败把 key 记为 pending 留待下一轮重试。策略重发不调用 reconcile，因此不会改变 `EngineHash` 或重建 sing-box。
+9. **AI 入口可达性**：`ReachabilityService` 只经节点的 engine outbound（`DialNode`）发探测、把结果写入 `node_reachability` 并发布 `node.reachability_checked`；不调用 `SetHealth`/`SetQuality`/`SetPolicy`/`Apply`，不参与 sweep 与选路，引擎未就绪或该节点没有出站时直接返回 `target_unavailable`（不回退直连）。
 
 已知边界：
 

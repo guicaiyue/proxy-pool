@@ -19,7 +19,9 @@ const settingsKey = "control"
 type settingsDoc struct {
 	Pepper                    string   `json:"pepper"`
 	ProbeLatencyURL           string   `json:"probe_latency_url"`
+	ProbeLatencyURLs          []string `json:"probe_latency_urls"`
 	ProbeIPURL                string   `json:"probe_ip_url"`
+	ProbeIPURLs               []string `json:"probe_ip_urls"`
 	ProbeTimeoutMS            int      `json:"probe_timeout_ms"`
 	ProbeConcurrency          int      `json:"probe_concurrency"`
 	ProbeIntervalS            int      `json:"probe_interval_s"`
@@ -42,11 +44,28 @@ type settingsDoc struct {
 	LogLevel                  string   `json:"log_level"`
 }
 
+// normalizeProbeDoc applies the "list is authoritative, single value mirrors
+// list[0]" rule to a persisted document. It upgrades an older document that only
+// carried the single value into a one-element list and keeps every read and the
+// revision hash in agreement with the normalized form.
+func normalizeProbeDoc(doc *settingsDoc) {
+	doc.ProbeLatencyURLs = domain.NormalizeProbeURLs(doc.ProbeLatencyURLs, doc.ProbeLatencyURL)
+	doc.ProbeIPURLs = domain.NormalizeProbeURLs(doc.ProbeIPURLs, doc.ProbeIPURL)
+	if len(doc.ProbeLatencyURLs) > 0 {
+		doc.ProbeLatencyURL = doc.ProbeLatencyURLs[0]
+	}
+	if len(doc.ProbeIPURLs) > 0 {
+		doc.ProbeIPURL = doc.ProbeIPURLs[0]
+	}
+}
+
 func docFromSettings(s domain.Settings, pepper []byte) settingsDoc {
-	return settingsDoc{
+	doc := settingsDoc{
 		Pepper:                    base64.StdEncoding.EncodeToString(pepper),
 		ProbeLatencyURL:           s.ProbeLatencyURL,
+		ProbeLatencyURLs:          append([]string{}, s.ProbeLatencyURLs...),
 		ProbeIPURL:                s.ProbeIPURL,
+		ProbeIPURLs:               append([]string{}, s.ProbeIPURLs...),
 		ProbeTimeoutMS:            s.ProbeTimeoutMS,
 		ProbeConcurrency:          s.ProbeConcurrency,
 		ProbeIntervalS:            s.ProbeIntervalS,
@@ -68,6 +87,10 @@ func docFromSettings(s domain.Settings, pepper []byte) settingsDoc {
 		ProbeGeoTTLS:              s.ProbeGeoTTLS,
 		LogLevel:                  s.LogLevel,
 	}
+	// Persist list[0] back into the single-value mirror so old binaries and
+	// older clients keep reading the highest-priority target.
+	normalizeProbeDoc(&doc)
+	return doc
 }
 
 func settingsFromDoc(d settingsDoc, rev string) (domain.Settings, error) {
@@ -75,11 +98,14 @@ func settingsFromDoc(d settingsDoc, rev string) (domain.Settings, error) {
 	if err != nil {
 		return domain.Settings{}, err
 	}
+	normalizeProbeDoc(&d)
 	return domain.Settings{
 		Revision:                  rev,
 		Pepper:                    pepper,
 		ProbeLatencyURL:           d.ProbeLatencyURL,
+		ProbeLatencyURLs:          append([]string{}, d.ProbeLatencyURLs...),
 		ProbeIPURL:                d.ProbeIPURL,
+		ProbeIPURLs:               append([]string{}, d.ProbeIPURLs...),
 		ProbeTimeoutMS:            d.ProbeTimeoutMS,
 		ProbeConcurrency:          d.ProbeConcurrency,
 		ProbeIntervalS:            d.ProbeIntervalS,
@@ -152,9 +178,15 @@ func decodeSettings(value string) (settingsDoc, error) {
 	// Start from defaults (without a pepper) so newly added fields get
 	// documented defaults and a missing pepper is still detectable.
 	doc := docFromSettings(domain.DefaultSettings(), nil)
+	// Older documents only stored the single-value mirrors. Clear the new
+	// default lists first so decoding cannot let a default list override a
+	// stored custom address; the single value below becomes the list.
+	doc.ProbeLatencyURLs = nil
+	doc.ProbeIPURLs = nil
 	if err := decodeUseNumber([]byte(value), &doc); err != nil {
 		return settingsDoc{}, err
 	}
+	normalizeProbeDoc(&doc)
 	return doc, nil
 }
 

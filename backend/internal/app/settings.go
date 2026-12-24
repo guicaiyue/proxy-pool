@@ -14,7 +14,9 @@ import (
 // settingsKeys is the whitelist of PATCH /settings keys.
 var settingsKeys = map[string]bool{
 	"probe_latency_url":            true,
+	"probe_latency_urls":           true,
 	"probe_ip_url":                 true,
+	"probe_ip_urls":                true,
 	"probe_timeout_ms":             true,
 	"probe_concurrency":            true,
 	"probe_interval_s":             true,
@@ -35,6 +37,16 @@ var settingsKeys = map[string]bool{
 	"auto_chain_tolerance_ms":      true,
 	"auto_chain_probe_interval_s":  true,
 	"log_level":                    true,
+}
+
+// probeURLGroups pairs each ordered probe target list with the single-value
+// key that mirrors its first item.
+var probeURLGroups = []struct {
+	list   string
+	mirror string
+}{
+	{list: "probe_latency_urls", mirror: "probe_latency_url"},
+	{list: "probe_ip_urls", mirror: "probe_ip_url"},
 }
 
 // SettingsService implements /settings.
@@ -77,6 +89,12 @@ func (s *SettingsService) Patch(ctx context.Context, expectRevision string, patc
 		}
 		keys = append(keys, k)
 	}
+	// Reject a list together with its own mirror before applying anything:
+	// applying them one by one would make the outcome depend on map iteration
+	// order instead of the documented list-wins rule.
+	if err := checkProbeURLGroupConflict(patch); err != nil {
+		return domain.Settings{}, err
+	}
 	updated, err := s.store.UpdateSettings(ctx, expectRevision, func(st *domain.Settings) error {
 		for k, v := range patch {
 			if err := applySetting(st, k, v); err != nil {
@@ -101,6 +119,33 @@ func (s *SettingsService) Patch(ctx context.Context, expectRevision string, patc
 	return updated, nil
 }
 
+// checkProbeURLGroupConflict rejects a PATCH that sends both the ordered list
+// and the single-value mirror of the same probe target group.
+func checkProbeURLGroupConflict(patch map[string]any) error {
+	for _, g := range probeURLGroups {
+		_, hasList := patch[g.list]
+		_, hasMirror := patch[g.mirror]
+		if hasList && hasMirror {
+			return ValidationErrorf(g.list,
+				"%s and %s cannot be sent together; send %s to replace the whole list or %s to replace it with a single target",
+				g.list, g.mirror, g.list, g.mirror)
+		}
+	}
+	return nil
+}
+
+// applyProbeURLGroup normalizes one submitted probe target group and writes the
+// result into the settings, keeping the single-value mirror at list[0].
+func applyProbeURLGroup(field string, urls []string, list *[]string, mirror *string) error {
+	normalized := domain.NormalizeProbeURLs(urls, "")
+	if err := domain.ValidateProbeURLs(field, normalized); err != nil {
+		return ValidationErrorf(field, "%v", err)
+	}
+	*list = normalized
+	*mirror = normalized[0]
+	return nil
+}
+
 func applySetting(st *domain.Settings, key string, raw any) error {
 	switch key {
 	case "probe_latency_url":
@@ -108,13 +153,27 @@ func applySetting(st *domain.Settings, key string, raw any) error {
 		if !ok {
 			return ValidationErrorf(key, "must be a string")
 		}
-		st.ProbeLatencyURL = v
+		// A legacy single-value update replaces the whole group with that one
+		// target, so an old client that edits the address clears the backups.
+		return applyProbeURLGroup(key, []string{v}, &st.ProbeLatencyURLs, &st.ProbeLatencyURL)
+	case "probe_latency_urls":
+		v, ok := asStringSlice(raw)
+		if !ok {
+			return ValidationErrorf(key, "must be an array of strings")
+		}
+		return applyProbeURLGroup(key, v, &st.ProbeLatencyURLs, &st.ProbeLatencyURL)
 	case "probe_ip_url":
 		v, ok := asString(raw)
 		if !ok {
 			return ValidationErrorf(key, "must be a string")
 		}
-		st.ProbeIPURL = v
+		return applyProbeURLGroup(key, []string{v}, &st.ProbeIPURLs, &st.ProbeIPURL)
+	case "probe_ip_urls":
+		v, ok := asStringSlice(raw)
+		if !ok {
+			return ValidationErrorf(key, "must be an array of strings")
+		}
+		return applyProbeURLGroup(key, v, &st.ProbeIPURLs, &st.ProbeIPURL)
 	case "probe_timeout_ms":
 		v, ok := asInt(raw)
 		if !ok {

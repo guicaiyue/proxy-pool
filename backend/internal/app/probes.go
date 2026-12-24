@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"log/slog"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -159,14 +160,171 @@ func (s *ProbeService) probeLimited(ctx context.Context, priority probePriority,
 	return s.prober.Probe(ctx, target, opts)
 }
 
-// probeOptions builds probe options from settings.
+// probeOptions builds probe options from settings. The ordered target lists are
+// authoritative and the single-value settings mirror list[0]; both are filled so
+// the adapter never falls back to a stale default.
 func (s *ProbeService) probeOptions(settings domain.Settings) ProbeOptions {
-	return ProbeOptions{
-		LatencyURL: settings.ProbeLatencyURL,
-		IPURL:      settings.ProbeIPURL,
-		TimeoutMS:  settings.ProbeTimeoutMS,
-		Source:     "active",
+	latencyURLs := domain.NormalizeProbeURLs(settings.ProbeLatencyURLs, settings.ProbeLatencyURL)
+	ipURLs := domain.NormalizeProbeURLs(settings.ProbeIPURLs, settings.ProbeIPURL)
+	latencyURL := strings.TrimSpace(settings.ProbeLatencyURL)
+	if len(latencyURLs) > 0 {
+		latencyURL = latencyURLs[0]
 	}
+	ipURL := strings.TrimSpace(settings.ProbeIPURL)
+	if len(ipURLs) > 0 {
+		ipURL = ipURLs[0]
+	}
+	return ProbeOptions{
+		LatencyURL:  latencyURL,
+		LatencyURLs: latencyURLs,
+		IPURL:       ipURL,
+		IPURLs:      ipURLs,
+		TimeoutMS:   settings.ProbeTimeoutMS,
+		Source:      "active",
+	}
+}
+
+// withoutProfile disables the exit-profile lookup for one probe. Clearing only
+// IPURL would leave IPURLs authoritative and the profile would still be fetched.
+func withoutProfile(opts ProbeOptions) ProbeOptions {
+	opts.IPURL = ""
+	opts.IPURLs = nil
+	return opts
+}
+
+// singleTargetOptions keeps only the highest-priority target of each probe group:
+// the heartbeat and the exit-profile groups each collapse to their first item
+// (list[0], or the single-value mirror when the list is empty), so fixed chains
+// and entry probes keep their existing single-target behavior — one heartbeat
+// target and one profile target. An empty group stays empty: no default target is
+// invented. The ordered fallback lists are reserved for node heartbeats (sweep),
+// recovery probes and auto/node chain candidate measurements.
+func singleTargetOptions(opts ProbeOptions) ProbeOptions {
+	heartbeat := strings.TrimSpace(opts.LatencyURL)
+	if len(opts.LatencyURLs) > 0 {
+		heartbeat = opts.LatencyURLs[0]
+	}
+	opts.LatencyURL = heartbeat
+	opts.LatencyURLs = nil
+	profile := strings.TrimSpace(opts.IPURL)
+	if len(opts.IPURLs) > 0 {
+		profile = opts.IPURLs[0]
+	}
+	opts.IPURL = profile
+	opts.IPURLs = nil
+	return opts
+}
+
+// chainCandidateProbeOptions builds probe options for auto/node chain candidate
+// measurements. Every candidate in a round is measured against the same
+// heartbeat target: the chain's probe_url when set, otherwise only the first
+// global target (never the whole global fallback list), so candidates are never
+// compared against different sites within one round. Candidate measurements are
+// end-to-end latency only and skip the exit-profile lookup.
+func (s *ProbeService) chainCandidateProbeOptions(settings domain.Settings, chain domain.Chain) ProbeOptions {
+	opts := s.probeOptions(settings)
+	target := strings.TrimSpace(chain.ProbeURL)
+	if target == "" && len(opts.LatencyURLs) > 0 {
+		target = opts.LatencyURLs[0]
+	}
+	if target == "" {
+		target = strings.TrimSpace(opts.LatencyURL)
+	}
+	opts.LatencyURL = target
+	if target == "" {
+		opts.LatencyURLs = nil
+	} else {
+		opts.LatencyURLs = []string{target}
+	}
+	return withoutProfile(opts)
+}
+
+// probeTargetLabel returns a log-safe label for a probe target: scheme, host
+// and path without query string, fragment or credentials. Probe URLs may carry
+// tokens in the query, so the full URL must never be logged.
+func probeTargetLabel(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host + u.Path
+}
+
+// probeOutcomeLogAttrs renders the log-only fallback diagnostics of one probe
+// outcome: hit target index, attempts, fallback success, exhaustion, elapsed
+// time and the failed stage.
+func probeOutcomeLogAttrs(out ProbeOutcome) map[string]any {
+	attrs := map[string]any{
+		"ok":                    out.OK,
+		"latency_ms":            out.LatencyMS,
+		"latency_target_index":  out.LatencyTargetIndex,
+		"latency_attempts":      out.LatencyAttempts,
+		"latency_fallback_used": out.LatencyTargetIndex > 1,
+		"latency_fallbacks":     out.LatencyFallbacks,
+		"latency_exhausted":     out.LatencyExhausted,
+		"latency_elapsed_ms":    out.LatencyElapsedMS,
+		"profile_target_index":  out.ProfileTargetIndex,
+		"profile_attempts":      out.ProfileAttempts,
+		"profile_fallback_used": out.ProfileTargetIndex > 1,
+		"profile_fallbacks":     out.ProfileFallbacks,
+		"profile_exhausted":     out.ProfileExhausted,
+		"profile_elapsed_ms":    out.ProfileElapsedMS,
+		"failed_stage":          out.FailedStage,
+	}
+	if label := probeTargetLabel(out.LatencyURL); label != "" {
+		attrs["latency_target"] = label
+	}
+	if label := probeTargetLabel(out.ProfileURL); label != "" {
+		attrs["profile_target"] = label
+	}
+	if out.Error != "" {
+		attrs["error"] = out.Error
+	}
+	return attrs
+}
+
+// probeFallbackStats aggregates fallback diagnostics over one sweep.
+type probeFallbackStats struct {
+	latencyFallbackSucceeded int
+	latencyExhausted         int
+	profileFallbackSucceeded int
+	profileExhausted         int
+}
+
+func (st *probeFallbackStats) observe(out ProbeOutcome, probeErr error) {
+	if probeErr != nil || out.LatencyExhausted > 0 || !out.OK {
+		st.latencyExhausted++
+	}
+	if out.LatencyTargetIndex > 1 {
+		st.latencyFallbackSucceeded++
+	}
+	if out.ProfileExhausted > 0 {
+		st.profileExhausted++
+	}
+	if out.ProfileTargetIndex > 1 {
+		st.profileFallbackSucceeded++
+	}
+}
+
+// logProbeOutcome publishes one probe log line with the log-only fallback
+// diagnostics. It never includes a full probe URL, credentials or a response
+// body.
+func (s *ProbeService) logProbeOutcome(ctx context.Context, message string, base map[string]any, out ProbeOutcome, probeErr error) {
+	attrs := make(map[string]any, len(base)+20)
+	for k, v := range base {
+		attrs[k] = v
+	}
+	for k, v := range probeOutcomeLogAttrs(out) {
+		attrs[k] = v
+	}
+	if probeErr != nil {
+		attrs["error"] = probeErr.Error()
+	}
+	level := "info"
+	if !out.OK || probeErr != nil {
+		level = "warn"
+	}
+	s.logNodeChainProbe(ctx, level, message, attrs)
 }
 
 // geoOptions builds control-plane geo lookup options from settings.
@@ -366,6 +524,7 @@ func (s *ProbeService) ProbeNode(ctx context.Context, key domain.NodeKey) (domai
 	outcomes := []ProbeOutcome{outcome}
 	s.enrichOutcomes(ctx, []domain.NodeKey{key}, outcomes, settings)
 	outcome = outcomes[0]
+	s.logProbeOutcome(ctx, "node probe finished", map[string]any{"node_key": string(key)}, outcome, nil)
 	health, err := s.applyOutcome(ctx, key, outcome, settings)
 	if err != nil {
 		return domain.Health{}, err
@@ -375,6 +534,12 @@ func (s *ProbeService) ProbeNode(ctx context.Context, key domain.NodeKey) (domai
 	s.nodeFlights.forgetAll()
 	if s.catalog != nil {
 		_ = s.catalog.PushHealth(ctx)
+		// A fresh exit profile must reach routing without waiting for the next
+		// sweep: the catalog compares (exit IP, route country) against the last
+		// published policy and republishes only when routing can see a change.
+		// PublishPolicy never reconciles, so the engine hash and generation stay
+		// put. A failed publish stays pending for the next round.
+		_ = s.catalog.PublishPolicyForExitChange(ctx, key)
 	}
 	return health, nil
 }
@@ -476,6 +641,7 @@ func (s *ProbeService) Sweep(ctx context.Context, keys ...domain.NodeKey) (resul
 		skippedRecovery                                    int
 		recoveryProbes, recoveryFullTimeout                int
 		recoveryShortTimeout                               int
+		fallbackStats                                      probeFallbackStats
 	)
 	advance := func(next int) time.Time {
 		now := s.clock.Now()
@@ -535,6 +701,10 @@ func (s *ProbeService) Sweep(ctx context.Context, keys ...domain.NodeKey) (resul
 			"probe_timeout_ms":             settings.ProbeTimeoutMS,
 			"probe_concurrency":            settings.ProbeConcurrency,
 			"profile_max_age_ms":           nodeSweepProfileMaxAgeMS(settings),
+			"latency_fallback_succeeded":   fallbackStats.latencyFallbackSucceeded,
+			"latency_exhausted":            fallbackStats.latencyExhausted,
+			"profile_fallback_succeeded":   fallbackStats.profileFallbackSucceeded,
+			"profile_exhausted":            fallbackStats.profileExhausted,
 		}
 		level := "info"
 		if err != nil {
@@ -619,8 +789,7 @@ func (s *ProbeService) Sweep(ctx context.Context, keys ...domain.NodeKey) (resul
 	}
 	probeNow := s.clock.Now()
 	fullOpts := s.probeOptions(settings)
-	skipOpts := fullOpts
-	skipOpts.IPURL = ""
+	skipOpts := withoutProfile(fullOpts)
 	qualityByKey := make(map[domain.NodeKey]domain.NodeTier)
 	if states, qerr := s.store.ListNodeQualityStates(ctx); qerr == nil {
 		for _, st := range states {
@@ -643,8 +812,7 @@ func (s *ProbeService) Sweep(ctx context.Context, keys ...domain.NodeKey) (resul
 			// latency exceeds the short timeout) uses the full configured
 			// timeout so slow nodes can still recover.
 			attempt := s.nextRecoveryAttempt(key)
-			opts := fullOpts
-			opts.IPURL = ""
+			opts := withoutProfile(fullOpts)
 			shortMS := nodeSweepRecoveryTimeoutMS
 			if settings.ProbeTimeoutMS > 0 && settings.ProbeTimeoutMS < shortMS {
 				shortMS = settings.ProbeTimeoutMS
@@ -707,6 +875,21 @@ func (s *ProbeService) Sweep(ctx context.Context, keys ...domain.NodeKey) (resul
 	close(jobs)
 	wg.Wait()
 	for i := range targets {
+		fallbackStats.observe(outcomes[i], errs[i])
+		// Per-node detail (hit target index, attempts, failed stage) goes to the
+		// process debug logger, not the durable log bus: a sweep over hundreds of
+		// nodes must not persist one line per node.
+		if errs[i] == nil && outcomes[i].OK && outcomes[i].LatencyTargetIndex <= 1 && outcomes[i].FailedStage == "" {
+			continue
+		}
+		attrs := probeOutcomeLogAttrs(outcomes[i])
+		attrs["node_key"] = string(targets[i])
+		if errs[i] != nil {
+			attrs["error"] = errs[i].Error()
+		}
+		s.logDebug("node probe fallback detail", attrs)
+	}
+	for i := range targets {
 		if skipProfile[i] {
 			// Profile-skipped nodes keep their existing profile: drop any
 			// profile a prober might return anyway so nothing is written and
@@ -759,9 +942,18 @@ func (s *ProbeService) Sweep(ctx context.Context, keys ...domain.NodeKey) (resul
 		return result, mapStoreErr(err)
 	}
 	advance(phaseApply)
+	// Nodes whose exit profile was written this round are the only candidates
+	// for a policy republish: the exit IP and the country routing uses are the
+	// parts of a profile the filter reads. The catalog does the exact
+	// comparison against the last published snapshot, so a rewritten-but-
+	// identical profile publishes nothing.
+	profileRefreshed := make([]domain.NodeKey, 0, profileFetched)
 	for i, key := range targets {
 		if _, err := s.applyOutcomeWithIndex(ctx, key, outcomes[i], settings, healthIdx); err != nil {
 			return result, err
+		}
+		if outcome := outcomes[i]; outcome.ExitProfile != nil && strings.TrimSpace(outcome.ExitProfile.ExitIP) != "" {
+			profileRefreshed = append(profileRefreshed, key)
 		}
 	}
 	advance(phaseHealth)
@@ -772,6 +964,12 @@ func (s *ProbeService) Sweep(ctx context.Context, keys ...domain.NodeKey) (resul
 	result.FinishedAt = s.clock.Now()
 	if s.catalog != nil {
 		_ = s.catalog.PushHealth(ctx)
+		if len(profileRefreshed) > 0 {
+			// One publish at most per round, for every node whose profile
+			// changed: a per-node publish would rebuild the policy snapshot
+			// once per node for the same round.
+			_ = s.catalog.PublishPolicyForExitChange(ctx, profileRefreshed...)
+		}
 	}
 	advance(phaseAuto)
 	if err := s.probeAutoChainsOnSweep(ctx, settings); err != nil {
@@ -815,7 +1013,9 @@ func (s *ProbeService) ProbeChain(ctx context.Context, chainID int64) (domain.He
 		return domain.Health{}, mapStoreErr(err)
 	}
 	s.applyProbeConcurrency(settings)
-	outcome, err := s.probeLimited(ctx, probePriorityHigh, ProbeTarget{Kind: ProbeTargetChain, ChainID: chainID}, s.probeOptions(settings))
+	// A fixed chain keeps the existing single-target probe: no fallback list.
+	opts := singleTargetOptions(s.probeOptions(settings))
+	outcome, err := s.probeLimited(ctx, probePriorityHigh, ProbeTarget{Kind: ProbeTargetChain, ChainID: chainID}, opts)
 	if err != nil {
 		return domain.Health{}, InternalError("probe failed", err)
 	}
@@ -870,7 +1070,9 @@ func (s *ProbeService) ProbeEntry(ctx context.Context, entryID int64) (ProbeOutc
 		target.Password = pw
 		break
 	}
-	outcome, err := s.probeLimited(ctx, probePriorityHigh, target, s.probeOptions(settings))
+	// An entry probe keeps the existing single-target probe: no fallback list.
+	opts := singleTargetOptions(s.probeOptions(settings))
+	outcome, err := s.probeLimited(ctx, probePriorityHigh, target, opts)
 	if err != nil {
 		return ProbeOutcome{}, InternalError("probe failed", err)
 	}
