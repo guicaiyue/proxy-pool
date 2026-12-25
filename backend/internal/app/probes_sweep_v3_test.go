@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -175,13 +176,15 @@ func requireSweepStageFields(t *testing.T, attrs map[string]any) {
 }
 
 // TestSweepSkipsFreshCompleteProfile verifies that a node with a fresh,
-// complete profile only probes latency: IPURL is cleared, geo is not queried,
+// complete profile only probes latency: IPURLs is cleared, geo is not queried,
 // the existing profile is preserved, and no node.profile_updated is emitted.
 // Health and tier still update.
 func TestSweepSkipsFreshCompleteProfile(t *testing.T) {
 	start := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
 	clock := newManualClock(start)
 	store := newTierTestStore()
+	store.settings.ProbeLatencyURLs = []string{"https://hb1.example/204", "https://hb2.example/204"}
+	store.settings.ProbeLatencyURL = "https://hb1.example/204"
 	store.addNode("nk_a", false)
 	oldProfile := completeSweepProfile(start.Add(-30 * time.Minute))
 	setSweepProfile(store, "nk_a", oldProfile)
@@ -193,7 +196,7 @@ func TestSweepSkipsFreshCompleteProfile(t *testing.T) {
 	prober := newOptsRecordingProber()
 	prober.setOutcome("nk_a", ProbeOutcome{
 		OK: true, LatencyMS: 55,
-		// Even if a prober returned a profile despite IPURL="", the sweep
+		// Even if a prober returned a profile despite IPURLs being empty, the sweep
 		// must drop it for profile-skipped nodes.
 		ExitProfile: &domain.ExitProfile{ExitIP: "203.0.113.99", NetworkType: domain.NetworkTypeDatacenter},
 	})
@@ -213,11 +216,11 @@ func TestSweepSkipsFreshCompleteProfile(t *testing.T) {
 	if !ok {
 		t.Fatal("node was not probed")
 	}
-	if opts.IPURL != "" {
-		t.Fatalf("profile-skipped node IPURL = %q, want empty", opts.IPURL)
+	if opts.IPURLs != nil {
+		t.Fatalf("profile-skipped node IPURLs = %#v, want nil", opts.IPURLs)
 	}
-	if opts.LatencyURL != store.settings.ProbeLatencyURL || opts.TimeoutMS != nodeSweepRecoveryTimeoutMS {
-		t.Fatalf("profile-skipped recovery node opts = %+v, want latency URL and recovery timeout %d", opts, nodeSweepRecoveryTimeoutMS)
+	if !reflect.DeepEqual(opts.LatencyURLs, store.settings.ProbeLatencyURLs) || opts.TimeoutMS != nodeSweepRecoveryTimeoutMS {
+		t.Fatalf("profile-skipped recovery node opts = %+v, want ordered heartbeat targets %#v and recovery timeout %d", opts, store.settings.ProbeLatencyURLs, nodeSweepRecoveryTimeoutMS)
 	}
 	if geo.callCount() != 0 {
 		t.Fatalf("geo resolver called %d times for profile-skipped node", geo.callCount())
@@ -296,6 +299,10 @@ func TestSweepFetchesProfileWhenMissingIncompleteExpiredOrInvalid(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			clock := newManualClock(start)
 			store := newTierTestStore()
+			store.settings.ProbeLatencyURLs = []string{"https://hb1.example/204", "https://hb2.example/204"}
+			store.settings.ProbeLatencyURL = "https://hb1.example/204"
+			store.settings.ProbeIPURLs = []string{"https://ip1.example/json", "https://ip2.example/json"}
+			store.settings.ProbeIPURL = "https://ip1.example/json"
 			store.addNode("nk_a", false)
 			if tc.geoTTLS != 0 {
 				store.settings.ProbeGeoTTLS = tc.geoTTLS
@@ -326,8 +333,11 @@ func TestSweepFetchesProfileWhenMissingIncompleteExpiredOrInvalid(t *testing.T) 
 			if !ok {
 				t.Fatal("node was not probed")
 			}
-			if opts.IPURL != store.settings.ProbeIPURL {
-				t.Fatalf("full profile probe IPURL = %q, want %q", opts.IPURL, store.settings.ProbeIPURL)
+			if !reflect.DeepEqual(opts.IPURLs, store.settings.ProbeIPURLs) {
+				t.Fatalf("full profile probe IPURLs = %#v, want %#v", opts.IPURLs, store.settings.ProbeIPURLs)
+			}
+			if !reflect.DeepEqual(opts.LatencyURLs, store.settings.ProbeLatencyURLs) {
+				t.Fatalf("full profile probe LatencyURLs = %#v, want %#v", opts.LatencyURLs, store.settings.ProbeLatencyURLs)
 			}
 			store.mu.Lock()
 			gotProfile := store.profiles["nk_a"]
@@ -393,9 +403,9 @@ func TestSweepProfileFreshnessUsesMinOfTTLAndHourCap(t *testing.T) {
 				t.Fatalf("Sweep: %v", err)
 			}
 			opts, _ := prober.optionsFor("nk_a")
-			skipped := opts.IPURL == ""
+			skipped := len(opts.IPURLs) == 0
 			if skipped != tc.wantSkip {
-				t.Fatalf("profile skipped = %v, want %v (IPURL=%q)", skipped, tc.wantSkip, opts.IPURL)
+				t.Fatalf("profile skipped = %v, want %v (IPURLs=%#v)", skipped, tc.wantSkip, opts.IPURLs)
 			}
 			logEntry := requireSweepLog(t, store)
 			if logEntry.Attrs["profile_skipped_"+tc.wantReason] != 1 {

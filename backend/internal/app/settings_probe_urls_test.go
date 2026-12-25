@@ -294,7 +294,7 @@ func TestSettingsPatchProbeURLPrecondition(t *testing.T) {
 	}
 }
 
-func TestProbeOptionsCarryOrderedGroupsAndMirror(t *testing.T) {
+func TestProbeOptionsCarryOrderedGroups(t *testing.T) {
 	settings := domain.DefaultSettings()
 	settings.ProbeLatencyURLs = []string{"https://hb1.example/204", "https://hb2.example/204"}
 	settings.ProbeLatencyURL = "https://hb1.example/204"
@@ -302,11 +302,11 @@ func TestProbeOptionsCarryOrderedGroupsAndMirror(t *testing.T) {
 	settings.ProbeIPURL = "https://ip1.example/json"
 	s := &ProbeService{}
 	opts := s.probeOptions(settings)
-	if !reflect.DeepEqual(opts.LatencyURLs, settings.ProbeLatencyURLs) || opts.LatencyURL != settings.ProbeLatencyURL {
-		t.Fatalf("latency opts = %+v", opts)
+	if !reflect.DeepEqual(opts.LatencyURLs, settings.ProbeLatencyURLs) {
+		t.Fatalf("latency targets = %#v, want ordered list %#v", opts.LatencyURLs, settings.ProbeLatencyURLs)
 	}
-	if !reflect.DeepEqual(opts.IPURLs, settings.ProbeIPURLs) || opts.IPURL != settings.ProbeIPURL {
-		t.Fatalf("ip opts = %+v", opts)
+	if !reflect.DeepEqual(opts.IPURLs, settings.ProbeIPURLs) {
+		t.Fatalf("profile targets = %#v, want ordered list %#v", opts.IPURLs, settings.ProbeIPURLs)
 	}
 
 	// A settings object that only carries the legacy single value still yields a
@@ -322,10 +322,13 @@ func TestProbeOptionsCarryOrderedGroupsAndMirror(t *testing.T) {
 		t.Fatalf("legacy opts = %+v", opts)
 	}
 
-	// Skipping the profile must clear both the single value and the list.
+	// Skipping the profile clears only the profile group.
 	skipped := withoutProfile(opts)
-	if skipped.IPURL != "" || skipped.IPURLs != nil {
+	if skipped.IPURLs != nil {
 		t.Fatalf("withoutProfile = %+v", skipped)
+	}
+	if !reflect.DeepEqual(skipped.LatencyURLs, []string{"https://custom.example/204"}) {
+		t.Fatalf("withoutProfile changed the heartbeat group: %#v", skipped.LatencyURLs)
 	}
 }
 
@@ -333,29 +336,40 @@ func TestChainCandidateProbeOptionsUseChainTargetOnly(t *testing.T) {
 	settings := domain.DefaultSettings()
 	settings.ProbeLatencyURLs = []string{"https://global1.example/204", "https://global2.example/204"}
 	settings.ProbeLatencyURL = "https://global1.example/204"
+	settings.ProbeIPURLs = []string{"https://ip1.example/json", "https://ip2.example/json"}
+	settings.ProbeIPURL = "https://ip1.example/json"
 	s := &ProbeService{}
 
 	// A chain probe_url wins and is the only candidate, so every candidate in a
 	// round is measured against one target and the global backups are ignored.
 	opts := s.chainCandidateProbeOptions(settings, domain.Chain{ID: 1, ProbeURL: "https://chain.example/204"})
-	if !reflect.DeepEqual(opts.LatencyURLs, []string{"https://chain.example/204"}) || opts.LatencyURL != "https://chain.example/204" {
+	if !reflect.DeepEqual(opts.LatencyURLs, []string{"https://chain.example/204"}) {
 		t.Fatalf("chain override opts = %+v", opts)
 	}
 	// With no chain probe_url only the first global target is used, never the
 	// whole global fallback list.
-	opts = s.chainCandidateProbeOptions(settings, domain.Chain{ID: 1})
-	if !reflect.DeepEqual(opts.LatencyURLs, []string{"https://global1.example/204"}) || opts.LatencyURL != "https://global1.example/204" {
-		t.Fatalf("global first opts = %+v", opts)
+	first := s.chainCandidateProbeOptions(settings, domain.Chain{ID: 1})
+	if !reflect.DeepEqual(first.LatencyURLs, []string{"https://global1.example/204"}) {
+		t.Fatalf("global first opts = %+v", first)
 	}
 	// Candidate measurements never fetch an exit profile.
-	if opts.IPURL != "" || opts.IPURLs != nil {
-		t.Fatalf("candidate opts kept a profile target: %+v", opts)
+	if first.IPURLs != nil {
+		t.Fatalf("candidate opts kept a profile target: %+v", first)
+	}
+	// The override is an independent one-element list: writing to it must not
+	// overwrite the shared settings slice or another round's options.
+	opts.LatencyURLs[0] = "https://mutated.example/204"
+	if !reflect.DeepEqual(settings.ProbeLatencyURLs, []string{"https://global1.example/204", "https://global2.example/204"}) {
+		t.Fatalf("chain override mutated the settings slice: %#v", settings.ProbeLatencyURLs)
+	}
+	if !reflect.DeepEqual(first.LatencyURLs, []string{"https://global1.example/204"}) {
+		t.Fatalf("chain override mutated another round's options: %#v", first.LatencyURLs)
 	}
 }
 
 // singleTargetOptions pins the "fixed chain and entry keep the existing
-// single-target probe" rule: the highest-priority heartbeat and profile target
-// only, no fallback lists.
+// single-target probe" rule: one-element heartbeat and profile lists holding the
+// highest-priority target only.
 func TestSingleTargetOptionsKeepOnlyFirstTargets(t *testing.T) {
 	settings := domain.DefaultSettings()
 	settings.ProbeLatencyURLs = []string{"https://hb1.example/204", "https://hb2.example/204"}
@@ -363,27 +377,36 @@ func TestSingleTargetOptionsKeepOnlyFirstTargets(t *testing.T) {
 	settings.ProbeIPURLs = []string{"https://ip1.example/json", "https://ip2.example/json"}
 	settings.ProbeIPURL = "https://ip1.example/json"
 	s := &ProbeService{}
-	opts := singleTargetOptions(s.probeOptions(settings))
-	if opts.LatencyURLs != nil {
-		t.Fatalf("latency list = %#v, want nil (no fallback for fixed chains/entries)", opts.LatencyURLs)
+	full := s.probeOptions(settings)
+	opts := singleTargetOptions(full)
+	if !reflect.DeepEqual(opts.LatencyURLs, []string{"https://hb1.example/204"}) {
+		t.Fatalf("latency targets = %#v, want only the first candidate", opts.LatencyURLs)
 	}
-	if opts.LatencyURL != "https://hb1.example/204" {
-		t.Fatalf("latency target = %q, want the first candidate", opts.LatencyURL)
+	if !reflect.DeepEqual(opts.IPURLs, []string{"https://ip1.example/json"}) {
+		t.Fatalf("profile targets = %#v, want only the first candidate", opts.IPURLs)
 	}
-	if opts.IPURLs != nil {
-		t.Fatalf("profile list = %#v, want nil (no fallback for fixed chains/entries)", opts.IPURLs)
-	}
-	if opts.IPURL != "https://ip1.example/json" {
-		t.Fatalf("profile target = %q, want the first candidate", opts.IPURL)
+	// Shortening a copy must not write into the shared fallback lists.
+	if !reflect.DeepEqual(full.LatencyURLs, settings.ProbeLatencyURLs) ||
+		!reflect.DeepEqual(full.IPURLs, settings.ProbeIPURLs) {
+		t.Fatalf("singleTargetOptions mutated the input options: %#v / %#v", full.LatencyURLs, full.IPURLs)
 	}
 
-	// An unconfigured profile group stays unconfigured: no default is invented.
-	emptyProfile := settings
-	emptyProfile.ProbeIPURL = ""
-	emptyProfile.ProbeIPURLs = nil
-	opts = singleTargetOptions(s.probeOptions(emptyProfile))
-	if opts.IPURL != "" || opts.IPURLs != nil {
-		t.Fatalf("empty profile group became %+v", opts)
+	// An unconfigured group stays unconfigured: no default is invented, while
+	// the other non-empty group is still shortened.
+	noProfile := full
+	noProfile.IPURLs = nil
+	opts = singleTargetOptions(noProfile)
+	if opts.IPURLs != nil || !reflect.DeepEqual(opts.LatencyURLs, []string{"https://hb1.example/204"}) {
+		t.Fatalf("mixed groups became %#v / %#v", opts.LatencyURLs, opts.IPURLs)
+	}
+
+	// An unconfigured heartbeat group also stays empty.
+	empty := full
+	empty.IPURLs = nil
+	empty.LatencyURLs = nil
+	opts = singleTargetOptions(empty)
+	if opts.LatencyURLs != nil || opts.IPURLs != nil {
+		t.Fatalf("empty groups became %#v / %#v", opts.LatencyURLs, opts.IPURLs)
 	}
 }
 
@@ -453,17 +476,11 @@ func TestFixedChainAndEntryProbeUseSingleTarget(t *testing.T) {
 		t.Fatalf("probe targets = %+v", targets)
 	}
 	for i, opts := range calls {
-		if opts.LatencyURLs != nil {
-			t.Fatalf("call %d latency list = %#v, want nil", i, opts.LatencyURLs)
+		if !reflect.DeepEqual(opts.LatencyURLs, []string{"https://hb1.example/204"}) {
+			t.Fatalf("call %d latency targets = %#v, want only the first candidate", i, opts.LatencyURLs)
 		}
-		if opts.LatencyURL != "https://hb1.example/204" {
-			t.Fatalf("call %d latency target = %q, want the first candidate", i, opts.LatencyURL)
-		}
-		if opts.IPURLs != nil {
-			t.Fatalf("call %d profile list = %#v, want nil", i, opts.IPURLs)
-		}
-		if opts.IPURL != "https://ip1.example/json" {
-			t.Fatalf("call %d profile target = %q, want the first candidate", i, opts.IPURL)
+		if !reflect.DeepEqual(opts.IPURLs, []string{"https://ip1.example/json"}) {
+			t.Fatalf("call %d profile targets = %#v, want only the first candidate", i, opts.IPURLs)
 		}
 	}
 }
@@ -473,6 +490,10 @@ func TestFixedChainAndEntryProbeUseSingleTarget(t *testing.T) {
 func TestProbeNodeProfileFailureKeepsStoredProfileAndHeartbeatSuccess(t *testing.T) {
 	start := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
 	store := newTierTestStore()
+	store.settings.ProbeLatencyURLs = []string{"https://hb1.example/204", "https://hb2.example/204"}
+	store.settings.ProbeLatencyURL = "https://hb1.example/204"
+	store.settings.ProbeIPURLs = []string{"https://ip1.example/json", "https://ip2.example/json"}
+	store.settings.ProbeIPURL = "https://ip1.example/json"
 	store.addNode("nk_a", false)
 	old := completeSweepProfile(start.Add(-30 * time.Minute))
 	setSweepProfile(store, "nk_a", old)
@@ -485,6 +506,16 @@ func TestProbeNodeProfileFailureKeepsStoredProfileAndHeartbeatSuccess(t *testing
 	health, err := a.Probes.ProbeNode(context.Background(), "nk_a")
 	if err != nil {
 		t.Fatalf("ProbeNode: %v", err)
+	}
+	opts, ok := prober.optionsFor("nk_a")
+	if !ok {
+		t.Fatal("node was not probed")
+	}
+	if !reflect.DeepEqual(opts.LatencyURLs, store.settings.ProbeLatencyURLs) {
+		t.Fatalf("node heartbeat targets = %#v, want the ordered fallback list %#v", opts.LatencyURLs, store.settings.ProbeLatencyURLs)
+	}
+	if !reflect.DeepEqual(opts.IPURLs, store.settings.ProbeIPURLs) {
+		t.Fatalf("node profile targets = %#v, want the ordered fallback list %#v", opts.IPURLs, store.settings.ProbeIPURLs)
 	}
 	if health.State != domain.HealthHealthy || health.LatencyMS == nil || *health.LatencyMS != 42 {
 		t.Fatalf("health after profile failure = %+v", health)

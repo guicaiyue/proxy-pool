@@ -113,8 +113,13 @@ func TestNodeChainCreateReadUpdateAndCandidatesTimestamp(t *testing.T) {
 		t.Fatalf("new chain candidates_updated_at = %v", chain.CandidatesUpdatedAt)
 	}
 	at := time.Date(2026, 12, 19, 3, 4, 5, 0, time.UTC)
-	if err := st.SetChainCandidatesUpdatedAt(ctx, chain.ID, at); err != nil {
-		t.Fatalf("SetChainCandidatesUpdatedAt: %v", err)
+	hops := []domain.NodeKey{"nk_a", "nk_land"}
+	cand := domain.ChainCandidate{
+		ChainID: chain.ID, Slot: 0, Hops: hops,
+		PathKey: domain.NodeChainPathKey(chain.ID, "nk_land", hops), Active: true,
+	}
+	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{cand}, &at); err != nil {
+		t.Fatalf("ReplaceChainCandidates with time: %v", err)
 	}
 	got, err := st.GetChain(ctx, chain.ID)
 	if err != nil {
@@ -126,15 +131,25 @@ func TestNodeChainCreateReadUpdateAndCandidatesTimestamp(t *testing.T) {
 	if got.CandidatesUpdatedAt == nil || !got.CandidatesUpdatedAt.Equal(at) {
 		t.Fatalf("candidates_updated_at = %v, want %v", got.CandidatesUpdatedAt, at)
 	}
-	// Zero time uses the store clock.
-	if err := st.SetChainCandidatesUpdatedAt(ctx, chain.ID, time.Time{}); err != nil {
-		t.Fatalf("SetChainCandidatesUpdatedAt zero: %v", err)
+	// A nil refreshedAt leaves the stored refresh time untouched (auto refreshes
+	// and candidate clears).
+	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{cand}, nil); err != nil {
+		t.Fatalf("ReplaceChainCandidates without time: %v", err)
 	}
 	got, _ = st.GetChain(ctx, chain.ID)
-	if got.CandidatesUpdatedAt == nil || got.CandidatesUpdatedAt.IsZero() {
-		t.Fatalf("zero-time candidates_updated_at = %v", got.CandidatesUpdatedAt)
+	if got.CandidatesUpdatedAt == nil || !got.CandidatesUpdatedAt.Equal(at) {
+		t.Fatalf("nil refreshedAt changed candidates_updated_at: %v, want %v", got.CandidatesUpdatedAt, at)
 	}
-	if err := st.SetChainCandidatesUpdatedAt(ctx, 999, at); !errors.Is(err, domain.ErrNotFound) {
+	// A non-nil zero time is rejected instead of falling back to the store
+	// clock, and it must not write anything.
+	zero := time.Time{}
+	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{cand}, &zero); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("zero refreshedAt err = %v, want ErrInvalid", err)
+	}
+	if got, _ = st.GetChain(ctx, chain.ID); got.CandidatesUpdatedAt == nil || !got.CandidatesUpdatedAt.Equal(at) {
+		t.Fatalf("zero refreshedAt changed candidates_updated_at: %v", got.CandidatesUpdatedAt)
+	}
+	if err := st.ReplaceChainCandidates(ctx, 999, nil, &at); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("missing chain err = %v", err)
 	}
 
@@ -169,7 +184,7 @@ func TestReplaceChainCandidatesNodeValidation(t *testing.T) {
 	valid := domain.ChainCandidate{
 		ChainID: chain.ID, Slot: 0, Hops: hops, PathKey: domain.NodeChainPathKey(chain.ID, "nk_land", hops), Active: true,
 	}
-	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{valid}); err != nil {
+	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{valid}, nil); err != nil {
 		t.Fatalf("ReplaceChainCandidates valid node: %v", err)
 	}
 	list, err := st.ListChainCandidates(ctx, chain.ID)
@@ -186,7 +201,7 @@ func TestReplaceChainCandidatesNodeValidation(t *testing.T) {
 		{"wrong path key", domain.ChainCandidate{Slot: 0, Hops: hops, PathKey: "deadbeef"}},
 	}
 	for _, tc := range bad {
-		err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{tc.cand})
+		err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{tc.cand}, nil)
 		if !errors.Is(err, domain.ErrInvalid) {
 			t.Errorf("%s: err = %v, want ErrInvalid", tc.name, err)
 		}
@@ -202,7 +217,7 @@ func TestReplaceChainCandidatesNodeValidation(t *testing.T) {
 		Slot: 1, Hops: []domain.NodeKey{"nk_land"},
 		PathKey: domain.NodeChainPathKey(chain.ID, "nk_land", []domain.NodeKey{"nk_land"}),
 	}
-	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{valid, direct}); err != nil {
+	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{valid, direct}, nil); err != nil {
 		t.Fatalf("direct landing candidate: %v", err)
 	}
 
@@ -214,7 +229,7 @@ func TestReplaceChainCandidatesNodeValidation(t *testing.T) {
 	if err := st.ReplaceChainCandidates(ctx, auto.ID, []domain.ChainCandidate{
 		storeAutoCandidate(auto.ID, 0, "pa", "nk_a"),
 		storeAutoCandidate(auto.ID, 1, "pb", "nk_a", "nk_b"),
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatalf("ReplaceChainCandidates auto: %v", err)
 	}
 }

@@ -27,7 +27,7 @@ func batchNodeChain(t *testing.T, st *Store, name string, landing domain.NodeKey
 			PathKey: domain.NodeChainPathKey(chain.ID, landing, hops), Active: true,
 		})
 	}
-	if err := st.ReplaceChainCandidates(ctx, chain.ID, cands); err != nil {
+	if err := st.ReplaceChainCandidates(ctx, chain.ID, cands, nil); err != nil {
 		t.Fatalf("ReplaceChainCandidates %s: %v", name, err)
 	}
 	return chain, cands
@@ -174,7 +174,7 @@ func TestSetChainCandidateHealthBatchGuardsRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.ReplaceChainCandidates(ctx, auto.ID, []domain.ChainCandidate{storeAutoCandidate(auto.ID, 0, "pa", "nk_a")}); err != nil {
+	if err := st.ReplaceChainCandidates(ctx, auto.ID, []domain.ChainCandidate{storeAutoCandidate(auto.ID, 0, "pa", "nk_a")}, nil); err != nil {
 		t.Fatal(err)
 	}
 	err = st.SetChainCandidateHealthBatch(ctx, auto.ID, landing, map[string]domain.ChainCandidateHealth{"pa": updated})

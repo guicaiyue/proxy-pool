@@ -2,14 +2,17 @@ import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Button } from './ui';
 import {
-  PORT_QUERY_KEYS,
   apiErrorMessage,
-  operationQueryOptions,
   probeEntry,
   type Operation,
   type OperationState,
 } from './api';
 import { streamManager } from '../../shared/realtime';
+import {
+  isTerminalOperationState,
+  operationQueryKey,
+  operationQueryOptions,
+} from '../../shared/operations';
 
 const STATE_LABELS: Record<OperationState, string> = {
   queued: '排队中',
@@ -18,10 +21,6 @@ const STATE_LABELS: Record<OperationState, string> = {
   failed: '测通失败',
   canceled: '已取消',
 };
-
-function isTerminal(state: OperationState | undefined): boolean {
-  return state === 'succeeded' || state === 'failed' || state === 'canceled';
-}
 
 function summarizeResult(result: Record<string, unknown>): string {
   const parts: string[] = [];
@@ -45,7 +44,7 @@ function summarizeResult(result: Record<string, unknown>): string {
 }
 
 function progressText(operation: Operation): string {
-  if (isTerminal(operation.state)) return '';
+  if (isTerminalOperationState(operation.state)) return '';
   const { done, total } = operation.progress;
   if (total > 0) {
     return ` ${Math.round((done / total) * 100)}%（${done}/${total}）`;
@@ -70,10 +69,7 @@ export function EntryProbeControl({
     },
   });
 
-  const operationQuery = useQuery({
-    ...operationQueryOptions(operationId ?? ''),
-    enabled: operationId !== null,
-  });
+  const operationQuery = useQuery(operationQueryOptions(operationId));
 
   useEffect(() => {
     if (!operationId) return;
@@ -83,7 +79,8 @@ export function EntryProbeControl({
         const data = JSON.parse(event.data) as { id?: string };
         if (data.id === operationId) {
           void queryClient.invalidateQueries({
-            queryKey: PORT_QUERY_KEYS.operation(operationId),
+            queryKey: operationQueryKey(operationId),
+            exact: true,
           });
         }
       } catch {
@@ -93,7 +90,7 @@ export function EntryProbeControl({
   }, [operationId, queryClient]);
 
   const operation = operationQuery.data;
-  const active = operation ? !isTerminal(operation.state) : false;
+  const active = operation ? !isTerminalOperationState(operation.state) : false;
 
   return (
     <div className="inline-flex flex-col items-start gap-1">

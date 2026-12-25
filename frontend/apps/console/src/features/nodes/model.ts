@@ -528,7 +528,3 @@ export function patchStatusProfilePurity(
     }),
   };
 }
-
-export function isTerminalOperationState(state: string): boolean {
-  return state === 'succeeded' || state === 'failed' || state === 'canceled';
-}

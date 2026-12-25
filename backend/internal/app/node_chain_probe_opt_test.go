@@ -27,12 +27,9 @@ func createNodeProbeChain(t *testing.T, store *memStore, clock *fixedClock, name
 	if err != nil {
 		t.Fatal(err)
 	}
-	changed, err := replaceNodeChainCandidates(ctx, store, chain)
+	changed, err := replaceNodeChainCandidates(ctx, store, chain, clock.now)
 	if err != nil || !changed {
 		t.Fatalf("replace candidates changed=%v err=%v", changed, err)
-	}
-	if err := store.SetChainCandidatesUpdatedAt(ctx, chain.ID, clock.now); err != nil {
-		t.Fatal(err)
 	}
 	return chain
 }
@@ -353,7 +350,7 @@ func TestProbeNodeChainsForTierSlowRefreshUsesSnapshot(t *testing.T) {
 	base.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
 	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
 	chain := createNodeProbeChain(t, base, clock, "slow-refresh-snapshot", 2, 2, 8)
-	if err := base.SetChainCandidatesUpdatedAt(ctx, chain.ID, clock.now.Add(-2*time.Hour)); err != nil {
+	if err := base.setChainCandidatesUpdatedAt(ctx, chain.ID, clock.now.Add(-2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	// A new transit node makes the slow refresh change the candidate set.
@@ -390,6 +387,62 @@ func TestProbeNodeChainsForTierSlowRefreshUsesSnapshot(t *testing.T) {
 	}
 	if got := store.batchWrites.Load(); got != 1 {
 		t.Fatalf("batch writes after slow refresh = %d, want 1", got)
+	}
+}
+
+// TestProbeNodeChainsForTierSlowRefreshMultipleChainsReuseSnapshot verifies a
+// tier round that expires several chains' candidates still reads the node
+// catalog once and regenerates every chain through the shared snapshot write
+// path.
+func TestProbeNodeChainsForTierSlowRefreshMultipleChainsReuseSnapshot(t *testing.T) {
+	ctx := context.Background()
+	base := newMemStore()
+	base.configs = nodeTestConfigs()
+	base.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
+	// Serial leaders keep the in-memory store helper's unsynchronized chain
+	// reads/writes on one goroutine; the snapshot reuse assertion is unaffected.
+	base.settings.ProbeConcurrency = 1
+	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
+	interval := domain.NodeChainTierInterval(domain.NodeTierNormal)
+	tick := domain.NodeChainTierTick(domain.NodeTierNormal)
+	ids := nodeChainIDsSameSlot(t, interval, tick, 3)
+	chains := make([]domain.Chain, 0, len(ids))
+	entries := make([]domain.Entry, 0, len(ids))
+	for i, id := range ids {
+		chains = append(chains, createNodeProbeChainWithID(t, base, clock, id, fmt.Sprintf("slow-snap-%d", i), 2, 2, 8))
+		entries = append(entries, domain.Entry{ID: int64(i + 1), Name: fmt.Sprintf("e%d", i), Mode: domain.EntryModeChain, ChainID: &ids[i]})
+	}
+	// A new transit node makes every expired chain's slow refresh change its
+	// candidate set.
+	base.configs = append(base.configs, domain.NodeConfig{
+		Key: "nk_d", Name: "d", Protocol: "vless", Server: "d.example", Port: 443,
+		Country: "JP", SourceIDs: []int64{1}, Tags: []string{"edge"},
+	})
+	base.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierNormal}
+	base.entries = entries
+	for _, ch := range chains {
+		if err := base.setChainCandidatesUpdatedAt(ctx, ch.ID, clock.now.Add(-2*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := &countingNodeProbeStore{memStore: base}
+	prober := newNodeFakeProber()
+	a, err := New(Deps{Clock: clock, Store: store, Prober: prober})
+	if err != nil {
+		t.Fatal(err)
+	}
+	advanceFixedClockToNodeChainDue(clock, ids[0], interval, tick, time.Time{})
+	if err := a.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierNormal); err != nil {
+		t.Fatalf("ProbeNodeChainsForTier: %v", err)
+	}
+	if got := store.listConfigs.Load(); got != 1 {
+		t.Fatalf("ListNodeConfigs calls with %d expired chains = %d, want 1 (snapshot reused)", len(chains), got)
+	}
+	for _, ch := range chains {
+		cands, err := base.ListChainCandidates(ctx, ch.ID)
+		if err != nil || len(cands) != 4 {
+			t.Fatalf("chain %d candidates after slow refresh = %d, %v, want 4", ch.ID, len(cands), err)
+		}
 	}
 }
 

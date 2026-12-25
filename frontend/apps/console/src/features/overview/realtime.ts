@@ -1,6 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { useEffect } from 'react';
 import { streamManager } from '../../shared/realtime';
+import { operationQueryKey } from '../../shared/operations';
 import { overviewKeys } from './queries';
 
 /**
@@ -21,13 +22,34 @@ const REFRESH_EVENTS = new Set([
   'stream.gap',
 ]);
 
+/** Persistent SSE events carry the Event envelope `{seq,type,at,data}`. */
+function eventId(event: { data: string }): string | null {
+  try {
+    const parsed: unknown = JSON.parse(event.data);
+    if (typeof parsed !== 'object' || parsed === null) return null;
+    const record = parsed as Record<string, unknown>;
+    const data = record.data;
+    const payload =
+      typeof data === 'object' && data !== null ? (data as Record<string, unknown>) : record;
+    return typeof payload.id === 'string' && payload.id !== '' ? payload.id : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Subscribe to the shared SSE manager and invalidate overview queries. */
 export function useOverviewLiveUpdates(): void {
   const queryClient = useQueryClient();
   useEffect(() => {
     return streamManager.addEventListener((event) => {
       if (event.event === 'operation.updated') {
-        void queryClient.invalidateQueries({ queryKey: overviewKeys.operations });
+        const id = eventId(event);
+        if (id) {
+          void queryClient.invalidateQueries({
+            queryKey: operationQueryKey(id),
+            exact: true,
+          });
+        }
         return;
       }
       if (REFRESH_EVENTS.has(event.event)) {

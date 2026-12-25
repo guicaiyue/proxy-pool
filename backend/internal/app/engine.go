@@ -51,13 +51,31 @@ func (s *EngineService) reconcile(ctx context.Context, pushState bool) (EngineSt
 	if s.engine == nil {
 		return EngineStatus{State: EngineStateEmpty}, InternalError("engine runtime is not configured", nil)
 	}
-	snap, err := s.catalog.BuildPolicy(ctx)
+	// The whole round is one publication: the policy build, the settings read,
+	// SetPolicy, the exit snapshot, the independent health/quality pushes and
+	// the spec hand-off (async enqueue or synchronous Apply) share the
+	// catalog's publishMu with every other policy publisher. Holding it from
+	// the policy read through the spec hand-off means no round can publish an
+	// older snapshot after a newer one, and the spec is compiled from the same
+	// policy and node configs that were published in this section. Nothing
+	// called here re-enters a publisher (store reads and the runtime's
+	// SetPolicy/SetHealth/SetQuality/BuildSpec/Apply/RequestReconcile and event
+	// bus are all leaf calls), so the lock is not reentrant and cannot deadlock
+	// with itself. The asynchronous RequestReconcile only queues a spec and
+	// never blocks on a build; the synchronous Apply may block on the runtime's
+	// own buildMu, and the event bus only persists and fans out events. The lock
+	// only orders publications; it is released before this function returns, so
+	// readers (Status, Snapshot, BuildPolicy, probes) and the runtime's
+	// debounced worker never wait on it.
+	s.catalog.publishMu.Lock()
+	defer s.catalog.publishMu.Unlock()
+	// One round supplies both the policy and the node configs the engine spec
+	// is built from: the reconcile re-reads the catalog (a refresh may have run
+	// in between), and that same build hands over the configs it just used
+	// instead of reading the node table a second time.
+	snap, configs, err := s.catalog.buildPolicyRound(ctx)
 	if err != nil {
 		return s.engine.Status(), err
-	}
-	configs, err := s.store.ListNodeConfigs(ctx)
-	if err != nil {
-		return s.engine.Status(), mapStoreErr(err)
 	}
 	settings, err := s.store.GetSettings(ctx)
 	if err != nil {
@@ -96,7 +114,13 @@ func (s *EngineService) applySpec(ctx context.Context, snap domain.PolicySnapsho
 		return status, &Error{Code: CodeEngineBuildFailed, Detail: err.Error(), Cause: err}
 	}
 	status := s.engine.Status()
-	if status.Hash == hash && status.State == EngineStateReady {
+	// Only an idle engine already carrying this exact hash is a no-op. A
+	// ready active generation can still have a different target queued,
+	// building or waiting to retry (for example A active while B waits out the
+	// debounce); returning early then would drop this request and let B win.
+	// The runtime reports that state through Pending, so a request for the
+	// active hash still reaches the worker and cancels the queued target.
+	if status.Hash == hash && status.State == EngineStateReady && !status.Pending {
 		return status, nil
 	}
 	// Prefer the runtime's debounced single-flight reconciler when available:

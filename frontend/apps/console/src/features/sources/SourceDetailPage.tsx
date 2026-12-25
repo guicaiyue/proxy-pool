@@ -2,10 +2,10 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useParams } from '@tanstack/react-router';
 import { useState, type ReactNode } from 'react';
 import { formatBytes, formatTimestamp } from '../../shared/format/format';
+import { operationQueryKey } from '../../shared/operations';
 import {
   approveSourceRun,
   describeError,
-  operationQueryKey,
   refreshSource,
   sourceKeys,
   sourceQueryOptions,

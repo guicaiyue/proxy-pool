@@ -67,7 +67,7 @@ func TestAutoChainCRUDAndCandidates(t *testing.T) {
 
 	candA := storeAutoCandidate(chain.ID, 0, "pa", "nk_a")
 	candB := storeAutoCandidate(chain.ID, 1, "pb", "nk_a", "nk_b")
-	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{candA, candB}); err != nil {
+	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{candA, candB}, nil); err != nil {
 		t.Fatalf("ReplaceChainCandidates: %v", err)
 	}
 	list, err := st.ListChainCandidates(ctx, chain.ID)
@@ -117,7 +117,7 @@ func TestAutoChainCRUDAndCandidates(t *testing.T) {
 	// returned while pb is inactive.
 	candA2 := storeAutoCandidate(chain.ID, 2, "pa", "nk_a")
 	candC := storeAutoCandidate(chain.ID, 0, "pc", "nk_b")
-	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{candC, candA2}); err != nil {
+	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{candC, candA2}, nil); err != nil {
 		t.Fatalf("ReplaceChainCandidates second: %v", err)
 	}
 	list, err = st.ListChainCandidates(ctx, chain.ID)
@@ -145,7 +145,7 @@ func TestAutoChainCRUDAndCandidates(t *testing.T) {
 	}
 
 	// Re-adding pb preserves its old health snapshot.
-	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{candA2, candB}); err != nil {
+	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{candA2, candB}, nil); err != nil {
 		t.Fatalf("ReplaceChainCandidates re-add: %v", err)
 	}
 	idx, err = st.GetChainCandidateHealth(ctx, chain.ID)
@@ -160,20 +160,20 @@ func TestAutoChainCRUDAndCandidates(t *testing.T) {
 	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{
 		storeAutoCandidate(chain.ID, 0, "dup", "nk_a"),
 		storeAutoCandidate(chain.ID, 0, "dup2", "nk_b"),
-	}); !errors.Is(err, domain.ErrInvalid) {
+	}, nil); !errors.Is(err, domain.ErrInvalid) {
 		t.Fatalf("duplicate slot err = %v", err)
 	}
 	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{
 		storeAutoCandidate(chain.ID, 0, "", "nk_a"),
-	}); !errors.Is(err, domain.ErrInvalid) {
+	}, nil); !errors.Is(err, domain.ErrInvalid) {
 		t.Fatalf("missing path key err = %v", err)
 	}
 	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{
 		storeAutoCandidate(chain.ID, 0, "bad-hops", "nk_a", "nk_a"),
-	}); !errors.Is(err, domain.ErrInvalid) {
+	}, nil); !errors.Is(err, domain.ErrInvalid) {
 		t.Fatalf("invalid hops err = %v", err)
 	}
-	if err := st.ReplaceChainCandidates(ctx, 9999, []domain.ChainCandidate{}); !errors.Is(err, domain.ErrNotFound) {
+	if err := st.ReplaceChainCandidates(ctx, 9999, []domain.ChainCandidate{}, nil); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("missing chain replace err = %v", err)
 	}
 	if err := st.SetChainCandidateHealth(ctx, chain.ID, "missing", healthA); !errors.Is(err, domain.ErrNotFound) {
@@ -263,7 +263,7 @@ func TestAutoChainMigrationFromOldSchema(t *testing.T) {
 	}
 	if err := st.ReplaceChainCandidates(ctx, old.ID, []domain.ChainCandidate{
 		storeAutoCandidate(old.ID, 0, "p1", "nk_old"),
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatalf("ReplaceChainCandidates on upgraded DB: %v", err)
 	}
 }
@@ -352,7 +352,7 @@ func TestChainCandidateRecentSamplesPersistenceAndTruncation(t *testing.T) {
 	}
 	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{
 		storeAutoCandidate(chain.ID, 0, "pa", "nk_a"),
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatalf("ReplaceChainCandidates: %v", err)
 	}
 

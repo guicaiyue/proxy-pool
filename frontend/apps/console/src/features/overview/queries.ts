@@ -12,7 +12,6 @@ import type {
 
 /** Overview polls every 4s while the page is visible; SSE events invalidate sooner. */
 export const OVERVIEW_POLL_MS = 4000;
-export const OPERATION_POLL_MS = 1000;
 /** Node profiles/coordinates refresh less often than the core status payloads. */
 export const NODE_STATUS_POLL_MS = 15000;
 
@@ -23,8 +22,6 @@ export const overviewKeys = {
   snapshot: ['overview', 'snapshot'] as const,
   diagnostics: ['overview', 'diagnostics'] as const,
   nodeStatus: ['overview', 'node-status'] as const,
-  operations: ['overview', 'operation'] as const,
-  operation: (id: string | null) => ['overview', 'operation', id ?? 'none'] as const,
 };
 
 async function fetchStatus(): Promise<StatusResponse> {
@@ -62,13 +59,6 @@ async function fetchDiagnostics(): Promise<Diagnostics> {
 
 async function fetchNodeStatus(): Promise<NodeStatusView> {
   const result = await apiClient.raw.GET('/api/v1/node-status');
-  return unwrapResult(result);
-}
-
-export async function fetchOperation(id: string): Promise<Operation> {
-  const result = await apiClient.raw.GET('/api/v1/operations/{id}', {
-    params: { path: { id } },
-  });
   return unwrapResult(result);
 }
 
@@ -124,21 +114,3 @@ export const nodeStatusQueryOptions = queryOptions<NodeStatusView>({
   refetchIntervalInBackground: false,
   staleTime: 10_000,
 });
-
-export function operationQueryOptions(id: string | null) {
-  return queryOptions<Operation>({
-    queryKey: overviewKeys.operation(id),
-    queryFn: () => fetchOperation(id ?? ''),
-    enabled: id !== null,
-    staleTime: 0,
-    refetchInterval: (query) => {
-      if (!id) return false;
-      const state = query.state.data?.state;
-      if (state === 'queued' || state === 'running' || state === undefined) {
-        return OPERATION_POLL_MS;
-      }
-      return false;
-    },
-    refetchIntervalInBackground: false,
-  });
-}

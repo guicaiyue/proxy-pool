@@ -141,12 +141,11 @@ func buildNodeChainCandidates(chain domain.Chain, configs []domain.NodeConfig, h
 	return out
 }
 
-// replaceNodeChainCandidates generates and persists the current candidate
-// paths for a node chain. Existing active path_keys keep their slot; new
-// path_keys take the smallest unused slot; removing a path never compacts the
-// remaining slots. The active path_key set alone decides whether the candidate
-// set changed, so a prior-only reorder does not count as a change.
-func replaceNodeChainCandidates(ctx context.Context, st Store, chain domain.Chain) (bool, error) {
+// replaceNodeChainCandidates reads the node catalog and health index and then
+// persists the current candidate paths through the shared snapshot write path,
+// stamping the caller's injected clock time (now) as the last refresh time. A
+// non-node chain returns before any store read.
+func replaceNodeChainCandidates(ctx context.Context, st Store, chain domain.Chain, now time.Time) (bool, error) {
 	if chain.Mode != domain.ChainModeNode {
 		return false, nil
 	}
@@ -157,6 +156,26 @@ func replaceNodeChainCandidates(ctx context.Context, st Store, chain domain.Chai
 	health, err := st.GetHealthIndex(ctx)
 	if err != nil {
 		return false, mapStoreErr(err)
+	}
+	return replaceNodeChainCandidatesWithSnapshot(ctx, st, chain, configs, health, now)
+}
+
+// replaceNodeChainCandidatesWithSnapshot generates and persists the current
+// candidate paths for a node chain from node configs and health the caller has
+// already read. It is the single slot/write implementation: the ordinary entry
+// reads configs/health and calls it, and a tier round passes its read-once
+// snapshot. Existing active path_keys keep their slot; new path_keys take the
+// smallest unused slot; removing a path never compacts the remaining slots.
+// The active path_key set alone decides whether the candidate set changed, so a
+// prior-only reorder does not count as a change. Candidates are written on
+// every call together with the refresh time (now) in one store transaction; a
+// successful refresh always records that time, even when the active path_key
+// set is unchanged or the rebuilt candidate list is empty. A failed write
+// leaves the previous candidates, refresh time and health untouched and returns
+// false with the error.
+func replaceNodeChainCandidatesWithSnapshot(ctx context.Context, st Store, chain domain.Chain, configs []domain.NodeConfig, health domain.HealthIndex, now time.Time) (bool, error) {
+	if chain.Mode != domain.ChainModeNode {
+		return false, nil
 	}
 	candidates := buildNodeChainCandidates(chain, configs, health)
 	old, err := st.ListChainCandidates(ctx, chain.ID)
@@ -192,15 +211,8 @@ func replaceNodeChainCandidates(ctx context.Context, st Store, chain domain.Chai
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].Slot < candidates[j].Slot })
 
-	if err := st.ReplaceChainCandidates(ctx, chain.ID, candidates); err != nil {
+	if err := st.ReplaceChainCandidates(ctx, chain.ID, candidates, &now); err != nil {
 		return false, mapStoreErr(err)
-	}
-	if changed {
-		// A zero time lets the store stamp the current time without the app
-		// calling time.Now directly (archtest forbids it).
-		if err := st.SetChainCandidatesUpdatedAt(ctx, chain.ID, time.Time{}); err != nil {
-			return changed, mapStoreErr(err)
-		}
 	}
 	return changed, nil
 }

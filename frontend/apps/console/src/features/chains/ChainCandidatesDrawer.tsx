@@ -7,13 +7,13 @@ import {
   StatusBadge,
 } from '@proxy-pool/ui';
 import { formatTimestamp } from '../../shared/format/format';
+import { isTerminalOperationState, operationQueryOptions } from '../../shared/operations';
 import {
   CHAIN_QUERY_KEYS,
   candidateRecentSamples,
   chainCandidatesQueryOptions,
   chainNodeQueryOptions,
   describeError,
-  operationQueryOptions,
   probeChain,
   refreshChainCandidates,
   type Chain,
@@ -31,10 +31,6 @@ const OPERATION_LABELS: Record<OperationState, string> = {
   failed: '探测失败',
   canceled: '已取消',
 };
-
-function isTerminal(state: OperationState): boolean {
-  return state === 'succeeded' || state === 'failed' || state === 'canceled';
-}
 
 function formatMs(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
@@ -55,7 +51,7 @@ function isSelected(chain: Chain, candidate: ChainCandidate): boolean {
 }
 
 function progressText(operation: Operation): string {
-  if (isTerminal(operation.state)) return '';
+  if (isTerminalOperationState(operation.state)) return '';
   const { done, total } = operation.progress;
   return total > 0 ? `（${done}/${total}）` : '';
 }
@@ -201,7 +197,7 @@ function CandidatePath({
 }
 
 function operationMessage(operation: Operation, kind: 'probe' | 'refresh'): string | null {
-  if (!isTerminal(operation.state)) return null;
+  if (!isTerminalOperationState(operation.state)) return null;
   if (kind === 'probe') {
     if (operation.state === 'succeeded') {
       return '全部候选探测完成，候选健康与当前路径已刷新。';
@@ -275,15 +271,12 @@ export function ChainCandidatesDrawer({
       setSubmitError(`刷新候选失败：${describeError(error)}`);
     },
   });
-  const operationQuery = useQuery({
-    ...operationQueryOptions(active?.id ?? ''),
-    enabled: active !== null,
-  });
+  const operationQuery = useQuery(operationQueryOptions(active?.id ?? null));
 
   useEffect(() => {
     if (!active || !operationQuery.data) return;
     const operation = operationQuery.data;
-    if (!isTerminal(operation.state) || handledOperation.current === active.id) return;
+    if (!isTerminalOperationState(operation.state) || handledOperation.current === active.id) return;
     handledOperation.current = active.id;
     void queryClient.invalidateQueries({
       queryKey: CHAIN_QUERY_KEYS.candidates(chain.id),
@@ -307,10 +300,10 @@ export function ChainCandidatesDrawer({
   );
   const probeRunning =
     probeMutation.isPending ||
-    (active?.kind === 'probe' && operation !== undefined && !isTerminal(operation.state));
+    (active?.kind === 'probe' && operation !== undefined && !isTerminalOperationState(operation.state));
   const refreshRunning =
     refreshMutation.isPending ||
-    (active?.kind === 'refresh' && operation !== undefined && !isTerminal(operation.state));
+    (active?.kind === 'refresh' && operation !== undefined && !isTerminalOperationState(operation.state));
   const candidates = candidatesQuery.data ?? [];
   const modeLabel =
     mode === 'node'

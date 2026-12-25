@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -64,6 +65,11 @@ func newNodeProbeApp(t *testing.T, store *memStore, prober Prober, engine Engine
 	return a, clock
 }
 
+// nodeChainTestRefreshAt is a fixture refresh time ahead of the fixed clocks in
+// probe tests (2026-12-19 02:00 UTC), so the slow-refresh timer is not due
+// unless a test seeds candidates_updated_at explicitly.
+var nodeChainTestRefreshAt = time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+
 func nodeProbeTestChain(t *testing.T, store *memStore, minHops, maxHops, limit int) domain.Chain {
 	t.Helper()
 	ctx := context.Background()
@@ -79,7 +85,7 @@ func nodeProbeTestChain(t *testing.T, store *memStore, minHops, maxHops, limit i
 	if err != nil {
 		t.Fatal(err)
 	}
-	changed, err := replaceNodeChainCandidates(ctx, store, chain)
+	changed, err := replaceNodeChainCandidates(ctx, store, chain, nodeChainTestRefreshAt)
 	if err != nil || !changed {
 		t.Fatalf("replace candidates changed=%v err=%v", changed, err)
 	}
@@ -106,13 +112,17 @@ func advanceFixedClockToNodeChainDue(clock *fixedClock, chainID int64, interval,
 func TestProbeNodeChainUpdatesCandidateHealthAndSamples(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
+	store.settings.ProbeLatencyURLs = []string{"https://global1.example/204", "https://global2.example/204"}
+	store.settings.ProbeLatencyURL = "https://global1.example/204"
+	store.settings.ProbeIPURLs = []string{"https://ip1.example/json", "https://ip2.example/json"}
+	store.settings.ProbeIPURL = "https://ip1.example/json"
 	store.configs = nodeTestConfigs()
 	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
 	prober := newNodeFakeProber()
 	a, clock := newNodeProbeApp(t, store, prober, nil)
 	chain := nodeProbeTestChain(t, store, 1, 2, 2)
 	oldTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	if err := store.SetChainCandidatesUpdatedAt(ctx, chain.ID, oldTime); err != nil {
+	if err := store.setChainCandidatesUpdatedAt(ctx, chain.ID, oldTime); err != nil {
 		t.Fatal(err)
 	}
 	cands, err := store.ListChainCandidates(ctx, chain.ID)
@@ -148,8 +158,11 @@ func TestProbeNodeChainUpdatesCandidateHealthAndSamples(t *testing.T) {
 			t.Fatalf("unexpected probe target = %+v", target)
 		}
 	}
-	if prober.lastOpts.IPURL != "" {
-		t.Fatalf("candidate probe IPURL = %q, want empty", prober.lastOpts.IPURL)
+	if prober.lastOpts.IPURLs != nil {
+		t.Fatalf("candidate probe IPURLs = %#v, want nil", prober.lastOpts.IPURLs)
+	}
+	if !reflect.DeepEqual(prober.lastOpts.LatencyURLs, []string{"https://global1.example/204"}) {
+		t.Fatalf("candidate probe LatencyURLs = %#v, want only the first global target", prober.lastOpts.LatencyURLs)
 	}
 	idx, err := store.GetChainCandidateHealth(ctx, chain.ID)
 	if err != nil {
@@ -412,7 +425,7 @@ func TestProbeNodeChainsForTierFiltersReferencesAndTiers(t *testing.T) {
 	prober := newNodeFakeProber()
 	a, clock := newNodeProbeApp(t, store, prober, nil)
 	chain := nodeProbeTestChain(t, store, 1, 2, 2)
-	if err := store.SetChainCandidatesUpdatedAt(ctx, chain.ID, clock.now); err != nil {
+	if err := store.setChainCandidatesUpdatedAt(ctx, chain.ID, clock.now); err != nil {
 		t.Fatal(err)
 	}
 	store.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierNormal}
@@ -499,7 +512,7 @@ func TestProbeNodeChainsForTierSlowRefresh(t *testing.T) {
 	store.entries = []domain.Entry{{ID: 1, Name: "e", Mode: domain.EntryModeChain, ChainID: &id}}
 	store.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierNormal}
 	old := clock.now.Add(-2 * time.Hour)
-	if err := store.SetChainCandidatesUpdatedAt(ctx, chain.ID, old); err != nil {
+	if err := store.setChainCandidatesUpdatedAt(ctx, chain.ID, old); err != nil {
 		t.Fatal(err)
 	}
 	// Add a transit node so the slow refresh adds a new candidate path.

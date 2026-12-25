@@ -392,7 +392,7 @@ func TestProbeServiceGlobalLimiterAcrossEntryPoints(t *testing.T) {
 	chainT2 := nodeProbeTestChain(t, store, 1, 2, 4)
 	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
 	for _, ch := range []domain.Chain{chainT1, chainT2} {
-		if err := store.SetChainCandidatesUpdatedAt(ctx, ch.ID, clock.now); err != nil {
+		if err := store.setChainCandidatesUpdatedAt(ctx, ch.ID, clock.now); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -407,10 +407,7 @@ func TestProbeServiceGlobalLimiterAcrossEntryPoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := replaceNodeChainCandidates(ctx, store, chainT2); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.SetChainCandidatesUpdatedAt(ctx, chainT2.ID, clock.now); err != nil {
+	if _, err := replaceNodeChainCandidates(ctx, store, chainT2, clock.now); err != nil {
 		t.Fatal(err)
 	}
 	store.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierNormal}

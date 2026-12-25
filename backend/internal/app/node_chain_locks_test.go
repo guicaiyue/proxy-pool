@@ -42,15 +42,10 @@ func (s *lockedMemStore) SetChainHealth(ctx context.Context, chainID int64, heal
 	defer s.lmu.Unlock()
 	return s.memStore.SetChainHealth(ctx, chainID, health)
 }
-func (s *lockedMemStore) SetChainCandidatesUpdatedAt(ctx context.Context, chainID int64, at time.Time) error {
+func (s *lockedMemStore) ReplaceChainCandidates(ctx context.Context, chainID int64, candidates []domain.ChainCandidate, refreshedAt *time.Time) error {
 	s.lmu.Lock()
 	defer s.lmu.Unlock()
-	return s.memStore.SetChainCandidatesUpdatedAt(ctx, chainID, at)
-}
-func (s *lockedMemStore) ReplaceChainCandidates(ctx context.Context, chainID int64, candidates []domain.ChainCandidate) error {
-	s.lmu.Lock()
-	defer s.lmu.Unlock()
-	return s.memStore.ReplaceChainCandidates(ctx, chainID, candidates)
+	return s.memStore.ReplaceChainCandidates(ctx, chainID, candidates, refreshedAt)
 }
 func (s *lockedMemStore) ListChainCandidates(ctx context.Context, chainID int64) ([]domain.ChainCandidate, error) {
 	s.lmu.Lock()
@@ -156,12 +151,12 @@ type blockingReplaceStore struct {
 	release chan struct{}
 }
 
-func (s *blockingReplaceStore) ReplaceChainCandidates(ctx context.Context, chainID int64, candidates []domain.ChainCandidate) error {
+func (s *blockingReplaceStore) ReplaceChainCandidates(ctx context.Context, chainID int64, candidates []domain.ChainCandidate, refreshedAt *time.Time) error {
 	s.once.Do(func() {
 		close(s.started)
 		<-s.release
 	})
-	return s.lockedMemStore.ReplaceChainCandidates(ctx, chainID, candidates)
+	return s.lockedMemStore.ReplaceChainCandidates(ctx, chainID, candidates, refreshedAt)
 }
 
 func TestNodeChainLockSerializesProbeAndUpdate(t *testing.T) {

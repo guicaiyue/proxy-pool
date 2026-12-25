@@ -1,4 +1,4 @@
-import { queryOptions } from '@tanstack/react-query';
+import { type QueryClient, queryOptions } from '@tanstack/react-query';
 import {
   fetchChainCandidates,
   fetchLandingChains,
@@ -6,12 +6,10 @@ import {
   fetchNodeReachability,
   fetchNodeStatus,
   fetchNodes,
-  fetchOperation,
   fetchSnapshot,
   isNotFoundError,
   type NodeReachability,
 } from './api';
-import { isTerminalOperationState } from './model';
 
 export const nodeQueryKeys = {
   snapshot: ['nodes', 'snapshot'] as const,
@@ -19,12 +17,21 @@ export const nodeQueryKeys = {
   list: ['nodes', 'list'] as const,
   profiles: ['nodes', 'profile'] as const,
   profile: (key: string) => ['nodes', 'profile', key] as const,
+  check: (key: string) => ['nodes', 'check', key] as const,
   reachability: (key: string) => ['nodes', 'reachability', key] as const,
   landingChains: (key: string) => ['nodes', 'landing-chains', key] as const,
   chainCandidates: (chainId: number) => ['nodes', 'chain-candidates', chainId] as const,
-  operations: ['nodes', 'operation'] as const,
-  operation: (id: string) => ['nodes', 'operation', id] as const,
 };
+
+/**
+ * Short-lived per-node check record kept in the QueryClient. Only the node
+ * that started the POST owns it (keyed by nodeKey), and it is cleared or
+ * turned into a retained notice once its operation reaches a terminal state.
+ */
+export type NodeCheckRecord =
+  | { status: 'submitting' }
+  | { status: 'running'; id: string }
+  | { status: 'notice'; tone: 'error' | 'info'; message: string };
 
 export const snapshotQueryOptions = queryOptions({
   queryKey: nodeQueryKeys.snapshot,
@@ -92,15 +99,14 @@ export function nodeReachabilityQueryOptions(key: string) {
   });
 }
 
-export function operationQueryOptions(id: string) {
-  return queryOptions({
-    queryKey: nodeQueryKeys.operation(id),
-    queryFn: () => fetchOperation(id),
-    staleTime: 0,
-    refetchInterval: (query) => {
-      const state = query.state.data?.state;
-      if (state && isTerminalOperationState(state)) return false;
-      return 1_000;
-    },
-  });
+/**
+ * The one way a reachability result is refreshed. A read that started before
+ * the task finished must not land after it, so cancel the exact key first and
+ * then invalidate it: mounted readers re-read, unopened nodes are only marked
+ * stale. Never invalidate all nodes and never guess at exit changes here.
+ */
+export async function refreshReachability(client: QueryClient, key: string) {
+  const filter = { queryKey: nodeQueryKeys.reachability(key), exact: true };
+  await client.cancelQueries(filter);
+  await client.invalidateQueries(filter);
 }

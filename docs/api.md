@@ -181,10 +181,22 @@
 
 ## 生成
 
+契约是唯一源，两份生成物都不手改：
+
 ```bash
-cd backend && go tool oapi-codegen -config api/oapi-codegen.yaml api/openapi.yaml
+make gen-api                      # → backend/api/gen/api.gen.go
+make check-api                    # 只读：生成器 stdout 与已提交文件逐字节比较
+cd frontend && pnpm gen           # → frontend/packages/api-client/src/schema.d.ts
+cd frontend && pnpm gen:check     # 只读：openapi-typescript --check
 ```
 
-产物在 `backend/api/gen/api.gen.go`（models + std-http server + embedded spec）。
-`make check-api` 校验生成物无漂移。HTTP 适配器实现 `api.ServerInterface`，
-所有错误统一渲染为 Problem。
+- 产物：`backend/api/gen/api.gen.go`（models + std-http server + embedded spec）与
+  `frontend/packages/api-client/src/schema.d.ts`。
+- `backend/api/oapi-codegen.yaml` 不写死输出路径，由调用方决定：`make gen-api` 传
+  `-o api/gen/api.gen.go` 写文件；`make check-api` 让生成器输出到 stdout，再用
+  `cmp - api/gen/api.gen.go` 比较。**检查只读**：不覆盖生成物、也不看 git 暂存区，
+  因此未暂存但正确的生成物会通过，手改的内容也不会被检查覆盖。
+- 生成器固定 `GOTOOLCHAIN=go1.26.0`（embedded spec 的 flate 压缩结果随 Go 版本变化）；
+  生成物或契约缺失、契约非法时 `make check-api` 与 `pnpm gen:check` 都非零退出并打印原因。
+- `make check` 已包含 `check-api`；CI 仍分开调用 `check-go` 与 `check-api`，只生成一次。
+- HTTP 适配器实现 `api.ServerInterface`，所有错误统一渲染为 Problem。

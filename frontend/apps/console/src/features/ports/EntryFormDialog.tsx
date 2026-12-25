@@ -47,9 +47,9 @@ interface EntryFormValues {
   protocols: string;
   source_ids: string;
   tags: string;
-  ip_families: IPFamily[];
+  ip_families: string[];
   max_latency_ms: string;
-  quality_tiers: QualityTier[];
+  quality_tiers: number[];
 }
 
 type IPFamily = 'v4' | 'v6';
@@ -90,75 +90,102 @@ function parseLatencyLimit(value: string): number | null {
   return Number(trimmed);
 }
 
-const entryFormSchema = z
-  .object({
-    name: z.string().trim().min(1, '请输入条目名称'),
-    listen_host: z.string().trim().min(1, '请输入监听地址'),
-    port: z
-      .string()
-      .trim()
-      .regex(/^\d+$/, '端口必须是 1–65535 的整数')
-      .refine((value) => {
-        const port = Number(value);
-        return Number.isInteger(port) && port >= 1 && port <= 65535;
-      }, '端口必须是 1–65535 的整数'),
-    enabled: z.boolean(),
-    mode: z.enum(['random', 'sticky', 'specify', 'chain']),
-    strategy: z.enum(['rotate', 'random', 'least_conn']),
-    chain_id: z.string(),
-    category_id: z.string(),
-    countries: z.string(),
-    exclude_countries: z.string(),
-    protocols: z.string(),
-    source_ids: z.string(),
-    tags: z.string(),
-    ip_families: z.array(z.enum(['v4', 'v6'])),
-    max_latency_ms: z.string(),
-    quality_tiers: z.array(z.union([z.literal(1), z.literal(2), z.literal(3)])),
+function isValidLatencyLimit(value: string): boolean {
+  if (value.trim() === '') return true;
+  const limit = parseLatencyLimit(value);
+  return (
+    limit !== null && Number.isInteger(limit) && limit >= 1 && limit <= 600000
+  );
+}
+
+/** The one mode rule: only these modes display, validate and send the filter. */
+function usesFilter(mode: EntryMode): boolean {
+  return mode === 'random' || mode === 'sticky';
+}
+
+// The form keeps every filter draft, including drafts hidden by the current
+// mode. Base constraints therefore keep the filter fields loose; the filter
+// sub-schema is the only place that rejects them, and only while the mode uses
+// the filter.
+const entryFormBaseSchema = z.object({
+  name: z.string().trim().min(1, '请输入条目名称'),
+  listen_host: z.string().trim().min(1, '请输入监听地址'),
+  port: z
+    .string()
+    .trim()
+    .regex(/^\d+$/, '端口必须是 1–65535 的整数')
+    .refine((value) => {
+      const port = Number(value);
+      return Number.isInteger(port) && port >= 1 && port <= 65535;
+    }, '端口必须是 1–65535 的整数'),
+  enabled: z.boolean(),
+  mode: z.enum(['random', 'sticky', 'specify', 'chain']),
+  strategy: z.enum(['rotate', 'random', 'least_conn']),
+  chain_id: z.string(),
+  category_id: z.string(),
+  countries: z.string(),
+  exclude_countries: z.string(),
+  protocols: z.string(),
+  source_ids: z.string(),
+  tags: z.string(),
+  ip_families: z.array(z.string()),
+  max_latency_ms: z.string(),
+  quality_tiers: z.array(z.number()),
+});
+
+const filterDraftSchema = entryFormBaseSchema
+  .pick({
+    countries: true,
+    exclude_countries: true,
+    protocols: true,
+    source_ids: true,
+    tags: true,
+    ip_families: true,
+    max_latency_ms: true,
+    quality_tiers: true,
   })
   .superRefine((value, ctx) => {
-    if (value.mode === 'chain' && !value.chain_id) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['chain_id'],
-        message: 'chain 模式必须选择一条链路',
-      });
-    }
-    if (value.max_latency_ms.trim() !== '') {
-      const limit = parseLatencyLimit(value.max_latency_ms);
-      if (
-        limit === null ||
-        !Number.isInteger(limit) ||
-        limit < 1 ||
-        limit > 600000
-      ) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['max_latency_ms'],
-          message: '延迟上限必须是 1–600000 的整数（毫秒），留空表示不限制',
-        });
-      }
-    }
-    if (
-      (value.mode === 'random' || value.mode === 'sticky') &&
-      parseSourceIds(value.source_ids) === null
-    ) {
+    if (parseSourceIds(value.source_ids) === null) {
       ctx.addIssue({
         code: 'custom',
         path: ['source_ids'],
         message: '来源 ID 必须是用逗号分隔的正整数',
       });
     }
+    if (!isValidLatencyLimit(value.max_latency_ms)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['max_latency_ms'],
+        message: '延迟上限必须是 1–600000 的整数（毫秒），留空表示不限制',
+      });
+    }
+    if (!value.ip_families.every((family) => family === 'v4' || family === 'v6')) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['ip_families'],
+        message: '出口 IP 版本只能是 v4 或 v6',
+      });
+    }
+    if (
+      !value.quality_tiers.every(
+        (tier) => tier === 1 || tier === 2 || tier === 3,
+      )
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['quality_tiers'],
+        message: '质量层级只能是 T1（1）、T2（2）或 T3（3），请重新勾选',
+      });
+    }
     const allowed = csvTokens(value.countries).map((code) => code.toUpperCase());
-    const excluded = csvTokens(value.exclude_countries);
-    for (const code of excluded) {
+    for (const code of csvTokens(value.exclude_countries)) {
       if (code.length !== 2) {
         ctx.addIssue({
           code: 'custom',
           path: ['exclude_countries'],
           message: '排除国家/地区必须是用逗号分隔的两位国家代码',
         });
-        break;
+        return;
       }
       if (allowed.includes(code.toUpperCase())) {
         ctx.addIssue({
@@ -166,10 +193,33 @@ const entryFormSchema = z
           path: ['exclude_countries'],
           message: `${code.toUpperCase()} 同时出现在允许与排除列表里`,
         });
-        break;
+        return;
       }
     }
   });
+
+const entryFormSchema = entryFormBaseSchema.superRefine((value, ctx) => {
+  // Chain selection is required on its own terms, so it is checked before the
+  // filter gate below can skip the rest of the validation.
+  if (value.mode === 'chain' && !value.chain_id) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['chain_id'],
+      message: 'chain 模式必须选择一条链路',
+    });
+  }
+  if (!usesFilter(value.mode)) return;
+  const filter = filterDraftSchema.safeParse(value);
+  if (!filter.success) {
+    for (const issue of filter.error.issues) {
+      ctx.addIssue({
+        code: 'custom',
+        path: issue.path,
+        message: issue.message,
+      });
+    }
+  }
+});
 
 export interface EntryFormPreset {
   mode: EntryMode;
@@ -196,12 +246,12 @@ function entryToFormValues(entry: Entry | null, preset?: EntryFormPreset): Entry
     protocols: entry?.filter.protocols.join(', ') ?? '',
     source_ids: entry?.filter.source_ids.join(', ') ?? '',
     tags: entry?.filter.tags.join(', ') ?? '',
-    ip_families: (entry?.filter.ip_families ?? []) as IPFamily[],
+    ip_families: entry?.filter.ip_families ?? [],
     max_latency_ms:
       entry?.filter.max_latency_ms != null
         ? String(entry.filter.max_latency_ms)
         : '',
-    quality_tiers: (entry?.filter.quality_tiers ?? []) as QualityTier[],
+    quality_tiers: entry?.filter.quality_tiers ?? [],
   };
 }
 
@@ -212,9 +262,9 @@ function buildFilter(values: EntryFormValues): EntryFilter {
     protocols: csvTokens(values.protocols),
     source_ids: parseSourceIds(values.source_ids) ?? [],
     tags: csvTokens(values.tags),
-    ip_families: values.ip_families,
+    ip_families: values.ip_families as IPFamily[],
     max_latency_ms: parseLatencyLimit(values.max_latency_ms),
-    quality_tiers: values.quality_tiers,
+    quality_tiers: values.quality_tiers as QualityTier[],
   };
 }
 
@@ -230,7 +280,7 @@ function buildCreate(values: EntryFormValues): EntryCreate {
   if (values.mode === 'random') {
     payload.strategy = values.strategy;
   }
-  if (values.mode === 'random' || values.mode === 'sticky') {
+  if (usesFilter(values.mode)) {
     payload.filter = buildFilter(values);
   }
   if (values.mode === 'chain') {
@@ -247,10 +297,7 @@ function buildPatch(values: EntryFormValues, entry: Entry): EntryPatch {
     enabled: values.enabled,
     mode: values.mode,
     strategy: values.mode === 'random' ? values.strategy : entry.strategy,
-    filter:
-      values.mode === 'random' || values.mode === 'sticky'
-        ? buildFilter(values)
-        : entry.filter,
+    filter: usesFilter(values.mode) ? buildFilter(values) : entry.filter,
     chain_id: values.mode === 'chain' ? Number(values.chain_id) : null,
     category_id: values.category_id ? Number(values.category_id) : null,
   };
@@ -352,7 +399,7 @@ export function EntryFormDialog({
     update('ip_families', next);
   }
 
-  function toggleQualityTier(tier: QualityTier): void {
+  function toggleQualityTier(tier: number): void {
     const next = values.quality_tiers.includes(tier)
       ? values.quality_tiers.filter((item) => item !== tier)
       : [...values.quality_tiers, tier];
@@ -379,7 +426,18 @@ export function EntryFormDialog({
     saveMutation.mutate(parsed.data);
   }
 
-  const showFilter = values.mode === 'random' || values.mode === 'sticky';
+  const showFilter = usesFilter(values.mode);
+  // A persisted tier this build does not know is still rendered as its own
+  // checkbox, so the validation error below has a way out: the draft can be
+  // corrected instead of the entry becoming unsavable.
+  const qualityTierChoices: Array<{ tier: number; label: string }> = [
+    ...QUALITY_TIER_OPTIONS,
+    ...values.quality_tiers
+      .filter(
+        (tier) => !QUALITY_TIER_OPTIONS.some((option) => option.tier === tier),
+      )
+      .map((tier) => ({ tier, label: `T${tier}（未知层级）` })),
+  ];
 
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-text/30 p-4 sm:p-8">
@@ -846,14 +904,20 @@ export function EntryFormDialog({
                       </label>
                     ))}
                   </div>
-                  <p className="mt-1 text-xs text-text-muted">
-                    都不勾表示不限。只勾 IPv4 会剔除走 IPv6 出口的节点（有些程序用不了 IPv6）；勾选后未测出出口 IP 的节点也不计入。
-                  </p>
+                  {fieldErrors.ip_families ? (
+                    <p className="mt-1 text-xs text-danger">
+                      {fieldErrors.ip_families}
+                    </p>
+                  ) : (
+                    <p className="mt-1 text-xs text-text-muted">
+                      都不勾表示不限。只勾 IPv4 会剔除走 IPv6 出口的节点（有些程序用不了 IPv6）；勾选后未测出出口 IP 的节点也不计入。
+                    </p>
+                  )}
                 </div>
                 <div>
                   <span className={LABEL_CLASS}>质量层级</span>
                   <div className="mt-1 flex flex-wrap items-center gap-4">
-                    {QUALITY_TIER_OPTIONS.map(({ tier, label }) => (
+                    {qualityTierChoices.map(({ tier, label }) => (
                       <label
                         key={tier}
                         className="flex items-center gap-2 text-sm"
@@ -869,9 +933,15 @@ export function EntryFormDialog({
                       </label>
                     ))}
                   </div>
-                  <p className="mt-1 text-xs text-text-muted">
-                    都不勾表示不限。按节点的质量评估层级筛选，未评估过质量的节点不计入（系统「高质量 T1」口就是只勾 T1）。
-                  </p>
+                  {fieldErrors.quality_tiers ? (
+                    <p className="mt-1 text-xs text-danger">
+                      {fieldErrors.quality_tiers}
+                    </p>
+                  ) : (
+                    <p className="mt-1 text-xs text-text-muted">
+                      都不勾表示不限。按节点的质量评估层级筛选，未评估过质量的节点不计入（系统「高质量 T1」口就是只勾 T1）。
+                    </p>
+                  )}
                 </div>
                 <div>
                   <label htmlFor={`${idPrefix}-tags`} className={LABEL_CLASS}>

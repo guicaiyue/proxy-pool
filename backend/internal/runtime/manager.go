@@ -412,8 +412,11 @@ func (m *Manager) normalizeSpec(spec domain.EngineSpec) (domain.EngineSpec, stri
 // RequestReconcile queues a desired engine spec. Calls are coalesced with a
 // debounce (default 300ms) and builds are single-flight; a build failure keeps
 // the old engine active and is retried with exponential backoff
-// (retry_base..retry_max). Requesting the currently active hash is a no-op
-// after the debounce expires.
+// (retry_base..retry_max). The latest request wins: a request for the active
+// hash replaces a queued or retrying build of another target, while a request
+// for the target whose timer is already armed leaves that timer and its
+// backoff untouched. Requesting the currently active hash with nothing queued
+// is a no-op after the debounce expires.
 func (m *Manager) RequestReconcile(spec domain.EngineSpec) {
 	if m.closed.Load() {
 		return
@@ -472,6 +475,24 @@ func (m *Manager) applyOnce(ctx context.Context, spec domain.EngineSpec, hash st
 		return m.Status(), nil, codedError(app.CodeInternal, "runtime closed", ErrClosed)
 	}
 	if h := m.active.Load(); h != nil && h.hash == hash && !h.IsClosed() {
+		// The requested target is already the active generation, so no build
+		// is needed. A previous build failure for another target can still
+		// leave the status in failed even though this generation keeps
+		// serving (retreating from B back to A). Restore the ready state
+		// here, in the single place every reconcile passes through (a queued
+		// request and a retry timer both reach applyOnce), instead of
+		// skipping before applyOnce: a skip there would clear pending but
+		// leave the stale failure and LastError behind.
+		m.statusMu.Lock()
+		if m.status.State == EngineStateFailed {
+			now := m.opts.Now()
+			m.status.State = EngineStateReady
+			m.status.Hash = h.hash
+			m.status.Outbounds = len(h.spec.Outbounds)
+			m.status.LastError = ""
+			m.status.Since = &now
+		}
+		m.statusMu.Unlock()
 		return m.Status(), nil, nil
 	}
 	if m.builder == nil {
@@ -582,7 +603,13 @@ func copyStatus(st app.EngineStatus) app.EngineStatus {
 func (m *Manager) Status() app.EngineStatus {
 	m.statusMu.Lock()
 	defer m.statusMu.Unlock()
-	return copyStatus(m.status)
+	st := copyStatus(m.status)
+	// Pending comes from the runtime's one reconcile flag (reconcilePending),
+	// sampled into the snapshot so the app can tell an idle matching
+	// generation from one that still has another target queued, building or
+	// waiting to retry.
+	st.Pending = m.reconcilePending.Load()
+	return st
 }
 
 func (m *Manager) emit(ev EngineEvent) {
@@ -626,7 +653,11 @@ func (m *Manager) reconcileLoop() {
 			}
 			raw, ok := m.takeWant()
 			if !ok {
-				m.clearReconcilePendingIfIdle()
+				// An empty wake carries no target. It must not clear the
+				// pending flag: a debounce/retry timer or an in-flight build
+				// can still own a target. Only clearReconcilePendingIfIdle
+				// clears the flag, atomically with observing an empty want
+				// queue under wantMu.
 				continue
 			}
 			canon, hash, err := m.normalizeSpec(raw)
@@ -642,6 +673,27 @@ func (m *Manager) reconcileLoop() {
 				stopTimer()
 				continue
 			}
+			// A request for the target that already has a timer armed leaves
+			// that timer untouched. The armed timer always belongs to
+			// desiredHash, and retryDelay is non-zero exactly while a failed
+			// target's backoff is in effect (a new target resets it below).
+			// Skipping here therefore keeps both the retry deadline and the
+			// backoff: re-arming a fresh debounce and resetting retryDelay
+			// let repeated identical requests force a build every Debounce
+			// instead of respecting RetryBase..RetryMax. For a debounce timer
+			// the target is already scheduled, so the new request adds
+			// nothing. timer == nil means no target is scheduled right now
+			// (idle after a successful build, or a build in flight when this
+			// request arrived), so the request is always recorded below even
+			// when its hash equals desiredHash. desired/desiredHash outlive a
+			// successful build; recording the request is what runs it through
+			// applyOnce, which clears the pending flag and restores a failed
+			// generation when the active hash already matches. Keying the skip
+			// on desiredHash alone would skip such a request and leave pending
+			// stuck true.
+			if desiredSet && timer != nil && desiredHash == hash {
+				continue
+			}
 			desired = canon
 			desiredHash = hash
 			desiredSet = true
@@ -651,11 +703,6 @@ func (m *Manager) reconcileLoop() {
 			timer = nil
 			timerC = nil
 			if !desiredSet {
-				continue
-			}
-			if h := m.active.Load(); h != nil && h.hash == desiredHash && !h.IsClosed() {
-				retryDelay = 0
-				m.clearReconcilePendingIfIdle()
 				continue
 			}
 			_, ev, err := m.applyOnce(m.ctx, desired, desiredHash)
@@ -684,14 +731,16 @@ func (m *Manager) reconcileLoop() {
 }
 
 // clearReconcilePendingIfIdle clears the pending flag only when no newer
-// desired spec has been queued while the build was running.
+// desired spec has been queued while the build was running. Observing the
+// empty want queue and storing the flag happen under wantMu, the same lock
+// RequestReconcile holds while it sets want and the flag, so a concurrent
+// request can never have its flag erased by a stale observation.
 func (m *Manager) clearReconcilePendingIfIdle() {
 	m.wantMu.Lock()
-	idle := m.want == nil
-	m.wantMu.Unlock()
-	if idle {
+	if m.want == nil {
 		m.reconcilePending.Store(false)
 	}
+	m.wantMu.Unlock()
 }
 
 // Close stops the reconcile worker, force-closes the active engine (and all

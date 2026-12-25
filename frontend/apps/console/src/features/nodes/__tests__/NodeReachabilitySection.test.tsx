@@ -1,12 +1,17 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ComponentType } from 'react';
 import type { components } from '@proxy-pool/api-client';
 import { mockHttp, problemFixture } from '@proxy-pool/api-client/mocks';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { formatTimestamp } from '../../../shared/format/format';
+import { streamManager, type SseEvent } from '../../../shared/realtime';
 import { server } from '../../../shared/test-utils/server';
 import type { NodeRow } from '../model';
+import { nodeQueryKeys } from '../queries';
+import { useNodeRealtime } from '../realtime';
+import { NodeReachabilitySection } from '../components/NodeReachabilitySection';
 
 let NodeDetailDrawer!: ComponentType<{ node: NodeRow | null; onClose: () => void }>;
 
@@ -135,6 +140,31 @@ function makeOperation(
   };
 }
 
+/** One readable row whose message makes the read observable in the DOM. */
+function singleItemResult(
+  message: string,
+  checkedAt: string,
+  latencyMs = 150,
+): NodeReachability {
+  return reachabilityFixture({
+    status: 'pass',
+    checked_at: checkedAt,
+    stale: false,
+    stale_reason: null,
+    items: [
+      {
+        target: 'openai',
+        name: 'OpenAI',
+        status: 'pass',
+        http_status: 401,
+        latency_ms: latencyMs,
+        message,
+        cf_ray: null,
+      },
+    ],
+  });
+}
+
 function installBaseHandlers() {
   server.use(
     mockHttp.get('/api/v1/nodes/{key}/profile', ({ response }) =>
@@ -168,11 +198,113 @@ function renderDrawer(node: NodeRow) {
       </QueryClientProvider>,
     );
   }
-  return { view, rerenderWith };
+  return { view, queryClient, rerenderWith };
+}
+
+/**
+ * Render the section on its own (no drawer-level `key`): a node switch keeps
+ * the component instance, which is what exercises operation ownership.
+ */
+function renderSection(node: NodeRow) {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false },
+      mutations: { retry: false },
+    },
+  });
+  activeClients.push(queryClient);
+  const view = render(
+    <QueryClientProvider client={queryClient}>
+      <NodeReachabilitySection node={node} />
+    </QueryClientProvider>,
+  );
+  function rerenderWith(nextNode: NodeRow) {
+    view.rerender(
+      <QueryClientProvider client={queryClient}>
+        <NodeReachabilitySection node={nextNode} />
+      </QueryClientProvider>,
+    );
+  }
+  return { view, queryClient, rerenderWith };
+}
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((next) => {
+    resolve = next;
+  });
+  return { promise, resolve };
+}
+
+/** Let a released MSW response travel all the way into the query cache. */
+async function flush() {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  });
 }
 
 function reachabilitySection(): HTMLElement {
   return screen.getByRole('region', { name: 'AI 入口可达性' });
+}
+
+function NodeRealtimeHarness() {
+  useNodeRealtime();
+  return null;
+}
+
+function renderRealtime(queryClient: QueryClient) {
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <NodeRealtimeHarness />
+    </QueryClientProvider>,
+  );
+}
+
+/** Capture the nodes SSE subscription so tests can deliver real events. */
+function captureStreamEvents() {
+  let listener: ((event: SseEvent) => void) | undefined;
+  vi.spyOn(streamManager, 'addEventListener').mockImplementation((fn) => {
+    listener = fn;
+    return () => {
+      if (listener === fn) listener = undefined;
+    };
+  });
+  return (event: SseEvent) => {
+    const fn = listener;
+    if (!fn) throw new Error('nodes realtime did not subscribe to SSE');
+    act(() => {
+      fn(event);
+    });
+  };
+}
+
+function operationEvent(id: string, state: Operation['state']): SseEvent {
+  return {
+    event: 'operation.updated',
+    data: JSON.stringify({
+      seq: 1,
+      type: 'operation.updated',
+      at: CHECKED,
+      data: { id, state, kind: 'node.reachability' },
+    }),
+  };
+}
+
+function profileEvent(nodeKey: string): SseEvent {
+  return {
+    event: 'node.profile_updated',
+    data: JSON.stringify({
+      seq: 1,
+      at: CHECKED,
+      type: 'node.profile_updated',
+      data: {
+        node_key: nodeKey,
+        purity_label: 'clean',
+        purity_score: 98,
+        network_type: 'unknown',
+      },
+    }),
+  };
 }
 
 afterEach(() => {
@@ -474,5 +606,864 @@ describe('NodeReachabilitySection', () => {
     expect(alert).not.toHaveTextContent('四家服务均失败');
     // No fabricated per-service failure rows.
     expect(within(section).queryByText('OpenAI')).not.toBeInTheDocument();
+  });
+
+  it('keeps the last result and its own timestamp visible while the read-back is in flight', async () => {
+    installBaseHandlers();
+    const previous = singleItemResult('上一次结果', '2026-12-18T04:00:00.000Z', 150);
+    const fresh = singleItemResult('本次结果', '2026-12-19T06:30:00.000Z', 190);
+    const readGate = deferred();
+    let reads = 0;
+    server.use(
+      mockHttp.get('/api/v1/nodes/{key}/reachability', async ({ response }) => {
+        reads += 1;
+        if (reads === 1) return response(200).json(previous);
+        await readGate.promise;
+        return response(200).json(fresh);
+      }),
+      mockHttp.post('/api/v1/nodes/{key}/reachability-check', ({ response }) =>
+        response(202).json(makeOperation({ id: 'op-delayed-read', state: 'running' }), {
+          headers: { Location: '/api/v1/operations/op-delayed-read' },
+        }),
+      ),
+      mockHttp.get('/api/v1/operations/{id}', ({ response }) =>
+        response(200).json(
+          makeOperation({
+            id: 'op-delayed-read',
+            state: 'succeeded',
+            progress: { done: 4, total: 4 },
+            finished_at: CHECKED,
+          }),
+        ),
+      ),
+    );
+
+    const user = userEvent.setup();
+    renderDrawer(makeNode({ key: 'nk_tokyo', name: 'Tokyo 01' }));
+    const section = await screen.findByRole('region', { name: 'AI 入口可达性' });
+    expect(await within(section).findByText('上一次结果')).toBeInTheDocument();
+
+    await user.click(within(section).getByRole('button', { name: '强制重测' }));
+    await waitFor(() => expect(reads).toBe(2));
+
+    // The result is still being read: the old rows keep their own timestamp
+    // and the section says it is updating instead of claiming a refresh.
+    expect(within(section).getByText('上一次结果')).toBeInTheDocument();
+    expect(
+      within(section).getByText(`检测时间：${formatTimestamp(previous.checked_at)}`),
+    ).toBeInTheDocument();
+    expect(await within(section).findByText('正在读取最新检测结果…')).toBeInTheDocument();
+    expect(within(section).queryByText(/已刷新结果/)).toBeNull();
+
+    readGate.resolve();
+
+    expect(await within(section).findByText('本次结果')).toBeInTheDocument();
+    expect(
+      within(section).getByText(`检测时间：${formatTimestamp(fresh.checked_at)}`),
+    ).toBeInTheDocument();
+    expect(within(section).queryByText('上一次结果')).toBeNull();
+  });
+
+  it('reports a failed read without announcing a refresh, keeps the old rows and retries only the GET', async () => {
+    installBaseHandlers();
+    const previous = singleItemResult('上一次结果', '2026-12-18T04:00:00.000Z', 150);
+    const fresh = singleItemResult('本次结果', '2026-12-19T06:30:00.000Z', 190);
+    let reads = 0;
+    const posted: string[] = [];
+    server.use(
+      mockHttp.get('/api/v1/nodes/{key}/reachability', ({ response }) => {
+        reads += 1;
+        if (reads === 1) return response(200).json(previous);
+        if (reads === 2) return response(503).json(unavailableProblem);
+        return response(200).json(fresh);
+      }),
+      mockHttp.post('/api/v1/nodes/{key}/reachability-check', ({ params, response }) => {
+        posted.push(params.key);
+        return response(202).json(makeOperation({ id: 'op-broken-read', state: 'running' }), {
+          headers: { Location: '/api/v1/operations/op-broken-read' },
+        });
+      }),
+      mockHttp.get('/api/v1/operations/{id}', ({ response }) =>
+        response(200).json(
+          makeOperation({
+            id: 'op-broken-read',
+            state: 'succeeded',
+            progress: { done: 4, total: 4 },
+            finished_at: CHECKED,
+          }),
+        ),
+      ),
+    );
+
+    const user = userEvent.setup();
+    renderDrawer(makeNode({ key: 'nk_tokyo', name: 'Tokyo 01' }));
+    const section = await screen.findByRole('region', { name: 'AI 入口可达性' });
+    expect(await within(section).findByText('上一次结果')).toBeInTheDocument();
+
+    await user.click(within(section).getByRole('button', { name: '强制重测' }));
+
+    const alert = await within(section).findByRole('alert');
+    expect(alert).toHaveTextContent('本机检测服务不可用');
+    // The finished task no longer claims that anything was refreshed.
+    expect(within(section).queryByText(/已刷新结果/)).toBeNull();
+    expect(within(section).queryByText(/检测完成/)).toBeNull();
+    // The last readable result and its timestamp survive the failed read.
+    expect(within(section).getByText('上一次结果')).toBeInTheDocument();
+    expect(
+      within(section).getByText(`检测时间：${formatTimestamp(previous.checked_at)}`),
+    ).toBeInTheDocument();
+    expect(posted).toEqual(['nk_tokyo']);
+
+    // Retrying re-reads the result; it never starts another check.
+    await user.click(within(section).getByRole('button', { name: '重试读取结果' }));
+    expect(await within(section).findByText('本次结果')).toBeInTheDocument();
+    expect(
+      within(section).getByText(`检测时间：${formatTimestamp(fresh.checked_at)}`),
+    ).toBeInTheDocument();
+    expect(posted).toEqual(['nk_tokyo']);
+  });
+
+  it('cancels a read that was in flight when the check finished so its late 404 cannot win', async () => {
+    installBaseHandlers();
+    const firstReadGate = deferred();
+    const fresh = singleItemResult('本次结果', '2026-12-19T06:30:00.000Z', 190);
+    let reads = 0;
+    server.use(
+      mockHttp.get('/api/v1/nodes/{key}/reachability', async ({ response }) => {
+        reads += 1;
+        if (reads === 1) {
+          await firstReadGate.promise;
+          return response(404).json(notFoundProblem);
+        }
+        return response(200).json(fresh);
+      }),
+      mockHttp.post('/api/v1/nodes/{key}/reachability-check', ({ response }) =>
+        response(202).json(makeOperation({ id: 'op-cancel-read', state: 'running' }), {
+          headers: { Location: '/api/v1/operations/op-cancel-read' },
+        }),
+      ),
+      mockHttp.get('/api/v1/operations/{id}', ({ response }) =>
+        response(200).json(
+          makeOperation({
+            id: 'op-cancel-read',
+            state: 'succeeded',
+            progress: { done: 4, total: 4 },
+            finished_at: CHECKED,
+          }),
+        ),
+      ),
+    );
+
+    const user = userEvent.setup();
+    const { queryClient } = renderDrawer(makeNode({ key: 'nk_tokyo', name: 'Tokyo 01' }));
+    const section = await screen.findByRole('region', { name: 'AI 入口可达性' });
+    // The first read never settled; the check runs and finishes meanwhile.
+    expect(within(section).getByText('正在加载 AI 入口检测结果…')).toBeInTheDocument();
+    await user.click(within(section).getByRole('button', { name: '检测 AI 入口' }));
+
+    // The finished check triggers a second read even though the first is open.
+    expect(await within(section).findByText('本次结果')).toBeInTheDocument();
+    expect(reads).toBe(2);
+
+    // The abandoned read answers 404 after the fresh result is on screen: its
+    // late response must reach neither the cache nor the page.
+    firstReadGate.resolve();
+    await flush();
+
+    expect(reads).toBe(2);
+    expect(within(section).queryByText(/尚未检测/)).toBeNull();
+    expect(within(section).getByText('本次结果')).toBeInTheDocument();
+    expect(
+      queryClient.getQueryData<NodeReachability | null>(
+        nodeQueryKeys.reachability('nk_tokyo'),
+      ),
+    ).toMatchObject({ checked_at: fresh.checked_at });
+  });
+
+  it('drops the old node task on a switch so its late success cannot touch the new result', async () => {
+    installBaseHandlers();
+    const tokyoReadGate = deferred();
+    const operationGate = deferred();
+    const tokyoResult = singleItemResult('Tokyo 专属结果', '2026-12-19T06:30:00.000Z', 101);
+    const reads = { tokyo: 0, frankfurt: 0 };
+    let operationReads = 0;
+    const posted: string[] = [];
+    server.use(
+      mockHttp.get('/api/v1/nodes/{key}/reachability', async ({ params, response }) => {
+        if (params.key === 'nk_tokyo') {
+          reads.tokyo += 1;
+          await tokyoReadGate.promise;
+          return response(200).json(tokyoResult);
+        }
+        reads.frankfurt += 1;
+        return response(404).json(notFoundProblem);
+      }),
+      mockHttp.post('/api/v1/nodes/{key}/reachability-check', ({ params, response }) => {
+        posted.push(params.key);
+        return response(202).json(makeOperation({ id: 'op-tokyo', state: 'running' }), {
+          headers: { Location: '/api/v1/operations/op-tokyo' },
+        });
+      }),
+      mockHttp.get('/api/v1/operations/{id}', async ({ response }) => {
+        operationReads += 1;
+        await operationGate.promise;
+        return response(200).json(
+          makeOperation({
+            id: 'op-tokyo',
+            state: 'succeeded',
+            progress: { done: 4, total: 4 },
+            finished_at: CHECKED,
+          }),
+        );
+      }),
+    );
+
+    const user = userEvent.setup();
+    const { rerenderWith } = renderSection(makeNode({ key: 'nk_tokyo', name: 'Tokyo 01' }));
+    const section = await screen.findByRole('region', { name: 'AI 入口可达性' });
+    await user.click(within(section).getByRole('button', { name: '检测 AI 入口' }));
+    await waitFor(() => expect(posted).toEqual(['nk_tokyo']));
+    await waitFor(() => expect(operationReads).toBe(1));
+
+    rerenderWith(makeNode({ key: 'nk_frankfurt', name: 'Frankfurt 01' }));
+    expect(await within(reachabilitySection()).findByText(/尚未检测/)).toBeInTheDocument();
+    expect(reads.frankfurt).toBe(1);
+
+    // The old task finishes while the new node is on screen. It belongs to the
+    // previous node, so it must not invalidate (or cancel) the new node's read.
+    await act(async () => {
+      operationGate.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    expect(reads.frankfurt).toBe(1);
+    expect(within(reachabilitySection()).getByText(/尚未检测/)).toBeInTheDocument();
+
+    // The old node's result read lands afterwards and stays on the old key.
+    await act(async () => {
+      tokyoReadGate.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    expect(within(reachabilitySection()).queryByText('Tokyo 专属结果')).toBeNull();
+    expect(within(reachabilitySection()).getByText(/尚未检测/)).toBeInTheDocument();
+  });
+
+  it('keeps a check submitted on the previous node out of the node shown when it finishes', async () => {
+    installBaseHandlers();
+    const postGate = deferred();
+    const reads = { tokyo: 0, frankfurt: 0 };
+    let operationReads = 0;
+    const posted: string[] = [];
+    server.use(
+      mockHttp.get('/api/v1/nodes/{key}/reachability', ({ params, response }) => {
+        if (params.key === 'nk_tokyo') {
+          reads.tokyo += 1;
+          return response(404).json(notFoundProblem);
+        }
+        reads.frankfurt += 1;
+        return response(404).json(notFoundProblem);
+      }),
+      mockHttp.post('/api/v1/nodes/{key}/reachability-check', async ({ params, response }) => {
+        posted.push(params.key);
+        await postGate.promise;
+        return response(202).json(makeOperation({ id: 'op-tokyo', state: 'running' }), {
+          headers: { Location: '/api/v1/operations/op-tokyo' },
+        });
+      }),
+      mockHttp.get('/api/v1/operations/{id}', ({ response }) => {
+        operationReads += 1;
+        return response(200).json(makeOperation({ id: 'op-tokyo', state: 'succeeded' }));
+      }),
+    );
+
+    const user = userEvent.setup();
+    const { rerenderWith } = renderSection(makeNode({ key: 'nk_tokyo', name: 'Tokyo 01' }));
+    const section = await screen.findByRole('region', { name: 'AI 入口可达性' });
+    await user.click(within(section).getByRole('button', { name: '检测 AI 入口' }));
+    await waitFor(() => expect(posted).toEqual(['nk_tokyo']));
+
+    // The node switches while the check POST is still in flight.
+    rerenderWith(makeNode({ key: 'nk_frankfurt', name: 'Frankfurt 01' }));
+    expect(
+      await within(reachabilitySection()).findByText(/尚未检测/),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      postGate.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+
+    // The 202 belongs to Tokyo: Frankfurt neither polls that operation nor
+    // reports it as its own in-flight check.
+    expect(operationReads).toBe(0);
+    expect(within(reachabilitySection()).queryByText('检测中…')).toBeNull();
+    expect(reads.frankfurt).toBe(1);
+  });
+
+  it('shows the finished result after A -> B -> A once the terminal SSE arrives, without resubmitting', async () => {
+    installBaseHandlers();
+    let finished = false;
+    let posts = 0;
+    let gets = 0;
+    let tokyoReads = 0;
+    let berlinReads = 0;
+    const id = 'op-reopen';
+    server.use(
+      mockHttp.get('/api/v1/nodes/{key}/reachability', ({ params, response }) => {
+        if (params.key === 'nk_tokyo') {
+          tokyoReads += 1;
+          return finished
+            ? response(200).json(reachabilityFixture())
+            : response(404).json(notFoundProblem);
+        }
+        berlinReads += 1;
+        return response(404).json(notFoundProblem);
+      }),
+      mockHttp.post('/api/v1/nodes/{key}/reachability-check', ({ response }) => {
+        posts += 1;
+        return response(202).json(makeOperation({ id, state: 'running' }), {
+          headers: { Location: `/api/v1/operations/${id}` },
+        });
+      }),
+      mockHttp.get('/api/v1/operations/{id}', ({ response }) => {
+        gets += 1;
+        return response(200).json(
+          finished
+            ? makeOperation({
+                id,
+                state: 'succeeded',
+                progress: { done: 4, total: 4 },
+                finished_at: CHECKED,
+              })
+            : makeOperation({ id, state: 'running' }),
+        );
+      }),
+    );
+
+    const user = userEvent.setup();
+    const send = captureStreamEvents();
+    const tokyo = makeNode({ key: 'nk_tokyo', name: 'Tokyo 01' });
+    const berlin = makeNode({ key: 'nk_berlin', name: 'Berlin 01' });
+    const { rerenderWith, queryClient } = renderDrawer(tokyo);
+    renderRealtime(queryClient);
+
+    await screen.findByText(/尚未检测/);
+    await user.click(
+      within(reachabilitySection()).getByRole('button', { name: '检测 AI 入口' }),
+    );
+    await waitFor(() => expect(gets).toBeGreaterThan(0));
+    await flush();
+
+    // Switch away while the task is still running: the drawer remounts per key.
+    rerenderWith(berlin);
+    expect(await within(reachabilitySection()).findByText(/尚未检测/)).toBeInTheDocument();
+    expect(berlinReads).toBe(1);
+
+    // Come back to A before the task finishes; its association survived the remount.
+    rerenderWith(tokyo);
+    await flush();
+    finished = true;
+    send(operationEvent(id, 'succeeded'));
+
+    expect(
+      await within(reachabilitySection()).findByText('入口返回了预期的未认证响应'),
+    ).toBeInTheDocument();
+    expect(posts).toBe(1);
+    expect(tokyoReads).toBe(2);
+    expect(queryClient.getQueryData(nodeQueryKeys.check('nk_tokyo'))).toBeNull();
+  });
+
+  it('leaves the visible node untouched while the hidden node check completes, then reconnects on return', async () => {
+    installBaseHandlers();
+    let finished = false;
+    const posts: string[] = [];
+    let gets = 0;
+    let berlinReads = 0;
+    const id = 'op-hidden';
+    server.use(
+      mockHttp.get('/api/v1/nodes/{key}/reachability', ({ params, response }) => {
+        if (params.key === 'nk_tokyo') {
+          return finished
+            ? response(200).json(reachabilityFixture())
+            : response(404).json(notFoundProblem);
+        }
+        berlinReads += 1;
+        return response(404).json(notFoundProblem);
+      }),
+      mockHttp.post('/api/v1/nodes/{key}/reachability-check', ({ params, response }) => {
+        posts.push(params.key);
+        return response(202).json(makeOperation({ id, state: 'running' }), {
+          headers: { Location: `/api/v1/operations/${id}` },
+        });
+      }),
+      mockHttp.get('/api/v1/operations/{id}', ({ response }) => {
+        gets += 1;
+        return response(200).json(
+          finished
+            ? makeOperation({ id, state: 'succeeded', finished_at: CHECKED })
+            : makeOperation({ id, state: 'running' }),
+        );
+      }),
+    );
+
+    const user = userEvent.setup();
+    const send = captureStreamEvents();
+    const tokyo = makeNode({ key: 'nk_tokyo', name: 'Tokyo 01' });
+    const berlin = makeNode({ key: 'nk_berlin', name: 'Berlin 01' });
+    const { rerenderWith, queryClient } = renderDrawer(tokyo);
+    renderRealtime(queryClient);
+
+    await screen.findByText(/尚未检测/);
+    await user.click(
+      within(reachabilitySection()).getByRole('button', { name: '检测 AI 入口' }),
+    );
+    await waitFor(() => expect(gets).toBeGreaterThan(0));
+    await flush();
+
+    rerenderWith(berlin);
+    expect(await within(reachabilitySection()).findByText(/尚未检测/)).toBeInTheDocument();
+    expect(berlinReads).toBe(1);
+    const getsWhileOnB = gets;
+
+    // A completes server-side while B stays on screen: B's own read and hint
+    // must not change, and A's task must not be observed from here.
+    finished = true;
+    send(operationEvent(id, 'succeeded'));
+    await flush();
+    await flush();
+    expect(gets).toBe(getsWhileOnB);
+    expect(berlinReads).toBe(1);
+    expect(within(reachabilitySection()).getByText(/尚未检测/)).toBeInTheDocument();
+    expect(within(reachabilitySection()).queryByText('检测中…')).toBeNull();
+    expect(
+      within(reachabilitySection()).queryByText('入口返回了预期的未认证响应'),
+    ).toBeNull();
+
+    // Back on A, the cached association reconnects and pulls the finished result.
+    rerenderWith(tokyo);
+    expect(
+      await within(reachabilitySection()).findByText('入口返回了预期的未认证响应'),
+    ).toBeInTheDocument();
+    expect(berlinReads).toBe(1);
+    expect(posts).toEqual(['nk_tokyo']);
+  });
+
+  it('credits a late 202 to the node that submitted it and reconnects when returning', async () => {
+    installBaseHandlers();
+    const postGate = deferred();
+    let finished = false;
+    const posts: string[] = [];
+    let gets = 0;
+    const reads = { tokyo: 0, berlin: 0 };
+    const id = 'op-late';
+    server.use(
+      mockHttp.get('/api/v1/nodes/{key}/reachability', ({ params, response }) => {
+        if (params.key === 'nk_tokyo') {
+          reads.tokyo += 1;
+          return finished
+            ? response(200).json(reachabilityFixture())
+            : response(404).json(notFoundProblem);
+        }
+        reads.berlin += 1;
+        return response(404).json(notFoundProblem);
+      }),
+      mockHttp.post('/api/v1/nodes/{key}/reachability-check', async ({ params, response }) => {
+        posts.push(params.key);
+        await postGate.promise;
+        return response(202).json(makeOperation({ id, state: 'running' }), {
+          headers: { Location: `/api/v1/operations/${id}` },
+        });
+      }),
+      mockHttp.get('/api/v1/operations/{id}', ({ response }) => {
+        gets += 1;
+        return response(200).json(
+          finished
+            ? makeOperation({ id, state: 'succeeded', finished_at: CHECKED })
+            : makeOperation({ id, state: 'running' }),
+        );
+      }),
+    );
+
+    const user = userEvent.setup();
+    const tokyo = makeNode({ key: 'nk_tokyo', name: 'Tokyo 01' });
+    const berlin = makeNode({ key: 'nk_berlin', name: 'Berlin 01' });
+    const { rerenderWith, queryClient } = renderDrawer(tokyo);
+
+    await screen.findByText(/尚未检测/);
+    await user.click(
+      within(reachabilitySection()).getByRole('button', { name: '检测 AI 入口' }),
+    );
+    await waitFor(() => expect(posts).toEqual(['nk_tokyo']));
+
+    // Switch away while the POST is still in flight.
+    rerenderWith(berlin);
+    expect(await within(reachabilitySection()).findByText(/尚未检测/)).toBeInTheDocument();
+    expect(reads.berlin).toBe(1);
+
+    // The 202 lands after the switch: it must be stored on Tokyo's record only.
+    finished = true;
+    postGate.resolve();
+    await waitFor(() =>
+      expect(queryClient.getQueryData(nodeQueryKeys.check('nk_tokyo'))).toEqual({
+        status: 'running',
+        id,
+      }),
+    );
+    expect(queryClient.getQueryData(nodeQueryKeys.check('nk_berlin'))).toBeUndefined();
+    expect(gets).toBe(0);
+    expect(reads.berlin).toBe(1);
+    expect(within(reachabilitySection()).getByText(/尚未检测/)).toBeInTheDocument();
+    expect(within(reachabilitySection()).queryByText('检测中…')).toBeNull();
+
+    // Returning to Tokyo reconnects to the recorded operation and shows the result.
+    rerenderWith(tokyo);
+    expect(
+      await within(reachabilitySection()).findByText('入口返回了预期的未认证响应'),
+    ).toBeInTheDocument();
+    expect(posts).toEqual(['nk_tokyo']);
+    expect(gets).toBeGreaterThan(0);
+    expect(reads.tokyo).toBe(2);
+    expect(reads.berlin).toBe(1);
+  });
+
+  it('recovers through the operation poll when SSE is unavailable', async () => {
+    installBaseHandlers();
+    let gets = 0;
+    let reads = 0;
+    let finished = false;
+    const id = 'op-poll';
+    server.use(
+      mockHttp.get('/api/v1/nodes/{key}/reachability', ({ response }) => {
+        reads += 1;
+        return finished
+          ? response(200).json(reachabilityFixture())
+          : response(404).json(notFoundProblem);
+      }),
+      mockHttp.post('/api/v1/nodes/{key}/reachability-check', ({ response }) =>
+        response(202).json(makeOperation({ id, state: 'running' }), {
+          headers: { Location: `/api/v1/operations/${id}` },
+        }),
+      ),
+      mockHttp.get('/api/v1/operations/{id}', ({ response }) => {
+        gets += 1;
+        if (gets >= 2) finished = true;
+        return response(200).json(
+          finished
+            ? makeOperation({
+                id,
+                state: 'succeeded',
+                progress: { done: 4, total: 4 },
+                finished_at: CHECKED,
+              })
+            : makeOperation({ id, state: 'running' }),
+        );
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderDrawer(makeNode({ key: 'nk_tokyo', name: 'Tokyo 01' }));
+    await screen.findByText(/尚未检测/);
+    await user.click(
+      within(reachabilitySection()).getByRole('button', { name: '检测 AI 入口' }),
+    );
+
+    // No SSE listener and no SSE event: the shared 1s poll discovers the finish.
+    await waitFor(() => expect(gets).toBeGreaterThanOrEqual(2), { timeout: 3000 });
+    await waitFor(
+      () =>
+        expect(
+          within(reachabilitySection()).queryByText('入口返回了预期的未认证响应'),
+        ).not.toBeNull(),
+      { timeout: 2000 },
+    );
+    expect(reads).toBe(2);
+  });
+
+  it('refreshes the result once for repeated terminal events of the same operation', async () => {
+    installBaseHandlers();
+    let finished = false;
+    let reads = 0;
+    let gets = 0;
+    const id = 'op-once';
+    server.use(
+      mockHttp.get('/api/v1/nodes/{key}/reachability', ({ response }) => {
+        reads += 1;
+        return finished
+          ? response(200).json(reachabilityFixture())
+          : response(404).json(notFoundProblem);
+      }),
+      mockHttp.post('/api/v1/nodes/{key}/reachability-check', ({ response }) =>
+        response(202).json(makeOperation({ id, state: 'running' }), {
+          headers: { Location: `/api/v1/operations/${id}` },
+        }),
+      ),
+      mockHttp.get('/api/v1/operations/{id}', ({ response }) => {
+        gets += 1;
+        return response(200).json(
+          finished
+            ? makeOperation({ id, state: 'succeeded', finished_at: CHECKED })
+            : makeOperation({ id, state: 'running' }),
+        );
+      }),
+    );
+
+    const user = userEvent.setup();
+    const send = captureStreamEvents();
+    const { queryClient } = renderDrawer(makeNode({ key: 'nk_tokyo', name: 'Tokyo 01' }));
+    renderRealtime(queryClient);
+
+    await screen.findByText(/尚未检测/);
+    await user.click(
+      within(reachabilitySection()).getByRole('button', { name: '检测 AI 入口' }),
+    );
+    await waitFor(() => expect(gets).toBeGreaterThan(0));
+    await flush();
+
+    finished = true;
+    send(operationEvent(id, 'succeeded'));
+    expect(
+      await within(reachabilitySection()).findByText('入口返回了预期的未认证响应'),
+    ).toBeInTheDocument();
+    await flush();
+    expect(reads).toBe(2);
+    const getsAfterFirstTerminal = gets;
+
+    // The same terminal event again must not re-trigger the result read.
+    send(operationEvent(id, 'succeeded'));
+    await flush();
+    await flush();
+    expect(reads).toBe(2);
+    expect(gets).toBe(getsAfterFirstTerminal);
+  });
+
+  it('keeps the last result and a retained notice when the check fails', async () => {
+    installBaseHandlers();
+    const previous = singleItemResult('上一次有效结果', '2026-12-18T04:00:00.000Z', 150);
+    let reads = 0;
+    const id = 'op-failed';
+    server.use(
+      mockHttp.get('/api/v1/nodes/{key}/reachability', ({ response }) => {
+        reads += 1;
+        return response(200).json(previous);
+      }),
+      mockHttp.post('/api/v1/nodes/{key}/reachability-check', ({ response }) =>
+        response(202).json(makeOperation({ id, state: 'running' }), {
+          headers: { Location: `/api/v1/operations/${id}` },
+        }),
+      ),
+      mockHttp.get('/api/v1/operations/{id}', ({ response }) =>
+        response(200).json(
+          makeOperation({
+            id,
+            state: 'failed',
+            finished_at: CHECKED,
+            error: { code: 'target_unavailable', detail: 'engine outbound missing' },
+          }),
+        ),
+      ),
+    );
+
+    const user = userEvent.setup();
+    const { queryClient } = renderDrawer(makeNode({ key: 'nk_tokyo', name: 'Tokyo 01' }));
+    const section = await screen.findByRole('region', { name: 'AI 入口可达性' });
+    expect(await within(section).findByText('上一次有效结果')).toBeInTheDocument();
+    await user.click(within(section).getByRole('button', { name: '检测 AI 入口' }));
+
+    expect(await within(section).findByText(/本次检测失败/)).toHaveTextContent(
+      'engine outbound missing',
+    );
+    expect(within(section).getByText('上一次有效结果')).toBeInTheDocument();
+    expect(reads).toBe(1);
+    expect(queryClient.getQueryData(nodeQueryKeys.check('nk_tokyo'))).toMatchObject({
+      status: 'notice',
+      tone: 'error',
+    });
+  });
+
+  it('keeps the last result and a retained notice when the check is canceled', async () => {
+    installBaseHandlers();
+    const previous = singleItemResult('上一次有效结果', '2026-12-18T04:00:00.000Z', 150);
+    let reads = 0;
+    const id = 'op-canceled';
+    server.use(
+      mockHttp.get('/api/v1/nodes/{key}/reachability', ({ response }) => {
+        reads += 1;
+        return response(200).json(previous);
+      }),
+      mockHttp.post('/api/v1/nodes/{key}/reachability-check', ({ response }) =>
+        response(202).json(makeOperation({ id, state: 'running' }), {
+          headers: { Location: `/api/v1/operations/${id}` },
+        }),
+      ),
+      mockHttp.get('/api/v1/operations/{id}', ({ response }) =>
+        response(200).json(makeOperation({ id, state: 'canceled', finished_at: CHECKED })),
+      ),
+    );
+
+    const user = userEvent.setup();
+    const { queryClient } = renderDrawer(makeNode({ key: 'nk_tokyo', name: 'Tokyo 01' }));
+    const section = await screen.findByRole('region', { name: 'AI 入口可达性' });
+    expect(await within(section).findByText('上一次有效结果')).toBeInTheDocument();
+    await user.click(within(section).getByRole('button', { name: '检测 AI 入口' }));
+
+    expect(await within(section).findByText('检测已取消。')).toBeInTheDocument();
+    expect(within(section).getByText('上一次有效结果')).toBeInTheDocument();
+    expect(reads).toBe(1);
+    expect(queryClient.getQueryData(nodeQueryKeys.check('nk_tokyo'))).toMatchObject({
+      status: 'notice',
+      tone: 'info',
+    });
+  });
+
+  it('shows the stale hint after profile_updated when the result GET reports a changed exit', async () => {
+    installBaseHandlers();
+    let changed = false;
+    let reads = 0;
+    let profiles = 0;
+    const measured = reachabilityFixture();
+    server.use(
+      mockHttp.get('/api/v1/nodes/{key}/profile', ({ response }) => {
+        profiles += 1;
+        return response(200).json({
+          exit_ip: changed ? '192.0.2.2' : '192.0.2.1',
+          country: 'JP',
+          city: 'Tokyo',
+          asn: 1234,
+          org: 'org',
+          purity: { score: 98, label: 'clean', rules_version: 'v1', factors: [] },
+          updated_at: CHECKED,
+        });
+      }),
+      mockHttp.get('/api/v1/nodes/{key}/reachability', ({ response }) => {
+        reads += 1;
+        return response(200).json({
+          ...measured,
+          stale: changed,
+          stale_reason: changed ? 'exit_changed' : null,
+        });
+      }),
+    );
+
+    const send = captureStreamEvents();
+    const { queryClient } = renderDrawer(makeNode({ key: 'nk_tokyo', name: 'Tokyo 01' }));
+    renderRealtime(queryClient);
+
+    expect(await screen.findByText('192.0.2.1')).toBeInTheDocument();
+    expect(
+      await within(reachabilitySection()).findByText('入口返回了预期的未认证响应'),
+    ).toBeInTheDocument();
+    expect(within(reachabilitySection()).queryByText(/出口信息已变化/)).toBeNull();
+    const readsBefore = reads;
+    const profilesBefore = profiles;
+
+    changed = true;
+    send(profileEvent('nk_tokyo'));
+
+    expect(await screen.findByText('192.0.2.2')).toBeInTheDocument();
+    expect(await within(reachabilitySection()).findByText(/出口信息已变化/)).toBeInTheDocument();
+    expect(reads).toBe(readsBefore + 1);
+    expect(profiles).toBe(profilesBefore + 1);
+  });
+
+  it('does not show the stale hint when profile_updated leaves the measured exit unchanged', async () => {
+    installBaseHandlers();
+    let reads = 0;
+    let profiles = 0;
+    server.use(
+      mockHttp.get('/api/v1/nodes/{key}/profile', ({ response }) => {
+        profiles += 1;
+        return response(200).json({
+          exit_ip: '192.0.2.1',
+          country: 'JP',
+          city: 'Tokyo',
+          asn: 1234,
+          org: 'org',
+          purity: { score: 98, label: 'clean', rules_version: 'v1', factors: [] },
+          updated_at: CHECKED,
+        });
+      }),
+      mockHttp.get('/api/v1/nodes/{key}/reachability', ({ response }) => {
+        reads += 1;
+        return response(200).json(
+          reachabilityFixture({ stale: false, stale_reason: null }),
+        );
+      }),
+    );
+
+    const send = captureStreamEvents();
+    const { queryClient } = renderDrawer(makeNode({ key: 'nk_tokyo', name: 'Tokyo 01' }));
+    renderRealtime(queryClient);
+
+    expect(await screen.findByText('192.0.2.1')).toBeInTheDocument();
+    expect(
+      await within(reachabilitySection()).findByText('入口返回了预期的未认证响应'),
+    ).toBeInTheDocument();
+    const readsBefore = reads;
+    const profilesBefore = profiles;
+
+    send(profileEvent('nk_tokyo'));
+    await waitFor(() => expect(reads).toBe(readsBefore + 1));
+    await waitFor(() => expect(profiles).toBe(profilesBefore + 1));
+    await flush();
+
+    expect(within(reachabilitySection()).queryByText(/出口信息已变化/)).toBeNull();
+    expect(
+      within(reachabilitySection()).getByText('入口返回了预期的未认证响应'),
+    ).toBeInTheDocument();
+  });
+
+  it('does not send a second POST when the check button is clicked twice', async () => {
+    installBaseHandlers();
+    const postGate = deferred();
+    let finished = false;
+    let posts = 0;
+    let reads = 0;
+    const id = 'op-double-click';
+    server.use(
+      mockHttp.get('/api/v1/nodes/{key}/reachability', ({ response }) => {
+        reads += 1;
+        return finished
+          ? response(200).json(reachabilityFixture())
+          : response(404).json(notFoundProblem);
+      }),
+      mockHttp.post('/api/v1/nodes/{key}/reachability-check', async ({ response }) => {
+        posts += 1;
+        await postGate.promise;
+        return response(202).json(makeOperation({ id, state: 'running' }), {
+          headers: { Location: `/api/v1/operations/${id}` },
+        });
+      }),
+      mockHttp.get('/api/v1/operations/{id}', ({ response }) =>
+        response(200).json(
+          finished
+            ? makeOperation({ id, state: 'succeeded', finished_at: CHECKED })
+            : makeOperation({ id, state: 'running' }),
+        ),
+      ),
+    );
+
+    renderDrawer(makeNode({ key: 'nk_tokyo', name: 'Tokyo 01' }));
+    const section = await screen.findByRole('region', { name: 'AI 入口可达性' });
+    await within(section).findByText(/尚未检测/);
+    const button = within(section).getByRole('button', { name: '检测 AI 入口' });
+
+    // Two clicks in the same tick, before React can paint the disabled state.
+    act(() => {
+      button.click();
+      button.click();
+    });
+    await waitFor(() => expect(posts).toBe(1));
+    await flush();
+    expect(posts).toBe(1);
+
+    finished = true;
+    await act(async () => {
+      postGate.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    expect(
+      await within(section).findByText('入口返回了预期的未认证响应'),
+    ).toBeInTheDocument();
+    expect(posts).toBe(1);
+    expect(reads).toBe(2);
   });
 });

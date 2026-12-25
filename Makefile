@@ -11,6 +11,11 @@ FRONTEND := frontend
 SINGBOX_TAGS ?= $(shell tr -d '\r\n' < backend/deploy/singbox-tags.txt)
 NODE_VERSION ?= $(shell tr -d '\r\n' < $(FRONTEND)/.nvmrc)
 GO_VERSION ?= $(shell sed -nE 's/^go ([0-9]+)\.([0-9]+).*/\1.\2/p' $(BACKEND)/go.mod | head -n1)
+# Go toolchain the API generator runs under. oapi-codegen's embedded
+# flate-compressed spec differs across Go toolchains, so it is pinned to the
+# backend/go.mod directive instead of a second hardcoded version (a patch-less
+# directive pins the minor version).
+GO_TOOLCHAIN ?= go$(shell sed -nE 's/^go ([0-9]+\.[0-9]+)(\.[0-9]+)?.*/\1\2/p' $(BACKEND)/go.mod | head -n1)
 
 # Image build/publish settings (override on the make command line).
 IMAGE ?= proxy-pool
@@ -32,7 +37,7 @@ GOPROXY ?= $(shell go env GOPROXY 2>/dev/null || true)
 .PHONY: check check-go check-web check-api gen-api e2e build build-web build-backend clean \
 	check-build-config check-skill image image-smoke
 
-check: check-go check-web
+check: check-go check-web check-api
 
 check-go:
 	cd $(BACKEND) && test -z "$$(gofmt -l .)" && go vet ./... && golangci-lint run && go run ./tools/archtest && go test -race -count=1 -short ./...
@@ -40,14 +45,23 @@ check-go:
 check-web:
 	cd $(FRONTEND) && $(PNPM) check
 
-# Regenerate the API types and fail if the checked-in output drifted.
+# check-api is read-only. The generator writes to stdout and `cmp` reads the
+# checked-in file, so local edits are never overwritten and the git index is
+# never consulted -- an unstaged-but-correct api/gen/api.gen.go passes.
+# CI calls check-go and check-api as separate steps, so it still generates once.
 check-api:
-	# Pin the generator toolchain to the go.mod Go version: oapi-codegen's
-	# embedded flate-compressed spec differs across Go toolchains.
-	cd $(BACKEND) && GOTOOLCHAIN=go1.26.0 go tool oapi-codegen -config api/oapi-codegen.yaml api/openapi.yaml && git diff --exit-code -- api/gen
+	@set -euo pipefail; \
+	cd $(BACKEND); \
+	if ! GOTOOLCHAIN=$(GO_TOOLCHAIN) go tool oapi-codegen -config api/oapi-codegen.yaml api/openapi.yaml | cmp - api/gen/api.gen.go; then \
+		echo "check-api: the generated output does not match api/gen/api.gen.go, or generation failed (see the message above)." >&2; \
+		echo "check-api: if the contract change is intended run 'make gen-api'; if backend/api/openapi.yaml is missing or invalid fix it first." >&2; \
+		exit 1; \
+	fi; \
+	echo "check-api: api/gen/api.gen.go matches the generator output (read-only)"
 
+# Regenerate the API types into the working tree.
 gen-api:
-	cd $(BACKEND) && GOTOOLCHAIN=go1.26.0 go tool oapi-codegen -config api/oapi-codegen.yaml api/openapi.yaml
+	cd $(BACKEND) && GOTOOLCHAIN=$(GO_TOOLCHAIN) go tool oapi-codegen -config api/oapi-codegen.yaml -o api/gen/api.gen.go api/openapi.yaml
 
 e2e:
 	cd $(BACKEND) && CGO_ENABLED=1 go test -tags e2e -race -count=1 -timeout 120s ./tests/e2e

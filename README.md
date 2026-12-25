@@ -35,11 +35,12 @@
 ## 快速开始
 
 ```bash
-# 全部检查（后端 + 前端；后端需 PATH 中有 golangci-lint）
+# 全部检查（后端 + 契约漂移 + 前端；后端需 PATH 中有 golangci-lint）
 make check
 
 # 单独运行
 PATH="$HOME/.local/bin:$PATH" make check-go   # gofmt/vet/lint/archtest/unit
+make check-api                                # 只读：生成器输出与 api/gen 逐字节比对
 make check-web                                # pnpm gen:check/lint/lint:deps/typecheck/test
 make e2e                                      # 真实适配器端到端（CGO_ENABLED=1，需 gcc）
 

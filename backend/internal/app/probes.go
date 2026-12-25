@@ -160,58 +160,43 @@ func (s *ProbeService) probeLimited(ctx context.Context, priority probePriority,
 	return s.prober.Probe(ctx, target, opts)
 }
 
-// probeOptions builds probe options from settings. The ordered target lists are
-// authoritative and the single-value settings mirror list[0]; both are filled so
-// the adapter never falls back to a stale default.
+// probeOptions builds probe options from settings. domain.NormalizeProbeURLs is
+// the last boundary where the legacy single-value settings (probe_latency_url /
+// probe_ip_url) become a one-element ordered list; after this point only ordered
+// lists reach the adapter, which never re-derives a priority rule from a single
+// value.
 func (s *ProbeService) probeOptions(settings domain.Settings) ProbeOptions {
-	latencyURLs := domain.NormalizeProbeURLs(settings.ProbeLatencyURLs, settings.ProbeLatencyURL)
-	ipURLs := domain.NormalizeProbeURLs(settings.ProbeIPURLs, settings.ProbeIPURL)
-	latencyURL := strings.TrimSpace(settings.ProbeLatencyURL)
-	if len(latencyURLs) > 0 {
-		latencyURL = latencyURLs[0]
-	}
-	ipURL := strings.TrimSpace(settings.ProbeIPURL)
-	if len(ipURLs) > 0 {
-		ipURL = ipURLs[0]
-	}
 	return ProbeOptions{
-		LatencyURL:  latencyURL,
-		LatencyURLs: latencyURLs,
-		IPURL:       ipURL,
-		IPURLs:      ipURLs,
+		LatencyURLs: domain.NormalizeProbeURLs(settings.ProbeLatencyURLs, settings.ProbeLatencyURL),
+		IPURLs:      domain.NormalizeProbeURLs(settings.ProbeIPURLs, settings.ProbeIPURL),
 		TimeoutMS:   settings.ProbeTimeoutMS,
 		Source:      "active",
 	}
 }
 
-// withoutProfile disables the exit-profile lookup for one probe. Clearing only
-// IPURL would leave IPURLs authoritative and the profile would still be fetched.
+// withoutProfile disables the exit-profile lookup for one probe by clearing the
+// profile group. The heartbeat group is left untouched and the shared slices of
+// the caller are never modified in place.
 func withoutProfile(opts ProbeOptions) ProbeOptions {
-	opts.IPURL = ""
 	opts.IPURLs = nil
 	return opts
 }
 
-// singleTargetOptions keeps only the highest-priority target of each probe group:
-// the heartbeat and the exit-profile groups each collapse to their first item
-// (list[0], or the single-value mirror when the list is empty), so fixed chains
-// and entry probes keep their existing single-target behavior — one heartbeat
-// target and one profile target. An empty group stays empty: no default target is
-// invented. The ordered fallback lists are reserved for node heartbeats (sweep),
-// recovery probes and auto/node chain candidate measurements.
+// singleTargetOptions keeps only the highest-priority target of each non-empty
+// probe group, so fixed chains and entry probes keep their existing
+// single-target behavior — one heartbeat target and one profile target. An empty
+// group stays empty: no default target is invented. Each shortened group is a
+// fresh one-element list, so the shared slices of the input options are never
+// overwritten in place. The ordered fallback lists are reserved for node
+// heartbeats (sweep), recovery probes and auto/node chain candidate
+// measurements.
 func singleTargetOptions(opts ProbeOptions) ProbeOptions {
-	heartbeat := strings.TrimSpace(opts.LatencyURL)
 	if len(opts.LatencyURLs) > 0 {
-		heartbeat = opts.LatencyURLs[0]
+		opts.LatencyURLs = []string{opts.LatencyURLs[0]}
 	}
-	opts.LatencyURL = heartbeat
-	opts.LatencyURLs = nil
-	profile := strings.TrimSpace(opts.IPURL)
 	if len(opts.IPURLs) > 0 {
-		profile = opts.IPURLs[0]
+		opts.IPURLs = []string{opts.IPURLs[0]}
 	}
-	opts.IPURL = profile
-	opts.IPURLs = nil
 	return opts
 }
 
@@ -219,24 +204,21 @@ func singleTargetOptions(opts ProbeOptions) ProbeOptions {
 // measurements. Every candidate in a round is measured against the same
 // heartbeat target: the chain's probe_url when set, otherwise only the first
 // global target (never the whole global fallback list), so candidates are never
-// compared against different sites within one round. Candidate measurements are
-// end-to-end latency only and skip the exit-profile lookup.
+// compared against different sites within one round. The override is a fresh
+// one-element list and never writes into the shared settings slice. Candidate
+// measurements are end-to-end latency only and skip the exit-profile lookup.
 func (s *ProbeService) chainCandidateProbeOptions(settings domain.Settings, chain domain.Chain) ProbeOptions {
-	opts := s.probeOptions(settings)
+	opts := withoutProfile(s.probeOptions(settings))
 	target := strings.TrimSpace(chain.ProbeURL)
 	if target == "" && len(opts.LatencyURLs) > 0 {
 		target = opts.LatencyURLs[0]
 	}
 	if target == "" {
-		target = strings.TrimSpace(opts.LatencyURL)
-	}
-	opts.LatencyURL = target
-	if target == "" {
 		opts.LatencyURLs = nil
 	} else {
 		opts.LatencyURLs = []string{target}
 	}
-	return withoutProfile(opts)
+	return opts
 }
 
 // probeTargetLabel returns a log-safe label for a probe target: scheme, host

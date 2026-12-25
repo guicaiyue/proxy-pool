@@ -34,7 +34,7 @@ func TestProbeChainCandidateUsesTagDialer(t *testing.T) {
 	p := &Prober{Dialers: &RuntimeDialers{Tags: dialer}}
 	tag := "ac:20:1:0"
 	out, err := p.Probe(context.Background(), app.ProbeTarget{Kind: app.ProbeTargetChainCandidate, ChainID: 20, Tag: tag}, app.ProbeOptions{
-		LatencyURL: srv.URL + "/generate_204", TimeoutMS: 3000, Source: "active",
+		LatencyURLs: []string{srv.URL + "/generate_204"}, TimeoutMS: 3000, Source: "active",
 	})
 	if err != nil {
 		t.Fatalf("Probe chain candidate: %v", err)
@@ -48,7 +48,7 @@ func TestProbeChainCandidateUsesTagDialer(t *testing.T) {
 
 	// A candidate target without a tag is rejected by the runtime dialer.
 	out, err = p.Probe(context.Background(), app.ProbeTarget{Kind: app.ProbeTargetChainCandidate}, app.ProbeOptions{
-		LatencyURL: srv.URL + "/generate_204", TimeoutMS: 1000,
+		LatencyURLs: []string{srv.URL + "/generate_204"}, TimeoutMS: 1000,
 	})
 	if err != nil || out.OK || !strings.Contains(out.Error, "tag is empty") {
 		t.Fatalf("empty candidate tag outcome = %+v, err=%v", out, err)

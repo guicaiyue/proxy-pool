@@ -127,14 +127,16 @@ func (s *memStore) SetChainHealth(ctx context.Context, chainID int64, health dom
 	}
 	return domain.ErrNotFound
 }
-func (s *memStore) SetChainCandidatesUpdatedAt(ctx context.Context, chainID int64, at time.Time) error {
+
+// setChainCandidatesUpdatedAt is a test fixture that pre-seeds a chain's last
+// candidate refresh time. The Store interface no longer exposes a standalone
+// setter: production code writes the time together with the candidates in one
+// ReplaceChainCandidates transaction.
+func (s *memStore) setChainCandidatesUpdatedAt(ctx context.Context, chainID int64, at time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.chains {
 		if s.chains[i].ID == chainID {
-			if at.IsZero() {
-				at = time.Now().UTC()
-			}
 			v := at
 			s.chains[i].CandidatesUpdatedAt = &v
 			return nil
@@ -142,7 +144,10 @@ func (s *memStore) SetChainCandidatesUpdatedAt(ctx context.Context, chainID int6
 	}
 	return domain.ErrNotFound
 }
-func (s *memStore) ReplaceChainCandidates(ctx context.Context, chainID int64, candidates []domain.ChainCandidate) error {
+func (s *memStore) ReplaceChainCandidates(ctx context.Context, chainID int64, candidates []domain.ChainCandidate, refreshedAt *time.Time) error {
+	if refreshedAt != nil && refreshedAt.IsZero() {
+		return domain.ErrInvalid
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	found := false
@@ -179,6 +184,15 @@ func (s *memStore) ReplaceChainCandidates(ctx context.Context, chainID int64, ca
 		out[i] = c
 	}
 	s.candidates[chainID] = out
+	if refreshedAt != nil {
+		v := *refreshedAt
+		for i := range s.chains {
+			if s.chains[i].ID == chainID {
+				s.chains[i].CandidatesUpdatedAt = &v
+				break
+			}
+		}
+	}
 	return nil
 }
 func (s *memStore) ListChainCandidates(ctx context.Context, chainID int64) ([]domain.ChainCandidate, error) {

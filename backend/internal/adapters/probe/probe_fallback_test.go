@@ -2,10 +2,13 @@ package probe
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -141,8 +144,15 @@ func TestProbeHeartbeatFallsBackAfterFailure(t *testing.T) {
 	if !out.OK || out.LatencyTargetIndex != 2 || out.LatencyAttempts != 2 || out.LatencyFallbacks != 1 {
 		t.Fatalf("fallback outcome = %+v", out)
 	}
+	if out.LatencyURL != srv.URL+"/hb/ok" || out.LatencyMS < 1 {
+		t.Fatalf("fallback target/latency = %q/%d, want the backup target with a measured latency", out.LatencyURL, out.LatencyMS)
+	}
 	if out.LatencyExhausted != 0 || out.FailedStage != "" {
 		t.Fatalf("successful fallback reported failure: %+v", out)
+	}
+	// No profile list was configured: no profile request and no failure stage.
+	if out.ExitProfile != nil || out.ProfileAttempts != 0 || out.ProfileExhausted != 0 {
+		t.Fatalf("empty profile list sent a request: %+v", out)
 	}
 	if srv.hitCount(t, "/hb/bad") != 1 || srv.hitCount(t, "/hb/ok") != 1 {
 		t.Fatalf("hits = bad:%d ok:%d", srv.hitCount(t, "/hb/bad"), srv.hitCount(t, "/hb/ok"))
@@ -241,7 +251,7 @@ func TestProbeAlreadyCanceledContext(t *testing.T) {
 	cancel()
 	out, err := newFallbackProber().Probe(ctx,
 		app.ProbeTarget{Kind: app.ProbeTargetNode, NodeKey: "nk_a"},
-		app.ProbeOptions{LatencyURL: "https://probe.invalid/204", TimeoutMS: 1000})
+		app.ProbeOptions{LatencyURLs: []string{"https://probe.invalid/204"}, TimeoutMS: 1000})
 	if err != nil {
 		t.Fatalf("Probe: %v", err)
 	}
@@ -255,9 +265,9 @@ func TestProbeProfileFallsBackOnInvalidIP(t *testing.T) {
 	out, err := newFallbackProber().Probe(context.Background(),
 		app.ProbeTarget{Kind: app.ProbeTargetNode, NodeKey: "nk_a"},
 		app.ProbeOptions{
-			LatencyURL: srv.URL + "/hb/ok",
-			IPURLs:     []string{srv.URL + "/ip/invalid", srv.URL + "/ip/json"},
-			TimeoutMS:  3000,
+			LatencyURLs: []string{srv.URL + "/hb/ok"},
+			IPURLs:      []string{srv.URL + "/ip/invalid", srv.URL + "/ip/json"},
+			TimeoutMS:   3000,
 		})
 	if err != nil {
 		t.Fatalf("Probe: %v", err)
@@ -278,9 +288,9 @@ func TestProbeProfilePlainTextIP(t *testing.T) {
 	out, err := newFallbackProber().Probe(context.Background(),
 		app.ProbeTarget{Kind: app.ProbeTargetNode, NodeKey: "nk_a"},
 		app.ProbeOptions{
-			LatencyURL: srv.URL + "/hb/ok",
-			IPURLs:     []string{srv.URL + "/ip/plain"},
-			TimeoutMS:  3000,
+			LatencyURLs: []string{srv.URL + "/hb/ok"},
+			IPURLs:      []string{srv.URL + "/ip/plain"},
+			TimeoutMS:   3000,
 		})
 	if err != nil {
 		t.Fatalf("Probe: %v", err)
@@ -298,9 +308,9 @@ func TestProbeProfileFailureKeepsHeartbeatSuccess(t *testing.T) {
 	out, err := newFallbackProber().Probe(context.Background(),
 		app.ProbeTarget{Kind: app.ProbeTargetNode, NodeKey: "nk_a"},
 		app.ProbeOptions{
-			LatencyURL: srv.URL + "/hb/ok",
-			IPURLs:     []string{srv.URL + "/ip/error", srv.URL + "/ip/invalid"},
-			TimeoutMS:  2000,
+			LatencyURLs: []string{srv.URL + "/hb/ok"},
+			IPURLs:      []string{srv.URL + "/ip/error", srv.URL + "/ip/invalid"},
+			TimeoutMS:   2000,
 		})
 	if err != nil {
 		t.Fatalf("Probe: %v", err)
@@ -342,7 +352,7 @@ func TestProbeInvalidCandidateURLIsAnInputError(t *testing.T) {
 		t.Fatal("non-http latency target accepted")
 	}
 	if _, err := p.Probe(context.Background(), app.ProbeTarget{Kind: app.ProbeTargetNode},
-		app.ProbeOptions{LatencyURL: srv.URL + "/hb/ok", IPURLs: []string{"nope"}, TimeoutMS: 1000}); err == nil {
+		app.ProbeOptions{LatencyURLs: []string{srv.URL + "/hb/ok"}, IPURLs: []string{"nope"}, TimeoutMS: 1000}); err == nil {
 		t.Fatal("invalid ip target accepted")
 	}
 }
@@ -353,7 +363,7 @@ func TestProbeSingleTargetKeepsConfiguredTimeout(t *testing.T) {
 	// still be measured successfully under a 2s timeout.
 	out, err := newFallbackProber().Probe(context.Background(),
 		app.ProbeTarget{Kind: app.ProbeTargetNode, NodeKey: "nk_a"},
-		app.ProbeOptions{LatencyURL: srv.URL + "/hb/slow", TimeoutMS: 2000})
+		app.ProbeOptions{LatencyURLs: []string{srv.URL + "/hb/slow"}, TimeoutMS: 2000})
 	if err != nil {
 		t.Fatalf("Probe: %v", err)
 	}
@@ -366,9 +376,9 @@ func TestProbeSingleTargetKeepsConfiguredTimeout(t *testing.T) {
 }
 
 // Fixed chain and entry probes keep their existing single-target behavior: the
-// app layer hands them nil lists plus the highest-priority heartbeat and profile
-// targets, so they issue exactly one request per group and never walk the
-// fallback lists.
+// app layer hands them one-element heartbeat and profile lists holding the
+// highest-priority target, so they issue exactly one request per group and never
+// walk the fallback lists.
 func TestProbeSingleTargetPathsIssueOneRequest(t *testing.T) {
 	srv := newFallbackServer(t)
 	first := srv.URL + "/hb/ok"
@@ -376,7 +386,7 @@ func TestProbeSingleTargetPathsIssueOneRequest(t *testing.T) {
 
 	out, err := newFallbackProber().Probe(context.Background(),
 		app.ProbeTarget{Kind: app.ProbeTargetChain, ChainID: 7},
-		app.ProbeOptions{LatencyURLs: nil, LatencyURL: first, IPURLs: nil, IPURL: profile, TimeoutMS: 2000})
+		app.ProbeOptions{LatencyURLs: []string{first}, IPURLs: []string{profile}, TimeoutMS: 2000})
 	if err != nil {
 		t.Fatalf("fixed chain probe: %v", err)
 	}
@@ -414,7 +424,7 @@ func TestProbeSingleTargetPathsIssueOneRequest(t *testing.T) {
 			Kind: app.ProbeTargetEntry, EntryID: 3, ListenHost: "127.0.0.1", Port: port,
 			Username: "entryuser", Password: "entrypass",
 		},
-		app.ProbeOptions{LatencyURLs: nil, LatencyURL: first, IPURLs: nil, IPURL: profile, TimeoutMS: 2000})
+		app.ProbeOptions{LatencyURLs: []string{first}, IPURLs: []string{profile}, TimeoutMS: 2000})
 	if err != nil {
 		t.Fatalf("entry probe: %v", err)
 	}
@@ -435,5 +445,114 @@ func TestProbeSingleTargetPathsIssueOneRequest(t *testing.T) {
 	}
 	if got := srv.hitCount(t, "/ip/plain"); got != 0 {
 		t.Fatalf("entry probe requested a backup profile target %d times, want 0", got)
+	}
+}
+
+// TestProbeHeartbeatAndProfileFollowConfiguredOrder pins the exact request
+// sequence of both groups: heartbeat targets are tried in list order until the
+// first 200/204, then the profile targets in list order until the first valid
+// exit IP. Every target is requested exactly once.
+func TestProbeHeartbeatAndProfileFollowConfiguredOrder(t *testing.T) {
+	var mu sync.Mutex
+	var order []string
+	record := func(path string) {
+		mu.Lock()
+		defer mu.Unlock()
+		order = append(order, path)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/hb/first", func(w http.ResponseWriter, r *http.Request) {
+		record("/hb/first")
+		w.WriteHeader(http.StatusBadGateway)
+	})
+	mux.HandleFunc("/hb/second", func(w http.ResponseWriter, r *http.Request) {
+		record("/hb/second")
+		w.WriteHeader(http.StatusBadGateway)
+	})
+	mux.HandleFunc("/hb/third", func(w http.ResponseWriter, r *http.Request) {
+		record("/hb/third")
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/ip/fail", func(w http.ResponseWriter, r *http.Request) {
+		record("/ip/fail")
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	mux.HandleFunc("/ip/invalid", func(w http.ResponseWriter, r *http.Request) {
+		record("/ip/invalid")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ip":"not-an-ip"}`)
+	})
+	mux.HandleFunc("/ip/good", func(w http.ResponseWriter, r *http.Request) {
+		record("/ip/good")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ip":"198.51.100.9"}`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	out, err := newFallbackProber().Probe(context.Background(),
+		app.ProbeTarget{Kind: app.ProbeTargetNode, NodeKey: "nk_a"},
+		app.ProbeOptions{
+			LatencyURLs: []string{srv.URL + "/hb/first", srv.URL + "/hb/second", srv.URL + "/hb/third"},
+			IPURLs:      []string{srv.URL + "/ip/fail", srv.URL + "/ip/invalid", srv.URL + "/ip/good"},
+			TimeoutMS:   3000,
+		})
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if !out.OK || out.LatencyTargetIndex != 3 || out.LatencyAttempts != 3 || out.LatencyFallbacks != 2 ||
+		out.LatencyURL != srv.URL+"/hb/third" || out.LatencyExhausted != 0 || out.FailedStage != "" {
+		t.Fatalf("heartbeat fallback outcome = %+v", out)
+	}
+	if out.ExitProfile == nil || out.ExitProfile.ExitIP != "198.51.100.9" ||
+		out.ProfileTargetIndex != 3 || out.ProfileAttempts != 3 || out.ProfileFallbacks != 2 ||
+		out.ProfileURL != srv.URL+"/ip/good" || out.ProfileExhausted != 0 {
+		t.Fatalf("profile fallback outcome = %+v", out)
+	}
+	want := []string{"/hb/first", "/hb/second", "/hb/third", "/ip/fail", "/ip/invalid", "/ip/good"}
+	mu.Lock()
+	got := append([]string(nil), order...)
+	mu.Unlock()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("request order = %#v, want %#v", got, want)
+	}
+}
+
+// recordingDialProvider records the addresses the prober dials and fails every
+// dial immediately, so no network access is needed to observe the chosen target.
+type recordingDialProvider struct {
+	mu      sync.Mutex
+	addrs   []string
+	dialErr error
+}
+
+func (p *recordingDialProvider) DialerFor(context.Context, app.ProbeTarget) (DialFunc, error) {
+	return func(_ context.Context, _ string, address string) (net.Conn, error) {
+		p.mu.Lock()
+		p.addrs = append(p.addrs, address)
+		p.mu.Unlock()
+		return nil, p.dialErr
+	}, nil
+}
+
+// An empty heartbeat list keeps the adapter default target instead of sending
+// no request.
+func TestProbeEmptyHeartbeatListUsesDefaultTarget(t *testing.T) {
+	provider := &recordingDialProvider{dialErr: errors.New("test dial refused")}
+	p := &Prober{Dialers: provider}
+	out, err := p.Probe(context.Background(),
+		app.ProbeTarget{Kind: app.ProbeTargetNode, NodeKey: "nk_a"},
+		app.ProbeOptions{TimeoutMS: 500})
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if out.OK || out.LatencyAttempts != 1 || out.LatencyExhausted != 1 || out.FailedStage != app.ProbeStageLatency {
+		t.Fatalf("default-target outcome = %+v", out)
+	}
+	provider.mu.Lock()
+	addrs := append([]string(nil), provider.addrs...)
+	provider.mu.Unlock()
+	if !reflect.DeepEqual(addrs, []string{"www.gstatic.com:443"}) {
+		t.Fatalf("dial addresses = %#v, want only the default heartbeat target", addrs)
 	}
 }

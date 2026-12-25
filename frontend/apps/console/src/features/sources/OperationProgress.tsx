@@ -2,10 +2,10 @@ import { useEffect, useRef } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   describeError,
-  operationQueryOptions,
   type Operation,
   type OperationState,
 } from './api';
+import { isTerminalOperationState, operationQueryOptions } from '../../shared/operations';
 import { Badge, type Tone } from './ui';
 
 const STATE_LABEL: Record<OperationState, string> = {
@@ -25,10 +25,11 @@ const STATE_TONE: Record<OperationState, Tone> = {
 };
 
 /**
- * Poll ONE operation (`GET /api/v1/operations/{id}`, 1s interval) until it
- * reaches a terminal state, then report it once through `onTerminal`.
- * The caller is expected to seed the operation returned by a 202 response
- * into the query cache so an already-terminal operation needs no extra GET.
+ * Poll ONE operation through the shared operation query rule (see
+ * `shared/operations.ts`) until it reaches a terminal state, then report it
+ * once through `onTerminal`. The caller is expected to seed the operation
+ * returned by a 202 response into the shared detail key so an already-terminal
+ * operation is usable before any GET answers.
  */
 export function OperationProgress({
   operationId,
@@ -50,13 +51,7 @@ export function OperationProgress({
 
   useEffect(() => {
     if (!operation) return;
-    if (
-      operation.state !== 'succeeded' &&
-      operation.state !== 'failed' &&
-      operation.state !== 'canceled'
-    ) {
-      return;
-    }
+    if (!isTerminalOperationState(operation.state)) return;
     if (handledRef.current === operation.id) return;
     handledRef.current = operation.id;
     onTerminalRef.current?.(operation);

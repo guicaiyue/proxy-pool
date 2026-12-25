@@ -7,16 +7,24 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
-// ReplaceChainCandidates upserts the active candidate paths for an auto chain.
+// ReplaceChainCandidates upserts the active candidate paths for a chain.
 // Candidates are matched by (chain_id, path_key), so candidate IDs and health
 // rows for paths that remain keep their identity. Paths absent from candidates
 // are removed; their health rows are retained for a later re-add and are
 // removed only when the chain itself is deleted.
-func (s *Store) ReplaceChainCandidates(ctx context.Context, chainID int64, candidates []domain.ChainCandidate) error {
+//
+// When refreshedAt is non-nil the chain's candidates_updated_at is written in
+// the same transaction as the candidate rows: a failed timestamp write rolls
+// back the whole replacement, leaving the previous candidates, refresh time
+// and health intact. A nil refreshedAt skips the timestamp update. The caller
+// supplies the time (the app passes its injected clock); a non-nil zero time is
+// rejected instead of falling back to the store clock.
+func (s *Store) ReplaceChainCandidates(ctx context.Context, chainID int64, candidates []domain.ChainCandidate, refreshedAt *time.Time) error {
 	normalized := make([]domain.ChainCandidate, len(candidates))
 	seenPath := make(map[string]struct{}, len(candidates))
 	seenSlot := make(map[int]struct{}, len(candidates))
@@ -44,6 +52,9 @@ func (s *Store) ReplaceChainCandidates(ctx context.Context, chainID int64, candi
 		c.ChainID = chainID
 		c.Active = true
 		normalized[i] = c
+	}
+	if refreshedAt != nil && refreshedAt.IsZero() {
+		return fmt.Errorf("%w: candidate refresh time must not be zero", domain.ErrInvalid)
 	}
 
 	return s.inTxOrSelf(ctx, func(tx *Store) error {
@@ -112,6 +123,17 @@ func (s *Store) ReplaceChainCandidates(ctx context.Context, chainID int64, candi
 					updated_at = excluded.updated_at`,
 				chainID, c.Slot, string(hopsRaw), c.PathKey, now, now); err != nil {
 				return mapDBErr(err)
+			}
+		}
+		if refreshedAt != nil {
+			res, err := tx.w.ExecContext(ctx, `UPDATE chains SET candidates_updated_at=? WHERE id=?`, fmtTime(*refreshedAt), chainID)
+			if err != nil {
+				return mapDBErr(err)
+			}
+			if n, err := res.RowsAffected(); err != nil {
+				return mapDBErr(err)
+			} else if n == 0 {
+				return domain.ErrNotFound
 			}
 		}
 		return nil

@@ -58,6 +58,27 @@ type CatalogService struct {
 	engineSvc   *EngineService
 	nodeFlights *nodeChainProbeCoordinator
 
+	// publishMu serializes every policy publication: reading the policy and
+	// handing that read to the runtime (SetPolicy + recordExitSnapshot) happen
+	// inside one ordered section, so a round that read an older catalog cannot
+	// publish after a round that read a newer one. It is taken by
+	// publishCurrentPolicy (Refresh's first publish and PublishPolicy) and by
+	// EngineService.reconcile from the policy build through the spec hand-off
+	// (async enqueue or synchronous Apply).
+	//
+	// It is a publication-order lock, not a cross-table transaction: read paths
+	// (Snapshot, NodeStatus, BuildPolicy, ordinary probes) never take it,
+	// candidate writes and probe rounds run outside it, and a catalog edit can
+	// still land between two rounds. Nothing called while it is held (store
+	// reads, the runtime's SetPolicy/SetHealth/SetQuality/BuildSpec/Apply/
+	// RequestReconcile, the event bus) calls back into a publisher, so it
+	// cannot deadlock with itself; see EngineService.reconcile for the
+	// reconcile-side section. A waiting publisher is not cancelable while it
+	// waits for the lock, and a holder blocked in a store read or a synchronous
+	// Apply keeps the lock until that call returns (or its context cancels the
+	// call): that is the intended serialization, not a deadlock.
+	publishMu sync.Mutex
+
 	nodeRefreshMu sync.Mutex
 	nodeCatalogFP string
 
@@ -112,9 +133,24 @@ type exitSignature struct {
 
 // BuildPolicy builds the policy snapshot from the store.
 func (c *CatalogService) BuildPolicy(ctx context.Context) (domain.PolicySnapshot, error) {
+	snap, _, err := c.buildPolicyRound(ctx)
+	return snap, err
+}
+
+// buildPolicyRound builds one policy snapshot and returns the node configs that
+// snapshot's routes were derived from, so a caller that also compiles the engine
+// spec (the reconcile) uses the exact inputs of that build instead of reading
+// the node table a second time and risking a mix of two generations.
+//
+// The configs are build input only: they are not part of the public snapshot,
+// the revision or the logs, and nothing here assumes the reads are
+// transactional. A concurrent catalog edit can still land between this read and
+// the next round; the paired configs only guarantee that one round's policy and
+// engine spec describe the same node catalog.
+func (c *CatalogService) buildPolicyRound(ctx context.Context) (domain.PolicySnapshot, []domain.NodeConfig, error) {
 	entries, err := c.store.ListEntries(ctx)
 	if err != nil {
-		return domain.PolicySnapshot{}, mapStoreErr(err)
+		return domain.PolicySnapshot{}, nil, mapStoreErr(err)
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].ID < entries[j].ID })
 
@@ -122,7 +158,7 @@ func (c *CatalogService) BuildPolicy(ctx context.Context) (domain.PolicySnapshot
 	for _, e := range entries {
 		list, err := c.store.ListAccounts(ctx, e.ID)
 		if err != nil {
-			return domain.PolicySnapshot{}, mapStoreErr(err)
+			return domain.PolicySnapshot{}, nil, mapStoreErr(err)
 		}
 		accounts = append(accounts, list...)
 	}
@@ -135,7 +171,7 @@ func (c *CatalogService) BuildPolicy(ctx context.Context) (domain.PolicySnapshot
 
 	chains, err := c.store.ListChains(ctx)
 	if err != nil {
-		return domain.PolicySnapshot{}, mapStoreErr(err)
+		return domain.PolicySnapshot{}, nil, mapStoreErr(err)
 	}
 	sort.Slice(chains, func(i, j int) bool { return chains[i].ID < chains[j].ID })
 	for i := range chains {
@@ -144,20 +180,20 @@ func (c *CatalogService) BuildPolicy(ctx context.Context) (domain.PolicySnapshot
 		}
 		candidates, err := c.store.ListChainCandidates(ctx, chains[i].ID)
 		if err != nil {
-			return domain.PolicySnapshot{}, mapStoreErr(err)
+			return domain.PolicySnapshot{}, nil, mapStoreErr(err)
 		}
 		chains[i].Candidates = candidates
 	}
 
 	zones, err := c.store.ListZones(ctx)
 	if err != nil {
-		return domain.PolicySnapshot{}, mapStoreErr(err)
+		return domain.PolicySnapshot{}, nil, mapStoreErr(err)
 	}
 	sort.Slice(zones, func(i, j int) bool { return zones[i].Country < zones[j].Country })
 
 	configs, err := c.store.ListNodeConfigs(ctx)
 	if err != nil {
-		return domain.PolicySnapshot{}, mapStoreErr(err)
+		return domain.PolicySnapshot{}, nil, mapStoreErr(err)
 	}
 	routes := nodeRoutesFromConfigs(configs)
 	sort.Slice(routes, func(i, j int) bool { return routes[i].Key < routes[j].Key })
@@ -172,10 +208,10 @@ func (c *CatalogService) BuildPolicy(ctx context.Context) (domain.PolicySnapshot
 	}
 	rev, err := policyRevision(snap)
 	if err != nil {
-		return domain.PolicySnapshot{}, InternalError("compute policy revision", err)
+		return domain.PolicySnapshot{}, nil, InternalError("compute policy revision", err)
 	}
 	snap.Revision = rev
-	return snap, nil
+	return snap, configs, nil
 }
 
 func policyRevision(snap domain.PolicySnapshot) (string, error) {
@@ -318,12 +354,9 @@ func (c *CatalogService) Refresh(ctx context.Context) error {
 	// Refresh node-chain candidates when the node catalog changed. This does
 	// not call Refresh recursively; the current pass publishes the result.
 	c.refreshNodeChainCandidatesForCatalog(ctx)
-	snap, err := c.BuildPolicy(ctx)
-	if err != nil {
+	if err := c.publishCurrentPolicy(ctx); err != nil {
 		return err
 	}
-	c.engine.SetPolicy(snap)
-	c.recordExitSnapshot(snap)
 	// The three state pushes below fail independently: a quality-table failure
 	// must not skip path health, the auto-chain tolerance update or node-chain
 	// selection evaluation. Their errors are reported through the rate-limited
@@ -539,17 +572,34 @@ func (c *CatalogService) QualityRead() domain.QualityRead {
 	return out
 }
 
-// PublishPolicy publishes the current policy snapshot only.
-func (c *CatalogService) PublishPolicy(ctx context.Context) error {
-	if c.engine == nil {
-		return nil
-	}
+// publishCurrentPolicy reads the current policy and hands that snapshot to the
+// runtime as one ordered section under publishMu, together with the exit
+// snapshot routing sees. Every policy publisher (Refresh's first publish,
+// PublishPolicy and therefore the exit-profile retry, and
+// EngineService.reconcile) takes the same lock, so an older read can never be
+// published after a newer one. Callers must not already hold publishMu: the
+// lock is not reentrant. Read paths (BuildPolicy, Snapshot, probes) do not take
+// it.
+func (c *CatalogService) publishCurrentPolicy(ctx context.Context) error {
+	c.publishMu.Lock()
+	defer c.publishMu.Unlock()
 	snap, err := c.BuildPolicy(ctx)
 	if err != nil {
 		return err
 	}
 	c.engine.SetPolicy(snap)
 	c.recordExitSnapshot(snap)
+	return nil
+}
+
+// PublishPolicy publishes the current policy snapshot only.
+func (c *CatalogService) PublishPolicy(ctx context.Context) error {
+	if c.engine == nil {
+		return nil
+	}
+	if err := c.publishCurrentPolicy(ctx); err != nil {
+		return err
+	}
 	_ = c.pushPathHealthState(ctx, true)
 	return nil
 }
@@ -807,7 +857,10 @@ func (c *CatalogService) NodeChainHops(ctx context.Context, chainID int64) ([]do
 
 // refreshNodeChainCandidatesForCatalog regenerates candidates for enabled
 // node chains when the node catalog fingerprint changed. Candidate sets are
-// stable for the same node catalog, so this converges after one pass.
+// stable for the same node catalog, so this converges after one pass. Each
+// successful replacement commits the candidates and the catalog clock's
+// refresh time in one transaction; a failed chain leaves the fingerprint
+// unrecorded so the next Refresh retries it.
 func (c *CatalogService) refreshNodeChainCandidatesForCatalog(ctx context.Context) {
 	chains, err := c.store.ListChains(ctx)
 	if err != nil {
@@ -834,11 +887,12 @@ func (c *CatalogService) refreshNodeChainCandidatesForCatalog(ctx context.Contex
 		return
 	}
 	hadErr := false
+	now := c.clock.Now()
 	for _, ch := range chains {
 		if ch.Mode != domain.ChainModeNode || !ch.Enabled {
 			continue
 		}
-		if _, err := replaceNodeChainCandidates(ctx, c.store, ch); err != nil {
+		if _, err := replaceNodeChainCandidates(ctx, c.store, ch, now); err != nil {
 			hadErr = true
 		}
 	}

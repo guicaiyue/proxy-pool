@@ -40,7 +40,9 @@ func replaceAutoChainCandidates(ctx context.Context, store Store, chain domain.C
 		return false, mapStoreErr(err)
 	}
 	changed := !sameAutoChainCandidates(old, candidates)
-	if err := store.ReplaceChainCandidates(ctx, chain.ID, candidates); err != nil {
+	// Auto candidate refreshes never touch candidates_updated_at; that field
+	// records the last successful node candidate refresh only.
+	if err := store.ReplaceChainCandidates(ctx, chain.ID, candidates, nil); err != nil {
 		return false, mapStoreErr(err)
 	}
 	return changed, nil

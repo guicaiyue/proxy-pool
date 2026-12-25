@@ -116,11 +116,15 @@ type Store interface {
 	UpdateChain(ctx context.Context, id int64, expectRevision string, mutate func(*domain.Chain) error) (domain.Chain, error)
 	DeleteChain(ctx context.Context, id int64, expectRevision string) error
 	SetChainHealth(ctx context.Context, chainID int64, health domain.Health) error
-	// SetChainCandidatesUpdatedAt records the last candidate refresh time.
-	// A zero at uses the store's current UTC clock.
-	SetChainCandidatesUpdatedAt(ctx context.Context, chainID int64, at time.Time) error
-	// Auto-chain candidates.
-	ReplaceChainCandidates(ctx context.Context, chainID int64, candidates []domain.ChainCandidate) error
+	// ReplaceChainCandidates replaces the active candidate paths of a chain.
+	// When refreshedAt is non-nil it also records the chain's last successful
+	// candidate refresh time, and both writes commit atomically in one store
+	// transaction: a failed timestamp write rolls the candidate changes back.
+	// A nil refreshedAt leaves the stored time untouched (auto refreshes and
+	// candidate clears); a non-nil zero time is invalid. Node callers always
+	// pass their injected clock time, even when the active path_key set is
+	// unchanged or the refreshed candidate list is empty.
+	ReplaceChainCandidates(ctx context.Context, chainID int64, candidates []domain.ChainCandidate, refreshedAt *time.Time) error
 	ListChainCandidates(ctx context.Context, chainID int64) ([]domain.ChainCandidate, error)
 	GetChainCandidateHealth(ctx context.Context, chainID int64) (domain.PathHealthIndex, error)
 	SetChainCandidateHealth(ctx context.Context, chainID int64, pathKey string, health domain.ChainCandidateHealth) error
@@ -236,6 +240,11 @@ type EngineInput struct {
 
 // EngineStatus is the active engine generation status.
 type EngineStatus struct {
+	// Pending reports that the runtime still has a reconcile target queued,
+	// building or waiting to retry, which may differ from the active
+	// generation described by the other fields. It is runtime-internal state
+	// for the app's reconcile short-circuit, never part of the API payload.
+	Pending    bool       `json:"-"`
 	Hash       string     `json:"hash"`
 	State      string     `json:"state"`
 	Generation int64      `json:"generation"`
@@ -443,16 +452,15 @@ type ProbeTarget struct {
 }
 
 // ProbeOptions configures how a probe measures latency and the exit profile.
+// Each target group is an ordered list the app layer has already selected; the
+// adapter executes exactly that order and never re-derives a business rule from
+// a single value. A single-target probe passes a one-element list. An empty
+// heartbeat list uses the adapter default (DefaultLatencyURL) and an empty
+// profile list sends no profile request.
 type ProbeOptions struct {
-	LatencyURL string
-	// LatencyURLs is the ordered heartbeat target list. When it is non-empty it
-	// is authoritative and LatencyURL mirrors its first item; an empty list
-	// falls back to LatencyURL and then to the adapter default.
+	// LatencyURLs is the ordered heartbeat target list.
 	LatencyURLs []string
-	IPURL       string
-	// IPURLs is the ordered exit-profile target list with the same
-	// list-authoritative rule. An empty list falls back to IPURL; no target at
-	// all means no profile request.
+	// IPURLs is the ordered exit-profile target list.
 	IPURLs    []string
 	TimeoutMS int
 	Source    string

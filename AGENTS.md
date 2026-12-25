@@ -26,8 +26,12 @@
 - 旧目录 `bin/`、`configs/`、`runtime/`、`tests/`、`tools/`、`.local/`、`.venv/` 与 `dev-screens/` 是旧实现残留/验证截图，不是本分支代码；不要删除或纳入构建（`.gitignore`/`.dockerignore` 已处理）。
 - 数据库/设置变更必须兼容迁移；DNS 优先级为节点 > 第一个非空来源 > 全局 > local，变更需使 `EngineHash` 改变。
 
-## 当前状态（2026-12-24）
+## 当前状态（2026-12-25）
 
+- **两轮改动已提交在 `rewrite/go`（未打 tag、未推送、未部署）**，基线 `678b0ef` + 本次提交：
+  - 第一轮七项精简（方案 `~/.codex/plans/proxy-pool-90fdec0/plan.md`）：端口表单模式规则、可达性任务与回读分离、契约检查只读、node 链候选去重、探测层只收有序列表、六处操作查询统一、协调阶段复用同次构建的节点配置。
+  - 第二轮六项（方案 `~/.codex/plans/proxy-pool-90fdec0/next-plan.md`，2026-12-25 完成）：所有策略发布共用一把发布锁（P1-A）、防抖撤销与待处理标志（P1-B）、候选与刷新时间同事务提交（P1-C）、慢刷新按最后成功刷新时间（P2-A）、检测任务归属发起节点与出口变化刷新（P2-B）、断言归位（P3）。`make check` 包含只读 `check-api`。
+  - 2026-12-25 验收：`make check`、`make check-build-config`、`make check-skill`、`make e2e`、`pnpm e2e`（23 passed / 2 skipped）、`make build`、`git diff --check`、`go test -race -count=3 ./internal/app ./internal/runtime ./internal/adapters/store` 全绿。
 - `v2026.12.23`（commit `294c838`）已提交、打 tag 并推送，且部署到 NAS：容器 `proxy-pool:v2026.12.23`，`/healthz` 200（version=v2026.12.23）、`/readyz` 200，`/api/v1/status` commit `294c838…`、engine ready；13 个条目全部 running，294 节点 / 2 来源，账号与 target 保留。
 - 本次上线内容：端口页账号侧边栏——编辑表单改为在被编辑账号自己的行里就地展开（原先插在列表上方，窄屏/滚动后点「编辑」表单位于视口外）；节点选择改为可搜索选择器，选项带地区/延迟/质量徽标、按延迟升序，悬停出详情；specify 账号目标只保留节点，去掉节点/链路选择。线上 584 宽实测选项显示 `JP/TW/HK` + `181 ms` + `95 · T1`，无链路控件、无横向溢出。
 - 升级前备份在 NAS：`data.backup-20261224-0155`、`.env.bak-20261224-0155`；回滚把 `.env` 的 `PROXY_POOL_TAG` 改回 `v2026.12.22`（必要时恢复数据备份），再 `docker compose --env-file .env -f docker-compose.yaml up -d`；旧镜像仍在 NAS 本地。

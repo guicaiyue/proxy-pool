@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
@@ -562,24 +561,6 @@ func (s *Store) UpdateChain(ctx context.Context, id int64, expectRevision string
 		return nil
 	})
 	return out, err
-}
-
-// SetChainCandidatesUpdatedAt records when a chain's candidate set was last
-// refreshed. It does not bump the chain revision. A zero at uses the store
-// clock (current UTC); the store also lets callers without an injected clock
-// (such as the candidate generator) reuse this method.
-func (s *Store) SetChainCandidatesUpdatedAt(ctx context.Context, chainID int64, at time.Time) error {
-	if at.IsZero() {
-		at = nowUTC()
-	}
-	res, err := s.w.ExecContext(ctx, `UPDATE chains SET candidates_updated_at=? WHERE id=?`, fmtTime(at), chainID)
-	if err != nil {
-		return mapDBErr(err)
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return domain.ErrNotFound
-	}
-	return nil
 }
 
 // DeleteChain removes a chain, clearing account targets and chain health.

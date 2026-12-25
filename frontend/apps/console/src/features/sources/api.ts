@@ -141,13 +141,6 @@ export async function approveSourceRun(sourceId: number, runId: number): Promise
   return apiClient.unwrap(result);
 }
 
-export async function getOperation(id: string): Promise<Operation> {
-  const result = await apiClient.raw.GET('/api/v1/operations/{id}', {
-    params: { path: { id } },
-  });
-  return apiClient.unwrap(result);
-}
-
 export const sourceKeys = {
   all: ['sources'] as const,
   lists: () => [...sourceKeys.all, 'list'] as const,
@@ -159,8 +152,6 @@ export const sourceKeys = {
     [...sourceKeys.detail(id), 'runs', params?.limit ?? null, params?.cursor ?? null] as const,
   run: (id: number, runId: number) => [...sourceKeys.detail(id), 'run', runId] as const,
 };
-
-export const operationQueryKey = (id: string) => ['operations', 'detail', id] as const;
 
 export function sourcesQueryOptions(params?: ListParams) {
   return queryOptions<SourceList>({
@@ -187,17 +178,5 @@ export function sourceRunQueryOptions(id: number, runId: number) {
   return queryOptions<SourceRun>({
     queryKey: sourceKeys.run(id, runId),
     queryFn: () => getSourceRun(id, runId),
-  });
-}
-
-export function operationQueryOptions(id: string) {
-  return queryOptions<Operation>({
-    queryKey: operationQueryKey(id),
-    queryFn: () => getOperation(id),
-    refetchInterval: (query) => {
-      const state = query.state.data?.state;
-      if (state === 'succeeded' || state === 'failed' || state === 'canceled') return false;
-      return 1000;
-    },
   });
 }

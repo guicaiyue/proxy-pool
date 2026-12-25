@@ -2,11 +2,11 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { useState } from 'react';
 import { formatTimestamp } from '../../shared/format/format';
+import { operationQueryKey } from '../../shared/operations';
 import {
   deleteSource,
   describeError,
   isPreconditionFailed,
-  operationQueryKey,
   patchSource,
   refreshSource,
   sourceKeys,

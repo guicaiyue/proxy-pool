@@ -10,8 +10,8 @@
     "./schema": "./src/schema.d.ts"
   },
   "scripts": {
-    "gen": "node ./scripts/gen.mjs",
-    "gen:check": "node ./scripts/gen-check.mjs",
+    "gen": "openapi-typescript ../../../backend/api/openapi.yaml -o src/schema.d.ts",
+    "gen:check": "openapi-typescript ../../../backend/api/openapi.yaml -o src/schema.d.ts --check",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest",
     "test:run": "vitest run"

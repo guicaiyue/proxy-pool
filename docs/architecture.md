@@ -108,8 +108,8 @@ tools/archtest           依赖方向 + 直接调用断言
    - **节点健康 sweep 稳态降耗（v3 Phase A）**：`ProbeService.Sweep` 按节点现有
      profile 选择探测选项。profile 新鲜且完整（`exit_ip` 非空、`network_type` 非空
      且非 `unknown`、至少一个 geo 标识 `country`/`asn`/`latitude`、`updated_at`
-     非零且不在未来）时跳过出口 IP/profile/geo 请求（`withoutProfile` 同时清空单值与
-     列表），只测延迟；
+     非零且不在未来）时跳过出口 IP/profile/geo 请求（`withoutProfile` 只清空画像
+     列表 `IPURLs`），只测延迟；
      既有 profile 保留、不写 `node_profiles`、不发 `node.profile_updated`，健康与
      tier 仍正常更新。新鲜度上限为 `min(probe_geo_ttl_s, 1h)`（`probe_geo_ttl_s<=0`
      视为总是刷新）；profile 缺失、不完整（例如 geo 失败导致 `network_type=unknown`

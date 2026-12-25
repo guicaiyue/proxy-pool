@@ -3,24 +3,22 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Badge, Button, StatusBadge } from '@proxy-pool/ui';
 import { formatTimestamp } from '../../../shared/format/format';
 import {
+  isTerminalOperationState,
+  operationQueryOptions,
+} from '../../../shared/operations';
+import {
   describeApiError,
   probeChain,
   refreshChainCandidates,
   type Chain,
   type ChainCandidate,
-  type Operation,
 } from '../api';
 import {
   landingChainsQueryOptions,
   nodeChainCandidatesQueryOptions,
   nodeQueryKeys,
-  operationQueryOptions,
 } from '../queries';
 import type { NodeRow } from '../model';
-
-function isTerminal(state: Operation['state']): boolean {
-  return state === 'succeeded' || state === 'failed' || state === 'canceled';
-}
 
 function currentPrefix(chain: Chain, nodeKey: string): string {
   if (chain.hops.length === 0) return '尚未选出候选';
@@ -88,15 +86,12 @@ function LandingChainItem({ chain, nodeKey }: { chain: Chain; nodeKey: string })
     onSuccess: (operation) => setActive({ id: operation.id, kind: 'probe' }),
     onError: (mutationError) => setError(`提交探测失败：${describeApiError(mutationError)}`),
   });
-  const operationQuery = useQuery({
-    ...operationQueryOptions(active?.id ?? ''),
-    enabled: active !== null,
-  });
+  const operationQuery = useQuery(operationQueryOptions(active?.id ?? null));
 
   useEffect(() => {
     if (!active || !operationQuery.data) return;
     const operation = operationQuery.data;
-    if (!isTerminal(operation.state) || handledRef.current === active.id) return;
+    if (!isTerminalOperationState(operation.state) || handledRef.current === active.id) return;
     handledRef.current = active.id;
     void queryClient.invalidateQueries({
       queryKey: nodeQueryKeys.chainCandidates(chain.id),
@@ -109,7 +104,7 @@ function LandingChainItem({ chain, nodeKey }: { chain: Chain; nodeKey: string })
 
   const operation = operationQuery.data;
   let terminalMessage: string | null = null;
-  if (active && operation && isTerminal(operation.state)) {
+  if (active && operation && isTerminalOperationState(operation.state)) {
     const failure = operation.error?.detail ?? operation.error?.code ?? '操作失败';
     if (active.kind === 'refresh') {
       terminalMessage =
@@ -133,7 +128,7 @@ function LandingChainItem({ chain, nodeKey }: { chain: Chain; nodeKey: string })
   const running =
     refreshMutation.isPending ||
     probeMutation.isPending ||
-    (active !== null && operation !== undefined && !isTerminal(operation.state));
+    (active !== null && operation !== undefined && !isTerminalOperationState(operation.state));
   const stats = candidatesQuery.data ? candidateStats(candidatesQuery.data) : null;
 
   return (

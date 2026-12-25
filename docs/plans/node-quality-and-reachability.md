@@ -195,7 +195,7 @@
 - `make e2e`：含新增 `backend/tests/e2e/reachability_e2e_test.go`（真实 sing-box 节点，4 目标各 1 次请求、经节点 4 条连接，检测前后 health/profile/quality/policy 与引擎代次不变）。
 - `cd frontend && pnpm e2e`：23 passed / 2 skipped。
 - `make check-build-config`（17 checks）、`make check-skill`（65 tests）。
-- 生成物：`make gen-api` 与 `pnpm gen` 连跑两次 sha256 一致（`make check-api` 在未提交工作树上必然 diff，按 §7 用两次生成比对代替）。
+- 生成物：`make gen-api` 与 `pnpm gen` 连跑两次 sha256 一致（`make check-api` 在未提交工作树上必然 diff，按 §7 用两次生成比对代替；**2026-12-24 起 `check-api` 改为只读 `cmp` 比对、不再看 git 索引，此限制已不存在，现状见 `docs/api.md`**）。
 
 **真实二进制空库实测（临时数据目录）**
 

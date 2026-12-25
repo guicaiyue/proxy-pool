@@ -1,8 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { useEffect } from 'react';
 import type { Operation, OperationState } from '../api';
-import { isTerminalOperationState } from '../model';
-import { operationQueryOptions } from '../queries';
+import { isTerminalOperationState, operationQueryOptions } from '../../../shared/operations';
 
 const STATE_LABELS: Record<OperationState, string> = {
   queued: '排队中',

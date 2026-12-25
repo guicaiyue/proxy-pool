@@ -1,5 +1,7 @@
 package: api
-output: api/gen/api.gen.go
+# No `output:` on purpose: the caller chooses where the generated code goes.
+# `make gen-api` passes -o api/gen/api.gen.go; `make check-api` leaves it on
+# stdout and compares it with the checked-in file (read-only).
 generate:
   models: true
   std-http-server: true

@@ -814,26 +814,15 @@ func (f *fakeStore) SetChainHealth(_ context.Context, chainID int64, health doma
 	return nil
 }
 
-func (f *fakeStore) SetChainCandidatesUpdatedAt(_ context.Context, chainID int64, at time.Time) error {
+func (f *fakeStore) ReplaceChainCandidates(_ context.Context, chainID int64, candidates []domain.ChainCandidate, refreshedAt *time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	rec, ok := f.chains[chainID]
 	if !ok {
 		return domain.ErrNotFound
 	}
-	if at.IsZero() {
-		at = time.Now().UTC()
-	}
-	v := at
-	rec.chain.CandidatesUpdatedAt = &v
-	return nil
-}
-
-func (f *fakeStore) ReplaceChainCandidates(_ context.Context, chainID int64, candidates []domain.ChainCandidate) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if _, ok := f.chains[chainID]; !ok {
-		return domain.ErrNotFound
+	if refreshedAt != nil && refreshedAt.IsZero() {
+		return domain.ErrInvalid
 	}
 	oldIDs := map[string]int64{}
 	for _, old := range f.candidates[chainID] {
@@ -859,6 +848,10 @@ func (f *fakeStore) ReplaceChainCandidates(_ context.Context, chainID int64, can
 		next[i] = c
 	}
 	f.candidates[chainID] = next
+	if refreshedAt != nil {
+		v := *refreshedAt
+		rec.chain.CandidatesUpdatedAt = &v
+	}
 	return nil
 }
 

@@ -74,10 +74,6 @@ export function operationStateTone(state: OperationState): BadgeTone {
   }
 }
 
-export function isTerminalOperation(state: OperationState): boolean {
-  return state === 'succeeded' || state === 'failed' || state === 'canceled';
-}
-
 export function errorListeners(listeners: readonly ListenerDiagnostic[]): ListenerDiagnostic[] {
   return listeners.filter((listener) => listener.state === 'error' || listener.error !== '');
 }

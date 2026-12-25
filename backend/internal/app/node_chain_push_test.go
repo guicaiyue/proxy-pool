@@ -129,7 +129,9 @@ func pushTestNodeChain(t *testing.T, store *memStore, name string, landing domai
 			PathKey: domain.NodeChainPathKey(chain.ID, landing, hops), Active: true,
 		})
 	}
-	if err := store.ReplaceChainCandidates(ctx, chain.ID, cands); err != nil {
+	// Health-push fixtures only seed candidate rows; they never stamp a refresh
+	// time (nil refreshedAt).
+	if err := store.ReplaceChainCandidates(ctx, chain.ID, cands, nil); err != nil {
 		t.Fatalf("ReplaceChainCandidates %s: %v", name, err)
 	}
 	return chain, cands

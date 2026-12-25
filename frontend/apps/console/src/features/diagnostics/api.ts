@@ -4,14 +4,12 @@ import type { Diagnostics, EngineStatus, Operation, StatusResponse } from './mod
 
 /** Diagnostics/status/engine refresh cadence; SSE events invalidate sooner. */
 export const DIAGNOSTICS_POLL_MS = 10_000;
-export const OPERATION_POLL_MS = 1000;
 
 export const diagnosticsKeys = {
   all: ['diagnostics'] as const,
   diagnostics: ['diagnostics', 'data'] as const,
   status: ['diagnostics', 'status'] as const,
   engine: ['diagnostics', 'engine'] as const,
-  operation: (id: string | null) => ['diagnostics', 'operation', id ?? 'none'] as const,
 };
 
 export async function fetchDiagnostics(): Promise<Diagnostics> {
@@ -26,13 +24,6 @@ export async function fetchStatus(): Promise<StatusResponse> {
 
 export async function fetchEngine(): Promise<EngineStatus> {
   const result = await apiClient.raw.GET('/api/v1/engine');
-  return apiClient.unwrap(result);
-}
-
-export async function fetchOperation(id: string): Promise<Operation> {
-  const result = await apiClient.raw.GET('/api/v1/operations/{id}', {
-    params: { path: { id } },
-  });
   return apiClient.unwrap(result);
 }
 
@@ -75,21 +66,3 @@ export const engineQueryOptions = queryOptions<EngineStatus>({
   queryFn: fetchEngine,
   ...pollOptions,
 });
-
-export function operationQueryOptions(id: string | null) {
-  return queryOptions<Operation>({
-    queryKey: diagnosticsKeys.operation(id),
-    queryFn: () => fetchOperation(id ?? ''),
-    enabled: id !== null,
-    staleTime: 0,
-    refetchInterval: (query) => {
-      if (!id) return false;
-      const state = query.state.data?.state;
-      if (state === 'queued' || state === 'running' || state === undefined) {
-        return OPERATION_POLL_MS;
-      }
-      return false;
-    },
-    refetchIntervalInBackground: false,
-  });
-}

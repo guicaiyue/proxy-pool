@@ -34,7 +34,8 @@ const (
 	DefaultTimeoutMS = 8000
 	// MaxProfileBytes caps the exit-profile response body.
 	MaxProfileBytes int64 = 64 << 10
-	// DefaultLatencyURL is a fallback when ProbeOptions.LatencyURL is empty.
+	// DefaultLatencyURL is the fallback heartbeat target when
+	// ProbeOptions.LatencyURLs is empty.
 	DefaultLatencyURL = "https://www.gstatic.com/generate_204"
 )
 
@@ -96,10 +97,11 @@ func (p *Prober) dialerFor(ctx context.Context, target app.ProbeTarget) (DialFun
 // only) and, when the heartbeat succeeded, collects the exit profile through the
 // first target that returns a valid exit IP.
 //
-// Candidates come from opts.LatencyURLs (ordered, authoritative) and fall back to
-// the single-value opts.LatencyURL when that list is empty; opts.IPURLs /
-// opts.IPURL follow the same rule, and no profile target at all means no profile
-// request.
+// The candidates are exactly the ordered lists the app layer selected:
+// opts.LatencyURLs for the heartbeat (DefaultLatencyURL when the list is empty)
+// and opts.IPURLs for the exit-profile group (an empty list means no profile
+// request). The adapter validates and executes those lists; it never re-derives
+// a priority rule of its own.
 //
 // The heartbeat and the profile lookup each own an independent budget of
 // opts.TimeoutMS (default DefaultTimeoutMS). Inside a group every attempt gets
@@ -115,13 +117,16 @@ func (p *Prober) Probe(ctx context.Context, target app.ProbeTarget, opts app.Pro
 	if timeout <= 0 {
 		timeout = DefaultTimeoutMS * time.Millisecond
 	}
-	latencyURLs := latencyTargets(opts)
+	latencyURLs := opts.LatencyURLs
+	if len(latencyURLs) == 0 {
+		latencyURLs = []string{DefaultLatencyURL}
+	}
 	for _, raw := range latencyURLs {
 		if _, err := parseHTTPURL(raw); err != nil {
 			return app.ProbeOutcome{}, fmt.Errorf("probe: latency url: %w", err)
 		}
 	}
-	profileURLs := profileTargets(opts)
+	profileURLs := opts.IPURLs
 	for _, raw := range profileURLs {
 		if _, err := parseHTTPURL(raw); err != nil {
 			return app.ProbeOutcome{}, fmt.Errorf("probe: ip url: %w", err)
@@ -241,22 +246,6 @@ func (p *Prober) Probe(ctx context.Context, target app.ProbeTarget, opts app.Pro
 	}
 	out.At = p.now()
 	return out, nil
-}
-
-// latencyTargets returns the ordered heartbeat candidates: the configured list
-// when non-empty, else the single-value mirror, else DefaultLatencyURL.
-func latencyTargets(opts app.ProbeOptions) []string {
-	urls := domain.NormalizeProbeURLs(opts.LatencyURLs, opts.LatencyURL)
-	if len(urls) == 0 {
-		return []string{DefaultLatencyURL}
-	}
-	return urls
-}
-
-// profileTargets returns the ordered exit-profile candidates. No configured
-// target means no profile request; there is no default exit-IP service.
-func profileTargets(opts app.ProbeOptions) []string {
-	return domain.NormalizeProbeURLs(opts.IPURLs, opts.IPURL)
 }
 
 // attemptBudget splits the remaining group budget across the remaining targets.

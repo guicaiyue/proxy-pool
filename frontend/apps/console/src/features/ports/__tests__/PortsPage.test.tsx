@@ -11,6 +11,7 @@ import type {
   Entry,
   EntryCategory,
   EntryCreate,
+  EntryPatch,
   NodeBase,
   NodeDetail,
   Operation,
@@ -248,6 +249,53 @@ function installReferenceHandlers(
       response(200).json({ items: categories, next_cursor: null }),
     ),
   );
+}
+
+function installEntryWriteHandlers(
+  entries: Entry[] = [],
+): {
+  posts: EntryCreate[];
+  patches: Array<{ id: number; body: EntryPatch }>;
+} {
+  const posts: EntryCreate[] = [];
+  const patches: Array<{ id: number; body: EntryPatch }> = [];
+  server.use(
+    mockHttp.get('/api/v1/entries', ({ response }) =>
+      response(200).json({ items: entries, next_cursor: null }),
+    ),
+    mockHttp.post('/api/v1/entries', async ({ request, response }) => {
+      const body = (await request.json()) as EntryCreate;
+      posts.push(body);
+      return response(201).json(
+        makeEntry({
+          id: 99,
+          name: body.name,
+          port: body.port,
+          mode: body.mode,
+          strategy: body.strategy ?? 'rotate',
+          enabled: body.enabled,
+          filter: body.filter ?? EMPTY_FILTER,
+          chain_id: body.chain_id ?? null,
+          revision: 'rev-new',
+        }),
+      );
+    }),
+    mockHttp.patch(
+      '/api/v1/entries/{id}',
+      async ({ request, params, response }) => {
+        const body = (await request.json()) as EntryPatch;
+        patches.push({ id: Number(params.id), body });
+        const current =
+          entries.find((entry) => entry.id === Number(params.id)) ?? makeEntry();
+        return response(200).json({
+          ...current,
+          ...body,
+          revision: 'rev-2',
+        });
+      },
+    ),
+  );
+  return { posts, patches };
 }
 
 async function renderPortsPage() {
@@ -945,5 +993,341 @@ describe('PortsPage', () => {
     await renderPortsPage();
     expect(await screen.findByText('高质量端口')).toBeInTheDocument();
     expect(screen.getByText('延迟 ≤ 1000ms · 质量 T1')).toBeInTheDocument();
+  });
+
+  it('blocks a visible invalid filter on random creates and sends the fixed filter', async () => {
+    installReferenceHandlers();
+    const { posts, patches } = installEntryWriteHandlers();
+    const { user } = await renderPortsPage();
+    await screen.findByText('还没有端口条目。');
+    await user.click(screen.getByRole('button', { name: '新建条目' }));
+    const dialog = await screen.findByRole('dialog', { name: '新建条目' });
+    await user.type(within(dialog).getByLabelText('名称'), '新入口');
+    await user.type(within(dialog).getByLabelText('端口'), '18081');
+    expect(within(dialog).getByLabelText('策略')).toBeInTheDocument();
+
+    await user.type(
+      within(dialog).getByLabelText('延迟上限（ms）'),
+      '700000',
+    );
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
+    expect(
+      await within(dialog).findByText(
+        '延迟上限必须是 1–600000 的整数（毫秒），留空表示不限制',
+      ),
+    ).toBeInTheDocument();
+    expect(posts).toHaveLength(0);
+    expect(patches).toHaveLength(0);
+
+    await user.clear(within(dialog).getByLabelText('延迟上限（ms）'));
+    await user.type(within(dialog).getByLabelText('国家/地区'), 'US');
+    await user.type(within(dialog).getByLabelText('排除国家/地区'), 'US');
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
+    expect(
+      await within(dialog).findByText('US 同时出现在允许与排除列表里'),
+    ).toBeInTheDocument();
+    expect(posts).toHaveLength(0);
+
+    await user.clear(within(dialog).getByLabelText('国家/地区'));
+    await user.type(within(dialog).getByLabelText('国家/地区'), 'JP');
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(patches).toHaveLength(0);
+    expect(posts[0]).toMatchObject({
+      name: '新入口',
+      port: 18081,
+      mode: 'random',
+      strategy: 'rotate',
+      filter: {
+        countries: ['JP'],
+        exclude_countries: ['US'],
+        max_latency_ms: null,
+      },
+    });
+  });
+
+  it('sends the current filter on sticky creates', async () => {
+    installReferenceHandlers();
+    const { posts, patches } = installEntryWriteHandlers();
+    const { user } = await renderPortsPage();
+    await screen.findByText('还没有端口条目。');
+    await user.click(screen.getByRole('button', { name: '新建条目' }));
+    const dialog = await screen.findByRole('dialog', { name: '新建条目' });
+    await user.type(within(dialog).getByLabelText('名称'), '固定入口');
+    await user.type(within(dialog).getByLabelText('端口'), '18082');
+    await user.selectOptions(within(dialog).getByLabelText('模式'), 'sticky');
+    expect(within(dialog).queryByLabelText('策略')).toBeNull();
+    await user.type(within(dialog).getByLabelText('排除国家/地区'), 'SG');
+    await user.type(within(dialog).getByLabelText('延迟上限（ms）'), '500');
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
+
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(patches).toHaveLength(0);
+    expect(posts[0]).toMatchObject({
+      mode: 'sticky',
+      filter: { exclude_countries: ['SG'], max_latency_ms: 500 },
+    });
+    expect(posts[0]).not.toHaveProperty('strategy');
+    expect(posts[0]).not.toHaveProperty('chain_id');
+  });
+
+  it('creates specify entries without the hidden filter draft', async () => {
+    installReferenceHandlers();
+    const { posts, patches } = installEntryWriteHandlers();
+    const { user } = await renderPortsPage();
+    await screen.findByText('还没有端口条目。');
+    await user.click(screen.getByRole('button', { name: '新建条目' }));
+    const dialog = await screen.findByRole('dialog', { name: '新建条目' });
+    await user.type(within(dialog).getByLabelText('名称'), '指定入口');
+    await user.type(within(dialog).getByLabelText('端口'), '18083');
+    await user.type(within(dialog).getByLabelText('排除国家/地区'), 'USA');
+    await user.type(
+      within(dialog).getByLabelText('延迟上限（ms）'),
+      '700000',
+    );
+    await user.selectOptions(within(dialog).getByLabelText('模式'), 'specify');
+    expect(within(dialog).queryByLabelText('排除国家/地区')).toBeNull();
+    expect(within(dialog).queryByLabelText('延迟上限（ms）')).toBeNull();
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
+
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(patches).toHaveLength(0);
+    expect(posts[0]).toMatchObject({
+      name: '指定入口',
+      port: 18083,
+      mode: 'specify',
+    });
+    expect(posts[0]).not.toHaveProperty('filter');
+    expect(posts[0]).not.toHaveProperty('chain_id');
+  });
+
+  it('requires a chain for chain creates before checking the hidden filter', async () => {
+    installReferenceHandlers([makeChain({ id: 7, name: '东京链路' })]);
+    const { posts, patches } = installEntryWriteHandlers();
+    const { user } = await renderPortsPage();
+    await screen.findByText('还没有端口条目。');
+    await user.click(screen.getByRole('button', { name: '新建条目' }));
+    const dialog = await screen.findByRole('dialog', { name: '新建条目' });
+    await user.type(within(dialog).getByLabelText('名称'), '链路入口');
+    await user.type(within(dialog).getByLabelText('端口'), '18084');
+    await user.type(within(dialog).getByLabelText('排除国家/地区'), 'USA');
+    await user.selectOptions(within(dialog).getByLabelText('模式'), 'chain');
+    expect(within(dialog).queryByLabelText('排除国家/地区')).toBeNull();
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
+    expect(
+      await within(dialog).findByText('chain 模式必须选择一条链路'),
+    ).toBeInTheDocument();
+    expect(posts).toHaveLength(0);
+
+    const chainSelect = within(dialog).getByLabelText('链路');
+    await within(chainSelect).findByRole('option', { name: /东京链路/ });
+    await user.selectOptions(chainSelect, '7');
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
+
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(patches).toHaveLength(0);
+    expect(posts[0]).toMatchObject({ mode: 'chain', chain_id: 7 });
+    expect(posts[0]).not.toHaveProperty('filter');
+  });
+
+  it('restores the local filter draft when switching back to a filtering mode', async () => {
+    installReferenceHandlers();
+    installEntryWriteHandlers();
+    const { user } = await renderPortsPage();
+    await screen.findByText('还没有端口条目。');
+    await user.click(screen.getByRole('button', { name: '新建条目' }));
+    const dialog = await screen.findByRole('dialog', { name: '新建条目' });
+    await user.type(within(dialog).getByLabelText('名称'), '草稿入口');
+    await user.type(within(dialog).getByLabelText('端口'), '18085');
+    await user.type(within(dialog).getByLabelText('排除国家/地区'), 'HK, SG');
+
+    await user.selectOptions(within(dialog).getByLabelText('模式'), 'specify');
+    expect(within(dialog).queryByLabelText('排除国家/地区')).toBeNull();
+    await user.selectOptions(within(dialog).getByLabelText('模式'), 'random');
+    expect(within(dialog).getByLabelText('排除国家/地区')).toHaveValue(
+      'HK, SG',
+    );
+    await user.selectOptions(within(dialog).getByLabelText('模式'), 'chain');
+    expect(within(dialog).queryByLabelText('排除国家/地区')).toBeNull();
+    await user.selectOptions(within(dialog).getByLabelText('模式'), 'sticky');
+    expect(within(dialog).getByLabelText('排除国家/地区')).toHaveValue(
+      'HK, SG',
+    );
+  });
+
+  it('writes the current filter when editing a random entry', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '随机入口',
+      mode: 'random',
+      filter: { ...EMPTY_FILTER, countries: ['JP'], exclude_countries: ['SG'] },
+    });
+    installReferenceHandlers();
+    const { posts, patches } = installEntryWriteHandlers([entry]);
+    const { user } = await renderPortsPage();
+    expect(await screen.findByText('随机入口')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '编辑 随机入口' }));
+    const dialog = await screen.findByRole('dialog', { name: '编辑条目' });
+    const exclude = within(dialog).getByLabelText('排除国家/地区');
+    await user.clear(exclude);
+    await user.type(exclude, 'HK');
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
+
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect(posts).toHaveLength(0);
+    expect(patches[0]!.id).toBe(1);
+    expect(patches[0]!.body).toMatchObject({
+      mode: 'random',
+      filter: {
+        countries: ['JP'],
+        exclude_countries: ['HK'],
+        protocols: [],
+        source_ids: [],
+        tags: [],
+        ip_families: [],
+        quality_tiers: [],
+        max_latency_ms: null,
+      },
+    });
+  });
+
+  it('writes the current filter when editing a sticky entry', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '固定入口',
+      mode: 'sticky',
+      filter: { ...EMPTY_FILTER, countries: ['JP'] },
+    });
+    installReferenceHandlers();
+    const { posts, patches } = installEntryWriteHandlers([entry]);
+    const { user } = await renderPortsPage();
+    expect(await screen.findByText('固定入口')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '编辑 固定入口' }));
+    const dialog = await screen.findByRole('dialog', { name: '编辑条目' });
+    expect(within(dialog).queryByLabelText('策略')).toBeNull();
+    await user.type(within(dialog).getByLabelText('延迟上限（ms）'), '300');
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
+
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect(posts).toHaveLength(0);
+    expect(patches[0]!.body.filter).toMatchObject({
+      countries: ['JP'],
+      max_latency_ms: 300,
+    });
+  });
+
+  it('keeps the server filter when editing a specify entry, ignoring the hidden draft', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '指定入口',
+      mode: 'specify',
+      chain_id: 7,
+      filter: {
+        ...EMPTY_FILTER,
+        countries: ['JP'],
+        exclude_countries: ['SG'],
+        max_latency_ms: 500,
+      },
+    });
+    installReferenceHandlers([makeChain({ id: 7, name: '东京链路' })]);
+    const { posts, patches } = installEntryWriteHandlers([entry]);
+    const { user } = await renderPortsPage();
+    expect(await screen.findByText('指定入口')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '编辑 指定入口' }));
+    const dialog = await screen.findByRole('dialog', { name: '编辑条目' });
+    expect(within(dialog).queryByLabelText('排除国家/地区')).toBeNull();
+
+    await user.selectOptions(within(dialog).getByLabelText('模式'), 'random');
+    const exclude = within(dialog).getByLabelText('排除国家/地区');
+    expect(exclude).toHaveValue('SG');
+    await user.clear(exclude);
+    await user.type(exclude, 'USA');
+    const latency = within(dialog).getByLabelText('延迟上限（ms）');
+    await user.clear(latency);
+    await user.type(latency, '700000');
+    await user.selectOptions(within(dialog).getByLabelText('模式'), 'specify');
+    expect(within(dialog).queryByLabelText('排除国家/地区')).toBeNull();
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
+
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect(posts).toHaveLength(0);
+    expect(patches[0]!.body).toMatchObject({ mode: 'specify', chain_id: null });
+    expect(patches[0]!.body.filter).toEqual(entry.filter);
+  });
+
+  it('keeps the server filter and submits the chosen chain when editing a chain entry', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '链路入口',
+      mode: 'chain',
+      chain_id: 7,
+      filter: { ...EMPTY_FILTER, countries: ['JP'] },
+    });
+    installReferenceHandlers([
+      makeChain({ id: 7, name: '东京链路' }),
+      makeChain({ id: 8, name: '大阪链路' }),
+    ]);
+    const { posts, patches } = installEntryWriteHandlers([entry]);
+    const { user } = await renderPortsPage();
+    expect(await screen.findByText('链路入口')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '编辑 链路入口' }));
+    const dialog = await screen.findByRole('dialog', { name: '编辑条目' });
+    const chainSelect = within(dialog).getByLabelText('链路');
+    await within(chainSelect).findByRole('option', { name: /大阪链路/ });
+    expect(chainSelect).toHaveValue('7');
+
+    await user.selectOptions(within(dialog).getByLabelText('模式'), 'random');
+    await user.type(within(dialog).getByLabelText('排除国家/地区'), 'USA');
+    await user.selectOptions(within(dialog).getByLabelText('模式'), 'chain');
+    expect(within(dialog).queryByLabelText('排除国家/地区')).toBeNull();
+    const restoredChainSelect = within(dialog).getByLabelText('链路');
+    expect(restoredChainSelect).toHaveValue('7');
+    await user.selectOptions(restoredChainSelect, '8');
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
+
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect(posts).toHaveLength(0);
+    expect(patches[0]!.body).toMatchObject({ mode: 'chain', chain_id: 8 });
+    expect(patches[0]!.body.filter).toEqual(entry.filter);
+  });
+
+  it('rejects an unknown quality tier while visible and preserves it while hidden', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '层级入口',
+      mode: 'random',
+      filter: {
+        ...EMPTY_FILTER,
+        quality_tiers: [4] as unknown as Entry['filter']['quality_tiers'],
+      },
+    });
+    installReferenceHandlers();
+    const { posts, patches } = installEntryWriteHandlers([entry]);
+    const { user } = await renderPortsPage();
+    expect(await screen.findByText('层级入口')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '编辑 层级入口' }));
+    const dialog = await screen.findByRole('dialog', { name: '编辑条目' });
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
+    expect(
+      await within(dialog).findByText(
+        '质量层级只能是 T1（1）、T2（2）或 T3（3），请重新勾选',
+      ),
+    ).toBeInTheDocument();
+    expect(patches).toHaveLength(0);
+
+    // The unknown tier is its own checkbox, so the error has a way out even
+    // though this build has no T4 label for it.
+    const unknownTier = within(dialog).getByLabelText('只纳入T4（未知层级）节点');
+    expect(unknownTier).toBeChecked();
+    await user.click(unknownTier);
+    expect(within(dialog).queryByText(/质量层级只能是/)).toBeNull();
+
+    await user.selectOptions(within(dialog).getByLabelText('模式'), 'specify');
+    expect(within(dialog).queryByText(/质量层级只能是/)).toBeNull();
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
+
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect(posts).toHaveLength(0);
+    expect(patches[0]!.body.filter).toEqual(entry.filter);
   });
 });

@@ -162,6 +162,9 @@ func (s *ChainService) ListCandidates(ctx context.Context, id int64) ([]domain.C
 
 // RefreshCandidates regenerates the candidate paths for one auto or node chain
 // and refreshes the catalog/engine only when the active candidate set changed.
+// A successful node refresh writes the business clock time as the last refresh
+// time in the same store transaction as the candidates; an unchanged set still
+// clears the probe flight cache, while only a changed set refreshes the catalog.
 func (s *ChainService) RefreshCandidates(ctx context.Context, id int64) (bool, error) {
 	unlock := lockNodeChain(id)
 	defer unlock()
@@ -180,11 +183,8 @@ func (s *ChainService) RefreshCandidates(ctx context.Context, id int64) (bool, e
 		}
 		return changed, nil
 	case domain.ChainModeNode:
-		changed, err := replaceNodeChainCandidates(ctx, s.store, chain)
+		changed, err := replaceNodeChainCandidates(ctx, s.store, chain, s.clock.Now())
 		if err != nil {
-			return false, mapStoreErr(err)
-		}
-		if err := s.store.SetChainCandidatesUpdatedAt(ctx, chain.ID, s.clock.Now()); err != nil {
 			return false, mapStoreErr(err)
 		}
 		s.nodeFlights.forget(chain.ID)
@@ -238,10 +238,7 @@ func (s *ChainService) Create(ctx context.Context, in ChainInput) (domain.Chain,
 			return domain.Chain{}, mapStoreErr(err)
 		}
 	case domain.ChainModeNode:
-		if _, err := replaceNodeChainCandidates(ctx, s.store, created); err != nil {
-			return domain.Chain{}, mapStoreErr(err)
-		}
-		if err := s.store.SetChainCandidatesUpdatedAt(ctx, created.ID, s.clock.Now()); err != nil {
+		if _, err := replaceNodeChainCandidates(ctx, s.store, created, s.clock.Now()); err != nil {
 			return domain.Chain{}, mapStoreErr(err)
 		}
 		reloaded, err := s.store.GetChain(ctx, created.ID)
@@ -307,10 +304,7 @@ func (s *ChainService) Update(ctx context.Context, id int64, expectRevision stri
 			return domain.Chain{}, mapStoreErr(err)
 		}
 	case updated.Mode == domain.ChainModeNode:
-		if _, err := replaceNodeChainCandidates(ctx, s.store, updated); err != nil {
-			return domain.Chain{}, mapStoreErr(err)
-		}
-		if err := s.store.SetChainCandidatesUpdatedAt(ctx, updated.ID, s.clock.Now()); err != nil {
+		if _, err := replaceNodeChainCandidates(ctx, s.store, updated, s.clock.Now()); err != nil {
 			return domain.Chain{}, mapStoreErr(err)
 		}
 		reloaded, err := s.store.GetChain(ctx, updated.ID)
@@ -320,8 +314,9 @@ func (s *ChainService) Update(ctx context.Context, id int64, expectRevision stri
 		updated = reloaded
 	case cur.Mode == domain.ChainModeAuto:
 		// Fixed chains never carry candidate rows; clear rows left over from
-		// an auto -> fixed transition.
-		if err := s.store.ReplaceChainCandidates(ctx, id, []domain.ChainCandidate{}); err != nil {
+		// an auto -> fixed transition. Clearing candidates never stamps a
+		// refresh time (nil refreshedAt).
+		if err := s.store.ReplaceChainCandidates(ctx, id, []domain.ChainCandidate{}, nil); err != nil {
 			return domain.Chain{}, mapStoreErr(err)
 		}
 	}

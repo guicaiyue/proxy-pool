@@ -42,7 +42,6 @@ export const PORT_QUERY_KEYS = {
   accounts: (entryId: number) => ['ports', 'accounts', entryId] as const,
   account: (entryId: number, accountId: number) =>
     ['ports', 'account', entryId, accountId] as const,
-  operation: (operationId: string) => ['ports', 'operation', operationId] as const,
   node: (key: string) => ['ports', 'node', key] as const,
   nodeIndex: ['ports', 'node-index'] as const,
 };
@@ -141,13 +140,6 @@ export async function fetchSnapshot(): Promise<CatalogSnapshot> {
   return apiClient.unwrap(result);
 }
 
-export async function fetchOperation(operationId: string): Promise<Operation> {
-  const result = await apiClient.raw.GET('/api/v1/operations/{id}', {
-    params: { path: { id: operationId } },
-  });
-  return apiClient.unwrap(result);
-}
-
 export const entriesQueryOptions = queryOptions({
   queryKey: PORT_QUERY_KEYS.entries,
   queryFn: fetchEntries,
@@ -239,24 +231,6 @@ export function accountQueryOptions(entryId: number, accountId: number) {
   return queryOptions({
     queryKey: PORT_QUERY_KEYS.account(entryId, accountId),
     queryFn: () => fetchAccount(entryId, accountId),
-    staleTime: 0,
-  });
-}
-
-const TERMINAL_OPERATION_STATES: ReadonlySet<OperationState> = new Set([
-  'succeeded',
-  'failed',
-  'canceled',
-]);
-
-export function operationQueryOptions(operationId: string) {
-  return queryOptions({
-    queryKey: PORT_QUERY_KEYS.operation(operationId),
-    queryFn: () => fetchOperation(operationId),
-    refetchInterval: (query) => {
-      const state = query.state.data?.state;
-      return state && TERMINAL_OPERATION_STATES.has(state) ? false : 1000;
-    },
     staleTime: 0,
   });
 }

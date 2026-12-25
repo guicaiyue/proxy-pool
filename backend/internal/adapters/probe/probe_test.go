@@ -50,7 +50,7 @@ func TestProbeNodeSuccessAndExitProfile(t *testing.T) {
 	provider := &directProvider{}
 	p := &Prober{Dialers: provider, Now: func() time.Time { return fixed }}
 	out, err := p.Probe(context.Background(), app.ProbeTarget{Kind: app.ProbeTargetNode, NodeKey: "nk_a"}, app.ProbeOptions{
-		LatencyURL: srv.URL + "/generate_204", IPURL: srv.URL + "/json", TimeoutMS: 3000, Source: "active",
+		LatencyURLs: []string{srv.URL + "/generate_204"}, IPURLs: []string{srv.URL + "/json"}, TimeoutMS: 3000, Source: "active",
 	})
 	if err != nil {
 		t.Fatalf("Probe: %v", err)
@@ -73,9 +73,9 @@ func TestProbeNodeSuccessAndExitProfile(t *testing.T) {
 		t.Fatalf("dialer provider calls = %d", provider.calls.Load())
 	}
 
-	// Latency only (no IPURL) leaves ExitProfile nil.
+	// Latency only (no IPURLs) leaves ExitProfile nil.
 	out, err = p.Probe(context.Background(), app.ProbeTarget{Kind: app.ProbeTargetChain, ChainID: 7}, app.ProbeOptions{
-		LatencyURL: srv.URL + "/generate_204", TimeoutMS: 3000,
+		LatencyURLs: []string{srv.URL + "/generate_204"}, TimeoutMS: 3000,
 	})
 	if err != nil || !out.OK || out.ExitProfile != nil {
 		t.Fatalf("latency-only outcome = %+v, err=%v", out, err)
@@ -107,7 +107,7 @@ func TestProbeFailureModes(t *testing.T) {
 
 	// Non-200/204 status: OK=false, nil error, profile not fetched.
 	out, err := p.Probe(context.Background(), app.ProbeTarget{Kind: app.ProbeTargetNode, NodeKey: "nk_a"}, app.ProbeOptions{
-		LatencyURL: srv.URL + "/bad", IPURL: srv.URL + "/profile500", TimeoutMS: 2000,
+		LatencyURLs: []string{srv.URL + "/bad"}, IPURLs: []string{srv.URL + "/profile500"}, TimeoutMS: 2000,
 	})
 	if err != nil {
 		t.Fatalf("status failure returned err: %v", err)
@@ -121,7 +121,7 @@ func TestProbeFailureModes(t *testing.T) {
 
 	// Timeout: OK=false, nil error.
 	out, err = p.Probe(context.Background(), app.ProbeTarget{Kind: app.ProbeTargetNode, NodeKey: "nk_a"}, app.ProbeOptions{
-		LatencyURL: srv.URL + "/slow", TimeoutMS: 30,
+		LatencyURLs: []string{srv.URL + "/slow"}, TimeoutMS: 30,
 	})
 	if err != nil {
 		t.Fatalf("timeout returned err: %v", err)
@@ -132,7 +132,7 @@ func TestProbeFailureModes(t *testing.T) {
 
 	// Profile failure after latency success keeps OK=true with nil profile.
 	out, err = p.Probe(context.Background(), app.ProbeTarget{Kind: app.ProbeTargetNode, NodeKey: "nk_a"}, app.ProbeOptions{
-		LatencyURL: srv.URL + "/ok204", IPURL: srv.URL + "/profile500", TimeoutMS: 2000,
+		LatencyURLs: []string{srv.URL + "/ok204"}, IPURLs: []string{srv.URL + "/profile500"}, TimeoutMS: 2000,
 	})
 	if err != nil || !out.OK || out.ExitProfile != nil {
 		t.Fatalf("profile-failure outcome = %+v, err=%v", out, err)
@@ -141,7 +141,7 @@ func TestProbeFailureModes(t *testing.T) {
 	// Dialer provider failure: OK=false, nil error.
 	pf := &Prober{Dialers: &errorProvider{err: errors.New("no outbound for node")}}
 	out, err = pf.Probe(context.Background(), app.ProbeTarget{Kind: app.ProbeTargetNode, NodeKey: "nk_a"}, app.ProbeOptions{
-		LatencyURL: srv.URL + "/ok204", TimeoutMS: 1000,
+		LatencyURLs: []string{srv.URL + "/ok204"}, TimeoutMS: 1000,
 	})
 	if err != nil {
 		t.Fatalf("dialer error returned err: %v", err)
@@ -151,13 +151,13 @@ func TestProbeFailureModes(t *testing.T) {
 	}
 
 	// Unknown target kind and invalid URLs return errors.
-	if _, err := p.Probe(context.Background(), app.ProbeTarget{Kind: "bogus"}, app.ProbeOptions{LatencyURL: srv.URL + "/ok204"}); err == nil {
+	if _, err := p.Probe(context.Background(), app.ProbeTarget{Kind: "bogus"}, app.ProbeOptions{LatencyURLs: []string{srv.URL + "/ok204"}}); err == nil {
 		t.Fatalf("unknown target kind accepted")
 	}
-	if _, err := p.Probe(context.Background(), app.ProbeTarget{Kind: app.ProbeTargetNode}, app.ProbeOptions{LatencyURL: "ftp://x.example/204"}); err == nil {
+	if _, err := p.Probe(context.Background(), app.ProbeTarget{Kind: app.ProbeTargetNode}, app.ProbeOptions{LatencyURLs: []string{"ftp://x.example/204"}}); err == nil {
 		t.Fatalf("non-http latency URL accepted")
 	}
-	if _, err := p.Probe(context.Background(), app.ProbeTarget{Kind: app.ProbeTargetNode}, app.ProbeOptions{LatencyURL: srv.URL + "/ok204", IPURL: "not a url"}); err == nil {
+	if _, err := p.Probe(context.Background(), app.ProbeTarget{Kind: app.ProbeTargetNode}, app.ProbeOptions{LatencyURLs: []string{srv.URL + "/ok204"}, IPURLs: []string{"not a url"}}); err == nil {
 		t.Fatalf("invalid IP URL accepted")
 	}
 }
@@ -182,7 +182,7 @@ func TestProbeEntryTargetThroughSOCKS5(t *testing.T) {
 	out, err := p.Probe(context.Background(), app.ProbeTarget{
 		Kind: app.ProbeTargetEntry, EntryID: 3, ListenHost: "127.0.0.1", Port: port,
 		Username: "entryuser", Password: "entrypass",
-	}, app.ProbeOptions{LatencyURL: srv.URL + "/generate_204", TimeoutMS: 3000})
+	}, app.ProbeOptions{LatencyURLs: []string{srv.URL + "/generate_204"}, TimeoutMS: 3000})
 	if err != nil {
 		t.Fatalf("entry probe: %v", err)
 	}
@@ -201,7 +201,7 @@ func TestProbeEntryTargetThroughSOCKS5(t *testing.T) {
 	out, err = bad.Probe(context.Background(), app.ProbeTarget{
 		Kind: app.ProbeTargetEntry, ListenHost: "127.0.0.1", Port: port,
 		Username: "entryuser", Password: "wrong",
-	}, app.ProbeOptions{LatencyURL: srv.URL + "/generate_204", TimeoutMS: 2000})
+	}, app.ProbeOptions{LatencyURLs: []string{srv.URL + "/generate_204"}, TimeoutMS: 2000})
 	if err != nil {
 		t.Fatalf("bad-cred probe err: %v", err)
 	}
@@ -446,7 +446,7 @@ func TestRuntimeDialersNodeAndChain(t *testing.T) {
 	rd := &RuntimeDialers{Nodes: node}
 	p := &Prober{Dialers: rd}
 	out, err := p.Probe(context.Background(), app.ProbeTarget{Kind: app.ProbeTargetNode, NodeKey: "nk_x"}, app.ProbeOptions{
-		LatencyURL: srv.URL + "/generate_204", TimeoutMS: 2000,
+		LatencyURLs: []string{srv.URL + "/generate_204"}, TimeoutMS: 2000,
 	})
 	if err != nil || !out.OK {
 		t.Fatalf("node probe through RuntimeDialers = %+v, %v", out, err)

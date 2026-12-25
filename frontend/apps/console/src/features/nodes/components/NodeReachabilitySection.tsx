@@ -1,7 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect } from 'react';
+import { skipToken, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Badge, type BadgeTone } from '@proxy-pool/ui';
 import { formatTimestamp } from '../../../shared/format/format';
+import {
+  isTerminalOperationState,
+  operationQueryKey,
+  operationQueryOptions,
+} from '../../../shared/operations';
 import {
   checkNodeReachability,
   describeApiError,
@@ -10,11 +15,12 @@ import {
   type ReachabilityItem,
   type ReachabilityStatus,
 } from '../api';
-import { isTerminalOperationState, type NodeRow } from '../model';
+import type { NodeRow } from '../model';
 import {
   nodeQueryKeys,
   nodeReachabilityQueryOptions,
-  operationQueryOptions,
+  refreshReachability,
+  type NodeCheckRecord,
 } from '../queries';
 
 /** Server result cache TTL; older rows are marked stale and worth re-testing. */
@@ -159,67 +165,92 @@ function ReachabilityResult({ items }: { items: readonly ReachabilityItem[] }) {
 export function NodeReachabilitySection({ node }: { node: NodeRow }) {
   const queryClient = useQueryClient();
   const reachabilityQuery = useQuery(nodeReachabilityQueryOptions(node.key));
-  const [active, setActive] = useState<{ id: string } | null>(null);
-  const [submitError, setSubmitError] = useState<string | null>(null);
-  const handledRef = useRef<string | null>(null);
+  // The check record is keyed by the node that started it, so a switch (the
+  // drawer remounts per node key) only ever reads this node's record. POST
+  // callbacks write through `variables.nodeKey`, so a late 202 still lands on
+  // its initiator. skipToken keeps this as cache storage: nothing is fetched.
+  const checkKey = nodeQueryKeys.check(node.key);
+  const check = useQuery<NodeCheckRecord | null>({
+    queryKey: checkKey,
+    queryFn: skipToken,
+  }).data;
+  const activeOperationId = check?.status === 'running' ? check.id : '';
+  const submitting = check?.status === 'submitting';
+  const retainedNotice = check?.status === 'notice' ? check : null;
 
   const checkMutation = useMutation({
-    mutationFn: (force: boolean) => checkNodeReachability(node.key, force),
-    onMutate: () => {
-      setSubmitError(null);
-      setActive(null);
-      handledRef.current = null;
+    mutationFn: (variables: { force: boolean; nodeKey: string }) =>
+      checkNodeReachability(variables.nodeKey, variables.force),
+    onMutate: (variables) => {
+      queryClient.setQueryData<NodeCheckRecord | null>(
+        nodeQueryKeys.check(variables.nodeKey),
+        { status: 'submitting' },
+      );
     },
-    onSuccess: (operation) => setActive({ id: operation.id }),
-    onError: (error) => {
-      setSubmitError(
-        isServiceUnavailableError(error)
-          ? '本机检测条件不足：引擎未就绪或该节点没有可用出站，无法发起检测。这不代表四家 AI 入口不可访问。'
-          : `提交检测失败：${describeApiError(error)}`,
+    onSuccess: (operation, variables) => {
+      queryClient.setQueryData<NodeCheckRecord | null>(
+        nodeQueryKeys.check(variables.nodeKey),
+        { status: 'running', id: operation.id },
+      );
+    },
+    onError: (error, variables) => {
+      queryClient.setQueryData<NodeCheckRecord | null>(
+        nodeQueryKeys.check(variables.nodeKey),
+        {
+          status: 'notice',
+          tone: 'error',
+          message: isServiceUnavailableError(error)
+            ? '本机检测条件不足：引擎未就绪或该节点没有可用出站，无法发起检测。这不代表四家 AI 入口不可访问。'
+            : `提交检测失败：${describeApiError(error)}`,
+        },
       );
     },
   });
 
-  const operationQuery = useQuery({
-    ...operationQueryOptions(active?.id ?? ''),
-    enabled: active !== null,
-  });
+  const operationQuery = useQuery(operationQueryOptions(activeOperationId));
 
   useEffect(() => {
-    if (!active || !operationQuery.data) return;
     const operation = operationQuery.data;
-    if (!isTerminalOperationState(operation.state)) return;
-    if (handledRef.current === active.id) return;
-    handledRef.current = active.id;
+    if (!operation || !isTerminalOperationState(operation.state)) return;
+    // Settle only the association currently recorded for this node. The record
+    // is read back from the cache (not from render state), so a repeated
+    // terminal event sees the already-settled record and is ignored. The id
+    // comparison is a defensive invariant: only the recorded id is observed, so
+    // a terminal payload for a superseded operation should not reach this
+    // effect, but it must never settle a newer association if it does.
+    const key = nodeQueryKeys.check(node.key);
+    const current = queryClient.getQueryData<NodeCheckRecord | null>(key);
+    if (current?.status !== 'running' || current.id !== operation.id) return;
     if (operation.state === 'succeeded') {
-      void queryClient.invalidateQueries({
-        queryKey: nodeQueryKeys.reachability(node.key),
-      });
+      queryClient.setQueryData<NodeCheckRecord | null>(key, null);
+      void refreshReachability(queryClient, node.key);
+      return;
     }
-    // A failed attempt is reported from the operation itself (below) so the
-    // last valid result and its timestamp stay on screen untouched.
-  }, [active, node.key, operationQuery.data, queryClient]);
+    // Failed or canceled: keep the last result and leave a retained notice
+    // instead of a finished task that would keep the association alive.
+    queryClient.setQueryData<NodeCheckRecord | null>(key, {
+      status: 'notice',
+      tone: operation.state === 'canceled' ? 'info' : 'error',
+      message:
+        operation.state === 'canceled'
+          ? '检测已取消。'
+          : `本次检测失败：${operation.error?.detail || operation.error?.code || '未返回错误详情'}`,
+    });
+  }, [node.key, operationQuery.data, queryClient]);
 
   const operation: Operation | undefined = operationQuery.data;
   const result = reachabilityQuery.data ?? null;
-  const queryUnavailable =
-    reachabilityQuery.isError && isServiceUnavailableError(reachabilityQuery.error);
-  const queryFailed = reachabilityQuery.isError && !queryUnavailable;
+  const queryFailed = reachabilityQuery.isError;
+  const queryUnavailable = queryFailed && isServiceUnavailableError(reachabilityQuery.error);
   const operationFailedToLoad = operationQuery.isError;
   const running =
-    checkMutation.isPending ||
-    (active !== null &&
+    submitting ||
+    (activeOperationId !== '' &&
       !operationFailedToLoad &&
       (operation === undefined || !isTerminalOperationState(operation.state)));
-
-  let terminalMessage: string | null = null;
-  if (active && operation && isTerminalOperationState(operation.state)) {
-    if (operation.state === 'succeeded') {
-      terminalMessage = '检测完成，已刷新结果。';
-    } else if (operation.state === 'canceled') {
-      terminalMessage = '检测已取消，保留上次结果。';
-    }
-  }
+  // Whether the result is readable is answered by the result query alone; a
+  // finished task only means the probe stopped.
+  const updating = reachabilityQuery.isFetching && !reachabilityQuery.isPending;
 
   const disabledReason = node.disabled
     ? '节点已停用，无法发起检测；下方保留上次检测结果，启用后可重新检测。'
@@ -228,16 +259,37 @@ export function NodeReachabilitySection({ node }: { node: NodeRow }) {
   // Exit IP / routed country changed after the check: the stored result is
   // still returned (200) but no longer describes the current egress.
   const stale = result?.stale === true;
-  const operationError =
-    active && operation && operation.state === 'failed'
-      ? `本次检测失败：${operation.error?.detail || operation.error?.code || '未返回错误详情'}`
-      : null;
   const operationLoadError = operationQuery.isError
     ? `读取检测进度失败：${describeApiError(operationQuery.error)}`
     : null;
-  const notice =
-    operationError ?? submitError ?? operationLoadError ?? terminalMessage;
-  const noticeIsError = Boolean(operationError ?? submitError ?? operationLoadError);
+  const notice = retainedNotice?.message ?? operationLoadError;
+  const noticeIsError = retainedNotice
+    ? retainedNotice.tone === 'error'
+    : Boolean(operationLoadError);
+  // Guard a second click in the same tick: the submitting record is written
+  // synchronously in onMutate, before React can disable the button. A tracked
+  // operation is only replaceable once its detail could not be read (the
+  // render already enables the button in that case).
+  function startCheck(force: boolean): void {
+    if (node.disabled || running) return;
+    const record = queryClient.getQueryData<NodeCheckRecord | null>(checkKey);
+    if (record?.status === 'submitting') return;
+    if (record?.status === 'running') {
+      if (!queryClient.getQueryState(operationQueryKey(record.id))?.error) return;
+    }
+    checkMutation.mutate({ force, nodeKey: node.key });
+  }
+  // Reading the result back is its own step: retry only the GET, never the
+  // check. The old rows stay visible while the read is failing.
+  const retryResultRead = (
+    <button
+      type="button"
+      onClick={() => void reachabilityQuery.refetch()}
+      className={SECONDARY_BUTTON}
+    >
+      重试读取结果
+    </button>
+  );
 
   return (
     <section aria-label="AI 入口可达性">
@@ -252,7 +304,7 @@ export function NodeReachabilitySection({ node }: { node: NodeRow }) {
         <div className="flex shrink-0 flex-wrap gap-1.5">
           <button
             type="button"
-            onClick={() => checkMutation.mutate(false)}
+            onClick={() => startCheck(false)}
             disabled={running || node.disabled}
             className={PRIMARY_BUTTON}
           >
@@ -261,7 +313,7 @@ export function NodeReachabilitySection({ node }: { node: NodeRow }) {
           {result ? (
             <button
               type="button"
-              onClick={() => checkMutation.mutate(true)}
+              onClick={() => startCheck(true)}
               disabled={running || node.disabled}
               title="忽略 600 秒结果缓存，重新发起一次真实检测"
               className={SECONDARY_BUTTON}
@@ -301,24 +353,27 @@ export function NodeReachabilitySection({ node }: { node: NodeRow }) {
       ) : null}
 
       {queryUnavailable ? (
-        <p
-          role="alert"
-          className="mb-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning"
-        >
-          本机检测服务不可用：引擎未就绪或缺少该节点的可用出站，暂时无法获取检测结果。这属于本地条件不足，不代表四家 AI
-          入口不可访问。
-        </p>
+        <div className="mb-2 space-y-2">
+          <p
+            role="alert"
+            className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning"
+          >
+            本机检测服务不可用：引擎未就绪或缺少该节点的可用出站，暂时无法获取检测结果。这属于本地条件不足，不代表四家
+            AI 入口不可访问。
+          </p>
+          {retryResultRead}
+        </div>
       ) : queryFailed ? (
         <div className="mb-2 space-y-2 text-xs text-danger">
           <p role="alert">加载检测结果失败：{describeApiError(reachabilityQuery.error)}</p>
-          <button
-            type="button"
-            onClick={() => void reachabilityQuery.refetch()}
-            className={SECONDARY_BUTTON}
-          >
-            重试
-          </button>
+          {retryResultRead}
         </div>
+      ) : null}
+
+      {updating ? (
+        <p role="status" className="mb-2 text-xs text-info">
+          正在读取最新检测结果…
+        </p>
       ) : null}
 
       {reachabilityQuery.isPending ? (
@@ -358,7 +413,7 @@ export function NodeReachabilitySection({ node }: { node: NodeRow }) {
             </p>
           ) : null}
         </div>
-      ) : reachabilityQuery.isError ? null : (
+      ) : queryFailed || updating ? null : (
         <p role="status" className="text-sm text-text-muted">
           尚未检测。点击「检测 AI 入口」发起一次四项检测。
         </p>

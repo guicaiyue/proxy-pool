@@ -1,6 +1,7 @@
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { useEffect } from 'react';
 import { streamManager, type SseEvent } from '../../shared/realtime';
+import { isTerminalOperationState, operationQueryKey } from '../../shared/operations';
 import { diagnosticsKeys } from './api';
 
 const REFRESH_EVENTS = new Set([
@@ -59,11 +60,11 @@ export function useDiagnosticsRealtime(operationId: string | null): void {
       const state = typeof payload?.state === 'string' ? payload.state : null;
       if (id && operationId && id === operationId) {
         void queryClient.invalidateQueries({
-          queryKey: diagnosticsKeys.operation(operationId),
+          queryKey: operationQueryKey(id),
           exact: true,
         });
       }
-      if (state === 'succeeded' || state === 'failed' || state === 'canceled') {
+      if (isTerminalOperationState(state)) {
         invalidateSummary(queryClient);
       }
     });

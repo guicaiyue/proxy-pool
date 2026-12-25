@@ -14,10 +14,14 @@ import {
   formatTimestamp,
 } from '../../shared/format/format';
 import {
+  isTerminalOperationState,
+  operationQueryKey,
+  operationQueryOptions,
+} from '../../shared/operations';
+import {
   diagnosticsKeys,
   diagnosticsQueryOptions,
   engineQueryOptions,
-  operationQueryOptions,
   requestReconcile,
   statusQueryOptions,
 } from './api';
@@ -25,7 +29,6 @@ import {
   ENGINE_STATE_LABELS,
   engineStateTone,
   errorListeners,
-  isTerminalOperation,
   LISTENER_STATE_LABELS,
   listenerStateTone,
   OPERATION_STATE_LABELS,
@@ -513,7 +516,7 @@ export function DiagnosticsPage() {
     mutationFn: requestReconcile,
     onSuccess: (operation) => {
       setOperationId(operation.id);
-      queryClient.setQueryData(diagnosticsKeys.operation(operation.id), operation);
+      queryClient.setQueryData(operationQueryKey(operation.id), operation);
       void queryClient.invalidateQueries({ queryKey: diagnosticsKeys.diagnostics });
       void queryClient.invalidateQueries({ queryKey: diagnosticsKeys.status });
       void queryClient.invalidateQueries({ queryKey: diagnosticsKeys.engine });
@@ -525,7 +528,7 @@ export function DiagnosticsPage() {
 
   const operation = operationQuery.data;
   useEffect(() => {
-    if (!operation || !isTerminalOperation(operation.state)) return;
+    if (!operation || !isTerminalOperationState(operation.state)) return;
     if (handledOperationRef.current === operation.id) return;
     handledOperationRef.current = operation.id;
     void queryClient.invalidateQueries({ queryKey: diagnosticsKeys.diagnostics });

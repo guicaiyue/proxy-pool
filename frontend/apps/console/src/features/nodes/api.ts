@@ -116,13 +116,6 @@ export async function fetchNodeProfile(key: string): Promise<NodeProfile> {
   return apiClient.unwrap(result);
 }
 
-export async function fetchOperation(id: string): Promise<Operation> {
-  const result = await apiClient.raw.GET('/api/v1/operations/{id}', {
-    params: { path: { id } },
-  });
-  return apiClient.unwrap(result);
-}
-
 export async function updateNode(
   key: string,
   patch: NodePatch,

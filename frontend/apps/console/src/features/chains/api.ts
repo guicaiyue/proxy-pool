@@ -49,7 +49,6 @@ export const CHAIN_QUERY_KEYS = {
   nodes: ['chains', 'nodes'] as const,
   candidates: (chainId: number) => ['chains', 'candidates', chainId] as const,
   node: (key: string) => ['chains', 'node', key] as const,
-  operation: (operationId: string) => ['chains', 'operation', operationId] as const,
 };
 
 const PAGE_LIMIT = 200;
@@ -112,13 +111,6 @@ export async function fetchChainCandidates(chainId: number): Promise<ChainCandid
   });
 }
 
-export async function fetchOperation(operationId: string): Promise<Operation> {
-  const result = await apiClient.raw.GET('/api/v1/operations/{id}', {
-    params: { path: { id: operationId } },
-  });
-  return apiClient.unwrap(result);
-}
-
 export const chainsQueryOptions = queryOptions({
   queryKey: CHAIN_QUERY_KEYS.list,
   queryFn: fetchChains,
@@ -145,24 +137,6 @@ export function chainCandidatesQueryOptions(chainId: number) {
     queryKey: CHAIN_QUERY_KEYS.candidates(chainId),
     queryFn: () => fetchChainCandidates(chainId),
     staleTime: 5_000,
-  });
-}
-
-const TERMINAL_OPERATION_STATES: ReadonlySet<OperationState> = new Set([
-  'succeeded',
-  'failed',
-  'canceled',
-]);
-
-export function operationQueryOptions(operationId: string) {
-  return queryOptions({
-    queryKey: CHAIN_QUERY_KEYS.operation(operationId),
-    queryFn: () => fetchOperation(operationId),
-    refetchInterval: (query) => {
-      const state = query.state.data?.state;
-      return state && TERMINAL_OPERATION_STATES.has(state) ? false : 1000;
-    },
-    staleTime: 0,
   });
 }
 

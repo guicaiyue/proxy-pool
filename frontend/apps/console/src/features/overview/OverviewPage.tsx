@@ -14,6 +14,11 @@ import {
   formatTimestamp,
 } from '../../shared/format/format';
 import {
+  isTerminalOperationState,
+  operationQueryKey,
+  operationQueryOptions,
+} from '../../shared/operations';
+import {
   buildGlobeNodes,
   buildOverviewWarnings,
   ENGINE_STATE_LABELS,
@@ -35,7 +40,6 @@ import { NodeGlobe } from './NodeGlobe';
 import {
   diagnosticsQueryOptions,
   nodeStatusQueryOptions,
-  operationQueryOptions,
   overviewKeys,
   readinessQueryOptions,
   requestReconcile,
@@ -489,10 +493,11 @@ export function OverviewPage() {
   const reconcileMutation = useMutation({
     mutationFn: requestReconcile,
     onSuccess: (operation) => {
+      // The 202 response is the full operation: seed the shared detail key.
+      queryClient.setQueryData(operationQueryKey(operation.id), operation);
       setOperationId(operation.id);
       void queryClient.invalidateQueries({ queryKey: overviewKeys.status });
       void queryClient.invalidateQueries({ queryKey: overviewKeys.snapshot });
-      void queryClient.invalidateQueries({ queryKey: overviewKeys.operations });
     },
   });
 
@@ -503,11 +508,7 @@ export function OverviewPage() {
 
   useEffect(() => {
     if (!operationCurrentId || !operationState) return;
-    if (
-      operationState === 'succeeded' ||
-      operationState === 'failed' ||
-      operationState === 'canceled'
-    ) {
+    if (isTerminalOperationState(operationState)) {
       // Reconcile finished: refresh status/snapshot/readiness from the backend.
       void queryClient.invalidateQueries({ queryKey: overviewKeys.all });
     }

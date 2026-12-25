@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"errors"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -319,62 +318,6 @@ func (s *ProbeService) ProbeNodeChainsForTier(ctx context.Context, tier domain.N
 	return nil
 }
 
-// replaceNodeChainCandidatesWithSnapshot is the candidate-refresh path for a
-// tier round. It mirrors replaceNodeChainCandidates (same pure generator,
-// stable slots, change detection on active path_key sets) but uses the
-// round's read-once configs/health snapshot so a round does not re-read the
-// node catalog per expired chain.
-func replaceNodeChainCandidatesWithSnapshot(ctx context.Context, st Store, chain domain.Chain, configs []domain.NodeConfig, health domain.HealthIndex) (bool, error) {
-	if chain.Mode != domain.ChainModeNode {
-		return false, nil
-	}
-	candidates := buildNodeChainCandidates(chain, configs, health)
-	old, err := st.ListChainCandidates(ctx, chain.ID)
-	if err != nil {
-		return false, mapStoreErr(err)
-	}
-	changed := !sameNodeChainPathKeySet(old, candidates)
-
-	oldSlots := make(map[string]int, len(old))
-	for _, c := range old {
-		if !c.Active {
-			continue
-		}
-		oldSlots[c.PathKey] = c.Slot
-	}
-	used := make(map[int]bool)
-	for _, c := range candidates {
-		if slot, ok := oldSlots[c.PathKey]; ok {
-			used[slot] = true
-		}
-	}
-	nextFree := 0
-	for i := range candidates {
-		if slot, ok := oldSlots[candidates[i].PathKey]; ok {
-			candidates[i].Slot = slot
-			continue
-		}
-		for used[nextFree] {
-			nextFree++
-		}
-		candidates[i].Slot = nextFree
-		used[nextFree] = true
-	}
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].Slot < candidates[j].Slot })
-
-	if err := st.ReplaceChainCandidates(ctx, chain.ID, candidates); err != nil {
-		return false, mapStoreErr(err)
-	}
-	if changed {
-		// A zero time lets the store stamp the current time without the app
-		// calling time.Now directly (archtest forbids it).
-		if err := st.SetChainCandidatesUpdatedAt(ctx, chain.ID, time.Time{}); err != nil {
-			return changed, mapStoreErr(err)
-		}
-	}
-	return changed, nil
-}
-
 // ProbeNodeChain is the public entry point for probing one node chain's active
 // candidates (used by ProbeChain and callers/tests).
 func (s *ProbeService) ProbeNodeChain(ctx context.Context, chainID int64) (domain.Health, error) {
@@ -568,7 +511,10 @@ func (s *ProbeService) executeNodeChainFlight(ctx context.Context, chain domain.
 		// Exempt this leader's own catalog refresh from invalidating its
 		// in-flight result (generation-based).
 		s.nodeFlights.exemptNextInvalidation(chain.ID)
-		changed, rerr := replaceNodeChainCandidatesWithSnapshot(ctx, s.store, fresh, snap.configs, localSnap.health)
+		// A successful refresh stamps s.clock.Now() as the last refresh time in
+		// the same transaction as the candidates, so an unchanged set still
+		// pushes the next slow refresh out by the full slow interval.
+		changed, rerr := replaceNodeChainCandidatesWithSnapshot(ctx, s.store, fresh, snap.configs, localSnap.health, s.clock.Now())
 		if rerr != nil {
 			s.logNodeChainProbe(ctx, "warn", "node chain candidate refresh failed", map[string]any{
 				"chain_id": chain.ID,
