@@ -2,7 +2,7 @@
 
 状态：定稿（2026-12-19）。范围：`~/Projects/proxy-pool`，分支 `rewrite/go`；本文件只定方案，不改业务代码。接口唯一源为 `backend/api/openapi.yaml`；代码引用行号基于当前工作树，实现时以文件现状为准。
 
-> **2026-12-25 修订（节点自动访问优化 / node access）**：本文 v1 中「仅显式 `entry.mode=chain` 与 `specify` 账号的 chain target 使用 node 链；`random/sticky/specify` 的 node target 不透明替换」的限制已被 `~/.codex/plans/proxy-pool-90fdec0/node-access-plan.md` / `node-access-design.md` 取代。现状：普通端口（`random` / `sticky` / `specify` 的 node target）按原策略选定落地节点 `L` 后，自动使用程序为该落地按需维护的**受管 node 链（managed chain）**；用户无需创建或选择链路。显式 `fixed` / `auto` / `node` 链、`entry.mode=chain` 与 `specify` 账号 chain target 的语义保持不变。本文 §0 非目标、§1 决议、§1.5、§2 节点详情、§3 数据模型/API、§4 运行时/探测、§5 entry/健康、§6 迁移、§8 验收与 §10 已同步；当前为工作树改动，未提交、未打 tag、未发布。
+> **2026-12-25 修订（节点自动访问优化 / node access）**：本文 v1 中「仅显式 `entry.mode=chain` 与 `specify` 账号的 chain target 使用 node 链；`random/sticky/specify` 的 node target 不透明替换」的限制已被 `~/.codex/plans/proxy-pool-90fdec0/node-access-plan.md` / `node-access-design.md` 取代。现状：普通端口（`random` / `sticky` / `specify` 的 node target）按原策略选定落地节点 `L` 后，自动使用程序为该落地按需维护的**受管 node 链（managed chain）**；用户无需创建或选择链路。显式 `fixed` / `auto` / `node` 链、`entry.mode=chain` 与 `specify` 账号 chain target 的语义保持不变。本文 §0 非目标、§1 决议、§1.5、§2 节点详情、§3 数据模型/API、§4 运行时/探测、§5 entry/健康、§6 迁移、§8 验收与 §10 已同步；已随 `v2026.12.26`（commit `73a6795`）提交、打 tag 并上线。
 
 ## 0. 背景、用户目标与术语
 
@@ -204,7 +204,7 @@ quality_score = w_purity * purity_norm
 
 ### 2026-12-25 修订：节点自动访问优化（node access，工作树实施现状）
 
-本节取代 v1「普通节点透明选路不在范围」的旧条款，实施依据为 `~/.codex/plans/proxy-pool-90fdec0/node-access-plan.md` 与 `node-access-design.md`。当前为工作树改动，**未提交、未打 tag、未发布**；验收结果与对照表以任务交付记录为准，本节不预写未跑通的结论。
+本节取代 v1「普通节点透明选路不在范围」的旧条款，实施依据为 `~/.codex/plans/proxy-pool-90fdec0/node-access-plan.md` 与 `node-access-design.md`。已随 `v2026.12.26`（commit `73a6795`）**提交、打 tag 并上线**；验收结果与对照表以任务交付记录为准，本节不预写未跑通的结论。
 
 - **产品行为**：普通端口只选落地节点；程序按落地自动维护 managed node 链（`managed=1`、`mode=node`、`filter={}`、`min_hops=1`、`max_hops=2`、`candidate_limit=4`；库内名 `__node_access__:<L>`，API/UI 显示 `node-access:<L>`），按需、有界地生成候选、探测并用现有算法（P95/EWMA/失败惩罚/驻留 120s/冷却 60s/容差滞回）选择。用户无需建链、选链或配置中转；`specify` 账号绑定和节点选择器保留，同端口不同账号绑定不同落地时各自优化、绝不互换落地。
 - **自动管理**：`app.NodeAccessService`（`internal/app/node_access.go`，装配为 `a.NodeAccess`）提供 `Reconcile`/`View`；需求来源为 `specify` 启用账号的 node target 与普通端口实际用过的落地（runtime `LandingDemand`，最多 128 个、TTL 15min）；受管链上限 `NodeAccessMaxLandings=64`，与显式 node 链共享 outbound 预算 `NodeChainOutboundBudget=4096`（统一按 `candidate_limit×max_hops` 预留），新增有效显式引用与 `Reconcile` 在同一串行预算门禁下检查、超限不提交、重复引用只计一次；删除失败时按实际成功释放的容量重算是否可创建（不超预算，故障消失后下一轮收敛）；超限按 pinned → 直连异常或偏慢 → 最近使用截断并给出 `reason_code=cap_exceeded`/`budget_exhausted`；`Managed` 统计按 Reconcile 后实际存在的受管链数返回；库内名 `__node_access__:<L>` 在旧库已有同名用户链时稳定避让 `#2/#3...`（用户旧保留名记录可禁用/改名，不覆盖/删除/擅改用户链）；同落地唯一（部分唯一索引 + 应用层兜底）；显式链独立，不被借用、覆盖或二次优化（用户显式链即使显示名与 `node-access:<L>` 相同也保留）；`Reconcile` 由 scheduler job `node_access.reconcile`（10s，节流/单飞）驱动，候选与刷新时间同事务，有变化只调用一次 `catalog.Refresh`。
