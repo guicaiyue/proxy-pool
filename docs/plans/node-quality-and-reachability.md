@@ -1,8 +1,8 @@
 # 节点质量、探测回退与 AI 入口可达性
 
-**整合实施方案 · 2026-12-24 · `rewrite/go` · 已实施并通过验收（主体提交 `678b0ef`，未打 tag、未部署；2026-12-25 可达性经当前有效路径修订仍在工作树未提交，见 §8）**
+**整合实施方案 · 2026-12-24 · `rewrite/go` · 已实施并通过验收（主体提交 `678b0ef`；2026-12-25 可达性经当前有效路径修订及 node 自动访问已随 `v2026.12.26` 上线，见 §8）**
 
-本文合并了高质量 T1 系统口优化方案、[探测回退与 AI 入口可达性草案 v3](drafts/reachability-probe-draft.md) 和两轮代码评审结论。当前工作树已有 T1 系统口、质量过滤和候选展示的基础实现。下文描述全部完成后的行为，不代表线上版本已经具备这些能力。
+本文合并了高质量 T1 系统口优化方案、[探测回退与 AI 入口可达性草案 v3](drafts/reachability-probe-draft.md) 和两轮代码评审结论。T1 系统口、质量过滤、候选展示及 2026-12-25 可达性路径修订均已落地，并随 `v2026.12.26`（commit `73a6795`）上线；上线验证见 `AGENTS.md`。
 
 ## 1. 完成后，你能得到什么
 
@@ -184,7 +184,7 @@
 
 **完成标准**：三个阶段全部通过，管理员能配置备用地址、核对端口候选、识别数据异常，并对单个节点执行四项 AI 入口检测。以上均为计划验收项，本文未执行发布或部署。
 
-## 8. 实施状态（2026-12-24 实施；主体提交 `678b0ef`，未打 tag、未部署；2026-12-26 核对）
+## 8. 实施状态（2026-12-24 实施，主体提交 `678b0ef`；2026-12-26 随 `v2026.12.26` 上线）
 
 三个阶段已按上文实现，验收项逐条通过。验证方式与边界：
 
@@ -216,6 +216,6 @@
 - AI 入口的判定特征（各家的错误信封、Cloudflare 挑战标记、Gemini Discovery 文档特征）仍是初始启发式，方案 5.2 要求发布前用经脱敏的真实响应样本核对；调整点集中在 `domain/reachability.go` 的 `has*Feature` 与目标的 `AllowedStatuses`。
 - 链路写入只显式拒绝 `max_latency_ms` 与 `quality_tiers`（方案范围）；`exclude_countries` / `ip_families` 不在链路 schema 里，未列入拒绝名单。
 - 可达性结果在出口变化时返回 200 + `stale=true`（`stale_reason=exit_changed`），不删除旧结果；TTL 600s、10s 启动冷却与 single-flight 为进程内状态（单实例假设），TTL 按持久化时间判断，重启后可复用。
-- 主体已提交 `678b0ef`，未打 tag、未部署到 NAS；2026-12-25 可达性路径修订与 node 自动访问仍在工作树未提交（见下）；发布与回滚按 §7 与 `docs/deploy.md`。
+- 主体提交 `678b0ef`；2026-12-25 可达性路径修订与 node 自动访问已并入 `73a6795`，随 `v2026.12.26` 提交、打 tag 并部署到 NAS（部署验证见 `AGENTS.md`）；发布与回滚按 §7 与 `docs/deploy.md`。
 
-**2026-12-25 修订**：节点自动访问优化（managed node 链）接入后，可达性检查改为经落地当前有效路径（`DialNodeAccess`）；检测结果仍不写回 health/path health。实现与验收见 `docs/plans/node-chain-optimization.md` §10 与 `node-access-plan.md`；该改动在工作树，未提交、未打 tag、未发布。
+**2026-12-25 修订**：节点自动访问优化（managed node 链）接入后，可达性检查改为经落地当前有效路径（`DialNodeAccess`）；检测结果仍不写回 health/path health。实现与验收见 `docs/plans/node-chain-optimization.md` §10 与 `node-access-plan.md`；已随 `v2026.12.26`（commit `73a6795`）上线。

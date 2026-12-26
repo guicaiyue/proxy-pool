@@ -136,7 +136,7 @@ tools/archtest           依赖方向 + 直接调用断言
      `target_unavailable`，不换出口、不回落 auto。选中前缀变化发布
      `chain.node_switched`，节点 tier 变化发布 `node.tier_changed`。显式 node 链仍只
      被 `entry.mode=chain` 或 `specify` 链目标引用时构建，语义不变。
-   - **节点自动访问（managed node 链，2026-12-25，工作树实现，未提交、未发布）**：普通端口
+   - **节点自动访问（managed node 链，2026-12-25 实施，2026-12-26 随 `v2026.12.26` 上线）**：普通端口
      （`random`/`sticky`/`specify` 的 node target）先按原策略选定落地节点 `L`，再自动
      使用该落地的 managed node 链（`chains.managed=1`、`mode=node`、`filter={}`、
      `min_hops=1`、`max_hops=2`、`candidate_limit=4`；库内名保留前缀 `__node_access__:<L>`，

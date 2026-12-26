@@ -1,6 +1,6 @@
 # 节点链路优化 292 节点压测记录（2026-12-19）
 
-范围：本地 `poold`（当前未提交工作树构建，`go build -tags with_quic,with_utls,with_wireguard`），两个真实订阅合计 **292 个唯一节点**（L站 288 + infiniPort 12，经订阅解析/去重后 292）。测试数据目录独立，未使用生产数据；订阅 URL 与 token 不写入本文件。
+范围：本地 `poold`（2026-12-19 压测时的工作树构建，`go build -tags with_quic,with_utls,with_wireguard`），两个真实订阅合计 **292 个唯一节点**（L站 288 + infiniPort 12，经订阅解析/去重后 292）。测试数据目录独立，未使用生产数据；订阅 URL 与 token 不写入本文件。
 
 ## 配置
 
@@ -102,7 +102,7 @@
 
 ## v2 实现说明（2026-12-19，未重新压测）
 
-v2 实现（single-flight/5s 手动复用、T1/T2 10s tick + chainID 确定性槽位到期、每轮每链预算 2 的选择性探测与 cooldown 退避）已合入工作树，预期口径变化：
+v2 实现（single-flight/5s 手动复用、T1/T2 10s tick + chainID 确定性槽位到期、每轮每链预算 2 的选择性探测与 cooldown 退避）已合入 `rewrite/go`（随 `v2026.12.26` 上线），预期口径变化：
 
 - 候选探测数：每链每到期轮 ≤2（K=4 时约 50% 下降，目标 ≥30%）；down/cooldown 候选进一步跳过。
 - 同链重叠：手动 probe 与 tier 任务并发时只执行一次真实探测（tier 遇 in-flight 跳过；手动 5s 内复用最近结果，复用仅写日志），不再同链两边排队；验收口径为“并发及 5s 内只拨一次；重叠不重复排队、不因锁争用恶化 p95”。

@@ -1,6 +1,6 @@
 # 节点链路优化（固定落地节点）最终开发方案
 
-状态：定稿（2026-12-19）。范围：`~/Projects/proxy-pool`，分支 `rewrite/go`；本文件只定方案，不改业务代码。接口唯一源为 `backend/api/openapi.yaml`；代码引用行号基于当前工作树，实现时以文件现状为准。
+状态：定稿（2026-12-19）。范围：`~/Projects/proxy-pool`，分支 `rewrite/go`；本文件只定方案，不改业务代码。接口唯一源为 `backend/api/openapi.yaml`；代码引用行号基于编写时工作树，实现时以文件现状为准。
 
 > **2026-12-25 修订（节点自动访问优化 / node access）**：本文 v1 中「仅显式 `entry.mode=chain` 与 `specify` 账号的 chain target 使用 node 链；`random/sticky/specify` 的 node target 不透明替换」的限制已被 `~/.codex/plans/proxy-pool-90fdec0/node-access-plan.md` / `node-access-design.md` 取代。现状：普通端口（`random` / `sticky` / `specify` 的 node target）按原策略选定落地节点 `L` 后，自动使用程序为该落地按需维护的**受管 node 链（managed chain）**；用户无需创建或选择链路。显式 `fixed` / `auto` / `node` 链、`entry.mode=chain` 与 `specify` 账号 chain target 的语义保持不变。本文 §0 非目标、§1 决议、§1.5、§2 节点详情、§3 数据模型/API、§4 运行时/探测、§5 entry/健康、§6 迁移、§8 验收与 §10 已同步；已随 `v2026.12.26`（commit `73a6795`）提交、打 tag 并上线。
 
@@ -202,7 +202,7 @@ quality_score = w_purity * purity_norm
 - 慢刷新以最后成功刷新时间判断到期（`max(10×探测间隔, 600s)`，默认 50min）。固定时钟下 T2 三轮相隔约 5 分钟累计替换为 1、1、1（只第一轮真正替换），探测继续；达到下一慢周期再替换一次；慢刷新失败不推进时间，下一轮仍到期可立即重试。`stats.chainsRefreshed` 仍只在 `changed` 时计数。
 - `policyRevision` 结论：`Chain.CandidatesUpdatedAt` 仍参与 `PolicySnapshot` 的规范化哈希，所以单纯推进时间会改变策略 revision（`/snapshot` 的 revision/ETag 随之变化，这与快照正文包含该时间一致，契约本身未改）。`EngineHash` 只看 builder/singbox/dns/outbounds，不读 revision/时间；`EngineService` 在 hash 相同且 ready 时短路，故不触发 `Apply`/`engine.rebuilt`，独立 `Reconcile` 同样不重建。测试见 `app` 的 `TestNodeChainRefreshTimestampDoesNotRebuildEngine` 与 `runtime` 的 `TestBuildSpecIgnoresNodeChainRefreshTimestamp`。
 
-### 2026-12-25 修订：节点自动访问优化（node access，工作树实施现状）
+### 2026-12-25 修订：节点自动访问优化（node access，已随 `v2026.12.26` 上线）
 
 本节取代 v1「普通节点透明选路不在范围」的旧条款，实施依据为 `~/.codex/plans/proxy-pool-90fdec0/node-access-plan.md` 与 `node-access-design.md`。已随 `v2026.12.26`（commit `73a6795`）**提交、打 tag 并上线**；验收结果与对照表以任务交付记录为准，本节不预写未跑通的结论。
 
@@ -214,7 +214,7 @@ quality_score = w_purity * purity_norm
 - **前端**：节点详情新增「自动路径优化」区块（`NodeAccessSection`），普通节点无需建链即可见；当前路径来自服务端选路状态，不自行重算最佳路径，也不用所有候选最小值冒充当前路径延迟；空态不再要求创建链路。
 - **测试与文档落点**：runtime/domain/app/store/httpapi 单测、`backend/tests/e2e/node_access_e2e_test.go` 真实转发 E2E（验证实际经过的中转/落地、连接记录与 access 视图）、前端 vitest/Playwright；文档同步 `docs/architecture.md`、`docs/data.md`、`docs/engine.md`、`docs/api.md`、`README.md`、`.dsh/skills/proxy-pool-ops/SKILL.md` 与本文件。门禁按 `node-access-plan.md` 第 5 节执行。
 
-### 2026-12-25 复审修复（7 项，工作树）
+### 2026-12-25 复审修复（7 项）
 
 依据 `~/.codex/plans/proxy-pool-90fdec0/node-access-review/README.md` 与复审测试（`replay.sh`）：
 
@@ -228,7 +228,7 @@ quality_score = w_purity * purity_norm
 
 回归测试落点：`runtime/node_access_regression_test.go`（槽位身份、待重建拨号/探测、过期恢复、冷启动需求）、`domain/node_access_test.go`（共享样本有效期与评分）、`app/node_access_regression_test.go`（收益/详情、受管命名与统计、引用预算写入与去重）、`store/node_access_restart_test.go`（重启后过期路径不可用/新鲜样本恢复）、`tests/e2e/node_access_regression_test.go`（真实 sing-box 待重建换路、冷启动自动探测与真实转发）、前端 `NodeAccessSection.test.tsx`（事件先到取消重取、15s 轮询配置）。复审脚本 `replay.sh` 应全绿。
 
-### 2026-12-25 第二次复核修复（6 项，工作树）
+### 2026-12-25 第二次复核修复（6 项）
 
 依据 `~/.codex/plans/proxy-pool-90fdec0/node-access-recheck/README.md` 与 `replay.sh`：
 
@@ -241,7 +241,7 @@ quality_score = w_purity * purity_norm
 
 回归测试落点：`domain/node_chain_schedule_test.go`（调度层 TTL/成本）、`runtime/node_access_regression_test.go`（T1/T2/managed T3 TTL、禁用窗口 DialNodeAccess、只读预测含驻留与过期中转）、`app/node_access_regression_test.go`（连续 T1/T2/managed T3 探测与停调度过期、View 分层 TTL、旧保留名用户链、预算）；`app/reachability_test.go` 与 `httpapi/server_reachability_test.go`（禁用本地拒绝/旧结果保留）；`store/node_access_recheck_test.go`（真实 BuildSpec 4096 预留、删除失败预算与下一轮收敛）。`node-access-recheck/replay.sh` 与修正后的 `node-access-review/replay.sh` 均应全绿。
 
-### 2026-12-26 第三次复核修复（4 项，工作树）
+### 2026-12-26 第三次复核修复（4 项）
 
 依据 `~/.codex/plans/proxy-pool-90fdec0/node-access-third-review/README.md` 与 `replay.sh`：
 
@@ -252,7 +252,7 @@ quality_score = w_purity * purity_norm
 
 保留 4096 上限与前三轮行为验收。回归测试落点：`adapters/probe/target_test.go`（本地策略拒绝错误类型）、`app/reachability_test.go`（批次中断保留旧结果/无完成事件）、`app/node_access_regression_test.go`（未引用链不占名额、超限最久未测优先、旧库净减容与增加拒绝）、`adapters/store/node_access_recheck_test.go`（缩容失败原子回滚与重试接纳 managed）；`node-access-third-review/replay.sh` 应 exit 0。
 
-### 2026-12-26 第四次复核修复（4 项，工作树）
+### 2026-12-26 第四次复核修复（4 项）
 
 依据 `~/.codex/plans/proxy-pool-90fdec0/node-access-fourth-review/README.md` 与 `replay.sh`：
 

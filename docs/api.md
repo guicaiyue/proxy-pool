@@ -57,7 +57,7 @@
 - `GET/PATCH /nodes/{key}`；PATCH 支持 `disabled/tags/note/country`。
 - `POST /nodes/{key}/probe`（202）、`POST /nodes/probe`（批量，空 body 为 sweep，202）、
   `POST /nodes/bulk`（`{keys,patch}`）、`GET /nodes/{key}/profile`。
-- **节点自动访问（节点详情入口，2026-12-25；工作树实现，未提交、未发布）**：`GET /nodes/{key}/access` → 200
+- **节点自动访问（节点详情入口，2026-12-25 实施，2026-12-26 随 `v2026.12.26` 上线）**：`GET /nodes/{key}/access` → 200
   `NodeAccessView`。字段：`node_key`、`state`（`optimized|direct|unmeasured|unavailable|disabled`）、
   `reason_code`（`transit_faster|direct_faster|direct_unmeasured|transit_unmeasured|
   within_tolerance_or_dwell|direct_unavailable|landing_unavailable|no_usable_path|
