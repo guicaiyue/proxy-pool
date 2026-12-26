@@ -238,9 +238,10 @@ export function NodeChainsSection({ node }: { node: NodeRow }) {
 
   return (
     <section>
-      <h3 className="mb-2 text-sm font-medium">链路优化</h3>
+      <h3 className="mb-2 text-sm font-medium">显式链路优化</h3>
       <p className="mb-2 text-xs text-text-muted">
-        该节点作为落地节点的 node 链；落地固定，优化只更换中转前缀，不改变出口节点。
+        该节点作为落地节点的显式 node 链；落地固定，优化只更换中转前缀，不改变出口节点。
+        普通端口已由上方「自动路径优化」自动选路，只有需要指定固定路径或高级用法时才创建显式链路。
         {tier === 1
           ? '调度层级：T1 高频。'
           : tier === 2
@@ -259,11 +260,11 @@ export function NodeChainsSection({ node }: { node: NodeRow }) {
       ) : null}
       {chainsQuery.isPending ? (
         <p role="status" className="text-sm text-text-muted">
-          链路优化加载中…
+          显式链路优化加载中…
         </p>
       ) : chainsQuery.isError ? (
         <div className="space-y-2 text-sm text-danger">
-          <p role="alert">加载链路优化失败：{describeApiError(chainsQuery.error)}</p>
+          <p role="alert">加载显式链路优化失败：{describeApiError(chainsQuery.error)}</p>
           <button
             type="button"
             onClick={() => void chainsQuery.refetch()}
@@ -274,7 +275,7 @@ export function NodeChainsSection({ node }: { node: NodeRow }) {
         </div>
       ) : chains.length === 0 ? (
         <div className="space-y-2 rounded-md border border-dashed border-border p-3 text-sm text-text-muted">
-          <p>暂无以该节点为落地的链路优化。</p>
+          <p>普通端口已自动优化，无需创建链路；显式链路仅用于指定固定路径或高级用法。</p>
           <a
             href={`/chains?mode=node&landing_node_key=${encodeURIComponent(node.key)}`}
             className="inline-flex rounded-sm border border-primary bg-primary px-2.5 py-1 text-xs font-medium text-primary-contrast hover:opacity-90"
@@ -286,7 +287,7 @@ export function NodeChainsSection({ node }: { node: NodeRow }) {
         <>
           {chains.length > 1 ? (
             <p className="mb-2 text-xs text-text-muted">
-              该节点有 {chains.length} 条链路优化：落地相同、候选与健康独立。
+              该节点有 {chains.length} 条显式链路优化：落地相同、候选与健康独立。
             </p>
           ) : null}
           <ul className="space-y-2">

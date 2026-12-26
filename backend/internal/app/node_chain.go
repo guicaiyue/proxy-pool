@@ -170,20 +170,36 @@ func replaceNodeChainCandidates(ctx context.Context, st Store, chain domain.Chai
 // prior-only reorder does not count as a change. Candidates are written on
 // every call together with the refresh time (now) in one store transaction; a
 // successful refresh always records that time, even when the active path_key
-// set is unchanged or the rebuilt candidate list is empty. A failed write
-// leaves the previous candidates, refresh time and health untouched and returns
-// false with the error.
+// set is unchanged or the rebuilt candidate list is empty. The write is
+// guarded by the chain revision the candidates were built from: a stale
+// refresh (for example after a concurrent candidate_limit shrink committed)
+// gets a precondition conflict instead of overwriting the newer candidates;
+// callers must not record it as a successful refresh and retry from fresh
+// state. A failed write leaves the previous candidates, refresh time and
+// health untouched and returns false with the error.
 func replaceNodeChainCandidatesWithSnapshot(ctx context.Context, st Store, chain domain.Chain, configs []domain.NodeConfig, health domain.HealthIndex, now time.Time) (bool, error) {
 	if chain.Mode != domain.ChainModeNode {
 		return false, nil
 	}
-	candidates := buildNodeChainCandidates(chain, configs, health)
 	old, err := st.ListChainCandidates(ctx, chain.ID)
 	if err != nil {
 		return false, mapStoreErr(err)
 	}
+	candidates := nodeChainCandidatesForReplace(chain, old, configs, health)
 	changed := !sameNodeChainPathKeySet(old, candidates)
+	if err := st.ReplaceNodeChainCandidates(ctx, chain.ID, chain.Revision, candidates, &now); err != nil {
+		return false, mapStoreErr(err)
+	}
+	return changed, nil
+}
 
+// nodeChainCandidatesForReplace builds a node chain's candidate set and keeps
+// existing active path_keys in their slots while assigning the smallest free
+// slots to new paths. old is the active set read before replacement; the
+// atomic chain update passes the rows read inside its transaction so the
+// configuration and candidates are prepared against the same state.
+func nodeChainCandidatesForReplace(chain domain.Chain, old []domain.ChainCandidate, configs []domain.NodeConfig, health domain.HealthIndex) []domain.ChainCandidate {
+	candidates := buildNodeChainCandidates(chain, configs, health)
 	oldSlots := make(map[string]int, len(old))
 	for _, c := range old {
 		if !c.Active {
@@ -210,11 +226,7 @@ func replaceNodeChainCandidatesWithSnapshot(ctx context.Context, st Store, chain
 		used[nextFree] = true
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].Slot < candidates[j].Slot })
-
-	if err := st.ReplaceChainCandidates(ctx, chain.ID, candidates, &now); err != nil {
-		return false, mapStoreErr(err)
-	}
-	return changed, nil
+	return candidates
 }
 
 // sameNodeChainPathKeySet compares only the active path_key sets. Slots and
@@ -247,6 +259,35 @@ func sameNodeChainPathKeySet(a, b []domain.ChainCandidate) bool {
 
 // nodeChainLandingFromCandidates infers the fixed landing node from a uniform
 // candidate set. Mixed or empty sets yield "" so no path is selected.
+// nodeChainSampleTTL returns the single validity window for a node chain's
+// candidate samples: three tier probe periods of the actual scheduling tier
+// (managed T3 is scheduled at T2). It is the same rule the runtime uses.
+func nodeChainSampleTTL(chain domain.Chain, landingTier domain.NodeTier) time.Duration {
+	return domain.NodeChainCandidateSampleTTL(chain, landingTier)
+}
+
+// nodeChainSampleTTLs loads the persisted landing tiers once and derives the
+// per-chain sample validity map used by read views. A missing or unreadable
+// quality row falls back to the default T2 cadence, matching runtime behavior.
+func nodeChainSampleTTLs(ctx context.Context, st Store, chains []domain.Chain) map[int64]time.Duration {
+	tiers := map[domain.NodeKey]domain.NodeTier{}
+	if states, err := st.ListNodeQualityStates(ctx); err == nil {
+		for _, state := range states {
+			if state.Tier.Valid() {
+				tiers[state.NodeKey] = state.Tier
+			}
+		}
+	}
+	out := make(map[int64]time.Duration, len(chains))
+	for _, c := range chains {
+		if c.Mode != domain.ChainModeNode {
+			continue
+		}
+		out[c.ID] = nodeChainSampleTTL(c, tiers[c.LandingNodeKey])
+	}
+	return out
+}
+
 func nodeChainLandingFromCandidates(candidates []domain.ChainCandidate) domain.NodeKey {
 	var landing domain.NodeKey
 	for _, c := range candidates {
@@ -269,13 +310,41 @@ func nodeChainLandingFromCandidates(candidates []domain.ChainCandidate) domain.N
 // runtime selection state is consulted. It validates that all candidates end
 // at the same landing node and returns the best usable path, or an empty slice.
 func selectNodeChainHops(candidates []domain.ChainCandidate, pathHealth domain.PathHealthIndex, routes []domain.NodeRoute, health domain.HealthIndex, toleranceMS int) []domain.NodeKey {
+	return selectNodeChainHopsAt(candidates, pathHealth, routes, health, time.Time{}, toleranceMS, 0)
+}
+
+// selectNodeChainHopsAt is selectNodeChainHops with the caller's clock and the
+// shared sample freshness window, so a read view does not honor an aged sample
+// as measured evidence.
+func selectNodeChainHopsAt(candidates []domain.ChainCandidate, pathHealth domain.PathHealthIndex, routes []domain.NodeRoute, health domain.HealthIndex, now time.Time, toleranceMS int, staleAfter time.Duration) []domain.NodeKey {
 	landing := nodeChainLandingFromCandidates(candidates)
 	if landing == "" {
 		return []domain.NodeKey{}
 	}
 	chosen, ok := domain.SelectNodeChainCandidate(
 		candidates, pathHealth, routes, health, landing,
-		domain.NodeChainSelection{}, time.Time{}, toleranceMS,
+		domain.NodeChainSelection{}, now, toleranceMS, staleAfter,
+	)
+	if !ok {
+		return []domain.NodeKey{}
+	}
+	return append([]domain.NodeKey(nil), chosen.Hops...)
+}
+
+// selectNodeAccessHops is the read-view selection of a managed node-access
+// chain. It follows the node-access availability rule (a down direct probe
+// does not exclude the landing when a fresh end-to-end path sample proves it
+// reachable), matching what routing would select for ordinary entries.
+// selectNodeAccessHopsAt is the read-view selection of a managed node-access
+// chain with the caller's clock and the shared sample freshness window.
+func selectNodeAccessHopsAt(candidates []domain.ChainCandidate, pathHealth domain.PathHealthIndex, routes []domain.NodeRoute, health domain.HealthIndex, now time.Time, toleranceMS int, staleAfter time.Duration) []domain.NodeKey {
+	landing := nodeChainLandingFromCandidates(candidates)
+	if landing == "" {
+		return []domain.NodeKey{}
+	}
+	chosen, ok := domain.SelectNodeAccessCandidate(
+		candidates, pathHealth, routes, health, landing,
+		domain.NodeChainSelection{}, now, toleranceMS, staleAfter,
 	)
 	if !ok {
 		return []domain.NodeKey{}

@@ -173,6 +173,19 @@ function installBaseHandlers() {
     mockHttp.get('/api/v1/chains', ({ response }) =>
       response(200).json({ items: [], next_cursor: null }),
     ),
+    // The drawer also renders the automatic path optimization section; this
+    // test only cares about reachability, so serve the "not demanded" default.
+    mockHttp.get('/api/v1/nodes/{key}/access', ({ params, response }) =>
+      response(200).json({
+        node_key: params.key,
+        state: 'unmeasured',
+        reason_code: 'not_demanded',
+        detail: '该节点尚未被普通端口或指定端口使用，保持直连',
+        demand: false,
+        managed: false,
+        candidates: [],
+      }),
+    ),
   );
 }
 

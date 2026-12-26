@@ -174,7 +174,7 @@ func TestSelectNodeChainCandidateFixedLanding(t *testing.T) {
 		ph[c.PathKey] = c.Health
 	}
 	now := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
-	chosen, ok := SelectNodeChainCandidate(cands, ph, routes, health, "nk_land", NodeChainSelection{}, now, 50)
+	chosen, ok := SelectNodeChainCandidate(cands, ph, routes, health, "nk_land", NodeChainSelection{}, now, 50, 0)
 	if !ok || chosen.PathKey != "pa" {
 		t.Fatalf("chosen = %+v ok=%v, want pa", chosen, ok)
 	}
@@ -182,24 +182,24 @@ func TestSelectNodeChainCandidateFixedLanding(t *testing.T) {
 	// Current pa within dwell is kept even though pb is faster.
 	cands[1].Health.EWMAms = 10
 	ph["pb"] = cands[1].Health
-	chosen, ok = SelectNodeChainCandidate(cands, ph, routes, health, "nk_land", NodeChainSelection{PathKey: "pa", Since: now.Add(-30 * time.Second)}, now, 50)
+	chosen, ok = SelectNodeChainCandidate(cands, ph, routes, health, "nk_land", NodeChainSelection{PathKey: "pa", Since: now.Add(-30 * time.Second)}, now, 50, 0)
 	if !ok || chosen.PathKey != "pa" {
 		t.Fatalf("dwell chosen = %+v ok=%v, want pa", chosen, ok)
 	}
 	// After dwell, with tolerance 50 and best 10 vs current 100, pb wins.
-	chosen, ok = SelectNodeChainCandidate(cands, ph, routes, health, "nk_land", NodeChainSelection{PathKey: "pa", Since: now.Add(-5 * time.Minute)}, now, 50)
+	chosen, ok = SelectNodeChainCandidate(cands, ph, routes, health, "nk_land", NodeChainSelection{PathKey: "pa", Since: now.Add(-5 * time.Minute)}, now, 50, 0)
 	if !ok || chosen.PathKey != "pb" {
 		t.Fatalf("post-dwell chosen = %+v ok=%v, want pb", chosen, ok)
 	}
 	// Landing down makes the chain unavailable even with healthy candidates.
 	health["nk_land"] = Health{State: HealthDown}
-	if _, ok := SelectNodeChainCandidate(cands, ph, routes, health, "nk_land", NodeChainSelection{}, now, 50); ok {
+	if _, ok := SelectNodeChainCandidate(cands, ph, routes, health, "nk_land", NodeChainSelection{}, now, 50, 0); ok {
 		t.Fatal("landing down should have no selection")
 	}
 	// Landing disabled makes the chain unavailable.
 	health["nk_land"] = Health{State: HealthHealthy}
 	routes[0].Disabled = true
-	if _, ok := SelectNodeChainCandidate(cands, ph, routes, health, "nk_land", NodeChainSelection{}, now, 50); ok {
+	if _, ok := SelectNodeChainCandidate(cands, ph, routes, health, "nk_land", NodeChainSelection{}, now, 50, 0); ok {
 		t.Fatal("landing disabled should have no selection")
 	}
 }

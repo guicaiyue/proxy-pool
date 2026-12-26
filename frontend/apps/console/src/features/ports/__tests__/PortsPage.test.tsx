@@ -5,12 +5,15 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { components } from '@proxy-pool/api-client';
 import { mockHttp } from '@proxy-pool/api-client/mocks';
 import { server } from '../../../shared/test-utils/server';
+import { formatTimestamp } from '../../../shared/format/format';
 import type {
   Account,
   Chain,
   Entry,
   EntryCategory,
+  EntryCandidate,
   EntryCreate,
+  EntryCandidates,
   EntryPatch,
   NodeBase,
   NodeDetail,
@@ -97,6 +100,7 @@ function makeChain(overrides: Partial<Chain> = {}): Chain {
     name: '东京链路',
     enabled: true,
     hops: ['nk_tokyo'],
+    managed: false,
     revision: 'chain-1',
     health: HEALTH,
     ...overrides,
@@ -181,6 +185,54 @@ function makeZone(overrides: Partial<Zone> = {}): Zone {
     country: 'JP',
     zone: 'proxy',
     updated_at: '2026-12-18T00:00:00Z',
+    ...overrides,
+  };
+}
+
+function makeEntryCandidate(
+  overrides: Partial<EntryCandidate> = {},
+): EntryCandidate {
+  return {
+    node_key: 'nk_tokyo',
+    name: '东京 01',
+    protocol: 'vmess',
+    country: 'JP',
+    ip_family: 'v4',
+    quality_tier: 2,
+    latency_ms: 120,
+    health_state: 'healthy',
+    checked_at: '2026-12-18T00:00:00Z',
+    exit_ip: '203.0.113.10',
+    exit_country: 'jp',
+    occupancy: 0,
+    services: [],
+    source_missing: false,
+    ...overrides,
+  };
+}
+
+function makeEntryCandidates(
+  items: EntryCandidate[],
+  overrides: Partial<EntryCandidates> = {},
+): EntryCandidates {
+  const knownExitIps = new Set(
+    items.map((item) => item.exit_ip ?? '').filter((ip) => ip !== ''),
+  );
+  return {
+    entry_id: 1,
+    mode: 'specify',
+    items,
+    missing_outbound: [],
+    engine_checked: true,
+    view_source: 'runtime',
+    quality_state: 'ok',
+    quality_source: 'runtime',
+    quality_updated_at: '2026-12-18T00:00:00Z',
+    generated_at: '2026-12-18T00:00:00Z',
+    candidate_count: items.length,
+    known_exit_count: knownExitIps.size,
+    unknown_exit_count: items.filter((item) => !item.exit_ip).length,
+    failover_preview: null,
     ...overrides,
   };
 }
@@ -296,6 +348,49 @@ function installEntryWriteHandlers(
     ),
   );
   return { posts, patches };
+}
+
+/**
+ * Entries + account resources for a specify drawer test. The default
+ * candidates answer admits the same Tokyo node as the snapshot; tests that
+ * exercise admission override it.
+ */
+function installSpecifyDrawerHandlers(
+  entry: Entry,
+  accountsState: { items: Account[] },
+): void {
+  server.use(
+    mockHttp.get('/api/v1/entries', ({ response }) =>
+      response(200).json({ items: [entry], next_cursor: null }),
+    ),
+    mockHttp.get('/api/v1/entries/{id}/accounts', ({ response }) =>
+      response(200).json({ items: accountsState.items, next_cursor: null }),
+    ),
+    mockHttp.get(
+      '/api/v1/entries/{id}/accounts/{accountId}',
+      ({ params, response }) =>
+        response(200).json(
+          accountsState.items.find(
+            (item) => String(item.id) === params.accountId,
+          )!,
+        ),
+    ),
+    mockHttp.get('/api/v1/entries/{id}/candidates', ({ params, response }) =>
+      response(200).json({
+        ...makeEntryCandidates([makeEntryCandidate()]),
+        entry_id: Number(params.id),
+      }),
+    ),
+    mockHttp.get('/api/v1/snapshot', ({ response }) =>
+      response(200).json(makeSnapshot({ nodes: [makeNode()] })),
+    ),
+    mockHttp.get('/api/v1/nodes/{key}', ({ response }) =>
+      response(200).json(makeNodeDetail()),
+    ),
+    mockHttp.get('/api/v1/nodes', ({ response }) =>
+      response(200).json({ items: [makeNodeDetail()], next_cursor: null }),
+    ),
+  );
 }
 
 async function renderPortsPage() {
@@ -495,6 +590,7 @@ describe('PortsPage', () => {
         ip_families: ['v4'],
         quality_tiers: [1],
         max_latency_ms: null,
+        required_services: [],
       },
     });
     await waitFor(() =>
@@ -616,6 +712,9 @@ describe('PortsPage', () => {
           next_cursor: null,
         }),
       ),
+      mockHttp.get('/api/v1/entries/{id}/candidates', ({ response }) =>
+        response(200).json(makeEntryCandidates([makeEntryCandidate()])),
+      ),
       mockHttp.post(
         '/api/v1/entries/{id}/accounts/{accountId}/reveal',
         ({ response }) =>
@@ -677,9 +776,12 @@ describe('PortsPage', () => {
       name: '编辑账号 alice',
     });
     expect(within(editForm).getByLabelText('用户名')).toHaveValue('alice');
-    expect(
-      within(editForm).getByRole('combobox', { name: '目标节点' }),
-    ).toHaveTextContent('东京 01（nk_tokyo）');
+    const editPicker = within(editForm).getByRole('combobox', {
+      name: '目标节点',
+    });
+    await waitFor(() =>
+      expect(editPicker).toHaveTextContent('东京 01（nk_tokyo）'),
+    );
     // The form takes over the edited account's own row, not a slot above the
     // list: a tap on 编辑 has to be visible where the row was, even when the
     // drawer is scrolled on a phone. The other account stays listed.
@@ -752,6 +854,20 @@ describe('PortsPage', () => {
       ),
       mockHttp.get('/api/v1/nodes', ({ response }) =>
         response(200).json({ items: details, next_cursor: null }),
+      ),
+      mockHttp.get('/api/v1/entries/{id}/candidates', ({ response }) =>
+        response(200).json(
+          makeEntryCandidates([
+            makeEntryCandidate(),
+            makeEntryCandidate({
+              node_key: 'nk_osaka',
+              name: '大阪 02',
+              latency_ms: 420,
+              quality_tier: 3,
+              exit_ip: '203.0.113.77',
+            }),
+          ]),
+        ),
       ),
       mockHttp.post('/api/v1/entries/{id}/accounts', async ({ request, response }) => {
         createdBody = await request.json();
@@ -1071,7 +1187,7 @@ describe('PortsPage', () => {
     expect(posts[0]).not.toHaveProperty('chain_id');
   });
 
-  it('creates specify entries without the hidden filter draft', async () => {
+  it('creates specify entries with the visible pool filter and failover policy', async () => {
     installReferenceHandlers();
     const { posts, patches } = installEntryWriteHandlers();
     const { user } = await renderPortsPage();
@@ -1080,14 +1196,27 @@ describe('PortsPage', () => {
     const dialog = await screen.findByRole('dialog', { name: '新建条目' });
     await user.type(within(dialog).getByLabelText('名称'), '指定入口');
     await user.type(within(dialog).getByLabelText('端口'), '18083');
-    await user.type(within(dialog).getByLabelText('排除国家/地区'), 'USA');
-    await user.type(
-      within(dialog).getByLabelText('延迟上限（ms）'),
-      '700000',
-    );
     await user.selectOptions(within(dialog).getByLabelText('模式'), 'specify');
-    expect(within(dialog).queryByLabelText('排除国家/地区')).toBeNull();
-    expect(within(dialog).queryByLabelText('延迟上限（ms）')).toBeNull();
+    // specify is a filtering mode now: the pool filter stays visible and valid.
+    expect(within(dialog).getByLabelText('排除国家/地区')).toBeVisible();
+    await user.type(within(dialog).getByLabelText('排除国家/地区'), 'SG');
+    await user.type(within(dialog).getByLabelText('延迟上限（ms）'), '300');
+    await user.click(
+      within(dialog).getByRole('checkbox', { name: 'OpenAI' }),
+    );
+    await user.click(
+      within(dialog).getByRole('checkbox', { name: '账号异常自动换绑' }),
+    );
+    await user.click(
+      within(dialog).getByRole('radio', { name: '国家优先' }),
+    );
+    await user.click(
+      within(dialog).getByRole('checkbox', { name: '尽量分散出口 IP（最低重复率）' }),
+    );
+    await user.type(
+      within(dialog).getByLabelText('国家优先顺序（可选）'),
+      'JP, HK',
+    );
     await user.click(within(dialog).getByRole('button', { name: '保存' }));
 
     await waitFor(() => expect(posts).toHaveLength(1));
@@ -1096,8 +1225,17 @@ describe('PortsPage', () => {
       name: '指定入口',
       port: 18083,
       mode: 'specify',
+      filter: {
+        exclude_countries: ['SG'],
+        max_latency_ms: 300,
+        required_services: ['openai'],
+      },
+      failover: {
+        rank_by: 'country',
+        minimize_reuse: true,
+        country_order: ['JP', 'HK'],
+      },
     });
-    expect(posts[0]).not.toHaveProperty('filter');
     expect(posts[0]).not.toHaveProperty('chain_id');
   });
 
@@ -1130,8 +1268,8 @@ describe('PortsPage', () => {
     expect(posts[0]).not.toHaveProperty('filter');
   });
 
-  it('restores the local filter draft when switching back to a filtering mode', async () => {
-    installReferenceHandlers();
+  it('restores the local filter draft when switching back from a hiding mode', async () => {
+    installReferenceHandlers([makeChain({ id: 7, name: '东京链路' })]);
     installEntryWriteHandlers();
     const { user } = await renderPortsPage();
     await screen.findByText('还没有端口条目。');
@@ -1141,14 +1279,18 @@ describe('PortsPage', () => {
     await user.type(within(dialog).getByLabelText('端口'), '18085');
     await user.type(within(dialog).getByLabelText('排除国家/地区'), 'HK, SG');
 
-    await user.selectOptions(within(dialog).getByLabelText('模式'), 'specify');
+    await user.selectOptions(within(dialog).getByLabelText('模式'), 'chain');
     expect(within(dialog).queryByLabelText('排除国家/地区')).toBeNull();
-    await user.selectOptions(within(dialog).getByLabelText('模式'), 'random');
+    await user.selectOptions(within(dialog).getByLabelText('模式'), 'specify');
     expect(within(dialog).getByLabelText('排除国家/地区')).toHaveValue(
       'HK, SG',
     );
     await user.selectOptions(within(dialog).getByLabelText('模式'), 'chain');
     expect(within(dialog).queryByLabelText('排除国家/地区')).toBeNull();
+    await user.selectOptions(within(dialog).getByLabelText('模式'), 'random');
+    expect(within(dialog).getByLabelText('排除国家/地区')).toHaveValue(
+      'HK, SG',
+    );
     await user.selectOptions(within(dialog).getByLabelText('模式'), 'sticky');
     expect(within(dialog).getByLabelText('排除国家/地区')).toHaveValue(
       'HK, SG',
@@ -1216,7 +1358,7 @@ describe('PortsPage', () => {
     });
   });
 
-  it('keeps the server filter when editing a specify entry, ignoring the hidden draft', async () => {
+  it('edits the specify pool filter and failover policy together', async () => {
     const entry = makeEntry({
       id: 1,
       name: '指定入口',
@@ -1228,6 +1370,11 @@ describe('PortsPage', () => {
         exclude_countries: ['SG'],
         max_latency_ms: 500,
       },
+      failover: {
+        rank_by: 'latency',
+        minimize_reuse: false,
+        country_order: ['JP'],
+      },
     });
     installReferenceHandlers([makeChain({ id: 7, name: '东京链路' })]);
     const { posts, patches } = installEntryWriteHandlers([entry]);
@@ -1235,24 +1382,37 @@ describe('PortsPage', () => {
     expect(await screen.findByText('指定入口')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '编辑 指定入口' }));
     const dialog = await screen.findByRole('dialog', { name: '编辑条目' });
-    expect(within(dialog).queryByLabelText('排除国家/地区')).toBeNull();
-
-    await user.selectOptions(within(dialog).getByLabelText('模式'), 'random');
     const exclude = within(dialog).getByLabelText('排除国家/地区');
     expect(exclude).toHaveValue('SG');
     await user.clear(exclude);
-    await user.type(exclude, 'USA');
-    const latency = within(dialog).getByLabelText('延迟上限（ms）');
-    await user.clear(latency);
-    await user.type(latency, '700000');
-    await user.selectOptions(within(dialog).getByLabelText('模式'), 'specify');
-    expect(within(dialog).queryByLabelText('排除国家/地区')).toBeNull();
+    await user.type(exclude, 'TW');
+    const countries = within(dialog).getByLabelText('国家/地区');
+    await user.type(countries, ', HK');
+    await user.click(within(dialog).getByRole('radio', { name: '质量优先' }));
+    await user.click(
+      within(dialog).getByRole('checkbox', { name: '尽量分散出口 IP（最低重复率）' }),
+    );
+    const countryOrder = within(dialog).getByLabelText('国家优先顺序（可选）');
+    await user.clear(countryOrder);
+    await user.type(countryOrder, 'JP, HK');
     await user.click(within(dialog).getByRole('button', { name: '保存' }));
 
     await waitFor(() => expect(patches).toHaveLength(1));
     expect(posts).toHaveLength(0);
-    expect(patches[0]!.body).toMatchObject({ mode: 'specify', chain_id: null });
-    expect(patches[0]!.body.filter).toEqual(entry.filter);
+    expect(patches[0]!.body).toMatchObject({
+      mode: 'specify',
+      chain_id: null,
+      filter: {
+        countries: ['JP', 'HK'],
+        exclude_countries: ['TW'],
+        max_latency_ms: 500,
+      },
+      failover: {
+        rank_by: 'quality',
+        minimize_reuse: true,
+        country_order: ['JP', 'HK'],
+      },
+    });
   });
 
   it('keeps the server filter and submits the chosen chain when editing a chain entry', async () => {
@@ -1301,7 +1461,7 @@ describe('PortsPage', () => {
         quality_tiers: [4] as unknown as Entry['filter']['quality_tiers'],
       },
     });
-    installReferenceHandlers();
+    installReferenceHandlers([makeChain({ id: 7, name: '东京链路' })]);
     const { posts, patches } = installEntryWriteHandlers([entry]);
     const { user } = await renderPortsPage();
     expect(await screen.findByText('层级入口')).toBeInTheDocument();
@@ -1322,12 +1482,985 @@ describe('PortsPage', () => {
     await user.click(unknownTier);
     expect(within(dialog).queryByText(/质量层级只能是/)).toBeNull();
 
-    await user.selectOptions(within(dialog).getByLabelText('模式'), 'specify');
+    await user.selectOptions(within(dialog).getByLabelText('模式'), 'chain');
     expect(within(dialog).queryByText(/质量层级只能是/)).toBeNull();
+    const chainSelect = within(dialog).getByLabelText('链路');
+    await within(chainSelect).findByRole('option', { name: /东京链路/ });
+    await user.selectOptions(chainSelect, '7');
     await user.click(within(dialog).getByRole('button', { name: '保存' }));
 
     await waitFor(() => expect(patches).toHaveLength(1));
     expect(posts).toHaveLength(0);
     expect(patches[0]!.body.filter).toEqual(entry.filter);
+  });
+
+  it('disables failover with an explicit null when it is unchecked', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '指定入口',
+      mode: 'specify',
+      failover: { rank_by: 'latency', minimize_reuse: false },
+    });
+    installReferenceHandlers();
+    const { posts, patches } = installEntryWriteHandlers([entry]);
+    const { user } = await renderPortsPage();
+    expect(await screen.findByText('指定入口')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '编辑 指定入口' }));
+    const dialog = await screen.findByRole('dialog', { name: '编辑条目' });
+    const checkbox = within(dialog).getByRole('checkbox', {
+      name: '账号异常自动换绑',
+    });
+    expect(checkbox).toBeChecked();
+    await user.click(checkbox);
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
+
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect(posts).toHaveLength(0);
+    expect(patches[0]!.body.failover).toBeNull();
+  });
+
+  it('omits failover when saving a specify entry that never enabled it', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '指定入口',
+      mode: 'specify',
+    });
+    installReferenceHandlers();
+    const { posts, patches } = installEntryWriteHandlers([entry]);
+    const { user } = await renderPortsPage();
+    expect(await screen.findByText('指定入口')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '编辑 指定入口' }));
+    const dialog = await screen.findByRole('dialog', { name: '编辑条目' });
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
+
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect(posts).toHaveLength(0);
+    expect(patches[0]!.body).not.toHaveProperty('failover');
+    expect(patches[0]!.body.filter).toMatchObject({
+      required_services: [],
+      max_latency_ms: null,
+    });
+  });
+
+  it('clears failover when a specify entry stops being specify', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '指定入口',
+      mode: 'specify',
+      failover: { rank_by: 'quality', minimize_reuse: true },
+    });
+    installReferenceHandlers();
+    const { posts, patches } = installEntryWriteHandlers([entry]);
+    const { user } = await renderPortsPage();
+    expect(await screen.findByText('指定入口')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '编辑 指定入口' }));
+    const dialog = await screen.findByRole('dialog', { name: '编辑条目' });
+    await user.selectOptions(within(dialog).getByLabelText('模式'), 'random');
+    expect(
+      within(dialog).queryByRole('checkbox', { name: '账号异常自动换绑' }),
+    ).toBeNull();
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
+
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect(posts).toHaveLength(0);
+    expect(patches[0]!.body).toMatchObject({ mode: 'random', failover: null });
+  });
+
+  it('validates the failover country order against format, exclusion and allowance', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '指定入口',
+      mode: 'specify',
+      filter: {
+        ...EMPTY_FILTER,
+        countries: ['JP'],
+        exclude_countries: ['SG'],
+      },
+    });
+    installReferenceHandlers();
+    const { posts, patches } = installEntryWriteHandlers([entry]);
+    const { user } = await renderPortsPage();
+    expect(await screen.findByText('指定入口')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '编辑 指定入口' }));
+    const dialog = await screen.findByRole('dialog', { name: '编辑条目' });
+    await user.click(
+      within(dialog).getByRole('checkbox', { name: '账号异常自动换绑' }),
+    );
+    const order = within(dialog).getByLabelText('国家优先顺序（可选）');
+
+    await user.type(order, 'JPN');
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
+    expect(
+      await within(dialog).findByText(
+        '国家优先顺序必须是用逗号分隔的两位国家代码（例如 JP, HK）',
+      ),
+    ).toBeInTheDocument();
+    expect(patches).toHaveLength(0);
+
+    await user.clear(order);
+    await user.type(order, 'SG');
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
+    expect(
+      await within(dialog).findByText(
+        'SG 在排除国家列表里，不能出现在国家优先顺序中',
+      ),
+    ).toBeInTheDocument();
+    expect(patches).toHaveLength(0);
+
+    await user.clear(order);
+    await user.type(order, 'US');
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
+    expect(
+      await within(dialog).findByText(
+        'US 不在允许的国家列表里，不能出现在国家优先顺序中',
+      ),
+    ).toBeInTheDocument();
+    expect(patches).toHaveLength(0);
+
+    // Lowercase input is normalized and duplicates collapse in first-seen order.
+    await user.clear(order);
+    await user.type(order, 'jp, JP');
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect(posts).toHaveLength(0);
+    expect(patches[0]!.body.failover).toEqual({
+      rank_by: 'latency',
+      minimize_reuse: false,
+      country_order: ['JP'],
+    });
+  });
+
+  it('hides failover for a seeded system entry without adding other restrictions', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '系统入口',
+      mode: 'specify',
+      system_slot: 'hk',
+      category_id: 1,
+    });
+    installReferenceHandlers();
+    installEntryWriteHandlers([entry]);
+    const { user } = await renderPortsPage();
+    expect(await screen.findByText('系统入口')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '编辑 系统入口' }));
+    const dialog = await screen.findByRole('dialog', { name: '编辑条目' });
+    expect(
+      within(dialog).queryByRole('checkbox', { name: '账号异常自动换绑' }),
+    ).toBeNull();
+    // The category lock from the existing system-entry rules remains.
+    await waitFor(() =>
+      expect(within(dialog).getByLabelText('分类')).toBeDisabled(),
+    );
+  });
+
+  it('shows server failover evidence for specify accounts, including disabled ones', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '指定入口',
+      mode: 'specify',
+      failover: { rank_by: 'latency', minimize_reuse: true, country_order: ['JP'] },
+    });
+    const accountsState = {
+      items: [
+        makeAccount({
+          id: 11,
+          entry_id: 1,
+          username: 'alice',
+          target: { kind: 'node', node_key: 'nk_tokyo' },
+          revision: 'acc-1',
+          failover: {
+            enabled: true,
+            status: 'degraded',
+            reason: 'latency_exceeded',
+            detail: '等待替补',
+            needs_retest: true,
+            missing_evidence: ['service:openai', 'quality'],
+            rank_by: 'latency',
+            minimize_reuse: true,
+            admission_latency_ms: 300,
+            trigger_latency_ms: 600,
+            effective_latency_ms: 900,
+            exit_ip: '203.0.113.10',
+            exit_country: 'jp',
+            occupancy: 3,
+            source_missing: true,
+            services: [
+              {
+                service: 'openai',
+                status: 'fail',
+                fresh: true,
+                stale_reason: '',
+              },
+            ],
+            last_switch: {
+              old_node_key: 'nk_old',
+              new_node_key: 'nk_tokyo',
+              reason: 'replacement_selected',
+              basis: 'latency=900>600',
+              created_at: '2026-12-22T03:04:05Z',
+            },
+          },
+        }),
+        makeAccount({
+          id: 12,
+          entry_id: 1,
+          username: 'bob',
+          enabled: false,
+          target: null,
+          revision: 'acc-2',
+          failover: {
+            enabled: false,
+            status: 'fixed',
+            rank_by: 'latency',
+            minimize_reuse: false,
+          },
+        }),
+      ],
+    };
+    installReferenceHandlers();
+    installSpecifyDrawerHandlers(entry, accountsState);
+
+    const { user } = await renderPortsPage();
+    expect(await screen.findByText('指定入口')).toBeInTheDocument();
+    await user.click(
+      screen.getByRole('button', { name: '管理 指定入口 的账号' }),
+    );
+    const drawer = await screen.findByRole('dialog', {
+      name: '账号管理 · 指定入口',
+    });
+    expect(await within(drawer).findByText('alice')).toBeInTheDocument();
+    expect(within(drawer).getByText('超限等待替补')).toBeInTheDocument();
+    expect(within(drawer).getByText('待复测')).toBeInTheDocument();
+    expect(within(drawer).getByText('缺少证据：服务 OpenAI、质量')).toBeInTheDocument();
+    expect(within(drawer).getByText('OpenAI 失败')).toBeInTheDocument();
+    expect(within(drawer).getByText('900 ms').closest('p')).toHaveTextContent(
+      '生效延迟：900 ms · 准入 ≤ 300 ms · 触发 ≥ 600 ms',
+    );
+    expect(
+      within(drawer).getByText('203.0.113.10').closest('p'),
+    ).toHaveTextContent(
+      '出口 IP：203.0.113.10 · 国家 JP · 该出口已有 3 个账号',
+    );
+    expect(
+      within(drawer).getByText('延迟超过触发线（latency_exceeded）').closest('p'),
+    ).toHaveTextContent('原因：延迟超过触发线（latency_exceeded）：等待替补');
+    const lastSwitch = within(drawer).getByText(/上次换绑：/);
+    expect(lastSwitch).toHaveTextContent(formatTimestamp('2026-12-22T03:04:05Z'));
+    expect(lastSwitch).toHaveTextContent('nk_old');
+    expect(lastSwitch).toHaveTextContent('nk_tokyo');
+    expect(lastSwitch).toHaveTextContent('已选出替补（replacement_selected）');
+    expect(lastSwitch).toHaveTextContent('依据：latency=900>600');
+
+    // A disabled account still shows the server's fixed state.
+    expect(within(drawer).getByText('固定')).toBeInTheDocument();
+    expect(
+      within(drawer).getByText('未启用自动换绑：该账号严格固定，不自动换绑。'),
+    ).toBeInTheDocument();
+  });
+
+  it('marks specify accounts as fixed when the port has no failover policy', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '指定入口',
+      mode: 'specify',
+    });
+    const accountsState = {
+      items: [
+        makeAccount({
+          id: 11,
+          entry_id: 1,
+          username: 'alice',
+          target: { kind: 'node', node_key: 'nk_tokyo' },
+        }),
+      ],
+    };
+    installReferenceHandlers();
+    installSpecifyDrawerHandlers(entry, accountsState);
+    const { user } = await renderPortsPage();
+    expect(await screen.findByText('指定入口')).toBeInTheDocument();
+    await user.click(
+      screen.getByRole('button', { name: '管理 指定入口 的账号' }),
+    );
+    const drawer = await screen.findByRole('dialog', {
+      name: '账号管理 · 指定入口',
+    });
+    expect(await within(drawer).findByText('alice')).toBeInTheDocument();
+    expect(within(drawer).getByText('固定')).toBeInTheDocument();
+    expect(
+      within(drawer).getByText('该端口未启用自动换绑，账号严格固定。'),
+    ).toBeInTheDocument();
+  });
+
+  it('auto-picks a node for specify accounts without sending a target', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '指定入口',
+      mode: 'specify',
+      failover: { rank_by: 'latency', minimize_reuse: true },
+    });
+    const accountsState: { items: Account[] } = { items: [] };
+    const posts: unknown[] = [];
+    const patches: unknown[] = [];
+    installReferenceHandlers();
+    installSpecifyDrawerHandlers(entry, accountsState);
+    server.use(
+      mockHttp.post(
+        '/api/v1/entries/{id}/accounts',
+        async ({ request, response }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          posts.push(body);
+          const created = makeAccount({
+            id: 21,
+            entry_id: 1,
+            username: String(body.username),
+            target: { kind: 'node', node_key: 'nk_tokyo' },
+            revision: 'acc-21',
+          });
+          accountsState.items = [...accountsState.items, created];
+          return response(201).json(created);
+        },
+      ),
+      mockHttp.patch(
+        '/api/v1/entries/{id}/accounts/{accountId}',
+        async ({ request, params, response }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          patches.push(body);
+          const current = accountsState.items.find(
+            (item) => String(item.id) === params.accountId,
+          )!;
+          const updated: Account = {
+            ...current,
+            username:
+              typeof body.username === 'string'
+                ? body.username
+                : current.username,
+            target: { kind: 'node', node_key: 'nk_tokyo' },
+            revision: `${current.revision}-next`,
+          };
+          accountsState.items = accountsState.items.map((item) =>
+            item.id === current.id ? updated : item,
+          );
+          return response(200).json(updated);
+        },
+      ),
+    );
+
+    const { user } = await renderPortsPage();
+    expect(await screen.findByText('指定入口')).toBeInTheDocument();
+    await user.click(
+      screen.getByRole('button', { name: '管理 指定入口 的账号' }),
+    );
+    const drawer = await screen.findByRole('dialog', {
+      name: '账号管理 · 指定入口',
+    });
+    await user.click(within(drawer).getByRole('button', { name: '新建账号' }));
+    const createForm = await within(drawer).findByRole('form', {
+      name: '新建账号',
+    });
+    await user.type(within(createForm).getByLabelText('用户名'), 'bob');
+    await user.click(
+      within(createForm).getByRole('button', { name: '自动挑选节点' }),
+    );
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toEqual({
+      username: 'bob',
+      enabled: true,
+      auto_assign: true,
+    });
+    expect(posts[0]).not.toHaveProperty('target');
+    expect(
+      await within(drawer).findByText(
+        /账号 bob 已创建，已自动分配到 东京 01（nk_tokyo）/,
+      ),
+    ).toBeInTheDocument();
+
+    // Auto-pick also works on edit and still sends no target.
+    await user.click(within(drawer).getByRole('button', { name: '编辑账号 bob' }));
+    const editForm = await within(drawer).findByRole('form', {
+      name: '编辑账号 bob',
+    });
+    await user.click(
+      within(editForm).getByRole('button', { name: '自动挑选节点' }),
+    );
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect(patches[0]).toEqual({
+      username: 'bob',
+      enabled: true,
+      auto_assign: true,
+    });
+    expect(patches[0]).not.toHaveProperty('target');
+    expect(
+      await within(drawer).findByText(
+        /账号 bob 已更新，已自动分配到 东京 01（nk_tokyo）/,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('shows an occupancy hint for a manual pick on an occupied exit but allows saving', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '指定入口',
+      mode: 'specify',
+    });
+    const accountsState: { items: Account[] } = { items: [] };
+    const posts: unknown[] = [];
+    installReferenceHandlers();
+    installSpecifyDrawerHandlers(entry, accountsState);
+    server.use(
+      mockHttp.get('/api/v1/entries/{id}/candidates', ({ response }) =>
+        response(200).json({
+          entry_id: 1,
+          mode: 'specify',
+          items: [
+            {
+              node_key: 'nk_tokyo',
+              name: '东京 01',
+              protocol: 'vmess',
+              country: 'JP',
+              ip_family: 'v4',
+              quality_tier: 2,
+              latency_ms: 120,
+              health_state: 'healthy',
+              checked_at: '2026-12-18T00:00:00Z',
+              exit_ip: '203.0.113.10',
+              exit_country: 'jp',
+              occupancy: 2,
+              services: [],
+              source_missing: false,
+            },
+          ],
+          missing_outbound: [],
+          engine_checked: true,
+          view_source: 'runtime',
+          quality_state: 'ok',
+          quality_source: 'runtime',
+          quality_updated_at: '2026-12-18T00:00:00Z',
+          generated_at: '2026-12-18T00:00:00Z',
+          candidate_count: 1,
+          known_exit_count: 1,
+          unknown_exit_count: 0,
+          failover_preview: null,
+        } satisfies EntryCandidates),
+      ),
+      mockHttp.post(
+        '/api/v1/entries/{id}/accounts',
+        async ({ request, response }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          posts.push(body);
+          const created = makeAccount({
+            id: 31,
+            entry_id: 1,
+            username: String(body.username),
+            target: { kind: 'node', node_key: 'nk_tokyo' },
+          });
+          accountsState.items = [...accountsState.items, created];
+          return response(201).json(created);
+        },
+      ),
+    );
+
+    const { user } = await renderPortsPage();
+    expect(await screen.findByText('指定入口')).toBeInTheDocument();
+    await user.click(
+      screen.getByRole('button', { name: '管理 指定入口 的账号' }),
+    );
+    const drawer = await screen.findByRole('dialog', {
+      name: '账号管理 · 指定入口',
+    });
+    await user.click(within(drawer).getByRole('button', { name: '新建账号' }));
+    const form = await within(drawer).findByRole('form', { name: '新建账号' });
+    await user.click(
+      within(form).getByRole('combobox', { name: '目标节点' }),
+    );
+    const listbox = await within(form).findByRole('listbox', {
+      name: '目标节点选项',
+    });
+    await user.click(within(listbox).getAllByRole('option')[0]!);
+    expect(
+      await within(form).findByText('该出口已有 2 个账号占用，仍可保存'),
+    ).toBeInTheDocument();
+
+    await user.type(within(form).getByLabelText('用户名'), 'carol');
+    await user.click(within(form).getByRole('button', { name: '保存账号' }));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toEqual({
+      username: 'carol',
+      enabled: true,
+      target: { kind: 'node', node_key: 'nk_tokyo' },
+    });
+  });
+
+  it('only offers port-admitted candidates for a constrained custom specify port', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '指定入口',
+      mode: 'specify',
+      filter: { ...EMPTY_FILTER, max_latency_ms: 300 },
+      failover: { rank_by: 'latency', minimize_reuse: true },
+    });
+    const accountsState: { items: Account[] } = { items: [] };
+    const posts: unknown[] = [];
+    installReferenceHandlers();
+    installSpecifyDrawerHandlers(entry, accountsState);
+    server.use(
+      mockHttp.get('/api/v1/snapshot', ({ response }) =>
+        response(200).json(
+          makeSnapshot({
+            nodes: [
+              makeNode(),
+              makeNode({
+                key: 'nk_osaka',
+                name: '大阪 02',
+                revision: 'node-2',
+              }),
+            ],
+          }),
+        ),
+      ),
+      mockHttp.get('/api/v1/nodes', ({ response }) =>
+        response(200).json({
+          items: [
+            makeNodeDetail(),
+            makeNodeDetail({
+              key: 'nk_osaka',
+              name: '大阪 02',
+              revision: 'node-2',
+              health: { ...HEALTH, latency_ms: 450 },
+            }),
+          ],
+          next_cursor: null,
+        }),
+      ),
+      mockHttp.get('/api/v1/entries/{id}/candidates', ({ response }) =>
+        response(200).json(
+          makeEntryCandidates([makeEntryCandidate({ occupancy: 2 })]),
+        ),
+      ),
+      mockHttp.post(
+        '/api/v1/entries/{id}/accounts',
+        async ({ request, response }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          posts.push(body);
+          const created = makeAccount({
+            id: 31,
+            entry_id: 1,
+            username: String(body.username),
+            target: { kind: 'node', node_key: 'nk_tokyo' },
+          });
+          accountsState.items = [...accountsState.items, created];
+          return response(201).json(created);
+        },
+      ),
+    );
+
+    const { user } = await renderPortsPage();
+    expect(await screen.findByText('指定入口')).toBeInTheDocument();
+    await user.click(
+      screen.getByRole('button', { name: '管理 指定入口 的账号' }),
+    );
+    const drawer = await screen.findByRole('dialog', {
+      name: '账号管理 · 指定入口',
+    });
+    await user.click(within(drawer).getByRole('button', { name: '新建账号' }));
+    const form = await within(drawer).findByRole('form', { name: '新建账号' });
+    const picker = within(form).getByRole('combobox', { name: '目标节点' });
+    await waitFor(() => expect(picker).not.toBeDisabled());
+    await user.click(picker);
+    const listbox = await within(form).findByRole('listbox', {
+      name: '目标节点选项',
+    });
+    await within(listbox).findByText('120 ms');
+    const options = within(listbox).getAllByRole('option');
+    // Only the admitted Tokyo candidate is offered; the global snapshot's
+    // Osaka node is not a valid target for this constrained port.
+    expect(options).toHaveLength(1);
+    expect(options[0]).toHaveTextContent('东京 01');
+    expect(within(listbox).queryByText('大阪 02')).toBeNull();
+    expect(within(listbox).queryByText('450 ms')).toBeNull();
+    expect(posts).toHaveLength(0);
+  });
+
+  it('keeps the picker disabled without falling back when admitted candidates fail', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '指定入口',
+      mode: 'specify',
+      filter: { ...EMPTY_FILTER, max_latency_ms: 300 },
+    });
+    const accountsState: { items: Account[] } = { items: [] };
+    installReferenceHandlers();
+    installSpecifyDrawerHandlers(entry, accountsState);
+    server.use(
+      mockHttp.get('/api/v1/entries/{id}/candidates', ({ response }) =>
+        response(500).json(
+          makeProblem({
+            title: 'Internal Server Error',
+            status: 500,
+            code: 'internal',
+            detail: '候选计算失败',
+            instance: '/api/v1/entries/1/candidates',
+          }),
+        ),
+      ),
+    );
+
+    const { user } = await renderPortsPage();
+    expect(await screen.findByText('指定入口')).toBeInTheDocument();
+    await user.click(
+      screen.getByRole('button', { name: '管理 指定入口 的账号' }),
+    );
+    const drawer = await screen.findByRole('dialog', {
+      name: '账号管理 · 指定入口',
+    });
+    await user.click(within(drawer).getByRole('button', { name: '新建账号' }));
+    const form = await within(drawer).findByRole('form', { name: '新建账号' });
+    const picker = within(form).getByRole('combobox', { name: '目标节点' });
+    await waitFor(() => expect(picker).toBeDisabled());
+    expect(picker).toHaveTextContent('候选节点不可用');
+    expect(
+      await within(form).findByText(/准入候选加载失败：/),
+    ).toBeInTheDocument();
+    // The snapshot's Tokyo node is not offered as a fallback target.
+    expect(within(form).queryByText('东京 01')).toBeNull();
+  });
+
+  it('shows loading and keeps the picker disabled until admitted candidates arrive', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '指定入口',
+      mode: 'specify',
+      filter: { ...EMPTY_FILTER, max_latency_ms: 300 },
+    });
+    const accountsState: { items: Account[] } = { items: [] };
+    let release = (): void => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    installReferenceHandlers();
+    installSpecifyDrawerHandlers(entry, accountsState);
+    server.use(
+      mockHttp.get('/api/v1/entries/{id}/candidates', async ({ response }) => {
+        await gate;
+        return response(200).json(
+          makeEntryCandidates([makeEntryCandidate()]),
+        );
+      }),
+    );
+
+    const { user } = await renderPortsPage();
+    expect(await screen.findByText('指定入口')).toBeInTheDocument();
+    await user.click(
+      screen.getByRole('button', { name: '管理 指定入口 的账号' }),
+    );
+    const drawer = await screen.findByRole('dialog', {
+      name: '账号管理 · 指定入口',
+    });
+    await user.click(within(drawer).getByRole('button', { name: '新建账号' }));
+    const form = await within(drawer).findByRole('form', { name: '新建账号' });
+    const picker = within(form).getByRole('combobox', { name: '目标节点' });
+    await waitFor(() => expect(picker).toBeDisabled());
+    expect(picker).toHaveTextContent('候选节点加载中…');
+    expect(within(form).queryByText('东京 01')).toBeNull();
+
+    release();
+    await waitFor(() => expect(picker).not.toBeDisabled());
+    await user.click(picker);
+    const listbox = await within(form).findByRole('listbox', {
+      name: '目标节点选项',
+    });
+    expect(within(listbox).getAllByRole('option')).toHaveLength(1);
+  });
+
+  it('keeps an unchanged over-limit target while saving other account fields', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '指定入口',
+      mode: 'specify',
+      filter: { ...EMPTY_FILTER, max_latency_ms: 300 },
+    });
+    const accountsState: { items: Account[] } = {
+      items: [
+        makeAccount({
+          id: 11,
+          entry_id: 1,
+          username: 'alice',
+          target: { kind: 'node', node_key: 'nk_osaka' },
+          revision: 'acc-1',
+        }),
+      ],
+    };
+    const patches: unknown[] = [];
+    installReferenceHandlers();
+    installSpecifyDrawerHandlers(entry, accountsState);
+    server.use(
+      mockHttp.get('/api/v1/snapshot', ({ response }) =>
+        response(200).json(
+          makeSnapshot({
+            nodes: [
+              makeNode(),
+              makeNode({
+                key: 'nk_osaka',
+                name: '大阪 02',
+                revision: 'node-2',
+              }),
+            ],
+          }),
+        ),
+      ),
+      mockHttp.get('/api/v1/nodes', ({ response }) =>
+        response(200).json({
+          items: [
+            makeNodeDetail(),
+            makeNodeDetail({
+              key: 'nk_osaka',
+              name: '大阪 02',
+              revision: 'node-2',
+              health: { ...HEALTH, latency_ms: 450 },
+            }),
+          ],
+          next_cursor: null,
+        }),
+      ),
+      mockHttp.get('/api/v1/entries/{id}/candidates', ({ response }) =>
+        response(200).json(makeEntryCandidates([makeEntryCandidate()])),
+      ),
+      mockHttp.patch(
+        '/api/v1/entries/{id}/accounts/{accountId}',
+        async ({ request, params, response }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          patches.push(body);
+          const current = accountsState.items.find(
+            (item) => String(item.id) === params.accountId,
+          )!;
+          const updated: Account = {
+            ...current,
+            username:
+              typeof body.username === 'string'
+                ? body.username
+                : current.username,
+            target: (body.target as Account['target']) ?? current.target,
+            revision: `${current.revision}-next`,
+          };
+          accountsState.items = accountsState.items.map((item) =>
+            item.id === current.id ? updated : item,
+          );
+          return response(200).json(updated);
+        },
+      ),
+    );
+
+    const { user } = await renderPortsPage();
+    expect(await screen.findByText('指定入口')).toBeInTheDocument();
+    await user.click(
+      screen.getByRole('button', { name: '管理 指定入口 的账号' }),
+    );
+    const drawer = await screen.findByRole('dialog', {
+      name: '账号管理 · 指定入口',
+    });
+    expect(await within(drawer).findByText('alice')).toBeInTheDocument();
+    await user.click(
+      within(drawer).getByRole('button', { name: '编辑账号 alice' }),
+    );
+    const editForm = await within(drawer).findByRole('form', {
+      name: '编辑账号 alice',
+    });
+    const picker = within(editForm).getByRole('combobox', {
+      name: '目标节点',
+    });
+    await waitFor(() =>
+      expect(picker).toHaveTextContent('大阪 02（nk_osaka）'),
+    );
+    expect(
+      within(editForm).getByText(
+        /当前绑定 大阪 02（nk_osaka） 不在本端口准入候选中/,
+      ),
+    ).toBeInTheDocument();
+
+    // The picker only lists admitted candidates; the legacy binding is kept
+    // in form state and submitted unchanged.
+    await user.click(picker);
+    const listbox = await within(editForm).findByRole('listbox', {
+      name: '目标节点选项',
+    });
+    expect(within(listbox).getAllByRole('option')).toHaveLength(1);
+    expect(within(listbox).queryByText('大阪 02')).toBeNull();
+
+    const usernameInput = within(editForm).getByLabelText('用户名');
+    await user.clear(usernameInput);
+    await user.type(usernameInput, 'alice2');
+    await user.click(
+      within(editForm).getByRole('button', { name: '保存账号' }),
+    );
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect(patches[0]).toEqual({
+      username: 'alice2',
+      enabled: true,
+      target: { kind: 'node', node_key: 'nk_osaka' },
+    });
+    expect(
+      await within(drawer).findByText(/账号 alice2 已更新/),
+    ).toBeInTheDocument();
+  });
+
+  it('keeps the global snapshot picker for system specify ports', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '系统指定',
+      mode: 'specify',
+      system_slot: 'hk',
+      category_id: 1,
+    });
+    const accountsState: { items: Account[] } = { items: [] };
+    installReferenceHandlers();
+    installSpecifyDrawerHandlers(entry, accountsState);
+    server.use(
+      mockHttp.get('/api/v1/snapshot', ({ response }) =>
+        response(200).json(
+          makeSnapshot({
+            nodes: [
+              makeNode(),
+              makeNode({
+                key: 'nk_osaka',
+                name: '大阪 02',
+                revision: 'node-2',
+              }),
+            ],
+          }),
+        ),
+      ),
+      mockHttp.get('/api/v1/nodes', ({ response }) =>
+        response(200).json({
+          items: [
+            makeNodeDetail(),
+            makeNodeDetail({
+              key: 'nk_osaka',
+              name: '大阪 02',
+              revision: 'node-2',
+              health: { ...HEALTH, latency_ms: 450 },
+            }),
+          ],
+          next_cursor: null,
+        }),
+      ),
+      // A system port ignores this admission answer and uses the snapshot.
+      mockHttp.get('/api/v1/entries/{id}/candidates', ({ response }) =>
+        response(200).json(makeEntryCandidates([makeEntryCandidate()])),
+      ),
+    );
+
+    const { user } = await renderPortsPage();
+    expect(await screen.findByText('系统指定')).toBeInTheDocument();
+    await user.click(
+      screen.getByRole('button', { name: '管理 系统指定 的账号' }),
+    );
+    const drawer = await screen.findByRole('dialog', {
+      name: '账号管理 · 系统指定',
+    });
+    await user.click(within(drawer).getByRole('button', { name: '新建账号' }));
+    const form = await within(drawer).findByRole('form', { name: '新建账号' });
+    const picker = within(form).getByRole('combobox', { name: '目标节点' });
+    await waitFor(() => expect(picker).not.toBeDisabled());
+    await user.click(picker);
+    const listbox = await within(form).findByRole('listbox', {
+      name: '目标节点选项',
+    });
+    const options = within(listbox).getAllByRole('option');
+    expect(options.map((option) => option.textContent)).toEqual([
+      expect.stringContaining('东京 01'),
+      expect.stringContaining('大阪 02'),
+    ]);
+  });
+
+  it('refreshes occupancy after a manual pick is saved and allows another save on the same exit', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '指定入口',
+      mode: 'specify',
+      failover: { rank_by: 'latency', minimize_reuse: true },
+    });
+    const accountsState: { items: Account[] } = { items: [] };
+    let candidateRequests = 0;
+    const posts: unknown[] = [];
+    installReferenceHandlers();
+    installSpecifyDrawerHandlers(entry, accountsState);
+    server.use(
+      mockHttp.get('/api/v1/entries/{id}/candidates', ({ response }) => {
+        candidateRequests += 1;
+        return response(200).json(
+          makeEntryCandidates([
+            makeEntryCandidate({ occupancy: accountsState.items.length }),
+          ]),
+        );
+      }),
+      mockHttp.post(
+        '/api/v1/entries/{id}/accounts',
+        async ({ request, response }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          posts.push(body);
+          const created = makeAccount({
+            id: 30 + posts.length,
+            entry_id: 1,
+            username: String(body.username),
+            target: { kind: 'node', node_key: 'nk_tokyo' },
+          });
+          accountsState.items = [...accountsState.items, created];
+          return response(201).json(created);
+        },
+      ),
+    );
+
+    const { user } = await renderPortsPage();
+    expect(await screen.findByText('指定入口')).toBeInTheDocument();
+    await user.click(
+      screen.getByRole('button', { name: '管理 指定入口 的账号' }),
+    );
+    const drawer = await screen.findByRole('dialog', {
+      name: '账号管理 · 指定入口',
+    });
+
+    await user.click(within(drawer).getByRole('button', { name: '新建账号' }));
+    const first = await within(drawer).findByRole('form', { name: '新建账号' });
+    await user.click(
+      within(first).getByRole('combobox', { name: '目标节点' }),
+    );
+    const firstOptions = await within(first).findByRole('listbox', {
+      name: '目标节点选项',
+    });
+    await user.click(within(firstOptions).getAllByRole('option')[0]!);
+    expect(within(first).queryByText(/该出口已有 .* 个账号占用/)).toBeNull();
+    await user.type(within(first).getByLabelText('用户名'), 'carol');
+    await user.click(within(first).getByRole('button', { name: '保存账号' }));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toEqual({
+      username: 'carol',
+      enabled: true,
+      target: { kind: 'node', node_key: 'nk_tokyo' },
+    });
+
+    await within(drawer).findByText('carol');
+    await user.click(within(drawer).getByRole('button', { name: '新建账号' }));
+    const second = await within(drawer).findByRole('form', {
+      name: '新建账号',
+    });
+    await user.click(
+      within(second).getByRole('combobox', { name: '目标节点' }),
+    );
+    const secondOptions = await within(second).findByRole('listbox', {
+      name: '目标节点选项',
+    });
+    await user.click(within(secondOptions).getAllByRole('option')[0]!);
+    expect(
+      await within(second).findByText('该出口已有 1 个账号占用，仍可保存'),
+    ).toBeInTheDocument();
+    expect(candidateRequests).toBeGreaterThanOrEqual(2);
+
+    await user.type(within(second).getByLabelText('用户名'), 'dave');
+    await user.click(within(second).getByRole('button', { name: '保存账号' }));
+    await waitFor(() => expect(posts).toHaveLength(2));
+    expect(posts[1]).toEqual({
+      username: 'dave',
+      enabled: true,
+      target: { kind: 'node', node_key: 'nk_tokyo' },
+    });
   });
 });

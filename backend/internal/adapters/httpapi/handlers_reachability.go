@@ -53,8 +53,17 @@ func (s *Server) CheckNodeReachability(w http.ResponseWriter, r *http.Request, k
 	}
 	force := body.Force != nil && *body.Force
 	nodeKey := domain.NodeKey(key)
-	if _, err := s.app.Nodes.Get(r.Context(), nodeKey); err != nil {
+	node, err := s.app.Nodes.Get(r.Context(), nodeKey)
+	if err != nil {
 		s.writeProblem(w, r, err)
+		return
+	}
+	if node.Disabled {
+		// Local guard before creating an operation: a disabled node starts no
+		// check and sends no request, even while the old engine generation
+		// still carries its outbound. Previously persisted results stay
+		// readable through GET /nodes/{key}/reachability.
+		s.writeProblem(w, r, app.NewError(app.CodeTargetUnavailable, "node is disabled; reachability check is unavailable"))
 		return
 	}
 	idempotencyKey := reachabilityIdempotencyKey(derefString(params.IdempotencyKey), nodeKey, force)

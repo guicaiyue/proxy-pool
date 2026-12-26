@@ -4,6 +4,7 @@ import {
   useQueries,
   useQuery,
   useQueryClient,
+  type QueryClient,
 } from '@tanstack/react-query';
 import { Button, Badge, ErrorBanner } from './ui';
 import { useEscapeKey } from './useEscapeKey';
@@ -12,6 +13,7 @@ import {
   accountQueryOptions,
   accountsQueryOptions,
   apiErrorMessage,
+  candidatesQueryOptions,
   chainsQueryOptions,
   createAccount,
   deleteAccount,
@@ -25,19 +27,62 @@ import {
   snapshotQueryOptions,
   type Account,
   type AccountCreate,
+  type AccountFailover,
   type AccountPatch,
   type AccountTarget,
   type Entry,
+  type EntryCandidate,
   type NodeDetail,
-  type NodeBase,
 } from './api';
-import { ENTRY_ACCOUNT_HINTS, ENTRY_MODE_LABELS } from './labels';
+import {
+  ENTRY_ACCOUNT_HINTS,
+  ENTRY_MODE_LABELS,
+  failoverRankLabel,
+  failoverReasonLabel,
+  failoverStatusLabel,
+  failoverStatusTone,
+  missingEvidenceLabel,
+} from './labels';
 import { NodeInfoFields } from './nodeInfo';
-import { NodePicker } from './NodePicker';
+import { NodePicker, type PickerNode } from './NodePicker';
+import { ServiceBadges } from './ServiceEvidence';
+import { formatTimestamp } from '../../shared/format/format';
 
 const INPUT_CLASS =
   'w-full rounded-md border border-border bg-surface px-3 py-1.5 text-sm text-text outline-none placeholder:text-text-muted/70 focus:border-primary focus:ring-2 focus:ring-primary/20 disabled:opacity-60';
 const LABEL_CLASS = 'block text-sm font-medium text-text';
+
+/**
+ * Account writes change both the account list and this port's candidate
+ * occupancy (computed per request), so invalidate the entry-scoped queries
+ * together. Otherwise the manual-pick occupancy hint keeps showing the stale
+ * count until the next unrelated refresh.
+ */
+function invalidateEntryAccountQueries(
+  queryClient: QueryClient,
+  entryId: number,
+): void {
+  void queryClient.invalidateQueries({
+    queryKey: PORT_QUERY_KEYS.accounts(entryId),
+  });
+  void queryClient.invalidateQueries({
+    queryKey: PORT_QUERY_KEYS.candidates(entryId),
+  });
+}
+
+/**
+ * Project an admitted candidate row onto the picker option shape. The row
+ * already carries the name and country the admission decision used; snapshot
+ * nodes are deliberately not consulted, so a node outside the port's pool can
+ * never appear as a selectable target for a custom specify port.
+ */
+function candidatePickerNode(row: EntryCandidate): PickerNode {
+  return {
+    key: row.node_key,
+    name: row.name || row.node_key,
+    country: row.country || row.exit_country?.toUpperCase() || '',
+  };
+}
 
 /**
  * Target node card for one specify account. The node detail carries the exit
@@ -173,6 +218,117 @@ interface AccountSubmit {
   username: string;
   enabled: boolean;
   target?: AccountTarget;
+  /** Ask the server to pick the best admitted candidate; no target is sent. */
+  autoAssign?: boolean;
+}
+
+/**
+ * Server-computed failover evidence for one specify account. Every field is
+ * shown as the server returned it; the UI never recomputes admission or the
+ * replacement decision. A disabled account keeps its last known state.
+ */
+function AccountFailoverEvidence({
+  account,
+  failover,
+}: {
+  account: Account;
+  failover: AccountFailover;
+}) {
+  const evidence = failover.missing_evidence ?? [];
+  return (
+    <div
+      className="mt-2 space-y-1 rounded-md border border-border bg-surface-muted/40 p-2 text-xs"
+      aria-label={`账号 ${account.username} 的自动换绑状态`}
+    >
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="font-medium text-text">自动换绑</span>
+        <Badge tone={failoverStatusTone(failover.status)}>
+          {failoverStatusLabel(failover.status)}
+        </Badge>
+        {failover.needs_retest ? <Badge tone="warning">待复测</Badge> : null}
+        {failover.source_missing ? (
+          <Badge tone="warning">来源缺失</Badge>
+        ) : null}
+        <span className="text-text-muted">
+          排序：{failoverRankLabel(failover.rank_by)} ·{' '}
+          {failover.minimize_reuse
+            ? '尽量分散出口 IP'
+            : '不限制重复出口'}
+        </span>
+      </div>
+      {!failover.enabled ? (
+        <p className="text-text-muted">
+          未启用自动换绑：该账号严格固定，不自动换绑。
+        </p>
+      ) : null}
+      <p className="text-text-muted">
+        生效延迟：
+        <span className="text-text">
+          {failover.effective_latency_ms != null
+            ? `${failover.effective_latency_ms} ms`
+            : '未知'}
+        </span>
+        {failover.admission_latency_ms != null
+          ? ` · 准入 ≤ ${failover.admission_latency_ms} ms`
+          : ''}
+        {failover.trigger_latency_ms != null
+          ? ` · 触发 ≥ ${failover.trigger_latency_ms} ms`
+          : ''}
+      </p>
+      <p className="text-text-muted">
+        出口 IP：
+        <span className="font-mono text-text">
+          {failover.exit_ip || '待确认'}
+        </span>
+        {failover.exit_country
+          ? ` · 国家 ${failover.exit_country.toUpperCase()}`
+          : ''}
+        {failover.occupancy != null
+          ? ` · 该出口已有 ${failover.occupancy} 个账号`
+          : ''}
+      </p>
+      {failover.reason || failover.detail ? (
+        <p className="break-words text-text-muted">
+          原因：
+          <span className="text-text">
+            {failoverReasonLabel(failover.reason) || '—'}
+          </span>
+          {failover.detail ? `：${failover.detail}` : ''}
+        </p>
+      ) : null}
+      {evidence.length > 0 ? (
+        <p className="break-words text-text-muted">
+          缺少证据：{evidence.map(missingEvidenceLabel).join('、')}
+        </p>
+      ) : null}
+      {failover.services && failover.services.length > 0 ? (
+        <div className="flex flex-wrap items-center gap-1.5 text-text-muted">
+          <span>服务检测：</span>
+          <ServiceBadges services={failover.services} />
+        </div>
+      ) : null}
+      {failover.last_switch ? (
+        <p className="break-words text-text-muted">
+          上次换绑：{formatTimestamp(failover.last_switch.created_at)} ·{' '}
+          <span className="font-mono text-text">
+            {failover.last_switch.old_node_key}
+          </span>{' '}
+          →{' '}
+          <span className="font-mono text-text">
+            {failover.last_switch.new_node_key}
+          </span>
+          {' · '}原因：
+          {failoverReasonLabel(failover.last_switch.reason) ||
+            failover.last_switch.reason}
+          {failover.last_switch.basis
+            ? ` · 依据：${failover.last_switch.basis}`
+            : ''}
+        </p>
+      ) : failover.enabled ? (
+        <p className="text-text-muted">尚未发生自动换绑。</p>
+      ) : null}
+    </div>
+  );
 }
 
 function AccountForm({
@@ -181,15 +337,21 @@ function AccountForm({
   nodes,
   nodesLoading,
   nodesError,
+  admittedCandidates,
+  candidateByNode,
+  accounts,
   onSaved,
   onCancel,
 }: {
   entry: Entry;
   account: Account | null;
-  nodes: NodeBase[];
+  nodes: PickerNode[];
   nodesLoading: boolean;
   nodesError: string | null;
-  onSaved: (saved: Account, created: boolean) => void;
+  admittedCandidates?: Map<string, EntryCandidate>;
+  candidateByNode: Map<string, EntryCandidate>;
+  accounts: Account[];
+  onSaved: (saved: Account, created: boolean, autoAssigned: boolean) => void;
   onCancel: () => void;
 }) {
   const queryClient = useQueryClient();
@@ -208,29 +370,33 @@ function AccountForm({
         const patch: AccountPatch = {
           username: payload.username,
           enabled: payload.enabled,
-          ...(payload.target ? { target: payload.target } : {}),
+          ...(payload.autoAssign
+            ? { auto_assign: true }
+            : payload.target
+              ? { target: payload.target }
+              : {}),
         };
         return patchAccount(entry.id, account.id, account.revision, patch);
       }
       const body: AccountCreate = {
         username: payload.username,
         enabled: payload.enabled,
-        ...(payload.target ? { target: payload.target } : {}),
+        ...(payload.autoAssign
+          ? { auto_assign: true }
+          : payload.target
+            ? { target: payload.target }
+            : {}),
       };
       return createAccount(entry.id, body);
     },
-    onSuccess: (saved) => {
-      void queryClient.invalidateQueries({
-        queryKey: PORT_QUERY_KEYS.accounts(entry.id),
-      });
-      onSaved(saved, account === null);
+    onSuccess: (saved, variables) => {
+      invalidateEntryAccountQueries(queryClient, entry.id);
+      onSaved(saved, account === null, variables.autoAssign === true);
     },
     onError: (mutationError) => {
       if (isPreconditionFailure(mutationError)) {
         setError(preconditionMessage('账号', mutationError));
-        void queryClient.invalidateQueries({
-          queryKey: PORT_QUERY_KEYS.accounts(entry.id),
-        });
+        invalidateEntryAccountQueries(queryClient, entry.id);
       } else {
         setError(apiErrorMessage(mutationError));
       }
@@ -246,6 +412,8 @@ function AccountForm({
     account?.target?.kind === 'chain'
       ? (account.target.chain_id ?? null)
       : null;
+  const isCustomSpecify =
+    entry.mode === 'specify' && (entry.system_slot ?? '') === '';
   const nodeIndexQuery = useQuery({
     ...nodeIndexQueryOptions,
     enabled: entry.mode === 'specify',
@@ -253,6 +421,31 @@ function AccountForm({
   const nodeDetails = new Map(
     (nodeIndexQuery.data ?? []).map((node) => [node.key, node]),
   );
+  const currentTargetKey =
+    account?.target?.kind === 'node' ? (account.target.node_key ?? '') : '';
+  const currentTargetDetail = currentTargetKey
+    ? nodeDetails.get(currentTargetKey)
+    : undefined;
+  const currentTargetDisplay = currentTargetKey
+    ? currentTargetDetail?.name
+      ? `${currentTargetDetail.name}（${currentTargetKey}）`
+      : currentTargetKey
+    : '';
+  const currentTargetFallbackLabel = currentTargetDetail?.name
+    ? `${currentTargetDetail.name}（${currentTargetKey}）`
+    : undefined;
+  // A binding admitted under older limits stays editable without a forced
+  // rebind: the form submits the unchanged node key, and the server skips
+  // admission for an unchanged target. Only changing the target is re-checked.
+  const currentTargetOutsideCandidates =
+    isCustomSpecify &&
+    currentTargetKey !== '' &&
+    admittedCandidates != null &&
+    !admittedCandidates.has(currentTargetKey);
+  const noAdmittedCandidates =
+    isCustomSpecify &&
+    admittedCandidates != null &&
+    admittedCandidates.size === 0;
 
   function handleSubmit(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
@@ -276,6 +469,55 @@ function AccountForm({
       enabled,
       ...(target ? { target } : {}),
     });
+  }
+
+  function handleAutoAssign(): void {
+    setFieldError(null);
+    setError(null);
+    const trimmed = username.trim();
+    if (!trimmed) {
+      setFieldError('请输入用户名');
+      return;
+    }
+    // No target is sent: the server picks the best admitted candidate from the
+    // entry's port pool with the same rules as failover.
+    mutation.mutate({ username: trimmed, enabled, autoAssign: true });
+  }
+
+  // Non-blocking occupancy hint for a manual pick. Prefer the candidate row's
+  // server-computed occupancy (excluding the account being edited), and fall
+  // back to other accounts' failover exit IP when candidates are unavailable.
+  const selectedCandidate = nodeKey ? candidateByNode.get(nodeKey) : undefined;
+  const selectedExitIp =
+    selectedCandidate?.exit_ip ||
+    nodeDetails.get(nodeKey)?.profile?.exit_ip ||
+    '';
+  const selfCurrentExitIp =
+    account?.target?.kind === 'node'
+      ? (candidateByNode.get(account.target.node_key ?? '')?.exit_ip ||
+        account?.failover?.exit_ip ||
+        '')
+      : (account?.failover?.exit_ip ?? '');
+  let othersOnExit: number | null = null;
+  if (selectedExitIp) {
+    if (selectedCandidate?.occupancy != null) {
+      const includesSelf =
+        account != null &&
+        account.enabled &&
+        selfCurrentExitIp !== '' &&
+        selfCurrentExitIp === selectedExitIp;
+      othersOnExit = Math.max(
+        0,
+        selectedCandidate.occupancy - (includesSelf ? 1 : 0),
+      );
+    } else {
+      othersOnExit = accounts.filter(
+        (item) =>
+          item.id !== account?.id &&
+          item.enabled &&
+          item.failover?.exit_ip === selectedExitIp,
+      ).length;
+    }
   }
 
   return (
@@ -318,7 +560,7 @@ function AccountForm({
         // and push the latency/quality badges off-screen on a phone.
         <fieldset className="min-w-0 space-y-2">
           <legend className="text-xs font-medium text-text-muted">
-            目标节点（specify 模式必选）
+            目标节点（specify 模式必选；或点「自动挑选」由服务端选）
           </legend>
           {legacyChainId != null ? (
             <p className="text-xs text-warning">
@@ -326,12 +568,30 @@ function AccountForm({
               ；保存本表单会把目标改为下面所选节点。
             </p>
           ) : null}
+          {currentTargetOutsideCandidates ? (
+            <p role="status" className="text-xs text-warning">
+              当前绑定 {currentTargetDisplay}{' '}
+              不在本端口准入候选中；不更换目标时仍可保存其他字段并保留该绑定，改选会按准入候选重新校验。
+            </p>
+          ) : null}
           <NodePicker
             nodes={nodes}
             details={nodeDetails}
+            candidates={admittedCandidates}
             value={nodeKey}
             onChange={setNodeKey}
             nodesLoading={nodesLoading}
+            loadingLabel={isCustomSpecify ? '候选节点加载中…' : undefined}
+            emptyLabel={
+              isCustomSpecify ? '本端口暂无准入候选节点' : undefined
+            }
+            disabled={isCustomSpecify && nodesError != null}
+            disabledLabel={isCustomSpecify ? '候选节点不可用' : undefined}
+            fallbackSelectedLabel={
+              currentTargetFallbackLabel && nodeKey === currentTargetKey
+                ? currentTargetFallbackLabel
+                : undefined
+            }
             detailsLoading={nodeIndexQuery.isPending}
             detailsError={
               nodeIndexQuery.isError
@@ -339,8 +599,20 @@ function AccountForm({
                 : null
             }
           />
+          {noAdmittedCandidates ? (
+            <p className="text-xs text-text-muted">
+              本端口当前没有准入候选节点，请调整端口筛选或稍后重试；自动挑选也按相同准入规则选择。
+            </p>
+          ) : null}
+          {othersOnExit != null && othersOnExit > 0 ? (
+            <p role="status" className="text-xs text-warning">
+              该出口已有 {othersOnExit} 个账号占用，仍可保存
+            </p>
+          ) : null}
           {nodesError ? (
-            <p className="text-xs text-danger">节点列表加载失败：{nodesError}</p>
+            <p className="text-xs text-danger">
+              {isCustomSpecify ? '准入候选加载失败' : '节点列表加载失败'}：{nodesError}
+            </p>
           ) : null}
         </fieldset>
       ) : (
@@ -356,7 +628,23 @@ function AccountForm({
       ) : null}
       {error ? <ErrorBanner message={error} /> : null}
 
+      {entry.mode === 'specify' ? (
+        <p className="text-xs text-text-muted">
+          自动挑选：不填目标节点，由服务端按端口准入与排序规则选当前最优候选；手动选择已有出口仍可保存，且优先于最低重复率。
+        </p>
+      ) : null}
+
       <div className="flex justify-end gap-2">
+        {entry.mode === 'specify' ? (
+          <Button
+            type="button"
+            onClick={handleAutoAssign}
+            disabled={saving}
+            aria-label="自动挑选节点"
+          >
+            自动挑选
+          </Button>
+        ) : null}
         <Button onClick={onCancel} disabled={saving}>
           取消
         </Button>
@@ -374,15 +662,21 @@ function AccountEditPanel({
   nodes,
   nodesLoading,
   nodesError,
+  admittedCandidates,
+  candidateByNode,
+  accounts,
   onSaved,
   onCancel,
 }: {
   entry: Entry;
   account: Account;
-  nodes: NodeBase[];
+  nodes: PickerNode[];
   nodesLoading: boolean;
   nodesError: string | null;
-  onSaved: (saved: Account, created: boolean) => void;
+  admittedCandidates?: Map<string, EntryCandidate>;
+  candidateByNode: Map<string, EntryCandidate>;
+  accounts: Account[];
+  onSaved: (saved: Account, created: boolean, autoAssigned: boolean) => void;
   onCancel: () => void;
 }) {
   const detailQuery = useQuery(accountQueryOptions(entry.id, account.id));
@@ -420,6 +714,9 @@ function AccountEditPanel({
       nodes={nodes}
       nodesLoading={nodesLoading}
       nodesError={nodesError}
+      admittedCandidates={admittedCandidates}
+      candidateByNode={candidateByNode}
+      accounts={accounts}
       onSaved={onSaved}
       onCancel={onCancel}
     />
@@ -446,6 +743,10 @@ export function AccountsDrawer({
 
   const accountsQuery = useQuery(accountsQueryOptions(entry.id));
   const chainsQuery = useQuery(chainsQueryOptions);
+  const candidatesQuery = useQuery({
+    ...candidatesQueryOptions(entry.id),
+    enabled: entry.mode === 'specify',
+  });
   const snapshotQuery = useQuery({
     ...snapshotQueryOptions,
     enabled: entry.mode === 'specify',
@@ -453,8 +754,34 @@ export function AccountsDrawer({
 
   const accounts = accountsQuery.data ?? [];
   const chains = chainsQuery.data ?? [];
-  const nodes = snapshotQuery.data?.nodes ?? [];
-  const nodeNames = new Map(nodes.map((node) => [node.key, node.name]));
+  const snapshotNodes = snapshotQuery.data?.nodes ?? [];
+  const candidateByNode = new Map(
+    (candidatesQuery.data?.items ?? []).map((row) => [row.node_key, row]),
+  );
+  const isCustomSpecify =
+    entry.mode === 'specify' && (entry.system_slot ?? '') === '';
+  const admittedCandidates =
+    isCustomSpecify && candidatesQuery.isSuccess ? candidateByNode : undefined;
+  // Custom specify ports can only offer admitted candidates; system specify
+  // ports keep the global snapshot picker.
+  const nodes: PickerNode[] = isCustomSpecify
+    ? candidatesQuery.isSuccess
+      ? (candidatesQuery.data?.items ?? []).map(candidatePickerNode)
+      : []
+    : snapshotNodes;
+  const pickerLoading = isCustomSpecify
+    ? candidatesQuery.isPending
+    : snapshotQuery.isPending;
+  const pickerError = isCustomSpecify
+    ? candidatesQuery.isError
+      ? apiErrorMessage(candidatesQuery.error)
+      : null
+    : snapshotQuery.isError
+      ? apiErrorMessage(snapshotQuery.error)
+      : null;
+  const nodeNames = new Map(
+    snapshotNodes.map((node) => [node.key, node.name]),
+  );
   const chainById = new Map(chains.map((chain) => [chain.id, chain]));
 
   // One detail request per distinct specify target node: the snapshot only has
@@ -500,12 +827,21 @@ export function AccountsDrawer({
 
   // Both forms report the saved account the same way: close the form and show
   // a notice (a created account's password is never returned here).
-  function handleSaved(saved: Account, created: boolean): void {
+  function handleSaved(
+    saved: Account,
+    created: boolean,
+    autoAssigned = false,
+  ): void {
     setFormState(null);
+    const autoNote = autoAssigned
+      ? saved.target
+        ? `，已自动分配到 ${formatTarget(saved.target)}`
+        : '，已请求服务端自动分配'
+      : '';
     setNotice(
       created
-        ? `账号 ${saved.username} 已创建；密码未返回，请使用「显示密码」或「轮换密码」获取。`
-        : `账号 ${saved.username} 已更新`,
+        ? `账号 ${saved.username} 已创建${autoNote}；密码未返回，请使用「显示密码」或「轮换密码」获取。`
+        : `账号 ${saved.username} 已更新${autoNote}`,
     );
   }
 
@@ -565,9 +901,7 @@ export function AccountsDrawer({
       setSecret((prev) =>
         prev && prev.accountId === account.id ? null : prev,
       );
-      void queryClient.invalidateQueries({
-        queryKey: PORT_QUERY_KEYS.accounts(entry.id),
-      });
+      invalidateEntryAccountQueries(queryClient, entry.id);
     },
     onError: (error) => {
       setDeletingId(null);
@@ -577,9 +911,7 @@ export function AccountsDrawer({
           : apiErrorMessage(error),
       );
       if (isPreconditionFailure(error)) {
-        void queryClient.invalidateQueries({
-          queryKey: PORT_QUERY_KEYS.accounts(entry.id),
-        });
+        invalidateEntryAccountQueries(queryClient, entry.id);
       }
     },
   });
@@ -665,12 +997,11 @@ export function AccountsDrawer({
               entry={entry}
               account={null}
               nodes={nodes}
-              nodesLoading={snapshotQuery.isPending}
-              nodesError={
-                snapshotQuery.isError
-                  ? apiErrorMessage(snapshotQuery.error)
-                  : null
-              }
+              nodesLoading={pickerLoading}
+              nodesError={pickerError}
+              admittedCandidates={admittedCandidates}
+              candidateByNode={candidateByNode}
+              accounts={accounts}
               onSaved={handleSaved}
               onCancel={() => setFormState(null)}
             />
@@ -697,7 +1028,7 @@ export function AccountsDrawer({
             <p className="rounded-md border border-dashed border-border p-4 text-sm text-text-muted">
               还没有账号。
               {entry.mode === 'specify'
-                ? 'specify 模式需要为每个账号绑定目标节点或链路。'
+                ? 'specify 模式需要为每个账号绑定目标节点，或点「自动挑选」由服务端从合格落地池分配。'
                 : '可点击「新建账号」添加。'}
             </p>
           ) : null}
@@ -717,12 +1048,11 @@ export function AccountsDrawer({
                       entry={entry}
                       account={account}
                       nodes={nodes}
-                      nodesLoading={snapshotQuery.isPending}
-                      nodesError={
-                        snapshotQuery.isError
-                          ? apiErrorMessage(snapshotQuery.error)
-                          : null
-                      }
+                      nodesLoading={pickerLoading}
+                      nodesError={pickerError}
+                      admittedCandidates={admittedCandidates}
+                      candidateByNode={candidateByNode}
+                      accounts={accounts}
                       onSaved={handleSaved}
                       onCancel={() => setFormState(null)}
                     />
@@ -832,6 +1162,27 @@ export function AccountsDrawer({
                       </Button>
                     </div>
                   </div>
+
+                  {entry.mode === 'specify' ? (
+                    account.failover ? (
+                      <AccountFailoverEvidence
+                        account={account}
+                        failover={account.failover}
+                      />
+                    ) : (
+                      <p className="mt-2 flex flex-wrap items-center gap-1.5 rounded-md border border-border bg-surface-muted/40 p-2 text-xs text-text-muted">
+                        <span>自动换绑：</span>
+                        <Badge tone={entry.failover ? 'info' : 'neutral'}>
+                          {entry.failover ? '待评估' : '固定'}
+                        </Badge>
+                        <span>
+                          {entry.failover
+                            ? '该端口已启用自动换绑，服务端暂未返回该账号状态。'
+                            : '该端口未启用自动换绑，账号严格固定。'}
+                        </span>
+                      </p>
+                    )
+                  ) : null}
 
                   {secret && secret.accountId === account.id ? (
                     <div className="mt-3">

@@ -1,6 +1,8 @@
 import { createOpenApiHttp } from 'openapi-msw';
 import type { paths } from '../schema';
 import {
+  entryCandidatesFixture,
+  nodeAccessFixture,
   problemFixture,
   sessionFixture,
 } from './fixtures';
@@ -25,6 +27,15 @@ export const handlers = [
   ),
   mockHttp.get('/api/v1/chains/{id}/candidates', ({ response }) =>
     response(200).json({ items: [], next_cursor: null }),
+  ),
+  mockHttp.get('/api/v1/entries/{id}/candidates', ({ params, response }) =>
+    response(200).json({
+      ...entryCandidatesFixture,
+      entry_id: Number(params.id),
+    }),
+  ),
+  mockHttp.get('/api/v1/nodes/{key}/access', ({ params, response }) =>
+    response(200).json({ ...nodeAccessFixture, node_key: params.key }),
   ),
 ];
 

@@ -30,9 +30,13 @@ func (m ChainMode) Valid() bool {
 
 // Chain is an ordered chain of 1..4 node hops.
 type Chain struct {
-	ID             int64     `json:"id"`
-	Name           string    `json:"name"`
-	Enabled        bool      `json:"enabled"`
+	ID      int64  `json:"id"`
+	Name    string `json:"name"`
+	Enabled bool   `json:"enabled"`
+	// Hops is the explicit 1..4 hop list for fixed chains. For auto and node
+	// chains it is a read-only view of the currently selected candidate path
+	// (may be empty); caller input and stored/selected hops never limit
+	// candidate generation or the candidate_limit x max_hops budget.
 	Hops           []NodeKey `json:"hops"`
 	Revision       string    `json:"revision"`
 	Health         Health    `json:"health"`
@@ -45,6 +49,12 @@ type Chain struct {
 	// LandingNodeKey is the fixed final hop of a node chain. It is immutable
 	// after creation and empty for fixed/auto chains.
 	LandingNodeKey NodeKey `json:"landing_node_key,omitempty"`
+	// Managed marks a chain the system maintains on demand for an ordinary
+	// landing node (transparent node-access optimization). Managed chains are
+	// hidden from the default chain list and cannot be created, patched or
+	// deleted through the chain API; they exist only for mode=node with a
+	// landing node.
+	Managed bool `json:"managed"`
 	// CandidatesUpdatedAt is the last time the candidate set was refreshed.
 	// It is read-only through the API.
 	CandidatesUpdatedAt *time.Time `json:"candidates_updated_at,omitempty"`
@@ -144,8 +154,14 @@ func (c Chain) Validate() error {
 	}
 	switch c.Mode {
 	case ChainModeFixed:
+		if c.Managed {
+			return fmt.Errorf("%w: managed is only valid for node chains", ErrInvalid)
+		}
 		return ValidateChainHops(c.Hops)
 	case ChainModeAuto:
+		if c.Managed {
+			return fmt.Errorf("%w: managed is only valid for node chains", ErrInvalid)
+		}
 		// Auto chains may have no selected hops before the first optimization.
 		// When hops are present they must still be valid 1..4 distinct nodes.
 		if len(c.Hops) > 0 {
@@ -191,6 +207,28 @@ func (c Chain) Validate() error {
 		}
 	}
 	return nil
+}
+
+// NodeChainOutboundCost returns the conservative reserved outbound count of an
+// enabled node chain: candidate_limit x max_hops. Candidate generation can
+// produce up to max_hops outbounds for each of candidate_limit candidates, and
+// max_hops is the worst case for every node chain including existing records
+// whose stored/selected Hops is shorter. For auto/node chains Hops is a
+// read-only selected view and must not reduce this reservation. The caller
+// applies the enabled/referenced/managed predicates; a non-node chain costs 0.
+func NodeChainOutboundCost(c Chain) int {
+	if c.Mode != ChainModeNode {
+		return 0
+	}
+	limit := c.CandidateLimit
+	if limit < 2 {
+		limit = 2
+	}
+	maxHops := c.MaxHops
+	if maxHops < 1 {
+		maxHops = 1
+	}
+	return limit * maxHops
 }
 
 // ChainTag returns the outbound tag for hop i (0-based) of a chain.

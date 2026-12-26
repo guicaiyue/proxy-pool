@@ -44,6 +44,28 @@ func (t AccountTarget) Validate() error {
 	return nil
 }
 
+// AccountTargetsEqual reports whether two targets bind the same target. Nil
+// and nil are equal; a nil target differs from a set one. Only the target
+// identity is compared, never account revisions or other account fields.
+func AccountTargetsEqual(a, b *AccountTarget) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	if a.Kind != b.Kind {
+		return false
+	}
+	switch a.Kind {
+	case TargetKindNode:
+		return a.NodeKey == b.NodeKey
+	case TargetKindChain:
+		if a.ChainID == nil || b.ChainID == nil {
+			return a.ChainID == nil && b.ChainID == nil
+		}
+		return *a.ChainID == *b.ChainID
+	}
+	return false
+}
+
 // Account is a credential bound to an entry. Passwords are never part of the
 // domain record; they live in the store and are only exposed by explicit
 // reveal/rotate operations.
@@ -54,6 +76,10 @@ type Account struct {
 	Enabled  bool           `json:"enabled"`
 	Target   *AccountTarget `json:"target"`
 	Revision string         `json:"revision"`
+	// Failover is a server-computed view for specify node accounts (never
+	// persisted). It carries the current binding decision, effective path
+	// evidence, occupancy and the last automatic switch.
+	Failover *AccountFailoverView `json:"-"`
 }
 
 // ValidateUsername checks the routing key/basic-auth username rules: 1..128

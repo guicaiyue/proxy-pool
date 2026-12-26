@@ -114,6 +114,11 @@ func (m *Manager) BuildSpec(input app.EngineInput) (domain.EngineSpec, error) {
 		if c.Mode == domain.ChainModeAuto && c.Enabled {
 			refs[c.ID] = struct{}{}
 		}
+		// Managed node-access chains serve ordinary entries implicitly, so
+		// they always need their candidate outbounds in the engine.
+		if c.Mode == domain.ChainModeNode && c.Enabled && c.Managed {
+			refs[c.ID] = struct{}{}
+		}
 	}
 	chainIDs := make([]int64, 0, len(refs))
 	for id := range refs {
@@ -121,6 +126,7 @@ func (m *Manager) BuildSpec(input app.EngineInput) (domain.EngineSpec, error) {
 	}
 	sort.Slice(chainIDs, func(i, j int) bool { return chainIDs[i] < chainIDs[j] })
 
+	candidatePaths := make(map[string]string)
 	for _, cid := range chainIDs {
 		chain, ok := input.Policy.ChainByID(cid)
 		if !ok || !chain.Enabled {
@@ -136,6 +142,7 @@ func (m *Manager) BuildSpec(input app.EngineInput) (domain.EngineSpec, error) {
 					continue
 				}
 				if hops, ok := candidateOutbounds(cid, cand, valid, resolverTag, globalTag, spec.DNS); ok {
+					recordCandidatePath(candidatePaths, hops, cand.PathKey)
 					outbounds = append(outbounds, hops...)
 				}
 			}
@@ -152,6 +159,7 @@ func (m *Manager) BuildSpec(input app.EngineInput) (domain.EngineSpec, error) {
 					continue
 				}
 				if hops, ok := candidateOutbounds(cid, cand, valid, resolverTag, globalTag, spec.DNS); ok {
+					recordCandidatePath(candidatePaths, hops, cand.PathKey)
 					outbounds = append(outbounds, hops...)
 				}
 			}
@@ -184,16 +192,34 @@ func (m *Manager) BuildSpec(input app.EngineInput) (domain.EngineSpec, error) {
 			hops = append(hops, ob)
 		}
 		if viable {
+			recordCandidatePath(candidatePaths, hops, domain.FixedChainPathIdentity(cid, chain.Hops))
 			outbounds = append(outbounds, hops...)
 		}
 	}
 
 	spec.Outbounds = outbounds
+	if len(candidatePaths) > 0 {
+		spec.CandidatePaths = candidatePaths
+	}
 	canon, err := domain.CanonicalizeEngineSpec(spec)
 	if err != nil {
 		return domain.EngineSpec{}, err
 	}
 	return canon, nil
+}
+
+// recordCandidatePath records the path identity built at every outbound tag
+// of one candidate/fixed chain path, so a later generation can verify that a
+// reused slot still carries the same path.
+func recordCandidatePath(paths map[string]string, hops []domain.OutboundSpec, identity string) {
+	if identity == "" {
+		return
+	}
+	for _, ob := range hops {
+		if ob.Tag != "" {
+			paths[ob.Tag] = identity
+		}
+	}
 }
 
 // candidateOutbounds builds the ac:<chainID>:<slot>:<hop> outbounds of one

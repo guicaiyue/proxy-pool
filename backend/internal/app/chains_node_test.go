@@ -160,23 +160,23 @@ func TestChainListFilteredAndRefreshNodeCandidates(t *testing.T) {
 	}
 	_ = auto
 
-	onlyNode, err := svc.ListFiltered(ctx, domain.ChainModeNode, "")
+	onlyNode, err := svc.ListFiltered(ctx, domain.ChainModeNode, "", false)
 	if err != nil || len(onlyNode) != 1 || onlyNode[0].ID != node.ID || len(onlyNode[0].Candidates) == 0 {
 		t.Fatalf("ListFiltered mode=node = %+v err=%v", onlyNode, err)
 	}
-	byLanding, err := svc.ListFiltered(ctx, "", "nk_l")
+	byLanding, err := svc.ListFiltered(ctx, "", "nk_l", false)
 	if err != nil || len(byLanding) != 1 || byLanding[0].ID != node.ID {
 		t.Fatalf("ListFiltered landing = %+v err=%v", byLanding, err)
 	}
-	none, err := svc.ListFiltered(ctx, domain.ChainModeNode, "nk_other")
+	none, err := svc.ListFiltered(ctx, domain.ChainModeNode, "nk_other", false)
 	if err != nil || len(none) != 0 {
 		t.Fatalf("ListFiltered mismatch = %+v err=%v", none, err)
 	}
-	onlyFixed, err := svc.ListFiltered(ctx, domain.ChainModeFixed, "")
+	onlyFixed, err := svc.ListFiltered(ctx, domain.ChainModeFixed, "", false)
 	if err != nil || len(onlyFixed) != 1 || onlyFixed[0].ID != fixed.ID {
 		t.Fatalf("ListFiltered mode=fixed = %+v err=%v", onlyFixed, err)
 	}
-	if _, err := svc.ListFiltered(ctx, domain.ChainMode("bogus"), ""); err == nil {
+	if _, err := svc.ListFiltered(ctx, domain.ChainMode("bogus"), "", false); err == nil {
 		t.Fatal("invalid mode filter accepted")
 	}
 
@@ -228,9 +228,10 @@ func TestChainNodeOutboundBudgetConflictAndSelfReplacement(t *testing.T) {
 	ctx := context.Background()
 
 	// Each chain contributes candidate_limit(16) x max_hops(4) = 64.
-	// 64 referenced chains reach exactly NodeChainOutboundBudget (4096).
-	ids := make([]int64, 0, 64)
-	for i := 0; i < 64; i++ {
+	// NodeChainOutboundBudget/64 referenced chains reach the budget exactly.
+	exactChains := NodeChainOutboundBudget / 64
+	ids := make([]int64, 0, exactChains)
+	for i := 0; i < exactChains; i++ {
 		created, err := svc.Create(ctx, ChainInput{
 			Name: "n", Enabled: true, Mode: domain.ChainModeNode, LandingNodeKey: "nk_l",
 			MinHops: 1, MaxHops: 4, CandidateLimit: 16,

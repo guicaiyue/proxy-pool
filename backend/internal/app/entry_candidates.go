@@ -19,7 +19,23 @@ type candidateView struct {
 	qualityUpdatedAt *time.Time
 	outbounds        map[domain.NodeKey]bool
 	outboundsChecked bool
+	// reachable is the transit-path reachability override of the routing
+	// state: landing nodes whose direct health is down but that a fresh
+	// end-to-end managed-path sample proves reachable.
+	reachable map[domain.NodeKey]bool
+	// services is the published AI-entry evidence index; effective is the
+	// effective path of every node (managed path when selected, else direct).
+	services  domain.ServiceIndex
+	effective map[domain.NodeKey]domain.EffectivePathObservation
+	// generation is the runtime observation generation the view was read at
+	// (0 when the view came from the store fallback).
+	generation uint64
 }
+
+// healthSampleTTL bounds how old a direct health latency may be before it is
+// treated as unknown for the effective-path latency gate. It mirrors the
+// runtime's default health sample TTL.
+const healthSampleTTL = 15 * time.Minute
 
 // Candidates returns the live candidate set of one entry: filter ∧ health ∧
 // active engine outbounds, computed on demand. It is deliberately not cached —
@@ -51,10 +67,9 @@ func (s *EntryService) Candidates(ctx context.Context, id int64) (EntryCandidate
 		QualitySource: domain.QualitySourceNone,
 		GeneratedAt:   s.clock.Now(),
 	}
-	if entry.Mode != domain.EntryModeRandom && entry.Mode != domain.EntryModeSticky {
+	if entry.Mode == domain.EntryModeChain {
 		return out, nil
 	}
-
 	configs, err := s.store.ListNodeConfigs(ctx)
 	if err != nil {
 		return EntryCandidates{}, mapStoreErr(err)
@@ -78,7 +93,28 @@ func (s *EntryService) Candidates(ctx context.Context, id int64) (EntryCandidate
 	out.QualitySource = view.qualitySource
 	out.QualityUpdatedAt = view.qualityUpdatedAt
 
-	matched := domain.SelectCandidates(view.routes, view.health, view.quality, entry.Filter)
+	if entry.Mode == domain.EntryModeSpecify {
+		// A custom specify port previews its admitted landing pool and the
+		// impact its failover policy would have on accounts. Existing specify
+		// entries with failover disabled still show the pool, while their
+		// accounts stay strictly fixed.
+		if s.failover != nil {
+			pool, err := s.failover.previewEntry(ctx, entry, configs, view)
+			if err != nil {
+				return EntryCandidates{}, err
+			}
+			out.Items = pool.Items
+			out.MissingOutbound = pool.MissingOutbound
+			out.CandidateCount = pool.CandidateCount
+			out.KnownExitCount = pool.KnownExitCount
+			out.UnknownExitCount = pool.UnknownExitCount
+			out.FailoverPreview = pool.FailoverPreview
+		}
+		return out, nil
+	}
+
+	now := s.clock.Now()
+	matched := domain.SelectEntryCandidates(view.routes, view.health, view.quality, view.services, view.effective, entry.Filter, now)
 
 	nameByKey := make(map[domain.NodeKey]string, len(configs))
 	for _, cfg := range configs {
@@ -89,11 +125,8 @@ func (s *EntryService) Candidates(ctx context.Context, id int64) (EntryCandidate
 		routeByKey[route.Key] = route
 	}
 	for _, key := range matched {
-		if view.outboundsChecked && !view.outbounds[key] {
-			out.MissingOutbound = append(out.MissingOutbound, key)
-			continue
-		}
 		h := view.health[key]
+		ep := view.effective[key]
 		route := routeByKey[key]
 		country := route.Country
 		if country == "" {
@@ -108,9 +141,20 @@ func (s *EntryService) Candidates(ctx context.Context, id int64) (EntryCandidate
 			Protocol:    route.Protocol,
 			Country:     country,
 			IPFamily:    domain.IPFamilyOf(route.ExitIP),
-			LatencyMS:   h.LatencyMS,
+			LatencyMS:   ep.LatencyMS,
 			HealthState: h.State,
-			CheckedAt:   h.CheckedAt,
+			CheckedAt:   ep.CheckedAt,
+			ExitIP:      route.ExitIP,
+			ExitCountry: route.ExitCountry,
+			Services:    serviceRows(view.services, key, route, now),
+		}
+		if row.CheckedAt == nil {
+			row.CheckedAt = h.CheckedAt
+		}
+		if row.LatencyMS == nil && !ep.LatencyFresh {
+			// The effective latency is unknown/stale; never fall back to the
+			// direct health number that the gate itself refuses to trust.
+			row.LatencyMS = nil
 		}
 		if tier := view.quality.Tier(key); tier.Valid() {
 			row.QualityTier = &tier
@@ -119,6 +163,20 @@ func (s *EntryService) Candidates(ctx context.Context, id int64) (EntryCandidate
 			row.HealthState = domain.HealthUnknown
 		}
 		out.Items = append(out.Items, row)
+	}
+	// MissingOutbound keeps its old meaning for random/sticky: nodes that pass
+	// the filter and health checks but have no outbound in the active engine.
+	if view.outboundsChecked {
+		base := domain.SelectCandidatesWithReachability(view.routes, view.health, view.quality, entry.Filter, view.reachable)
+		for _, key := range base {
+			if view.outbounds[key] {
+				continue
+			}
+			if !servicesPass(view.services, routeByKey[key], key, entry.Filter.RequiredServices, now) {
+				continue
+			}
+			out.MissingOutbound = append(out.MissingOutbound, key)
+		}
 	}
 	// Fastest first; unmeasured nodes last, ties by node_key for stability.
 	sort.SliceStable(out.Items, func(i, j int) bool {
@@ -136,7 +194,56 @@ func (s *EntryService) Candidates(ctx context.Context, id int64) (EntryCandidate
 			return out.Items[i].NodeKey < out.Items[j].NodeKey
 		}
 	})
+	out.CandidateCount = len(out.Items)
+	known := map[string]struct{}{}
+	for _, row := range out.Items {
+		group, ok := domain.ExitGroup(row.ExitIP, row.NodeKey)
+		if ok {
+			known[group] = struct{}{}
+		} else {
+			out.UnknownExitCount++
+		}
+	}
+	out.KnownExitCount = len(known)
 	return out, nil
+}
+
+// serviceRows renders the AI-entry evidence rows of one node. Every built-in
+// service gets a row so the UI can distinguish "never checked" from "expired"
+// and "failed"; required-service admission only trusts evidence that is
+// current at the request clock against the node's actual route.
+func serviceRows(index domain.ServiceIndex, key domain.NodeKey, route domain.NodeRoute, now time.Time) []EntryCandidateService {
+	idx, ok := index[key]
+	rows := make([]EntryCandidateService, 0, len(domain.BuiltinServiceKeys))
+	for _, name := range domain.BuiltinServiceKeys {
+		row := EntryCandidateService{
+			Service:     name,
+			Status:      domain.ReachabilityUnknown,
+			Fresh:       false,
+			Stale:       false,
+			StaleReason: "",
+		}
+		if ok {
+			if status, found := idx.Statuses[name]; found {
+				row.Status = status
+			}
+			row.Fresh, row.StaleReason = idx.EvidenceAt(route, now, reachabilityResultTTL)
+			row.Stale = !row.Fresh && !idx.CheckedAt.IsZero()
+			if !idx.CheckedAt.IsZero() {
+				at := idx.CheckedAt
+				row.CheckedAt = &at
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+// servicesPass reports whether every required service has current, explicit
+// pass evidence for the node's actual route at now. Empty required means no
+// constraint.
+func servicesPass(index domain.ServiceIndex, route domain.NodeRoute, key domain.NodeKey, required []string, now time.Time) bool {
+	return index.RequiredPassAt(key, route, required, now, reachabilityResultTTL)
 }
 
 // routingView reads the routing state from what the runtime has published, and
@@ -144,31 +251,51 @@ func (s *EntryService) Candidates(ctx context.Context, id int64) (EntryCandidate
 // the optional runtime capabilities are probed for this view, so no other code
 // repeats the type assertions.
 func (s *EntryService) routingView(ctx context.Context, configs []domain.NodeConfig) (candidateView, error) {
-	if s.engine != nil {
-		if src, ok := s.engine.(RoutingViewSource); ok {
+	return readCandidateView(ctx, s.clock, s.store, s.engine, s.catalogQualityRead(), configs)
+}
+
+// readCandidateView is the one reader of the routing state used by both the
+// candidate preview and the failover allocator. It prefers what the runtime
+// published and falls back to the persisted snapshot only when that view cannot
+// be read. Effective paths and the service index are filled for every view so
+// previews and decisions always read the same evidence.
+func readCandidateView(ctx context.Context, clock Clock, store Store, engine EngineRuntime, qualityRead domain.QualityRead, configs []domain.NodeConfig) (candidateView, error) {
+	now := clock.Now()
+	if engine != nil {
+		if src, ok := engine.(RoutingViewSource); ok {
 			if v := src.RoutingView(); v.Loaded {
-				read := s.catalogQualityRead()
-				state := read.State
+				state := qualityRead.State
 				if state == "" {
 					state = domain.QualityStateOK
 				}
-				return candidateView{
+				view := candidateView{
 					source:           domain.ViewSourceRuntime,
 					routes:           v.Nodes,
 					health:           v.Health,
 					quality:          v.Quality,
 					qualitySource:    domain.QualitySourceRuntime,
 					qualityState:     state,
-					qualityUpdatedAt: read.UpdatedAt,
+					qualityUpdatedAt: qualityRead.UpdatedAt,
 					outbounds:        v.Outbounds,
 					outboundsChecked: true,
-				}, nil
+					reachable:        v.Reachable,
+					services:         v.Services,
+					effective:        v.Effective,
+					generation:       v.Generation,
+				}
+				if view.services == nil {
+					view.services = buildServiceIndex(ctx, store, view.routes, now)
+				}
+				if view.effective == nil {
+					view.effective = effectiveFromState(view.routes, view.health, view.outbounds, true, view.reachable, now)
+				}
+				return view, nil
 			}
 		}
 	}
 	// The runtime cannot be asked for its published view: fall back to the
 	// persisted snapshot and mark the view as such.
-	health, err := s.store.GetHealthIndex(ctx)
+	health, err := store.GetHealthIndex(ctx)
 	if err != nil {
 		return candidateView{}, mapStoreErr(err)
 	}
@@ -179,10 +306,10 @@ func (s *EntryService) routingView(ctx context.Context, configs []domain.NodeCon
 		qualitySource: domain.QualitySourceStore,
 		qualityState:  domain.QualityStateOK,
 	}
-	states, qerr := s.store.ListNodeQualityStates(ctx)
+	states, qerr := store.ListNodeQualityStates(ctx)
 	if qerr == nil {
 		view.quality = domain.NewQualityIndex(states)
-		at := s.clock.Now()
+		at := now
 		view.qualityUpdatedAt = &at
 	} else {
 		// Leave the tier column empty and say why: a quality-gated entry then
@@ -191,14 +318,65 @@ func (s *EntryService) routingView(ctx context.Context, configs []domain.NodeCon
 		view.quality = domain.QualityIndex{}
 		view.qualitySource = domain.QualitySourceNone
 		view.qualityState = domain.QualityStateUnavailable
-		view.qualityUpdatedAt = s.catalogQualityRead().UpdatedAt
+		view.qualityUpdatedAt = qualityRead.UpdatedAt
 	}
-	outbounds, checked, err := s.nodeOutbounds()
-	if err != nil {
-		return candidateView{}, InternalError("read engine outbounds", err)
+	if engine != nil {
+		if src, ok := engine.(EngineOutboundSource); ok {
+			out, oerr := src.NodeOutbounds()
+			if oerr != nil {
+				return candidateView{}, InternalError("read engine outbounds", oerr)
+			}
+			view.outbounds, view.outboundsChecked = out, true
+		}
 	}
-	view.outbounds, view.outboundsChecked = outbounds, checked
+	view.effective = effectiveFromState(view.routes, view.health, view.outbounds, view.outboundsChecked, view.reachable, now)
+	view.services = buildServiceIndex(ctx, store, view.routes, now)
 	return view, nil
+}
+
+// effectiveFromState derives effective paths from health/outbound state when
+// the runtime does not publish them (store fallback or a legacy runtime).
+func effectiveFromState(routes []domain.NodeRoute, health domain.HealthIndex, outbounds map[domain.NodeKey]bool, outboundsChecked bool, reachable map[domain.NodeKey]bool, now time.Time) map[domain.NodeKey]domain.EffectivePathObservation {
+	out := make(map[domain.NodeKey]domain.EffectivePathObservation, len(routes))
+	for _, route := range routes {
+		ep := domain.EffectivePathObservation{}
+		if route.Disabled {
+			ep.Known = true
+			out[route.Key] = ep
+			continue
+		}
+		h := health[route.Key]
+		usable := h.State.Usable() || reachable[route.Key]
+		if outboundsChecked && !outbounds[route.Key] {
+			ep.Known = true
+			ep.Usable = false
+			out[route.Key] = ep
+			continue
+		}
+		if !outboundsChecked {
+			// Without an outbound capability the old candidate view rested on
+			// health alone; keep that reading so legacy fakes still list nodes.
+			ep.Known = true
+			ep.Usable = usable
+		} else {
+			ep.Known = true
+			ep.Usable = usable
+		}
+		if h.LatencyMS != nil {
+			// Legacy runtimes publish no effective path and may carry a latency
+			// without a checked_at; keep their old reading so existing views do
+			// not suddenly lose a measured node.
+			fresh := !h.Stale && (h.CheckedAt == nil || now.Sub(*h.CheckedAt) <= healthSampleTTL)
+			if fresh {
+				v := *h.LatencyMS
+				ep.LatencyMS = &v
+				ep.LatencyFresh = true
+				ep.CheckedAt = h.CheckedAt
+			}
+		}
+		out[route.Key] = ep
+	}
+	return out
 }
 
 // qualityStateFor reports the quality state of one entry: an entry whose
@@ -222,22 +400,4 @@ func (s *EntryService) catalogQualityRead() domain.QualityRead {
 		return domain.QualityRead{}
 	}
 	return s.catalog.QualityRead()
-}
-
-// nodeOutbounds asks the runtime which node outbounds the active engine
-// generation has. checked is false when the runtime does not expose that
-// capability (the candidate list then rests on filter and health only).
-func (s *EntryService) nodeOutbounds() (map[domain.NodeKey]bool, bool, error) {
-	if s.engine == nil {
-		return nil, false, nil
-	}
-	src, ok := s.engine.(EngineOutboundSource)
-	if !ok {
-		return nil, false, nil
-	}
-	out, err := src.NodeOutbounds()
-	if err != nil {
-		return nil, false, err
-	}
-	return out, true, nil
 }

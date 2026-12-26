@@ -17,6 +17,9 @@ type EntryInput struct {
 	Mode       domain.EntryMode
 	Strategy   domain.Strategy
 	Filter     domain.Filter
+	// Failover is the optional per-entry auto-failover policy. Nil keeps
+	// failover disabled (existing specify entries stay strictly fixed).
+	Failover   *domain.EntryFailover
 	CategoryID *int64
 	ChainID    *int64
 	// SystemSlot is set only by the system-port seeder; API callers cannot
@@ -34,6 +37,10 @@ type EntryPatch struct {
 	Mode       *domain.EntryMode
 	Strategy   *domain.Strategy
 	Filter     *domain.Filter
+	// Failover is only applied when FailoverSet is true, so an explicit null
+	// (disable failover) is distinguishable from an omitted field.
+	Failover    *domain.EntryFailover
+	FailoverSet bool
 	// CategoryID is only applied when CategorySet is true, so an explicit
 	// null (uncategorize) is distinguishable from an omitted field.
 	CategoryID  *int64
@@ -50,9 +57,13 @@ type EntryService struct {
 	listenerDetails ListenerDetailSource
 	catalog         *CatalogService
 	engine          EngineRuntime
+	failover        *FailoverService
 	// bindProbe reports whether a TCP listener can bind host:port. Tests
 	// replace it; nil means the real probe.
 	bindProbe func(host string, port int) bool
+	// budget serializes chain-reference additions with chain writes and
+	// Reconcile; nil behaves as a single-process writer in unit tests.
+	budget *nodeChainBudgetGate
 }
 
 // List returns all entries.
@@ -117,8 +128,18 @@ func (s *EntryService) Create(ctx context.Context, in EntryInput) (domain.Entry,
 		CreatedAt:  now,
 		UpdatedAt:  now,
 	}
+	if in.Failover != nil {
+		normalized, err := domain.NormalizeEntryFailover(*in.Failover, e.Filter.Countries, e.Filter.ExcludeCountries)
+		if err != nil {
+			return domain.Entry{}, WrapInvalid("entry", err)
+		}
+		e.Failover = &normalized
+	}
 	if err := e.Validate(); err != nil {
 		return domain.Entry{}, WrapInvalid("entry", err)
+	}
+	if err := s.validateEntryChain(ctx, e); err != nil {
+		return domain.Entry{}, err
 	}
 	if _, err := s.requireCategory(ctx, e.CategoryID); err != nil {
 		return domain.Entry{}, err
@@ -130,6 +151,28 @@ func (s *EntryService) Create(ctx context.Context, in EntryInput) (domain.Entry,
 	if err := checkPortConflict(entries, e); err != nil {
 		return domain.Entry{}, err
 	}
+	if id, ok := entryChainReference(e); ok {
+		unlockBudget := s.budget.lock()
+		if err := checkReferenceBudget(ctx, s.store, referenceExclusion{}, []int64{id}); err != nil {
+			unlockBudget()
+			return domain.Entry{}, err
+		}
+		created, err := s.store.CreateEntry(ctx, e)
+		unlockBudget()
+		if err != nil {
+			return domain.Entry{}, mapStoreErr(err)
+		}
+		if err := s.syncListeners(ctx); err != nil {
+			return created, err
+		}
+		if s.catalog != nil {
+			_ = s.catalog.Refresh(ctx)
+		}
+		if s.failover != nil {
+			s.failover.MaybeReconcileAsync()
+		}
+		return created, nil
+	}
 	created, err := s.store.CreateEntry(ctx, e)
 	if err != nil {
 		return domain.Entry{}, mapStoreErr(err)
@@ -139,6 +182,9 @@ func (s *EntryService) Create(ctx context.Context, in EntryInput) (domain.Entry,
 	}
 	if s.catalog != nil {
 		_ = s.catalog.Refresh(ctx)
+	}
+	if s.failover != nil {
+		s.failover.MaybeReconcileAsync()
 	}
 	return created, nil
 }
@@ -170,14 +216,35 @@ func (s *EntryService) Update(ctx context.Context, id int64, expectRevision stri
 	if err != nil {
 		return domain.Entry{}, mapStoreErr(err)
 	}
+	// Determine the proposed reference change before committing so the
+	// serialized budget check covers the update transaction. A reference that
+	// relays an existing one (duplicate) costs nothing extra because the
+	// reference set counts each chain once.
+	proposed := cur
+	applyEntryPatch(&proposed, patch)
+	proposed.UpdatedAt = s.clock.Now()
+	_, hasNewRef := entryChainReference(proposed)
+	unlockBudget := s.budget.lock()
+	if hasNewRef {
+		if chainID, ok := entryChainReference(proposed); ok {
+			if err := checkReferenceBudget(ctx, s.store, referenceExclusion{entryID: id}, []int64{chainID}); err != nil {
+				unlockBudget()
+				return domain.Entry{}, err
+			}
+		}
+	}
 	updated, err := s.store.UpdateEntry(ctx, id, expectRevision, func(e *domain.Entry) error {
 		applyEntryPatch(e, patch)
 		e.UpdatedAt = s.clock.Now()
 		if err := e.Validate(); err != nil {
 			return WrapInvalid("entry", err)
 		}
+		if err := s.validateEntryChain(ctx, *e); err != nil {
+			return err
+		}
 		return checkPortConflict(entries, *e)
 	})
+	unlockBudget()
 	if err != nil {
 		return domain.Entry{}, mapStoreErr(err)
 	}
@@ -187,7 +254,31 @@ func (s *EntryService) Update(ctx context.Context, id int64, expectRevision stri
 	if s.catalog != nil {
 		_ = s.catalog.Refresh(ctx)
 	}
+	if s.failover != nil {
+		s.failover.MaybeReconcileAsync()
+	}
 	return updated, nil
+}
+
+// validateEntryChain rejects a chain reference to a managed node-access chain
+// (it is maintained automatically and must never be selected explicitly), and
+// reports a missing chain as a field validation error instead of a raw
+// foreign-key failure.
+func (s *EntryService) validateEntryChain(ctx context.Context, e domain.Entry) error {
+	if e.Mode != domain.EntryModeChain || e.ChainID == nil {
+		return nil
+	}
+	chain, err := s.store.GetChain(ctx, *e.ChainID)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return ValidationErrorf("chain_id", "chain %d does not exist", *e.ChainID)
+		}
+		return mapStoreErr(err)
+	}
+	if chain.Managed {
+		return ConflictError("managed node-access chains cannot be referenced by an entry")
+	}
+	return nil
 }
 
 // Delete removes an entry and stops its listener.
@@ -215,6 +306,9 @@ func (s *EntryService) Delete(ctx context.Context, id int64, expectRevision stri
 	}
 	if s.catalog != nil {
 		_ = s.catalog.Refresh(ctx)
+	}
+	if s.failover != nil {
+		s.failover.MaybeReconcileAsync()
 	}
 	return nil
 }
@@ -246,6 +340,18 @@ func applyEntryPatch(e *domain.Entry, patch EntryPatch) {
 	}
 	if patch.Filter != nil {
 		e.Filter = patch.Filter.Normalize()
+	}
+	if patch.FailoverSet {
+		if patch.Failover == nil {
+			e.Failover = nil
+		} else if normalized, err := domain.NormalizeEntryFailover(*patch.Failover, e.Filter.Countries, e.Filter.ExcludeCountries); err == nil {
+			e.Failover = &normalized
+		} else {
+			// Keep the raw request so Validate reports the field error instead
+			// of silently dropping the policy.
+			raw := *patch.Failover
+			e.Failover = &raw
+		}
 	}
 	if patch.CategorySet {
 		if patch.CategoryID == nil {

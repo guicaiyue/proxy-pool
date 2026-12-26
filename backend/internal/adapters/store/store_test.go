@@ -756,6 +756,10 @@ func TestEntriesAccountsChainsAndZones(t *testing.T) {
 	st, _ := openTestStore(t)
 	ctx := context.Background()
 	now := time.Now().UTC()
+	// Account writes validate node targets inside the write transaction, so
+	// the fixture nodes an account is later moved onto must exist with a
+	// present source.
+	ensureFailoverTestNodes(t, st)
 	chain, err := st.CreateChain(ctx, domain.Chain{Name: "chain1", Enabled: true, Hops: []domain.NodeKey{"nk_a", "nk_b"}})
 	if err != nil || chain.Revision != "1" || len(chain.Hops) != 2 {
 		t.Fatalf("CreateChain = %+v, %v", chain, err)
@@ -772,6 +776,13 @@ func TestEntriesAccountsChainsAndZones(t *testing.T) {
 	chain, err = st.UpdateChain(ctx, chain.ID, chain.Revision, func(c *domain.Chain) error { c.Name = "chain1b"; c.Enabled = false; return nil })
 	if err != nil || chain.Name != "chain1b" || chain.Enabled || chain.Revision != "2" {
 		t.Fatalf("UpdateChain = %+v, %v", chain, err)
+	}
+	// Account creation validates the chain target inside the write
+	// transaction (the chain must be enabled), so re-enable it before binding
+	// an account to it below.
+	chain, err = st.UpdateChain(ctx, chain.ID, chain.Revision, func(c *domain.Chain) error { c.Enabled = true; return nil })
+	if err != nil || !chain.Enabled || chain.Revision != "3" {
+		t.Fatalf("re-enable chain = %+v, %v", chain, err)
 	}
 
 	entry, err := st.CreateEntry(ctx, domain.Entry{

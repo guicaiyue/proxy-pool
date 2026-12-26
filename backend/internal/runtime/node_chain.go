@@ -122,17 +122,18 @@ type nodeChainEvalResult struct {
 // evalNodeChain computes the current node-chain selection using the shared
 // selection rule and state. When report is true it also returns the transition
 // relative to the last reported selection (for chain.node_switched).
-func (m *Manager) evalNodeChain(p *domain.PolicySnapshot, health domain.HealthIndex, hasTag func(string) bool, chain domain.Chain, now time.Time, report bool) nodeChainEvalResult {
+func (m *Manager) evalNodeChain(p *domain.PolicySnapshot, health domain.HealthIndex, tags outboundView, chain domain.Chain, now time.Time, report bool) nodeChainEvalResult {
 	var res nodeChainEvalResult
-	landingOK := nodeChainLandingUsable(p.Nodes, health, hasTag, chain.LandingNodeKey)
+	landingOK := nodeChainLandingUsable(p.Nodes, health, tags, chain.LandingNodeKey)
 	res.landingUnavailable = !landingOK
 
 	var eligible []domain.ChainCandidate
 	if landingOK {
-		eligible = nodeChainEligibleCandidates(chain, hasTag)
+		eligible = nodeChainEligibleCandidates(chain, tags)
 	}
 	pathHealth := m.nodeChainPathHealth(eligible)
 	tolerance := m.AutoChainTolerance()
+	ttl := m.nodeChainSampleTTL(chain)
 
 	m.nodeSelMu.Lock()
 	defer m.nodeSelMu.Unlock()
@@ -148,7 +149,7 @@ func (m *Manager) evalNodeChain(p *domain.PolicySnapshot, health domain.HealthIn
 		if st.available {
 			current = domain.NodeChainSelection{PathKey: st.pathKey, Since: st.since}
 		}
-		chosen, ok = domain.SelectNodeChainCandidate(eligible, pathHealth, p.Nodes, health, chain.LandingNodeKey, current, now, tolerance)
+		chosen, ok = domain.SelectNodeChainCandidate(eligible, pathHealth, p.Nodes, health, chain.LandingNodeKey, current, now, tolerance, ttl)
 		// The pure selector enforces dwell+tolerance for a still-usable current
 		// path. An additional cooldown floor throttles back-to-back proactive
 		// switches after a forced (unavailable) switch.
@@ -355,12 +356,14 @@ func (m *Manager) EvaluateNodeChainSelection(chainID int64) (app.NodeChainSelect
 	if hp := m.health.Load(); hp != nil {
 		health = *hp
 	}
-	hasTag := func(tag string) bool {
-		h := m.active.Load()
-		return h != nil && h.engine.HasTag(tag)
-	}
+	tags := newOutboundView(m.active.Load())
 	now := m.opts.Now()
-	res := m.evalNodeChain(p, health, hasTag, chain, now, true)
+	var res nodeChainEvalResult
+	if chain.Managed {
+		res = m.evalNodeAccess(p, health, tags, chain, now, true)
+	} else {
+		res = m.evalNodeChain(p, health, tags, chain, now, true)
+	}
 	if !res.changed {
 		return app.NodeChainSelectionTransition{}, false
 	}
@@ -385,13 +388,17 @@ func (m *Manager) recomputeNodeChainSelections() {
 	if hp := m.health.Load(); hp != nil {
 		health = *hp
 	}
-	hasTag := func(tag string) bool { return active.engine.HasTag(tag) }
+	tags := newOutboundView(active)
 	now := m.opts.Now()
 	for _, chain := range p.Chains {
 		if chain.Mode != domain.ChainModeNode || !chain.Enabled {
 			continue
 		}
-		_ = m.evalNodeChain(p, health, hasTag, chain, now, false)
+		if chain.Managed {
+			_ = m.evalNodeAccess(p, health, tags, chain, now, false)
+			continue
+		}
+		_ = m.evalNodeChain(p, health, tags, chain, now, false)
 	}
 }
 
@@ -399,12 +406,12 @@ func (m *Manager) recomputeNodeChainSelections() {
 // landing node fixed. It never falls back to another landing or to a
 // fixed/auto chain: an unusable landing is target_unavailable and no usable
 // candidate/tag is chain_unavailable.
-func (m *Manager) resolveNodeChain(p *domain.PolicySnapshot, health domain.HealthIndex, hasTag func(string) bool, chain domain.Chain) (RouteDecision, error) {
+func (m *Manager) resolveNodeChain(p *domain.PolicySnapshot, health domain.HealthIndex, tags outboundView, chain domain.Chain) (RouteDecision, error) {
 	if !chain.Enabled || chain.Mode != domain.ChainModeNode {
 		return RouteDecision{}, codedError(app.CodeChainUnavailable, "chain unavailable", ErrChainUnavailable)
 	}
 	now := m.opts.Now()
-	res := m.evalNodeChain(p, health, hasTag, chain, now, false)
+	res := m.evalNodeChain(p, health, tags, chain, now, false)
 	if res.landingUnavailable {
 		return RouteDecision{}, codedError(app.CodeTargetUnavailable, fmt.Sprintf("landing node %q unavailable", chain.LandingNodeKey), ErrTargetUnavailable)
 	}
@@ -421,17 +428,17 @@ func (m *Manager) resolveNodeChain(p *domain.PolicySnapshot, health domain.Healt
 	}, nil
 }
 
-func nodeChainLandingUsable(routes []domain.NodeRoute, health domain.HealthIndex, hasTag func(string) bool, landing domain.NodeKey) bool {
+func nodeChainLandingUsable(routes []domain.NodeRoute, health domain.HealthIndex, tags outboundView, landing domain.NodeKey) bool {
 	if strings.TrimSpace(string(landing)) == "" {
 		return false
 	}
 	if !nodeRouteUsable(routes, health, landing) {
 		return false
 	}
-	return hasTag(NodeTag(landing))
+	return tags.hasTag(NodeTag(landing))
 }
 
-func nodeChainEligibleCandidates(chain domain.Chain, hasTag func(string) bool) []domain.ChainCandidate {
+func nodeChainEligibleCandidates(chain domain.Chain, tags outboundView) []domain.ChainCandidate {
 	out := make([]domain.ChainCandidate, 0, len(chain.Candidates))
 	for _, cand := range chain.Candidates {
 		if !cand.Active || cand.Slot < 0 || len(cand.Hops) == 0 {
@@ -440,14 +447,7 @@ func nodeChainEligibleCandidates(chain domain.Chain, hasTag func(string) bool) [
 		if err := domain.ValidateNodeChainCandidate(chain.ID, chain.LandingNodeKey, cand.Hops); err != nil {
 			continue
 		}
-		viable := true
-		for i := range cand.Hops {
-			if !hasTag(domain.AutoChainTag(chain.ID, cand.Slot, i)) {
-				viable = false
-				break
-			}
-		}
-		if !viable {
+		if !tags.candidateReady(chain.ID, cand) {
 			continue
 		}
 		out = append(out, cand)

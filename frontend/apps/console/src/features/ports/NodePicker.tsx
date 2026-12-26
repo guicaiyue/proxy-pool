@@ -10,37 +10,119 @@ import { Tooltip } from '@proxy-pool/ui';
 import { Badge } from './ui';
 import { NodeInfoFields } from './nodeInfo';
 import {
+  TIER_LABELS,
   latencyTone,
   nodeCountry,
   nodeLatency,
   nodeQualityLabel,
   qualityTone,
 } from './nodeLabels';
-import type { NodeBase, NodeDetail } from './api';
+import type { EntryCandidate, NodeDetail } from './api';
 
 const TRIGGER_CLASS =
   'flex w-full items-center justify-between gap-2 rounded-md border border-border bg-surface px-3 py-1.5 text-left text-sm text-text outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 disabled:opacity-60';
 const SEARCH_CLASS =
   'w-full rounded-md border border-border bg-surface px-2 py-1 text-sm text-text outline-none placeholder:text-text-muted/70 focus:border-primary focus:ring-2 focus:ring-primary/20';
 
+/**
+ * The minimum node fields the picker renders. Snapshot nodes and
+ * port-admitted candidate rows both project onto this shape.
+ */
+export interface PickerNode {
+  key: string;
+  name: string;
+  country: string;
+  disabled?: boolean;
+}
+
 interface NodePickerProps {
-  nodes: NodeBase[];
+  nodes: PickerNode[];
   details: Map<string, NodeDetail>;
+  /**
+   * Port-admitted candidate evidence keyed by node key. When present, option
+   * latency/quality come from the admission row (the numbers the server
+   * admitted), while node details still back the hover tooltip.
+   */
+  candidates?: Map<string, EntryCandidate>;
   value: string;
   onChange: (key: string) => void;
   nodesLoading?: boolean;
+  loadingLabel?: string;
+  emptyLabel?: string;
+  disabled?: boolean;
+  disabledLabel?: string;
   detailsLoading?: boolean;
   detailsError?: string | null;
+  /** Label for the current value when it is not one of the offered nodes. */
+  fallbackSelectedLabel?: string;
+}
+
+function pickerLatency(
+  details: Map<string, NodeDetail>,
+  candidates: Map<string, EntryCandidate> | undefined,
+  key: string,
+): number | null {
+  const candidate = candidates?.get(key);
+  if (candidate) return candidate.latency_ms;
+  return nodeLatency(details.get(key));
+}
+
+function pickerCountry(
+  node: PickerNode,
+  detail: NodeDetail | undefined,
+  candidate: EntryCandidate | undefined,
+): string {
+  if (candidate) {
+    return (
+      candidate.country ||
+      candidate.exit_country?.toUpperCase() ||
+      nodeCountry(node, detail)
+    );
+  }
+  return nodeCountry(node, detail);
+}
+
+function pickerQualityTier(
+  detail: NodeDetail | undefined,
+  candidate: EntryCandidate | undefined,
+): number | null | undefined {
+  return candidate ? candidate.quality_tier : detail?.quality_tier;
+}
+
+/**
+ * Admission rows carry the tier but not the score; show the detail score only
+ * when it still describes the same tier, else the admitted tier alone.
+ */
+function pickerQualityLabel(
+  detail: NodeDetail | undefined,
+  candidate: EntryCandidate | undefined,
+): string {
+  if (!candidate) return nodeQualityLabel(detail);
+  const tier = candidate.quality_tier;
+  const tierText = tier != null ? (TIER_LABELS[tier] ?? `T${tier}`) : '';
+  const score = detail?.quality_score;
+  if (
+    score != null &&
+    (detail?.quality_tier == null || detail.quality_tier === tier)
+  ) {
+    return tierText
+      ? `${Math.round(score)} · ${tierText}`
+      : `${Math.round(score)}`;
+  }
+  return tierText || '未评';
 }
 
 function compareNodes(
-  a: NodeBase,
-  b: NodeBase,
+  a: PickerNode,
+  b: PickerNode,
   details: Map<string, NodeDetail>,
+  candidates?: Map<string, EntryCandidate>,
 ): number {
-  if (a.disabled !== b.disabled) return a.disabled ? 1 : -1;
-  const aLatency = nodeLatency(details.get(a.key));
-  const bLatency = nodeLatency(details.get(b.key));
+  const aDisabled = a.disabled ?? false;
+  const bDisabled = b.disabled ?? false;
+  if (aDisabled !== bDisabled) return aDisabled ? 1 : -1;
+  const aLatency = pickerLatency(details, candidates, a.key);
+  const bLatency = pickerLatency(details, candidates, b.key);
   const aRank = aLatency == null ? Number.POSITIVE_INFINITY : aLatency;
   const bRank = bLatency == null ? Number.POSITIVE_INFINITY : bLatency;
   if (aRank !== bRank) return aRank - bRank;
@@ -56,11 +138,17 @@ function compareNodes(
 export function NodePicker({
   nodes,
   details,
+  candidates,
   value,
   onChange,
   nodesLoading = false,
+  loadingLabel = '节点加载中…',
+  emptyLabel = '没有匹配的节点',
+  disabled = false,
+  disabledLabel = '请选择节点',
   detailsLoading = false,
   detailsError = null,
+  fallbackSelectedLabel,
 }: NodePickerProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -71,24 +159,32 @@ export function NodePicker({
 
   const selectedNode = nodes.find((node) => node.key === value);
   const selectedDetail = value ? details.get(value) : undefined;
+  const selectedCandidate = value ? candidates?.get(value) : undefined;
 
   const options = useMemo(() => {
     const needle = query.trim().toLowerCase();
     const filtered = nodes.filter((node) => {
       if (!needle) return true;
       const detail = details.get(node.key);
+      const candidate = candidates?.get(node.key);
       const haystack = [
         node.name,
         node.key,
         node.country,
+        candidate?.name ?? '',
+        candidate?.country ?? '',
+        candidate?.exit_ip ?? '',
+        candidate?.exit_country ?? '',
         detail?.profile?.country ?? '',
         detail?.profile?.city ?? '',
         detail?.profile?.org ?? '',
       ];
       return haystack.some((part) => part.toLowerCase().includes(needle));
     });
-    return [...filtered].sort((a, b) => compareNodes(a, b, details));
-  }, [nodes, details, query]);
+    return [...filtered].sort((a, b) =>
+      compareNodes(a, b, details, candidates),
+    );
+  }, [nodes, details, candidates, query]);
 
   useEffect(() => {
     if (!open) return;
@@ -156,12 +252,28 @@ export function NodePicker({
 
   const selectedLabel = selectedNode
     ? `${selectedNode.name || selectedNode.key}（${value}）`
-    : value
-      ? `当前：${value}`
-      : nodesLoading
-        ? '节点加载中…'
-        : '请选择节点';
+    : fallbackSelectedLabel ||
+      (value
+        ? `当前：${value}`
+        : nodesLoading
+          ? loadingLabel
+          : disabled
+            ? disabledLabel
+            : '请选择节点');
   const selectedCountry = nodeCountry(selectedNode, selectedDetail);
+  const selectedLatency = selectedCandidate
+    ? selectedCandidate.latency_ms
+    : nodeLatency(selectedDetail);
+  const selectedQualityTier = pickerQualityTier(
+    selectedDetail,
+    selectedCandidate,
+  );
+  const selectedQualityLabel = pickerQualityLabel(
+    selectedDetail,
+    selectedCandidate,
+  );
+  const selectedHasEvidence =
+    selectedCandidate != null || selectedDetail != null;
 
   return (
     <div ref={rootRef} className="min-w-0">
@@ -178,22 +290,22 @@ export function NodePicker({
           setActiveIndex(0);
           setOpen((current) => !current);
         }}
-        disabled={nodesLoading}
+        disabled={nodesLoading || disabled}
       >
         <span className="min-w-0 flex-1 truncate">{selectedLabel}</span>
         <span className="flex shrink-0 items-center gap-1">
           {selectedCountry ? (
             <Badge tone="neutral">{selectedCountry}</Badge>
           ) : null}
-          {selectedDetail ? (
+          {selectedHasEvidence ? (
             <>
-              <Badge tone={latencyTone(nodeLatency(selectedDetail))}>
-                {nodeLatency(selectedDetail) == null
+              <Badge tone={latencyTone(selectedLatency)}>
+                {selectedLatency == null
                   ? '未测速'
-                  : `${nodeLatency(selectedDetail)} ms`}
+                  : `${selectedLatency} ms`}
               </Badge>
-              <Badge tone={qualityTone(selectedDetail.quality_tier)}>
-                {nodeQualityLabel(selectedDetail)}
+              <Badge tone={qualityTone(selectedQualityTier)}>
+                {selectedQualityLabel}
               </Badge>
             </>
           ) : null}
@@ -238,13 +350,18 @@ export function NodePicker({
           >
             {options.length === 0 ? (
               <li className="px-3 py-2 text-xs text-text-muted">
-                没有匹配的节点
+                {nodes.length === 0 ? emptyLabel : '没有匹配的节点'}
               </li>
             ) : (
               options.map((node, index) => {
                 const detail = details.get(node.key);
-                const latency = nodeLatency(detail);
-                const country = nodeCountry(node, detail);
+                const candidate = candidates?.get(node.key);
+                const latency = candidate
+                  ? candidate.latency_ms
+                  : nodeLatency(detail);
+                const country = pickerCountry(node, detail, candidate);
+                const qualityTier = pickerQualityTier(detail, candidate);
+                const qualityLabel = pickerQualityLabel(detail, candidate);
                 const selected = node.key === value;
                 const active = index === activeIndex;
                 return (
@@ -268,6 +385,7 @@ export function NodePicker({
                         <NodeTooltipContent
                           node={node}
                           detail={detail}
+                          candidate={candidate}
                           loading={detailsLoading}
                           error={detailsError}
                         />
@@ -298,8 +416,8 @@ export function NodePicker({
                           <Badge tone={latencyTone(latency)}>
                             {latency == null ? '未测速' : `${latency} ms`}
                           </Badge>
-                          <Badge tone={qualityTone(detail?.quality_tier)}>
-                            {nodeQualityLabel(detail)}
+                          <Badge tone={qualityTone(qualityTier)}>
+                            {qualityLabel}
                           </Badge>
                         </span>
                       </div>
@@ -318,11 +436,13 @@ export function NodePicker({
 function NodeTooltipContent({
   node,
   detail,
+  candidate,
   loading,
   error,
 }: {
-  node: NodeBase;
+  node: PickerNode;
   detail?: NodeDetail;
+  candidate?: EntryCandidate;
   loading: boolean;
   error: string | null;
 }) {
@@ -335,13 +455,33 @@ function NodeTooltipContent({
       {detail ? (
         <NodeInfoFields node={detail} />
       ) : (
-        <p className="text-xs text-text-muted">
-          {loading
-            ? '节点详情加载中…'
-            : error
-              ? '节点详情不可用'
-              : '暂无节点详情'}
-        </p>
+        <>
+          {candidate ? (
+            <p className="flex flex-wrap items-center gap-1.5 text-xs">
+              <Badge tone={latencyTone(candidate.latency_ms)}>
+                {candidate.latency_ms == null
+                  ? '未测速'
+                  : `${candidate.latency_ms} ms`}
+              </Badge>
+              <Badge tone={qualityTone(candidate.quality_tier)}>
+                {pickerQualityLabel(undefined, candidate)}
+              </Badge>
+              <span className="text-text-muted">
+                出口 {candidate.exit_ip || '未测出'}
+                {candidate.exit_country
+                  ? ` · 国家 ${candidate.exit_country.toUpperCase()}`
+                  : ''}
+              </span>
+            </p>
+          ) : null}
+          <p className="text-xs text-text-muted">
+            {loading
+              ? '节点详情加载中…'
+              : error
+                ? '节点详情不可用'
+                : '暂无节点详情'}
+          </p>
+        </>
       )}
     </div>
   );

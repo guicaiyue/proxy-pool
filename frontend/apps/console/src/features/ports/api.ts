@@ -8,9 +8,20 @@ export type EntryPatch = components['schemas']['EntryPatch'];
 export type EntryMode = components['schemas']['EntryMode'];
 export type EntryStrategy = components['schemas']['Strategy'];
 export type EntryFilter = components['schemas']['EntryFilter'];
+export type EntryFailover = components['schemas']['EntryFailover'];
+export type FailoverRank = components['schemas']['FailoverRank'];
+export type RequiredService = NonNullable<
+  components['schemas']['EntryFilter']['required_services']
+>[number];
 export type EntryCategory = components['schemas']['EntryCategory'];
 export type EntryCandidates = components['schemas']['EntryCandidates'];
 export type EntryCandidate = components['schemas']['EntryCandidate'];
+export type EntryCandidateService =
+  components['schemas']['EntryCandidateService'];
+export type EntryFailoverPreview =
+  components['schemas']['EntryFailoverPreview'];
+export type EntryFailoverPreviewAccount =
+  components['schemas']['EntryFailoverPreviewAccount'];
 export type EntryCategoryCreate = components['schemas']['EntryCategoryCreate'];
 export type EntryCategoryPatch = components['schemas']['EntryCategoryPatch'];
 export type ListenerState = components['schemas']['ListenerState'];
@@ -18,6 +29,9 @@ export type ListenerState = components['schemas']['ListenerState'];
 export type Account = components['schemas']['Account'];
 export type AccountCreate = components['schemas']['AccountCreate'];
 export type AccountPatch = components['schemas']['AccountPatch'];
+export type AccountFailover = components['schemas']['AccountFailover'];
+export type AccountFailoverSwitch =
+  components['schemas']['AccountFailoverSwitch'];
 export type AccountTarget = components['schemas']['AccountTarget'];
 export type AccountSecret = components['schemas']['AccountSecret'];
 

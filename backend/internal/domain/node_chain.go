@@ -85,7 +85,7 @@ func NodeChainPathKey(chainID int64, landing NodeKey, hops []NodeKey) string {
 // usable and either its dwell has not elapsed or the best score plus tolerance
 // does not beat it, the current path is kept. Negative tolerance is treated
 // as zero.
-func SelectNodeChainCandidate(candidates []ChainCandidate, health PathHealthIndex, routes []NodeRoute, nodeHealth HealthIndex, landing NodeKey, current NodeChainSelection, now time.Time, toleranceMS int) (ChainCandidate, bool) {
+func SelectNodeChainCandidate(candidates []ChainCandidate, health PathHealthIndex, routes []NodeRoute, nodeHealth HealthIndex, landing NodeKey, current NodeChainSelection, now time.Time, toleranceMS int, staleAfter time.Duration) (ChainCandidate, bool) {
 	if toleranceMS < 0 {
 		toleranceMS = 0
 	}
@@ -112,7 +112,8 @@ func SelectNodeChainCandidate(candidates []ChainCandidate, health PathHealthInde
 		if ok && h.State == HealthDown {
 			continue
 		}
-		score, measured := autoChainScore(h, ok)
+		scoreHealth, scoreOK := candidateScoreHealth(h, ok, now, staleAfter)
+		score, measured := autoChainScore(scoreHealth, scoreOK)
 		if !haveBest || score < bestScore || (score == bestScore && measured && !bestMeasured) {
 			best = cand
 			bestScore = score
@@ -174,4 +175,205 @@ func nodeChainCandidateUsable(hops []NodeKey, landing NodeKey, routes []NodeRout
 // ties). It is the same score used by SelectNodeChainCandidate.
 func NodeChainCandidateScore(h ChainCandidateHealth, ok bool) (float64, bool) {
 	return autoChainScore(h, ok)
+}
+
+// NodeAccessCandidateUsable reports whether one candidate path may carry
+// traffic to its fixed landing node for transparent node-access routing.
+// Unlike an explicit node chain, a landing whose direct node probe is down is
+// still reachable when the candidate carries a fresh end-to-end sample of its
+// own (that sample is the independent evidence that recovers the landing).
+// Transit hops still require node health usable; the landing only requires the
+// node to exist and not be disabled. A path measured down is never usable.
+func NodeAccessCandidateUsable(hops []NodeKey, landing NodeKey, h ChainCandidateHealth, hasHealth bool, routes []NodeRoute, nodeHealth HealthIndex, now time.Time, staleAfter time.Duration) bool {
+	if ValidateNodeChainHops(hops, landing) != nil {
+		return false
+	}
+	var landingRoute *NodeRoute
+	for i := range routes {
+		if routes[i].Key == landing {
+			landingRoute = &routes[i]
+			break
+		}
+	}
+	if landingRoute == nil || landingRoute.Disabled {
+		return false
+	}
+	for i := 0; i < len(hops)-1; i++ {
+		if !nodeChainHopUsable(hops[i], routes, nodeHealth) {
+			return false
+		}
+	}
+	if hasHealth && h.State == HealthDown {
+		return false
+	}
+	if nodeFixedHealthUsable(landing, nodeHealth) {
+		return true
+	}
+	// Direct health is down: only an independent, fresh end-to-end success
+	// sample proves the landing reachable. Failure-only and expired samples
+	// are not evidence of reachability.
+	return hasHealth && CandidateSampleFresh(h, now, staleAfter)
+}
+
+// CandidateSampleExpired reports whether the sample's last probe is older than
+// maxAge. A nil CheckedAt (never probed) is not "expired"; callers still need a
+// successful sample to treat it as evidence. maxAge<=0 disables the age check.
+func CandidateSampleExpired(h ChainCandidateHealth, now time.Time, maxAge time.Duration) bool {
+	if maxAge <= 0 || h.CheckedAt == nil {
+		return false
+	}
+	return now.Sub(*h.CheckedAt) > maxAge
+}
+
+// CandidateSampleFresh reports whether h is a recent, successful end-to-end
+// sample: the last probe succeeded (healthy state), it counts a success, it
+// carries a positive latency measure, it was not flagged stale, and its
+// CheckedAt is within maxAge of now. Failure-only samples (even with a fresh
+// CheckedAt and an old EWMA) and aged samples are not fresh evidence.
+//
+// This is the single validity rule shared by down-landing recovery, routing
+// selection scoring, dwell/cooldown checks and the node-detail gain comparison;
+// stale historical smoothing values remain available for statistics only.
+func CandidateSampleFresh(h ChainCandidateHealth, now time.Time, maxAge time.Duration) bool {
+	_, ok := CandidateSampleLatency(h, now, maxAge)
+	return ok
+}
+
+// CandidateSampleLatency returns the end-to-end latency of a recent successful
+// sample: EWMA when positive, otherwise the last successful latency. ok=false
+// when the sample is not fresh (see CandidateSampleFresh) or has no positive
+// latency measure.
+func CandidateSampleLatency(h ChainCandidateHealth, now time.Time, maxAge time.Duration) (float64, bool) {
+	if h.State != HealthHealthy || h.SuccessCount <= 0 || h.Stale || h.CheckedAt == nil {
+		return 0, false
+	}
+	if CandidateSampleExpired(h, now, maxAge) {
+		return 0, false
+	}
+	if h.EWMAms > 0 {
+		return h.EWMAms, true
+	}
+	if h.LatencyMS != nil && *h.LatencyMS > 0 {
+		return float64(*h.LatencyMS), true
+	}
+	return 0, false
+}
+
+// candidateScoreHealth maps one candidate's stored health to the health the
+// shared scoring rule should see. Explicitly stale or aged samples are not
+// trusted as measured evidence (they keep only their historical smoothing
+// value as an unmeasured tie-breaker), while recent failed probes stay
+// measured and keep the existing failure penalties.
+func candidateScoreHealth(h ChainCandidateHealth, ok bool, now time.Time, maxAge time.Duration) (ChainCandidateHealth, bool) {
+	if !ok {
+		return h, false
+	}
+	if h.Stale || CandidateSampleExpired(h, now, maxAge) {
+		h.Stale = true
+		return h, false
+	}
+	return h, true
+}
+
+// nodeChainHopUsable reports whether one transit hop node exists, is not
+// disabled and is node-health usable. Unknown stays usable, matching routing.
+func nodeChainHopUsable(key NodeKey, routes []NodeRoute, health HealthIndex) bool {
+	for _, r := range routes {
+		if r.Key != key {
+			continue
+		}
+		if r.Disabled {
+			return false
+		}
+		st := HealthUnknown
+		if health != nil {
+			if h, ok := health[key]; ok && h.State != "" {
+				st = h.State
+			}
+		}
+		return st.Usable()
+	}
+	return false
+}
+
+// nodeFixedHealthUsable reports whether the landing node's own health allows
+// selection. A missing route is not usable.
+func nodeFixedHealthUsable(landing NodeKey, health HealthIndex) bool {
+	st := HealthUnknown
+	if health != nil {
+		if h, ok := health[landing]; ok && h.State != "" {
+			st = h.State
+		}
+	}
+	return st.Usable()
+}
+
+// SelectNodeAccessCandidate selects the best usable candidate path for the
+// transparent optimization of an ordinary landing node. It reuses the exact
+// node-chain scoring, dwell (NodeChainDwell) and tolerance rules, with two
+// availability differences:
+//   - the landing node only has to exist and not be disabled; a down direct
+//     probe does not by itself exclude the landing,
+//   - when the landing's direct health is down, a candidate is eligible only
+//     with a fresh end-to-end success sample (see NodeAccessCandidateUsable).
+//
+// The selected path always ends at landing.
+func SelectNodeAccessCandidate(candidates []ChainCandidate, health PathHealthIndex, routes []NodeRoute, nodeHealth HealthIndex, landing NodeKey, current NodeChainSelection, now time.Time, toleranceMS int, staleAfter time.Duration) (ChainCandidate, bool) {
+	if toleranceMS < 0 {
+		toleranceMS = 0
+	}
+	var landingRoute *NodeRoute
+	for i := range routes {
+		if routes[i].Key == landing {
+			landingRoute = &routes[i]
+			break
+		}
+	}
+	if strings.TrimSpace(string(landing)) == "" || landingRoute == nil || landingRoute.Disabled {
+		return ChainCandidate{}, false
+	}
+	var (
+		best         ChainCandidate
+		bestScore    float64
+		bestMeasured bool
+		haveBest     bool
+		cur          ChainCandidate
+		curScore     float64
+		haveCur      bool
+	)
+	for _, cand := range candidates {
+		h, ok := health[cand.PathKey]
+		if !NodeAccessCandidateUsable(cand.Hops, landing, h, ok, routes, nodeHealth, now, staleAfter) {
+			continue
+		}
+		if current.PathKey != "" && cand.PathKey == current.PathKey {
+			cur = cand
+		}
+		scoreHealth, scoreOK := candidateScoreHealth(h, ok, now, staleAfter)
+		score, measured := autoChainScore(scoreHealth, scoreOK)
+		if !haveBest || score < bestScore || (score == bestScore && measured && !bestMeasured) {
+			best = cand
+			bestScore = score
+			bestMeasured = measured
+			haveBest = true
+		}
+		if current.PathKey != "" && cand.PathKey == current.PathKey {
+			curScore = score
+			haveCur = true
+		}
+	}
+	if !haveBest {
+		return ChainCandidate{}, false
+	}
+	chosen := best
+	if haveCur {
+		dwellActive := !current.Since.IsZero() && now.Before(current.Since.Add(NodeChainDwell))
+		if dwellActive || bestScore+float64(toleranceMS) >= curScore {
+			chosen = cur
+		}
+	}
+	if h, ok := health[chosen.PathKey]; ok {
+		chosen.Health = h
+	}
+	return chosen, true
 }

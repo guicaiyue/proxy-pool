@@ -83,6 +83,9 @@ const (
 	// AI-entry reachability check. It is informational only: it must never
 	// drive health, quality/tier state or routing.
 	EventNodeReachabilityChecked = "node.reachability_checked"
+	// EventAccountFailoverSwitched is published once per committed automatic
+	// rebinding of a failover-managed account.
+	EventAccountFailoverSwitched = "account.failover_switched"
 )
 
 // Event channels accepted by the SSE stream endpoint.

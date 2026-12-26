@@ -497,6 +497,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/nodes/{key}/access": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                key: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * Get the automatic path optimization view of one landing node
+         * @description Reports the managed node-access path state of one node: the current path a new ordinary connection would use, the direct baseline measurement, the candidate paths with their health and the reason code explaining the current state. Read-only; it never creates or mutates chains or selection state.
+         */
+        get: operations["getNodeAccess"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/nodes/{key}/reachability": {
         parameters: {
             query?: never;
@@ -642,7 +664,7 @@ export interface paths {
         };
         /**
          * List the nodes this entry would route to right now
-         * @description Computed on demand from the entry filter, the node health index and the active engine generation; nothing is cached, so two calls can differ. specify/chain entries return an empty list: their routing does not draw from the filter (specify pins per account target, chain follows the chain).
+         * @description Computed on demand from the entry filter, the node health index and the active engine generation; nothing is cached, so two calls can differ. random and sticky entries list the nodes they would draw from. A custom-port specify entry lists its admitted landing pool: the nodes admitted by its filter (including required_services, latency and quality gates) with exit IP, occupancy and per-service evidence, plus an impact preview of its accounts when failover is enabled. Explicit chain entries return an empty list: their routing follows the chain.
          */
         get: operations["listEntryCandidates"];
         put?: never;
@@ -1164,6 +1186,8 @@ export interface components {
             max_latency_ms?: number | null;
             /** @description Entry-only quality-tier gate on the node's persisted quality state: a node is a candidate only when its evaluated tier (1 = T1 high value, 2 = T2 normal, 3 = T3 bad) is in the list. Nodes that were never evaluated carry no tier and are excluded. Unset means no tier constraint. The seeded `high_quality` system port uses `[1]`, i.e. T1 nodes only. */
             quality_tiers?: (1 | 2 | 3)[];
+            /** @description Entry-only service gate: every listed service must have a fresh explicit pass from the AI-entry reachability check for the node's current exit. Unset or empty means no service constraint. A partial pass (for example only one of several listed services) does not satisfy the filter. */
+            required_services?: ("openai" | "anthropic" | "gemini" | "grok")[];
         };
         /** @enum {string} */
         ListenerState: "starting" | "running" | "stopped" | "error";
@@ -1197,6 +1221,8 @@ export interface components {
             /** Format: int64 */
             chain_id: number | null;
             listener: components["schemas"]["ListenerStatus"];
+            /** @description Automatic account failover policy for this custom port. null means failover is disabled (specify bindings stay strictly fixed). */
+            failover?: components["schemas"]["EntryFailover"] | null;
             revision: string;
             /** Format: date-time */
             created_at: string;
@@ -1243,12 +1269,45 @@ export interface components {
             quality_tier?: number | null;
             /**
              * Format: int64
-             * @description Last measured latency; null when the node was never measured.
+             * @description Effective path latency a new connection would use (the managed path's sample when one is selected, else the direct route); null when unknown or stale.
              */
             latency_ms: number | null;
             health_state: components["schemas"]["HealthState"];
             /** Format: date-time */
             checked_at: string | null;
+            /** @description Measured exit IP of the node; empty when the node has no exit profile yet. */
+            exit_ip?: string;
+            /** @description Measured exit country (ISO 3166 alpha-2, lowercase) of the node; empty when unknown. */
+            exit_country?: string;
+            /** @description Number of enabled accounts of this entry currently bound to the same normalized exit IP group (IPv4-mapped IPv6 collapses to IPv4). */
+            occupancy?: number;
+            /** @description Per-service AI-entry evidence for this node, one row per listed service. */
+            services?: components["schemas"]["EntryCandidateService"][];
+            /** @description True when no configured source currently provides this node (the node survives only because a binding references it). */
+            source_missing?: boolean;
+        };
+        EntryCandidateService: {
+            /** @description Service identifier (openai, anthropic, gemini, grok). */
+            service: string;
+            /**
+             * @description Last recorded AI-entry reachability status.
+             * @enum {string}
+             */
+            status: "pass" | "warn" | "fail" | "challenge" | "unknown";
+            /**
+             * Format: date-time
+             * @description Time the stored reachability check ran; null when the node was never checked.
+             */
+            checked_at?: string | null;
+            /** @description True when the stored result is current for the node's present exit and within its reuse window. */
+            fresh: boolean;
+            /** @description True when a stored result exists but is no longer current. */
+            stale?: boolean;
+            /**
+             * @description Why the stored result is stale: exit_changed when the node's exit IP changed, expired when the reuse window elapsed; empty when fresh or absent.
+             * @enum {string}
+             */
+            stale_reason: "" | "exit_changed" | "expired";
         };
         EntryCandidates: {
             /** Format: int64 */
@@ -1278,6 +1337,53 @@ export interface components {
             quality_updated_at: string | null;
             /** Format: date-time */
             generated_at: string;
+            /** @description Number of candidate rows in items. */
+            candidate_count: number;
+            /** @description Number of distinct normalized exit IPs among the candidates. */
+            known_exit_count: number;
+            /** @description Number of candidates whose exit IP is still unknown. */
+            unknown_exit_count: number;
+            /** @description Account impact preview for a custom-port specify entry when failover is enabled; null for other entries or when failover is disabled. */
+            failover_preview?: components["schemas"]["EntryFailoverPreview"] | null;
+        };
+        EntryFailover: {
+            rank_by: components["schemas"]["FailoverRank"];
+            /** @description Prefer exits used by fewer enabled accounts of this entry before applying rank_by. */
+            minimize_reuse: boolean;
+            /** @description Order-preserving ISO 3166 alpha-2 preference list for the country rank. Codes must be within the allowed countries when countries is set; excluded codes are rejected. */
+            country_order?: string[];
+        };
+        /**
+         * @description Primary ordering of replacement candidates. latency orders by effective path latency ascending; quality orders by measured quality score descending; country prefers the current exit country, then country_order, then other allowed countries.
+         * @enum {string}
+         */
+        FailoverRank: "latency" | "country" | "quality";
+        EntryFailoverPreview: {
+            enabled: boolean;
+            rank_by: components["schemas"]["FailoverRank"];
+            minimize_reuse: boolean;
+            total_accounts: number;
+            keep_accounts: number;
+            degraded_accounts: number;
+            switch_accounts: number;
+            waiting_accounts: number;
+            unavailable_accounts: number;
+            accounts: components["schemas"]["EntryFailoverPreviewAccount"][];
+        };
+        EntryFailoverPreviewAccount: {
+            /** Format: int64 */
+            account_id: number;
+            username: string;
+            current_node_key: string;
+            /**
+             * @description Would-be decision under the entry's failover policy: keep, degraded (over the trigger line, no admissible replacement), waiting_data (missing evidence), unavailable (hard condition failed with no replacement) or switch (a replacement is ready).
+             * @enum {string}
+             */
+            status: "keep" | "degraded" | "waiting_data" | "unavailable" | "switch";
+            reason: string;
+            /** @description Admitted replacement node key when status is switch. */
+            replacement_node_key?: string;
+            detail: string;
         };
         EntryCreate: {
             name: string;
@@ -1293,6 +1399,8 @@ export interface components {
             category_id?: number | null;
             /** Format: int64 */
             chain_id?: number | null;
+            /** @description Optional automatic account failover policy. Omitted or null keeps failover disabled. */
+            failover?: components["schemas"]["EntryFailover"] | null;
         };
         EntryPatch: {
             name?: string;
@@ -1309,6 +1417,8 @@ export interface components {
             category_id?: number | null;
             /** Format: int64 */
             chain_id?: number | null;
+            /** @description Omitted keeps the current failover policy; explicit null disables failover (specify bindings stay strictly fixed); an object sets the policy. */
+            failover?: components["schemas"]["EntryFailover"] | null;
         };
         /** @enum {string} */
         TargetKind: "node" | "chain";
@@ -1326,7 +1436,47 @@ export interface components {
             username: string;
             enabled: boolean;
             target: components["schemas"]["AccountTarget"] | null;
+            /** @description Server-computed failover state for specify accounts whose entry enables failover; omitted when failover does not apply. */
+            failover?: components["schemas"]["AccountFailover"] | null;
             revision: string;
+        };
+        AccountFailover: {
+            enabled: boolean;
+            /**
+             * @description Server-computed binding state: fixed (failover disabled), keep, degraded (over the delay trigger line, waiting for a replacement), waiting_data (missing evidence) or unavailable (hard condition failed, no replacement).
+             * @enum {string}
+             */
+            status: "fixed" | "keep" | "degraded" | "waiting_data" | "unavailable";
+            reason?: string;
+            detail?: string;
+            needs_retest?: boolean;
+            missing_evidence?: string[];
+            rank_by: components["schemas"]["FailoverRank"];
+            minimize_reuse: boolean;
+            /** Format: int64 */
+            admission_latency_ms?: number | null;
+            /** Format: int64 */
+            trigger_latency_ms?: number | null;
+            /**
+             * Format: int64
+             * @description Effective path latency of the currently bound node; null when unknown or stale.
+             */
+            effective_latency_ms?: number | null;
+            exit_ip?: string;
+            exit_country?: string;
+            occupancy?: number;
+            source_missing?: boolean;
+            services?: components["schemas"]["EntryCandidateService"][];
+            last_switch?: components["schemas"]["AccountFailoverSwitch"] | null;
+        };
+        AccountFailoverSwitch: {
+            old_node_key: string;
+            new_node_key: string;
+            reason: string;
+            /** @description Selection evidence recorded with the switch. */
+            basis?: string;
+            /** Format: date-time */
+            created_at: string;
         };
         AccountList: {
             items: components["schemas"]["Account"][];
@@ -1337,12 +1487,16 @@ export interface components {
             /** @default true */
             enabled: boolean;
             target?: components["schemas"]["AccountTarget"];
+            /** @description Ask the server to pick the best admitted candidate from the entry's port pool using the same admission and ranking rules as failover. Mutually exclusive with target; the server returns 422/400 validation when both are supplied. */
+            auto_assign?: boolean;
         };
         AccountPatch: {
             username?: string;
             enabled?: boolean;
             target?: components["schemas"]["AccountTarget"];
             clear_target?: boolean;
+            /** @description Ask the server to re-pick the best admitted candidate from the entry's port pool using the same admission and ranking rules as failover. Mutually exclusive with target and clear_target; the server returns 422/400 validation when combined. */
+            auto_assign?: boolean;
         };
         AccountSecret: {
             username: string;
@@ -1353,7 +1507,7 @@ export interface components {
             id: number;
             name: string;
             enabled: boolean;
-            /** @description Fixed chains require 1..4 hops; auto and node chains expose the currently selected path and may be empty. Node-chain paths always end at landing_node_key. */
+            /** @description Fixed chains require 1..4 hops; auto and node chains expose the currently selected path and may be empty. Node-chain paths always end at landing_node_key. Read-only view; candidate generation uses candidate_limit with min_hops..max_hops, and the outbound budget always reserves candidate_limit x max_hops regardless of the stored/selected hops length. */
             hops: string[];
             /**
              * @description Fixed chains use explicit hops; auto chains compose and select candidate paths; node chains optimize the transit prefix while keeping landing_node_key fixed. Defaults to fixed.
@@ -1362,6 +1516,8 @@ export interface components {
             mode?: "fixed" | "auto" | "node";
             /** @description Fixed final hop of a node chain (required for mode=node, empty for fixed/auto). Immutable after creation. */
             landing_node_key?: string;
+            /** @description Read-only. True for a system-maintained managed node-access chain of an ordinary landing node. Managed chains are hidden from listChains unless include_managed=true and cannot be patched or deleted (409 conflict). */
+            managed: boolean;
             /**
              * Format: date-time
              * @description When the candidate set was last refreshed. Read-only; auto chains may omit it.
@@ -1387,7 +1543,7 @@ export interface components {
             name: string;
             /** @default true */
             enabled: boolean;
-            /** @description Required for fixed chains (1..4 hops); optional for auto chains. */
+            /** @description Required for fixed chains (1..4 hops). For auto and node chains hops is a read-only selected view; input hops do not limit candidate generation and the budget reserves candidate_limit x max_hops. */
             hops?: string[];
             /**
              * @description Defaults to fixed.
@@ -1416,6 +1572,75 @@ export interface components {
             max_hops?: number;
             candidate_limit?: number;
             probe_url?: string;
+        };
+        NodeAccessView: {
+            node_key: string;
+            /**
+             * @description optimized: the current new-connection path uses a transit prefix. direct: the current path is the direct landing. unmeasured: no usable path measurement yet (for example not demanded and never probed). unavailable: no usable path and the direct landing is down. disabled: the node is disabled.
+             * @enum {string}
+             */
+            state: "optimized" | "direct" | "unmeasured" | "unavailable" | "disabled";
+            /**
+             * @description Why the view is in its state: transit_faster / direct_unavailable (optimized through transit), direct_faster / direct_unmeasured / transit_unmeasured / within_tolerance_or_dwell (direct or transit kept), pending_engine (engine build or candidate outbound tags not ready), not_demanded (no managed chain and no demand), no_candidates, cap_exceeded / budget_exhausted (managed-chain cap or shared outbound budget), landing_unavailable / no_usable_path (unavailable), disabled.
+             * @enum {string}
+             */
+            reason_code: "transit_faster" | "direct_faster" | "direct_unmeasured" | "transit_unmeasured" | "within_tolerance_or_dwell" | "direct_unavailable" | "landing_unavailable" | "no_usable_path" | "pending_engine" | "not_demanded" | "no_candidates" | "cap_exceeded" | "budget_exhausted" | "disabled";
+            /** @description Human-readable Chinese explanation of the state and reason. */
+            detail?: string;
+            /** @description True when the landing is demanded by an enabled specify account node target or recently used by ordinary entry traffic. */
+            demand: boolean;
+            /** @description Whether a managed node-access chain exists for this node. */
+            managed?: boolean;
+            /**
+             * Format: int64
+             * @description ID of the managed node-access chain, null when none exists.
+             */
+            chain_id?: number | null;
+            chain_enabled?: boolean;
+            /** Format: date-time */
+            candidates_updated_at?: string | null;
+            /** @description The path a new connection would use right now, as reported by the runtime's current selection state (or the same pure selection function when the runtime has not evaluated it yet). Null when no managed path is selected. */
+            current?: components["schemas"]["NodeAccessPath"] | null;
+            /** @description Measurement of the direct candidate path (hops=[landing]). */
+            direct?: components["schemas"]["NodeAccessPath"] | null;
+            /** @description direct baseline latency minus current path latency, computed only when both carry a valid end-to-end sample with the same measure (EWMA when positive, otherwise latency_ms); null otherwise. */
+            gain_ms?: number | null;
+            gain_percent?: number | null;
+            candidates: components["schemas"]["NodeAccessCandidate"][];
+            /**
+             * Format: date-time
+             * @description When the current path was last measured.
+             */
+            measured_at?: string | null;
+        };
+        NodeAccessPath: {
+            path_key: string;
+            hops: string[];
+            /** @description Transit prefix; an empty array means the direct landing. */
+            prefix: string[];
+            direct: boolean;
+            selected?: boolean;
+            /** Format: int64 */
+            latency_ms?: number | null;
+            ewma_ms?: number | null;
+            p95_ms?: number | null;
+            state?: string;
+            sample_count?: number;
+            success_count?: number;
+            failure_count?: number;
+            stale?: boolean;
+            /** Format: date-time */
+            checked_at?: string | null;
+            source?: string;
+        };
+        NodeAccessCandidate: {
+            path_key: string;
+            hops: string[];
+            prefix: string[];
+            slot: number;
+            active: boolean;
+            selected: boolean;
+            health: components["schemas"]["ChainCandidateHealth"];
         };
         ChainCandidateSample: {
             /** Format: date-time */
@@ -1776,6 +2001,10 @@ export interface components {
             tag: string;
             /** @description Effective exit country (configured, else measured) at dial time. */
             country: string;
+            /** @description True when the connection used the transparent node-access path of an ordinary entry (random/sticky/specify node target) instead of an explicit chain. */
+            managed?: boolean;
+            /** @description Full path actually dialed, ending at the landing node. A direct fallback is [node_key]; a transit path lists the prefix hops then the landing node. */
+            hops?: string[];
         };
         Connection: {
             /** Format: int64 */
@@ -2901,6 +3130,31 @@ export interface operations {
             500: components["responses"]["InternalError"];
         };
     };
+    getNodeAccess: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Node access view */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NodeAccessView"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+        };
+    };
     getNodeReachability: {
         parameters: {
             query?: never;
@@ -3471,6 +3725,8 @@ export interface operations {
                 cursor?: components["parameters"]["Cursor"];
                 mode?: "fixed" | "auto" | "node";
                 landing_node_key?: string;
+                /** @description Include system-maintained managed node-access chains. Default false: only explicit chains are listed. */
+                include_managed?: boolean;
             };
             header?: never;
             path?: never;

@@ -24,7 +24,8 @@ func (s *Server) ListChains(w http.ResponseWriter, r *http.Request, params gen.L
 		}
 	}
 	landing := derefString(params.LandingNodeKey)
-	items, err := s.app.Chains.ListFiltered(r.Context(), mode, landing)
+	includeManaged := params.IncludeManaged != nil && *params.IncludeManaged
+	items, err := s.app.Chains.ListFiltered(r.Context(), mode, landing, includeManaged)
 	if err != nil {
 		s.writeProblem(w, r, err)
 		return

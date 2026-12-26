@@ -322,6 +322,20 @@ func (s *nodeChainWriteFaultStore) ListChainCandidates(ctx context.Context, chai
 	return s.memStore.ListChainCandidates(ctx, chainID)
 }
 
+func (s *nodeChainWriteFaultStore) ReplaceNodeChainCandidates(ctx context.Context, chainID int64, expectRevision string, candidates []domain.ChainCandidate, refreshedAt *time.Time) error {
+	s.replaceCalls++
+	if refreshedAt == nil {
+		s.refreshTimes = append(s.refreshTimes, nil)
+	} else {
+		v := *refreshedAt
+		s.refreshTimes = append(s.refreshTimes, &v)
+	}
+	if s.replaceErr != nil {
+		return s.replaceErr
+	}
+	return s.memStore.ReplaceNodeChainCandidates(ctx, chainID, expectRevision, candidates, refreshedAt)
+}
+
 func (s *nodeChainWriteFaultStore) ReplaceChainCandidates(ctx context.Context, chainID int64, candidates []domain.ChainCandidate, refreshedAt *time.Time) error {
 	s.replaceCalls++
 	if refreshedAt == nil {

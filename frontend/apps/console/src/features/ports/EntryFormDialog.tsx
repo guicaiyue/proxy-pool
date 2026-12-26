@@ -16,13 +16,19 @@ import {
   type EntryCategory,
   type EntryCreate,
   type EntryFilter,
+  type EntryFailover,
   type EntryMode,
   type EntryPatch,
   type EntryStrategy,
+  type FailoverRank,
+  type RequiredService,
 } from './api';
 import {
   ENTRY_MODE_HINTS,
   ENTRY_MODE_OPTIONS,
+  FAILOVER_RANK_OPTIONS,
+  REQUIRED_SERVICE_LABELS,
+  REQUIRED_SERVICE_OPTIONS,
   STRATEGY_OPTIONS,
   chainOptionLabel,
   groupChainsByMode,
@@ -50,6 +56,13 @@ interface EntryFormValues {
   ip_families: string[];
   max_latency_ms: string;
   quality_tiers: number[];
+  required_services: RequiredService[];
+  failover_enabled: boolean;
+  failover_rank_by: FailoverRank;
+  failover_minimize_reuse: boolean;
+  failover_country_order: string;
+  /** True for a seeded system entry: failover never applies to those. */
+  system_entry: boolean;
 }
 
 type IPFamily = 'v4' | 'v6';
@@ -98,9 +111,12 @@ function isValidLatencyLimit(value: string): boolean {
   );
 }
 
-/** The one mode rule: only these modes display, validate and send the filter. */
+/**
+ * The one mode rule: only these modes display, validate and send the filter.
+ * Custom specify entries use the same filter to define their landing pool.
+ */
 function usesFilter(mode: EntryMode): boolean {
-  return mode === 'random' || mode === 'sticky';
+  return mode === 'random' || mode === 'sticky' || mode === 'specify';
 }
 
 // The form keeps every filter draft, including drafts hidden by the current
@@ -131,6 +147,12 @@ const entryFormBaseSchema = z.object({
   ip_families: z.array(z.string()),
   max_latency_ms: z.string(),
   quality_tiers: z.array(z.number()),
+  required_services: z.array(z.string()),
+  failover_enabled: z.boolean(),
+  failover_rank_by: z.enum(['latency', 'country', 'quality']),
+  failover_minimize_reuse: z.boolean(),
+  failover_country_order: z.string(),
+  system_entry: z.boolean(),
 });
 
 const filterDraftSchema = entryFormBaseSchema
@@ -143,6 +165,7 @@ const filterDraftSchema = entryFormBaseSchema
     ip_families: true,
     max_latency_ms: true,
     quality_tiers: true,
+    required_services: true,
   })
   .superRefine((value, ctx) => {
     if (parseSourceIds(value.source_ids) === null) {
@@ -175,6 +198,18 @@ const filterDraftSchema = entryFormBaseSchema
         code: 'custom',
         path: ['quality_tiers'],
         message: '质量层级只能是 T1（1）、T2（2）或 T3（3），请重新勾选',
+      });
+    }
+    if (
+      !value.required_services.every((service) =>
+        ['openai', 'anthropic', 'gemini', 'grok'].includes(service),
+      )
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['required_services'],
+        message:
+          '必需服务只能是 OpenAI、Claude、Gemini 或 Grok，请重新勾选',
       });
     }
     const allowed = csvTokens(value.countries).map((code) => code.toUpperCase());
@@ -219,6 +254,39 @@ const entryFormSchema = entryFormBaseSchema.superRefine((value, ctx) => {
       });
     }
   }
+  if (value.mode === 'specify' && !value.system_entry && value.failover_enabled) {
+    const allowed = csvTokens(value.countries).map((code) => code.toUpperCase());
+    const excluded = csvTokens(value.exclude_countries).map((code) =>
+      code.toUpperCase(),
+    );
+    for (const raw of csvTokens(value.failover_country_order)) {
+      if (!/^[A-Za-z]{2}$/.test(raw)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['failover_country_order'],
+          message: '国家优先顺序必须是用逗号分隔的两位国家代码（例如 JP, HK）',
+        });
+        return;
+      }
+      const code = raw.toUpperCase();
+      if (excluded.includes(code)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['failover_country_order'],
+          message: `${code} 在排除国家列表里，不能出现在国家优先顺序中`,
+        });
+        return;
+      }
+      if (allowed.length > 0 && !allowed.includes(code)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['failover_country_order'],
+          message: `${code} 不在允许的国家列表里，不能出现在国家优先顺序中`,
+        });
+        return;
+      }
+    }
+  }
 });
 
 export interface EntryFormPreset {
@@ -252,6 +320,13 @@ function entryToFormValues(entry: Entry | null, preset?: EntryFormPreset): Entry
         ? String(entry.filter.max_latency_ms)
         : '',
     quality_tiers: entry?.filter.quality_tiers ?? [],
+    required_services: (entry?.filter.required_services ??
+      []) as RequiredService[],
+    failover_enabled: entry?.failover != null,
+    failover_rank_by: entry?.failover?.rank_by ?? 'latency',
+    failover_minimize_reuse: entry?.failover?.minimize_reuse ?? false,
+    failover_country_order: (entry?.failover?.country_order ?? []).join(', '),
+    system_entry: Boolean(entry?.system_slot),
   };
 }
 
@@ -265,7 +340,32 @@ function buildFilter(values: EntryFormValues): EntryFilter {
     ip_families: values.ip_families as IPFamily[],
     max_latency_ms: parseLatencyLimit(values.max_latency_ms),
     quality_tiers: values.quality_tiers as QualityTier[],
+    required_services: values.required_services as RequiredService[],
   };
+}
+
+/** Country-order tokens, normalized uppercase and deduped in first-seen order. */
+function countryOrderTokens(value: string): string[] {
+  return [
+    ...new Set(csvTokens(value).map((code) => code.toUpperCase())),
+  ];
+}
+
+function buildFailover(values: EntryFormValues): EntryFailover {
+  const countryOrder = countryOrderTokens(values.failover_country_order);
+  return {
+    rank_by: values.failover_rank_by,
+    minimize_reuse: values.failover_minimize_reuse,
+    ...(countryOrder.length > 0 ? { country_order: countryOrder } : {}),
+  };
+}
+
+/**
+ * Failover only applies to a custom (non-system) specify entry. System slots
+ * are seeded and never carry the policy; the server rejects it there too.
+ */
+function failoverApplies(values: EntryFormValues): boolean {
+  return values.mode === 'specify' && !values.system_entry;
 }
 
 function buildCreate(values: EntryFormValues): EntryCreate {
@@ -286,11 +386,14 @@ function buildCreate(values: EntryFormValues): EntryCreate {
   if (values.mode === 'chain') {
     payload.chain_id = Number(values.chain_id);
   }
+  if (failoverApplies(values) && values.failover_enabled) {
+    payload.failover = buildFailover(values);
+  }
   return payload;
 }
 
 function buildPatch(values: EntryFormValues, entry: Entry): EntryPatch {
-  return {
+  const patch: EntryPatch = {
     name: values.name.trim(),
     listen_host: values.listen_host.trim(),
     port: Number(values.port),
@@ -301,6 +404,14 @@ function buildPatch(values: EntryFormValues, entry: Entry): EntryPatch {
     chain_id: values.mode === 'chain' ? Number(values.chain_id) : null,
     category_id: values.category_id ? Number(values.category_id) : null,
   };
+  if (failoverApplies(values) && values.failover_enabled) {
+    patch.failover = buildFailover(values);
+  } else if (entry.failover != null) {
+    // Omitted keeps the stored policy; an explicit null disables it. This
+    // covers unchecking the box and switching away from specify.
+    patch.failover = null;
+  }
+  return patch;
 }
 
 export interface EntryFormDialogProps {
@@ -406,6 +517,13 @@ export function EntryFormDialog({
     update('quality_tiers', next);
   }
 
+  function toggleService(service: string): void {
+    const next = values.required_services.includes(service as RequiredService)
+      ? values.required_services.filter((item) => item !== service)
+      : [...values.required_services, service as RequiredService];
+    update('required_services', next);
+  }
+
   function handleSubmit(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
     setServerError(null);
@@ -423,10 +541,13 @@ export function EntryFormDialog({
       setFieldErrors(next);
       return;
     }
-    saveMutation.mutate(parsed.data);
+    // required_services stays a loose string[] in the draft schema so the
+    // custom message above can fire; the values are validated before submit.
+    saveMutation.mutate(parsed.data as EntryFormValues);
   }
 
   const showFilter = usesFilter(values.mode);
+  const showFailover = failoverApplies(values);
   // A persisted tier this build does not know is still rendered as its own
   // checkbox, so the validation error below has a way out: the draft can be
   // corrected instead of the entry becoming unsavable.
@@ -438,6 +559,38 @@ export function EntryFormDialog({
       )
       .map((tier) => ({ tier, label: `T${tier}（未知层级）` })),
   ];
+  // Same escape hatch for services: grok or another unknown persisted value is
+  // rendered as its own checkbox so it can be cleared instead of stuck.
+  const serviceChoices: Array<{ value: string; label: string }> = [
+    ...REQUIRED_SERVICE_OPTIONS,
+    ...values.required_services
+      .filter(
+        (service) =>
+          !REQUIRED_SERVICE_OPTIONS.some((option) => option.value === service),
+      )
+      .map((service) => ({
+        value: service,
+        label: REQUIRED_SERVICE_LABELS[service] ?? service,
+      })),
+  ];
+  const allowedCountryCodes = csvTokens(values.countries).map((code) =>
+    code.toUpperCase(),
+  );
+  const excludedCountryCodes = csvTokens(values.exclude_countries).map((code) =>
+    code.toUpperCase(),
+  );
+  const countryOrderHint = [
+    '按顺序优先，逗号分隔，重复项会去重，顺序保留。',
+    allowedCountryCodes.length > 0
+      ? `只允许填当前允许的国家：${allowedCountryCodes.join(', ')}。`
+      : '未设置允许国家时可填任意未被排除的国家。',
+    excludedCountryCodes.length > 0
+      ? `排除国家不能填：${excludedCountryCodes.join(', ')}。`
+      : '',
+  ].join('');
+  const latencyLimit = parseLatencyLimit(values.max_latency_ms);
+  const hasLatencyLimit =
+    isValidLatencyLimit(values.max_latency_ms) && latencyLimit != null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-text/30 p-4 sm:p-8">
@@ -718,7 +871,7 @@ export function EntryFormDialog({
             <fieldset className="space-y-3 rounded-md border border-border p-4">
               <legend className="px-1 text-sm font-semibold">候选过滤</legend>
               <p className="text-xs text-text-muted">
-                留空表示不过滤；多个值用逗号分隔。
+                留空表示不过滤；多个值用逗号分隔。specify 模式下这些条件同样决定合格落地池与自动换绑候选。
               </p>
               <div className="grid gap-3 sm:grid-cols-2">
                 <div>
@@ -943,6 +1096,36 @@ export function EntryFormDialog({
                     </p>
                   )}
                 </div>
+                <div className="sm:col-span-2">
+                  <span className={LABEL_CLASS}>必需服务</span>
+                  <div className="mt-1 flex flex-wrap items-center gap-4">
+                    {serviceChoices.map(({ value, label }) => (
+                      <label
+                        key={value}
+                        className="flex items-center gap-2 text-sm"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={values.required_services.includes(
+                            value as RequiredService,
+                          )}
+                          onChange={() => toggleService(value)}
+                          className="h-4 w-4 accent-primary"
+                        />
+                        {label}
+                      </label>
+                    ))}
+                  </div>
+                  {fieldErrors.required_services ? (
+                    <p className="mt-1 text-xs text-danger">
+                      {fieldErrors.required_services}
+                    </p>
+                  ) : (
+                    <p className="mt-1 text-xs text-text-muted">
+                      全部通过才合格；未勾选不参与。检测只证明对应 API 入口可达，不代表账号有模型权限或额度；出口 IP 或生效国家变化后旧检测立即失效。
+                    </p>
+                  )}
+                </div>
                 <div>
                   <label htmlFor={`${idPrefix}-tags`} className={LABEL_CLASS}>
                     标签
@@ -1003,6 +1186,130 @@ export function EntryFormDialog({
                   国家分区加载失败（不影响手动输入国家代码）。
                 </p>
               ) : null}
+            </fieldset>
+          ) : null}
+
+          {showFailover ? (
+            <fieldset className="space-y-3 rounded-md border border-border p-4">
+              <legend className="px-1 text-sm font-semibold">自动换绑</legend>
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={values.failover_enabled}
+                  onChange={(event) =>
+                    update('failover_enabled', event.target.checked)
+                  }
+                  className="h-4 w-4 accent-primary"
+                />
+                账号异常自动换绑
+              </label>
+              <p className="text-xs text-text-muted">
+                新绑定/替补需 ≤ max_latency_ms；已绑定延迟 ≥ 2× 阈值才换绑；未设置延迟门槛时不因延迟换绑；未启用时旧 specify 账号严格固定。
+              </p>
+              {values.failover_enabled ? (
+                <>
+                  <fieldset className="space-y-1.5">
+                    <legend className={LABEL_CLASS}>替补排序方式</legend>
+                    <div className="flex flex-wrap items-center gap-4">
+                      {FAILOVER_RANK_OPTIONS.map((option) => (
+                        <label
+                          key={option.value}
+                          className="flex items-center gap-2 text-sm"
+                        >
+                          <input
+                            type="radio"
+                            name={`${idPrefix}-failover-rank`}
+                            value={option.value}
+                            checked={values.failover_rank_by === option.value}
+                            onChange={() =>
+                              update('failover_rank_by', option.value)
+                            }
+                            className="h-4 w-4 accent-primary"
+                          />
+                          {option.label}
+                        </label>
+                      ))}
+                    </div>
+                    <p className="text-xs text-text-muted">
+                      {FAILOVER_RANK_OPTIONS.find(
+                        (option) => option.value === values.failover_rank_by,
+                      )?.hint ?? '只使用一个主排序。'}
+                      每个端口只选一个主排序。
+                    </p>
+                  </fieldset>
+                  <label className="flex items-center gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      checked={values.failover_minimize_reuse}
+                      onChange={(event) =>
+                        update('failover_minimize_reuse', event.target.checked)
+                      }
+                      className="h-4 w-4 accent-primary"
+                    />
+                    尽量分散出口 IP（最低重复率）
+                  </label>
+                  <p className="text-xs text-text-muted">
+                    开启后优先占用本端口已绑定账号最少的出口，再用主排序；只在分配和自动替补时生效，不会立刻搬动正常账号。手动选已有出口时仍可保存。
+                  </p>
+                  <div>
+                    <label
+                      htmlFor={`${idPrefix}-failover-country-order`}
+                      className={LABEL_CLASS}
+                    >
+                      国家优先顺序（可选）
+                    </label>
+                    <input
+                      id={`${idPrefix}-failover-country-order`}
+                      name="failover_country_order"
+                      type="text"
+                      value={values.failover_country_order}
+                      onChange={(event) =>
+                        update('failover_country_order', event.target.value)
+                      }
+                      aria-invalid={
+                        fieldErrors.failover_country_order ? true : undefined
+                      }
+                      aria-describedby={
+                        fieldErrors.failover_country_order
+                          ? `${idPrefix}-failover-country-order-error`
+                          : `${idPrefix}-failover-country-order-hint`
+                      }
+                      className={`${INPUT_CLASS} mt-1 font-mono`}
+                      placeholder="例如：JP, HK, SG"
+                      autoComplete="off"
+                    />
+                    {fieldErrors.failover_country_order ? (
+                      <p
+                        id={`${idPrefix}-failover-country-order-error`}
+                        className="mt-1 text-xs text-danger"
+                      >
+                        {fieldErrors.failover_country_order}
+                      </p>
+                    ) : (
+                      <p
+                        id={`${idPrefix}-failover-country-order-hint`}
+                        className="mt-1 text-xs text-text-muted"
+                      >
+                        {countryOrderHint}
+                      </p>
+                    )}
+                  </div>
+                  {hasLatencyLimit ? (
+                    <p className="text-xs text-text-muted">
+                      当前触发线：候选 ≤ {latencyLimit} ms；已绑定账号延迟 ≥{' '}
+                      {latencyLimit * 2} ms 时换绑。
+                    </p>
+                  ) : (
+                    <p className="text-xs text-text-muted">
+                      未设置延迟门槛：不因延迟换绑，仍处理路径不可用或硬条件不满足。
+                    </p>
+                  )}
+                </>
+              ) : (
+                <p className="text-xs text-text-muted">
+                  当前未启用：specify 账号严格固定；开启后可在此设置排序与分散策略。
+                </p>
+              )}
             </fieldset>
           ) : null}
 

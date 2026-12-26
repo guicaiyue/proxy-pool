@@ -46,12 +46,28 @@ func newMemStore() *memStore {
 }
 
 func (s *memStore) ListEntries(ctx context.Context) ([]domain.Entry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return append([]domain.Entry(nil), s.entries...), nil
 }
+func (s *memStore) GetEntry(ctx context.Context, id int64) (domain.Entry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, e := range s.entries {
+		if e.ID == id {
+			return e, nil
+		}
+	}
+	return domain.Entry{}, domain.ErrNotFound
+}
 func (s *memStore) ListAccounts(ctx context.Context, entryID int64) ([]domain.Account, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return append([]domain.Account(nil), s.accounts[entryID]...), nil
 }
 func (s *memStore) ListChains(ctx context.Context) ([]domain.Chain, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return append([]domain.Chain(nil), s.chains...), nil
 }
 func (s *memStore) ListNodes(ctx context.Context, filter NodeFilter, page Page) ([]domain.Node, string, error) {
@@ -144,12 +160,66 @@ func (s *memStore) setChainCandidatesUpdatedAt(ctx context.Context, chainID int6
 	}
 	return domain.ErrNotFound
 }
+func (s *memStore) CreateChainWithCandidates(ctx context.Context, chain domain.Chain, now time.Time, build func(domain.Chain) []domain.ChainCandidate) (domain.Chain, error) {
+	if now.IsZero() {
+		return domain.Chain{}, domain.ErrInvalid
+	}
+	chain = chain.Normalize()
+	if err := chain.Validate(); err != nil {
+		return domain.Chain{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.chainSeq++
+	chain.ID = s.chainSeq
+	chain.Revision = "1"
+	stamp := now
+	chain.CandidatesUpdatedAt = &stamp
+	s.chains = append(s.chains, chain)
+	candidates := []domain.ChainCandidate{}
+	if build != nil {
+		candidates = build(chain)
+	}
+	if err := s.replaceChainCandidatesLocked(chain.ID, candidates, &stamp); err != nil {
+		s.chains = s.chains[:len(s.chains)-1]
+		s.chainSeq--
+		return domain.Chain{}, err
+	}
+	return s.chains[len(s.chains)-1], nil
+}
+
+func (s *memStore) ReplaceNodeChainCandidates(ctx context.Context, chainID int64, expectRevision string, candidates []domain.ChainCandidate, refreshedAt *time.Time) error {
+	if refreshedAt != nil && refreshedAt.IsZero() {
+		return domain.ErrInvalid
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := -1
+	for i := range s.chains {
+		if s.chains[i].ID == chainID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return domain.ErrNotFound
+	}
+	if s.chains[idx].Revision != expectRevision {
+		return &domain.PreconditionError{Revision: s.chains[idx].Revision}
+	}
+	return s.replaceChainCandidatesLocked(chainID, candidates, refreshedAt)
+}
+
 func (s *memStore) ReplaceChainCandidates(ctx context.Context, chainID int64, candidates []domain.ChainCandidate, refreshedAt *time.Time) error {
 	if refreshedAt != nil && refreshedAt.IsZero() {
 		return domain.ErrInvalid
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.replaceChainCandidatesLocked(chainID, candidates, refreshedAt)
+}
+
+func (s *memStore) replaceChainCandidatesLocked(chainID int64, candidates []domain.ChainCandidate, refreshedAt *time.Time) error {
 	found := false
 	for _, c := range s.chains {
 		if c.ID == chainID {
@@ -194,6 +264,48 @@ func (s *memStore) ReplaceChainCandidates(ctx context.Context, chainID int64, ca
 		}
 	}
 	return nil
+}
+
+func (s *memStore) UpdateChainWithCandidates(ctx context.Context, id int64, expectRevision string, mutate func(*domain.Chain) error, refreshedAt *time.Time, build func(domain.Chain, []domain.ChainCandidate) []domain.ChainCandidate) (domain.Chain, error) {
+	if refreshedAt != nil && refreshedAt.IsZero() {
+		return domain.Chain{}, domain.ErrInvalid
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := -1
+	for i := range s.chains {
+		if s.chains[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return domain.Chain{}, domain.ErrNotFound
+	}
+	oldChain := s.chains[idx]
+	if expectRevision != "" && expectRevision != oldChain.Revision {
+		return domain.Chain{}, &domain.PreconditionError{Revision: oldChain.Revision}
+	}
+	c := oldChain
+	if err := mutate(&c); err != nil {
+		return domain.Chain{}, err
+	}
+	c.ID = id
+	c = c.Normalize()
+	if err := c.Validate(); err != nil {
+		return domain.Chain{}, err
+	}
+	oldCandidates := append([]domain.ChainCandidate(nil), s.candidates[id]...)
+	s.chains[idx] = c
+	candidates := []domain.ChainCandidate{}
+	if build != nil {
+		candidates = build(c, oldCandidates)
+	}
+	if err := s.replaceChainCandidatesLocked(id, candidates, refreshedAt); err != nil {
+		s.chains[idx] = oldChain
+		return domain.Chain{}, err
+	}
+	return s.chains[idx], nil
 }
 func (s *memStore) ListChainCandidates(ctx context.Context, chainID int64) ([]domain.ChainCandidate, error) {
 	s.mu.Lock()
@@ -303,9 +415,13 @@ func (s *memStore) SetChainCandidateHealthBatch(ctx context.Context, chainID int
 	return nil
 }
 func (s *memStore) ListZones(ctx context.Context) ([]domain.Zone, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return append([]domain.Zone(nil), s.zones...), nil
 }
 func (s *memStore) ListNodeConfigs(ctx context.Context) ([]domain.NodeConfig, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return append([]domain.NodeConfig(nil), s.configs...), nil
 }
 func (s *memStore) GetNodeConfig(ctx context.Context, key domain.NodeKey) (domain.NodeConfig, error) {
@@ -347,6 +463,8 @@ func (s *memStore) DeleteNodeQualityState(ctx context.Context, key domain.NodeKe
 	return nil
 }
 func (s *memStore) GetHealthIndex(ctx context.Context) (domain.HealthIndex, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	out := domain.HealthIndex{}
 	for k, v := range s.health {
 		out[k] = v
@@ -354,6 +472,8 @@ func (s *memStore) GetHealthIndex(ctx context.Context) (domain.HealthIndex, erro
 	return out, nil
 }
 func (s *memStore) GetSettings(ctx context.Context) (domain.Settings, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.settings, nil
 }
 func (s *memStore) UpdateSettings(ctx context.Context, expectRevision string, mutate func(*domain.Settings) error) (domain.Settings, error) {

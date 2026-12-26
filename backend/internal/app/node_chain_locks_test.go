@@ -32,10 +32,25 @@ func (s *lockedMemStore) GetChain(ctx context.Context, id int64) (domain.Chain, 
 	defer s.lmu.Unlock()
 	return s.memStore.GetChain(ctx, id)
 }
+func (s *lockedMemStore) CreateChainWithCandidates(ctx context.Context, chain domain.Chain, now time.Time, build func(domain.Chain) []domain.ChainCandidate) (domain.Chain, error) {
+	s.lmu.Lock()
+	defer s.lmu.Unlock()
+	return s.memStore.CreateChainWithCandidates(ctx, chain, now, build)
+}
+func (s *lockedMemStore) ReplaceNodeChainCandidates(ctx context.Context, chainID int64, expectRevision string, candidates []domain.ChainCandidate, refreshedAt *time.Time) error {
+	s.lmu.Lock()
+	defer s.lmu.Unlock()
+	return s.memStore.ReplaceNodeChainCandidates(ctx, chainID, expectRevision, candidates, refreshedAt)
+}
 func (s *lockedMemStore) UpdateChain(ctx context.Context, id int64, expectRevision string, mutate func(*domain.Chain) error) (domain.Chain, error) {
 	s.lmu.Lock()
 	defer s.lmu.Unlock()
 	return s.memStore.UpdateChain(ctx, id, expectRevision, mutate)
+}
+func (s *lockedMemStore) UpdateChainWithCandidates(ctx context.Context, id int64, expectRevision string, mutate func(*domain.Chain) error, refreshedAt *time.Time, build func(domain.Chain, []domain.ChainCandidate) []domain.ChainCandidate) (domain.Chain, error) {
+	s.lmu.Lock()
+	defer s.lmu.Unlock()
+	return s.memStore.UpdateChainWithCandidates(ctx, id, expectRevision, mutate, refreshedAt, build)
 }
 func (s *lockedMemStore) SetChainHealth(ctx context.Context, chainID int64, health domain.Health) error {
 	s.lmu.Lock()
@@ -157,6 +172,14 @@ func (s *blockingReplaceStore) ReplaceChainCandidates(ctx context.Context, chain
 		<-s.release
 	})
 	return s.lockedMemStore.ReplaceChainCandidates(ctx, chainID, candidates, refreshedAt)
+}
+
+func (s *blockingReplaceStore) UpdateChainWithCandidates(ctx context.Context, id int64, expectRevision string, mutate func(*domain.Chain) error, refreshedAt *time.Time, build func(domain.Chain, []domain.ChainCandidate) []domain.ChainCandidate) (domain.Chain, error) {
+	s.once.Do(func() {
+		close(s.started)
+		<-s.release
+	})
+	return s.lockedMemStore.UpdateChainWithCandidates(ctx, id, expectRevision, mutate, refreshedAt, build)
 }
 
 func TestNodeChainLockSerializesProbeAndUpdate(t *testing.T) {

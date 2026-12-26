@@ -273,7 +273,7 @@ function installBaseHandlers(overrides?: {
   snapshot?: () => CatalogSnapshot;
   status?: () => NodeStatusView;
 }) {
-  const calls = { snapshot: 0, status: 0, profile: [] as string[] };
+  const calls = { snapshot: 0, status: 0, profile: [] as string[], access: [] as string[] };
   server.use(
     mockHttp.get('/api/v1/snapshot', ({ response }) => {
       calls.snapshot += 1;
@@ -294,6 +294,20 @@ function installBaseHandlers(overrides?: {
     mockHttp.get('/api/v1/nodes/{key}/reachability', ({ response }) =>
       response(404).json(notFoundProblem),
     ),
+    // Automatic path optimization: the page-level default is "not demanded,
+    // nothing measured" so the drawer renders without waiting on a real chain.
+    mockHttp.get('/api/v1/nodes/{key}/access', ({ params, response }) => {
+      calls.access.push(params.key);
+      return response(200).json({
+        node_key: params.key,
+        state: 'unmeasured',
+        reason_code: 'not_demanded',
+        detail: '该节点尚未被普通端口或指定端口使用，保持直连',
+        demand: false,
+        managed: false,
+        candidates: [],
+      });
+    }),
   );
   return calls;
 }
@@ -746,6 +760,17 @@ describe('NodesPage', () => {
     expect(within(dialog).getByText('数据中心 ASN')).toBeInTheDocument();
     expect(within(dialog).getByText('Tor 出口')).toBeInTheDocument();
     expect(within(dialog).getByText('rules-2026-12')).toBeInTheDocument();
+
+    // Automatic path optimization is part of the drawer for any node, without
+    // creating a chain first; the default view explains why nothing is measured.
+    await waitFor(() => expect(calls.access).toEqual(['nk_tokyo']));
+    expect(
+      await within(dialog).findByRole('heading', { name: '自动路径优化' }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText('尚未被普通端口或指定端口使用，保持直连'),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByText('暂无可比数据')).toBeInTheDocument();
 
     await user.click(within(dialog).getByRole('button', { name: '关闭' }));
     await waitFor(() =>

@@ -51,6 +51,21 @@ func (s *ProbeService) ProbeNodeTargets(ctx context.Context, key domain.NodeKey,
 		s.applyProbeConcurrency(settings)
 	}
 
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		abortMu  sync.Mutex
+		abortErr error
+	)
+	abort := func(err error) {
+		abortMu.Lock()
+		if abortErr == nil {
+			abortErr = err
+		}
+		abortMu.Unlock()
+		cancel()
+	}
+
 	items := make([]domain.ReachabilityItem, len(targets))
 	jobs := make(chan int)
 	var wg sync.WaitGroup
@@ -58,33 +73,70 @@ func (s *ProbeService) ProbeNodeTargets(ctx context.Context, key domain.NodeKey,
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for i := range jobs {
-				items[i] = s.probeNodeTarget(ctx, prober, key, targets[i])
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case i, ok := <-jobs:
+					if !ok {
+						return
+					}
+					item, err := s.probeNodeTarget(runCtx, prober, key, targets[i])
+					if err != nil {
+						abort(err)
+						return
+					}
+					items[i] = item
+				}
 			}
 		}()
 	}
+dispatch:
 	for i := range targets {
-		jobs <- i
+		select {
+		case jobs <- i:
+		case <-runCtx.Done():
+			break dispatch
+		}
 	}
 	close(jobs)
 	wg.Wait()
+	abortMu.Lock()
+	aborted := abortErr
+	abortMu.Unlock()
+	if aborted != nil {
+		return nil, aborted
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return items, nil
 }
 
+// isLocalPolicyUnavailable reports whether err is the local refusal of a
+// policy/outbound rule (disabled node or no effective local path) rather than
+// a target network failure. Only that coded refusal aborts the whole batch.
+func isLocalPolicyUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	code, _ := CodeOf(err)
+	return code == CodeTargetUnavailable
+}
+
 // probeNodeTarget runs one target under its own low-priority limiter slot.
 // The slot covers only the target request; it is always released before the
-// worker moves on, including when the context is canceled.
-func (s *ProbeService) probeNodeTarget(ctx context.Context, prober reachabilityTargetProber, key domain.NodeKey, target domain.ReachabilityTarget) domain.ReachabilityItem {
+// worker moves on, including when the context is canceled. A local policy
+// refusal is returned as an error so ProbeNodeTargets stops and reports
+// target_unavailable; other per-target failures stay unknown items.
+func (s *ProbeService) probeNodeTarget(ctx context.Context, prober reachabilityTargetProber, key domain.NodeKey, target domain.ReachabilityTarget) (domain.ReachabilityItem, error) {
 	if err := s.limiter.Acquire(ctx, probePriorityLow); err != nil {
 		return domain.ReachabilityItem{
 			Target:  target.Key,
 			Name:    target.Name,
 			Status:  domain.ReachabilityUnknown,
 			Message: "reachability probe was canceled before it started",
-		}
+		}, nil
 	}
 	item, err := prober.ProbeReachabilityTarget(ctx, key, target)
 	s.limiter.Release()
@@ -95,16 +147,19 @@ func (s *ProbeService) probeNodeTarget(ctx context.Context, prober reachabilityT
 		item.Name = target.Name
 	}
 	if err != nil {
+		if isLocalPolicyUnavailable(err) {
+			return item, err
+		}
 		// A per-target failure is not a verdict about the service: the probe
 		// could not run, so the item stays unknown instead of fail.
 		item.Status = domain.ReachabilityUnknown
 		if item.Message == "" {
 			item.Message = "reachability probe could not run"
 		}
-		return item
+		return item, nil
 	}
 	if item.Status == "" {
 		item.Status = domain.ReachabilityUnknown
 	}
-	return item
+	return item, nil
 }

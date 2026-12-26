@@ -44,10 +44,11 @@ function makeEntry(overrides: Partial<Entry> = {}): Entry {
 function makeCandidates(
   overrides: Partial<EntryCandidates> = {},
 ): EntryCandidates {
+  const items = overrides.items ?? [];
   return {
     entry_id: 1,
     mode: 'random',
-    items: [],
+    items,
     missing_outbound: [],
     engine_checked: true,
     view_source: 'runtime',
@@ -55,6 +56,10 @@ function makeCandidates(
     quality_source: 'runtime',
     quality_updated_at: '2026-12-21T00:00:00Z',
     generated_at: '2026-12-21T00:00:00Z',
+    candidate_count: items.length,
+    known_exit_count: 0,
+    unknown_exit_count: 0,
+    failover_preview: null,
     ...overrides,
   };
 }
@@ -319,20 +324,239 @@ describe('EntryCandidatesDrawer', () => {
     expect(screen.queryByRole('table')).not.toBeInTheDocument();
   });
 
-  it('explains specify and chain entries instead of listing filter matches', async () => {
-    serveCandidates(makeCandidates({ mode: 'specify' }));
-    const { unmount } = await renderDrawer(makeEntry({ mode: 'specify' }));
-    expect(
-      await screen.findByText(/specify 模式不使用过滤候选/),
-    ).toBeInTheDocument();
-    expect(screen.queryByRole('table')).not.toBeInTheDocument();
-    unmount();
-
+  it('explains chain entries instead of listing filter matches', async () => {
     serveCandidates(makeCandidates({ mode: 'chain' }));
     await renderDrawer(makeEntry({ mode: 'chain', chain_id: 7 }));
     expect(
       await screen.findByText(/chain 模式由链路/),
     ).toBeInTheDocument();
     expect(screen.getByText(/#7/)).toBeInTheDocument();
+  });
+
+  it('shows exit, occupancy and service evidence in random candidates', async () => {
+    serveCandidates(
+      makeCandidates({
+        items: [
+          {
+            node_key: 'nk_fast',
+            name: 'Fast 01',
+            protocol: 'vless',
+            country: 'JP',
+            ip_family: 'v4',
+            latency_ms: 120,
+            health_state: 'healthy',
+            quality_tier: 1,
+            checked_at: '2026-12-21T00:00:00Z',
+            exit_ip: '203.0.113.20',
+            exit_country: 'jp',
+            occupancy: 2,
+            source_missing: true,
+            services: [
+              {
+                service: 'openai',
+                status: 'pass',
+                fresh: true,
+                stale_reason: '',
+                checked_at: '2026-12-21T00:00:00Z',
+              },
+              {
+                service: 'gemini',
+                status: 'pass',
+                fresh: false,
+                stale_reason: 'exit_changed',
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    await renderDrawer(makeEntry());
+
+    expect(
+      await screen.findByText('1 个候选节点 · 0 个已知独立出口 · 0 个出口待确认'),
+    ).toBeInTheDocument();
+    const row = screen.getByRole('row', { name: /Fast 01/ });
+    expect(within(row).getByText('203.0.113.20')).toBeInTheDocument();
+    expect(within(row).getByText('来源缺失')).toBeInTheDocument();
+    expect(within(row).getByText('OpenAI 通过')).toBeInTheDocument();
+    // A stale pass never reads as current evidence.
+    expect(within(row).getByText('Gemini 出口变更')).toBeInTheDocument();
+  });
+
+  it('shows the specify landing pool with exit, occupancy and service evidence', async () => {
+    serveCandidates(
+      makeCandidates({
+        mode: 'specify',
+        candidate_count: 2,
+        known_exit_count: 1,
+        unknown_exit_count: 1,
+        items: [
+          {
+            node_key: 'nk_fast',
+            name: 'Fast 01',
+            protocol: 'vless',
+            country: 'JP',
+            ip_family: 'v4',
+            latency_ms: 120,
+            health_state: 'healthy',
+            quality_tier: 1,
+            checked_at: '2026-12-21T00:00:00Z',
+            exit_ip: '203.0.113.10',
+            exit_country: 'jp',
+            occupancy: 2,
+            source_missing: true,
+            services: [
+              {
+                service: 'openai',
+                status: 'pass',
+                fresh: true,
+                stale_reason: '',
+                checked_at: '2026-12-21T00:00:00Z',
+              },
+              {
+                service: 'anthropic',
+                status: 'fail',
+                fresh: true,
+                stale_reason: '',
+              },
+            ],
+          },
+          {
+            node_key: 'nk_mid',
+            name: 'Mid 01',
+            protocol: 'ss',
+            country: 'HK',
+            ip_family: 'v6',
+            latency_ms: null,
+            health_state: 'degraded',
+            checked_at: null,
+            exit_country: 'hk',
+            occupancy: 0,
+          },
+        ],
+        failover_preview: {
+          enabled: false,
+          rank_by: 'country',
+          minimize_reuse: true,
+          total_accounts: 2,
+          keep_accounts: 1,
+          degraded_accounts: 0,
+          switch_accounts: 1,
+          waiting_accounts: 0,
+          unavailable_accounts: 0,
+          accounts: [
+            {
+              account_id: 1,
+              username: 'alice',
+              current_node_key: 'nk_fast',
+              status: 'switch',
+              reason: 'latency_exceeded',
+              detail: '延迟 900 ms 超过触发线',
+              replacement_node_key: 'nk_mid',
+            },
+            {
+              account_id: 2,
+              username: 'bob',
+              current_node_key: 'nk_mid',
+              status: 'keep',
+              reason: '',
+              detail: '',
+            },
+          ],
+        },
+      }),
+    );
+    await renderDrawer(makeEntry({ mode: 'specify' }));
+
+    expect(
+      await screen.findByText(
+        '2 个候选节点 · 1 个已知独立出口 · 1 个出口待确认',
+      ),
+    ).toBeInTheDocument();
+    const table = screen.getByRole('table', { name: '指定端口候选池' });
+    const fastRow = within(table).getByRole('row', { name: /Fast 01/ });
+    expect(within(fastRow).getByText('#1')).toBeInTheDocument();
+    expect(within(fastRow).getByText('合格')).toBeInTheDocument();
+    expect(within(fastRow).getByText('120 ms')).toBeInTheDocument();
+    expect(within(fastRow).getByText('203.0.113.10')).toBeInTheDocument();
+    expect(within(fastRow).getByText('2 个账号占用')).toBeInTheDocument();
+    expect(within(fastRow).getByText('OpenAI 通过')).toBeInTheDocument();
+    expect(within(fastRow).getByText('Claude 失败')).toBeInTheDocument();
+    expect(within(fastRow).getByText('来源缺失')).toBeInTheDocument();
+
+    const midRow = within(table).getByRole('row', { name: /Mid 01/ });
+    expect(within(midRow).getByText('延迟未知')).toBeInTheDocument();
+    expect(within(midRow).getByText('待确认')).toBeInTheDocument();
+    expect(within(midRow).getByText('0 个账号占用')).toBeInTheDocument();
+    expect(within(midRow).getByText('未检测')).toBeInTheDocument();
+
+    // A disabled policy still explains the impact, without claiming a switch.
+    expect(
+      screen.getByText(
+        '开启自动换绑后预计影响：2 个账号（换绑 1、超限等待 0、等待数据 0、不可用 0）',
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/当前未启用自动换绑：specify 账号仍严格固定/),
+    ).toBeInTheDocument();
+    expect(screen.getByText('alice')).toBeInTheDocument();
+    expect(
+      screen.getByText('延迟超过触发线（latency_exceeded）：延迟 900 ms 超过触发线'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('排序：国家优先 · 尽量分散出口 IP'),
+    ).toBeInTheDocument();
+  });
+
+  it('shows current statuses when failover is enabled', async () => {
+    serveCandidates(
+      makeCandidates({
+        mode: 'specify',
+        candidate_count: 0,
+        items: [],
+        failover_preview: {
+          enabled: true,
+          rank_by: 'latency',
+          minimize_reuse: false,
+          total_accounts: 2,
+          keep_accounts: 1,
+          degraded_accounts: 1,
+          switch_accounts: 0,
+          waiting_accounts: 0,
+          unavailable_accounts: 0,
+          accounts: [
+            {
+              account_id: 1,
+              username: 'alice',
+              current_node_key: 'nk_fast',
+              status: 'keep',
+              reason: '',
+              detail: '',
+            },
+            {
+              account_id: 2,
+              username: 'bob',
+              current_node_key: 'nk_mid',
+              status: 'degraded',
+              reason: 'latency_exceeded',
+              detail: '等待替补',
+            },
+          ],
+        },
+      }),
+    );
+    await renderDrawer(makeEntry({ mode: 'specify' }));
+
+    expect(
+      await screen.findByText(
+        '自动换绑已启用：2 个账号（保持 1、换绑 0、超限等待 1、等待数据 0、不可用 0）',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByText('已启用')).toBeInTheDocument();
+    expect(screen.getByText('超限等待替补')).toBeInTheDocument();
+    expect(screen.getByText('保持')).toBeInTheDocument();
+    expect(
+      screen.getByText(/当前没有合格落地候选/),
+    ).toBeInTheDocument();
   });
 });

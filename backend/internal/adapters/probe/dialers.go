@@ -30,12 +30,33 @@ type TagDialer interface {
 	DialTag(ctx context.Context, tag, network, host string, port uint16) (net.Conn, error)
 }
 
+// CandidateDialer dials one auto/node-chain candidate while verifying that the
+// tag still carries pathKey in the active engine generation. It is optional:
+// when the configured TagDialer implements it, candidate probes use it so a
+// reused candidate slot in a pending rebuild is skipped instead of measuring
+// the wrong path; otherwise the target's tag is dialed directly.
+type CandidateDialer interface {
+	DialChainCandidate(ctx context.Context, chainID int64, pathKey, tag, network, host string, port uint16) (net.Conn, error)
+}
+
+// NodeAccessDialer dials a node through the effective path a new ordinary
+// connection would use right now (the managed node-access candidate when one
+// is available, else the node's direct outbound). It is used by the
+// user-triggered reachability check so the measurement describes actual
+// access rather than a direct reading that may not be the effective path.
+type NodeAccessDialer interface {
+	DialNodeAccess(ctx context.Context, key domain.NodeKey, network, host string, port uint16) (net.Conn, error)
+}
+
 // RuntimeDialers implements DialerProvider using the runtime manager's
-// DialNode/DialChain/DialTag methods.
+// DialNode/DialChain/DialTag methods. Access is optional: when it is nil the
+// runtime's tag dialer is used when it implements NodeAccessDialer (the
+// runtime Manager does), so existing wiring keeps working.
 type RuntimeDialers struct {
 	Nodes  NodeDialer
 	Chains ChainDialer
 	Tags   TagDialer
+	Access NodeAccessDialer
 }
 
 var _ DialerProvider = (*RuntimeDialers)(nil)
@@ -69,6 +90,24 @@ func (r *RuntimeDialers) DialerFor(ctx context.Context, target app.ProbeTarget) 
 			}
 			return r.Chains.DialChain(ctx, id, network, host, port)
 		}, nil
+	case app.ProbeTargetNodeAccess:
+		access := r.Access
+		if access == nil && r != nil && r.Tags != nil {
+			if d, ok := r.Tags.(NodeAccessDialer); ok {
+				access = d
+			}
+		}
+		if r == nil || access == nil {
+			return nil, fmt.Errorf("probe: node access dialer is not configured")
+		}
+		key := target.NodeKey
+		return func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, port, err := splitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			return access.DialNodeAccess(ctx, key, network, host, port)
+		}, nil
 	case app.ProbeTargetChainCandidate:
 		if r == nil || r.Tags == nil {
 			return nil, fmt.Errorf("probe: tag dialer is not configured")
@@ -77,10 +116,15 @@ func (r *RuntimeDialers) DialerFor(ctx context.Context, target app.ProbeTarget) 
 		if tag == "" {
 			return nil, fmt.Errorf("probe: chain candidate tag is empty")
 		}
+		chainID, pathKey := target.ChainID, target.PathKey
+		candidateDialer, _ := r.Tags.(CandidateDialer)
 		return func(ctx context.Context, network, address string) (net.Conn, error) {
 			host, port, err := splitHostPort(address)
 			if err != nil {
 				return nil, err
+			}
+			if candidateDialer != nil {
+				return candidateDialer.DialChainCandidate(ctx, chainID, pathKey, tag, network, host, port)
 			}
 			return r.Tags.DialTag(ctx, tag, network, host, port)
 		}, nil

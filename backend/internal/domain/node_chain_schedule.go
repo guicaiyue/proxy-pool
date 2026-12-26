@@ -44,6 +44,32 @@ func NodeChainTierInterval(tier NodeTier) time.Duration {
 	}
 }
 
+// NodeChainSchedulingTier returns the tier that schedules a node chain's
+// candidate probes. A managed node-access chain whose landing is T3 (commonly
+// because its direct probe is down) runs at the T2 cadence so transit paths to
+// that landing keep being explored; explicit chains keep their landing tier.
+// Unknown/invalid tiers fall back to T2, matching NodeChainTierInterval.
+func NodeChainSchedulingTier(chain Chain, landingTier NodeTier) NodeTier {
+	if !landingTier.Valid() {
+		return NodeTierNormal
+	}
+	if chain.Managed && landingTier == NodeTierBad {
+		return NodeTierNormal
+	}
+	return landingTier
+}
+
+// NodeChainCandidateSampleTTL is the freshness window for one node chain's
+// candidate path samples. It follows the actual scheduled probe cadence (not
+// the unrelated global probe/auto-chain interval): three semantic probe
+// periods of the scheduling tier. T1 is 180s, T2 and managed T3 are 900s, and
+// explicit T3 is 2700s. A sample older than this is not evidence for
+// down-landing recovery, routing, dwell checks or gain; continuous scheduled
+// probes refresh it before it expires, and a stopped schedule expires it.
+func NodeChainCandidateSampleTTL(chain Chain, landingTier NodeTier) time.Duration {
+	return 3 * NodeChainTierInterval(NodeChainSchedulingTier(chain, landingTier))
+}
+
 // NodeChainTierTick returns the scheduler job tick for a landing-node tier.
 // Unknown/invalid tiers fall back to the T2 tick.
 func NodeChainTierTick(tier NodeTier) time.Duration {

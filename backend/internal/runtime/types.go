@@ -125,6 +125,15 @@ type Options struct {
 	// It should read the live store so password rotations take effect without
 	// restarting listeners.
 	Credentials CredentialLookup
+	// CandidateSampleTTL is how long a successful candidate path sample stays
+	// fresh enough to prove reachability, count as measured evidence or
+	// produce a gain comparison. The app sets it to three probe intervals
+	// (default 15m when no settings are available).
+	CandidateSampleTTL time.Duration
+	// HealthSampleTTL is how long a direct node health latency stays fresh
+	// enough to be the effective-path latency gate input. A stale or older
+	// sample leaves the latency unknown rather than reusing the old value.
+	HealthSampleTTL time.Duration
 }
 
 func (o Options) withDefaults() Options {
@@ -146,8 +155,23 @@ func (o Options) withDefaults() Options {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
+	if o.CandidateSampleTTL <= 0 {
+		o.CandidateSampleTTL = DefaultCandidateSampleTTL
+	}
+	if o.HealthSampleTTL <= 0 {
+		o.HealthSampleTTL = DefaultHealthSampleTTL
+	}
 	return o
 }
+
+// DefaultCandidateSampleTTL is three times the default node-chain probe
+// interval (3 x 300s). The app overrides it from live settings.
+const DefaultCandidateSampleTTL = 15 * time.Minute
+
+// DefaultHealthSampleTTL bounds how old a direct node health latency may be
+// before the effective-path observation treats the latency as unknown. It
+// mirrors the app's candidate-view fallback.
+const DefaultHealthSampleTTL = 15 * time.Minute
 
 // NodeTag is the outbound tag assigned to a node in the engine spec.
 func NodeTag(key domain.NodeKey) string { return "n:" + string(key) }
@@ -166,12 +190,24 @@ type RouteDecision struct {
 	// CandidateSlot and PathKey identify the selected auto-chain candidate.
 	CandidateSlot int
 	PathKey       string
+	// Managed is true when the decision uses the transparent node-access path
+	// of an ordinary entry (random/sticky/specify node target) rather than an
+	// explicitly referenced chain. Hops is the full path actually selected:
+	// [landing] for a direct fallback or the chosen candidate's hops.
+	Managed bool
+	Hops    []domain.NodeKey
 }
 
 // cloneEngineSpec deep-copies the mutable slices/maps of a spec so callers
 // cannot race with the reconciler.
 func cloneEngineSpec(spec domain.EngineSpec) domain.EngineSpec {
 	out := spec
+	if spec.CandidatePaths != nil {
+		out.CandidatePaths = make(map[string]string, len(spec.CandidatePaths))
+		for k, v := range spec.CandidatePaths {
+			out.CandidatePaths[k] = v
+		}
+	}
 	if spec.Outbounds != nil {
 		out.Outbounds = make([]domain.OutboundSpec, len(spec.Outbounds))
 		for i, ob := range spec.Outbounds {

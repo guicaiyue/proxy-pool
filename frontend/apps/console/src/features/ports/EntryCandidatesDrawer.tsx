@@ -9,8 +9,16 @@ import {
   type Entry,
   type EntryCandidate,
   type EntryCandidates,
+  type EntryFailoverPreview,
 } from './api';
 import { TIER_LABELS, qualityTone } from './nodeLabels';
+import {
+  failoverRankLabel,
+  failoverReasonLabel,
+  failoverStatusLabel,
+  failoverStatusTone,
+} from './labels';
+import { ServiceBadges } from './ServiceEvidence';
 import { formatTimestamp } from '../../shared/format/format';
 import { useEscapeKey } from './useEscapeKey';
 
@@ -66,9 +74,11 @@ function CandidateQuality({
 function CandidateRow({
   row,
   qualityState,
+  showServices,
 }: {
   row: EntryCandidate;
   qualityState: EntryCandidates['quality_state'];
+  showServices: boolean;
 }) {
   return (
     <tr className="align-top">
@@ -78,14 +88,22 @@ function CandidateRow({
         </Badge>
       </td>
       <td className="px-3 py-2">
-        <div className="font-medium">{row.name || row.node_key}</div>
+        <div className="flex flex-wrap items-center gap-1">
+          <span className="font-medium">{row.name || row.node_key}</span>
+          {row.source_missing ? (
+            <Badge tone="warning">来源缺失</Badge>
+          ) : null}
+        </div>
         <div className="font-mono text-xs text-text-muted">{row.node_key}</div>
       </td>
       <td className="px-3 py-2 text-xs text-text-muted">
         {row.country || '—'}
       </td>
       <td className="px-3 py-2 text-xs text-text-muted">
-        {row.ip_family || '未测'}
+        {row.exit_ip ? (
+          <div className="font-mono text-text">{row.exit_ip}</div>
+        ) : null}
+        <div>{row.ip_family || '未测'}</div>
       </td>
       <td className="px-3 py-2">
         <CandidateQuality row={row} qualityState={qualityState} />
@@ -96,7 +114,160 @@ function CandidateRow({
           {HEALTH_LABELS[row.health_state] ?? row.health_state}
         </Badge>
       </td>
+      {showServices ? (
+        <td className="px-3 py-2">
+          <ServiceBadges services={row.services} />
+        </td>
+      ) : null}
     </tr>
+  );
+}
+
+/**
+ * One row of the custom specify landing pool. Order is the server's admission
+ * and replacement order; every row is already admitted, so the rank column
+ * also marks it 合格.
+ */
+function SpecifyCandidateRow({
+  row,
+  index,
+  qualityState,
+}: {
+  row: EntryCandidate;
+  index: number;
+  qualityState: EntryCandidates['quality_state'];
+}) {
+  const exitCountry = (row.exit_country ?? '').toUpperCase();
+  const configuredCountry = (row.country ?? '').toUpperCase();
+  return (
+    <tr className="align-top">
+      <td className="px-3 py-2">
+        <div className="flex flex-col items-start gap-1">
+          <span className="font-mono text-xs text-text-muted">#{index + 1}</span>
+          <Badge tone="success">合格</Badge>
+        </div>
+      </td>
+      <td className="px-3 py-2">
+        <Badge tone={latencyTone(row.latency_ms)}>
+          {row.latency_ms == null ? '延迟未知' : `${row.latency_ms} ms`}
+        </Badge>
+      </td>
+      <td className="px-3 py-2">
+        <div className="flex flex-wrap items-center gap-1">
+          <span className="font-medium">{row.name || row.node_key}</span>
+          {row.source_missing ? (
+            <Badge tone="warning">来源缺失</Badge>
+          ) : null}
+        </div>
+        <div className="font-mono text-xs text-text-muted">{row.node_key}</div>
+      </td>
+      <td className="px-3 py-2 text-xs text-text-muted">
+        {configuredCountry || exitCountry || '—'}
+        {configuredCountry && exitCountry && configuredCountry !== exitCountry ? (
+          <div className="text-[11px]">实测出口 {exitCountry}</div>
+        ) : null}
+      </td>
+      <td className="px-3 py-2 text-xs">
+        {row.exit_ip ? (
+          <span className="font-mono text-text">{row.exit_ip}</span>
+        ) : (
+          <span className="text-text-muted">待确认</span>
+        )}
+      </td>
+      <td className="px-3 py-2">
+        <CandidateQuality row={row} qualityState={qualityState} />
+      </td>
+      <td className="px-3 py-2 text-xs text-text-muted">
+        {row.occupancy != null ? `${row.occupancy} 个账号占用` : '—'}
+      </td>
+      <td className="px-3 py-2">
+        <ServiceBadges services={row.services} />
+      </td>
+      <td className="px-3 py-2">
+        <Badge tone={HEALTH_TONES[row.health_state] ?? 'neutral'}>
+          {HEALTH_LABELS[row.health_state] ?? row.health_state}
+        </Badge>
+      </td>
+    </tr>
+  );
+}
+
+/**
+ * Account impact of the entry's failover policy. A disabled policy still gets
+ * a preview (enabled=false): it explains what enabling would change, while
+ * making clear that every specify account stays strictly fixed until enabled.
+ */
+function FailoverPreviewBlock({
+  preview,
+}: {
+  preview: EntryFailoverPreview;
+}) {
+  const summary = preview.enabled
+    ? `自动换绑已启用：${preview.total_accounts} 个账号（保持 ${preview.keep_accounts}、换绑 ${preview.switch_accounts}、超限等待 ${preview.degraded_accounts}、等待数据 ${preview.waiting_accounts}、不可用 ${preview.unavailable_accounts}）`
+    : `开启自动换绑后预计影响：${preview.total_accounts} 个账号（换绑 ${preview.switch_accounts}、超限等待 ${preview.degraded_accounts}、等待数据 ${preview.waiting_accounts}、不可用 ${preview.unavailable_accounts}）`;
+  return (
+    <section
+      aria-label="自动换绑影响预览"
+      className="space-y-2 rounded-md border border-border p-3"
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="text-sm font-semibold">自动换绑</h3>
+        <Badge tone={preview.enabled ? 'success' : 'neutral'}>
+          {preview.enabled ? '已启用' : '未启用'}
+        </Badge>
+        <span className="text-xs text-text-muted">
+          排序：{failoverRankLabel(preview.rank_by)} ·{' '}
+          {preview.minimize_reuse ? '尽量分散出口 IP' : '不限制重复出口'}
+        </span>
+      </div>
+      <p className="text-sm text-text">{summary}</p>
+      {preview.enabled ? (
+        <p className="text-xs text-text-muted">
+          以下为服务端按当前证据算出的账号状态；切换只影响该账号的新连接，其他正常绑定保持原样。
+        </p>
+      ) : (
+        <p className="text-xs text-text-muted">
+          当前未启用自动换绑：specify 账号仍严格固定，不会自动换绑；以下只是开启后的预计影响，不会改变任何账号的绑定。
+        </p>
+      )}
+      {preview.accounts.length > 0 ? (
+        <ul className="space-y-1.5">
+          {preview.accounts.map((account) => (
+            <li
+              key={account.account_id}
+              className="rounded border border-border/70 bg-surface-muted/40 px-2 py-1.5 text-xs"
+            >
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="font-medium text-text">{account.username}</span>
+                <Badge tone={failoverStatusTone(account.status)}>
+                  {failoverStatusLabel(account.status)}
+                </Badge>
+                <span className="font-mono text-text-muted">
+                  {account.current_node_key || '未绑定'}
+                </span>
+                {account.replacement_node_key ? (
+                  <span className="text-text-muted">
+                    →{' '}
+                    <span className="font-mono">
+                      {account.replacement_node_key}
+                    </span>
+                  </span>
+                ) : null}
+              </div>
+              {account.reason || account.detail ? (
+                <p className="mt-0.5 text-text-muted">
+                  {failoverReasonLabel(account.reason)}
+                  {account.reason && account.detail ? '：' : ''}
+                  {account.detail}
+                </p>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-xs text-text-muted">该端口当前没有 specify 账号。</p>
+      )}
+    </section>
   );
 }
 
@@ -123,6 +294,10 @@ export function EntryCandidatesDrawer({
   const qualityState = data?.quality_state;
   const qualityUpdatedAt = data?.quality_updated_at ?? null;
   const viewSource = data?.view_source;
+  const showServices =
+    computedMode !== 'specify' &&
+    items.some((row) => (row.services ?? []).length > 0);
+  const failoverPreview = data?.failover_preview ?? null;
   const errorDetail = apiErrorDetail(query.error);
   // A 503 quality_unavailable means the server refused to compute candidates.
   // Never render that as an empty list: it is an error, not zero candidates.
@@ -139,7 +314,9 @@ export function EntryCandidatesDrawer({
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="absolute inset-y-0 right-0 z-10 flex w-full max-w-xl flex-col border-l border-border bg-surface shadow-xl"
+        className={`absolute inset-y-0 right-0 z-10 flex w-full flex-col border-l border-border bg-surface shadow-xl ${
+          computedMode === 'specify' ? 'max-w-2xl' : 'max-w-xl'
+        }`}
       >
         <header className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
           <div className="min-w-0">
@@ -166,7 +343,7 @@ export function EntryCandidatesDrawer({
 
         <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
           <p className="text-xs text-text-muted">
-            候选在服务端按请求现算（过滤 ∧ 健康 ∧ 引擎现有出站），不缓存、不定时刷新；这里显示的是本次计算的结果。
+            候选在服务端按请求现算（过滤 ∧ 健康 ∧ 引擎现有出站；specify 定制端口还按必需服务、延迟与质量门槛筛出合格落地池），不缓存、不定时刷新；这里显示的是本次计算的结果。
           </p>
 
           {query.isPending ? (
@@ -222,7 +399,7 @@ export function EntryCandidatesDrawer({
 
               <div className="flex flex-wrap items-center gap-2 text-sm">
                 <Badge tone={items.length > 0 ? 'success' : 'warning'}>
-                  当前候选 {items.length} 个
+                  当前候选 {data.candidate_count} 个
                 </Badge>
                 {missing.length > 0 ? (
                   <Badge tone="warning">未进引擎 {missing.length} 个</Badge>
@@ -231,6 +408,11 @@ export function EntryCandidatesDrawer({
                   计算于 {formatTimestamp(data.generated_at)}
                 </span>
               </div>
+
+              <p className="text-sm text-text">
+                {data.candidate_count} 个候选节点 · {data.known_exit_count}{' '}
+                个已知独立出口 · {data.unknown_exit_count} 个出口待确认
+              </p>
 
               {!data.engine_checked && (computedMode === 'random' || computedMode === 'sticky') ? (
                 <p className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning">
@@ -281,6 +463,11 @@ export function EntryCandidatesDrawer({
                           <th scope="col" className="px-3 py-2 font-medium">
                             健康
                           </th>
+                          {showServices ? (
+                            <th scope="col" className="px-3 py-2 font-medium">
+                              服务检测
+                            </th>
+                          ) : null}
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-border">
@@ -289,6 +476,7 @@ export function EntryCandidatesDrawer({
                             key={row.node_key}
                             row={row}
                             qualityState={qualityState ?? 'ok'}
+                            showServices={showServices}
                           />
                         ))}
                       </tbody>
@@ -298,9 +486,74 @@ export function EntryCandidatesDrawer({
               ) : null}
 
               {computedMode === 'specify' ? (
-                <p className="rounded-md border border-border bg-surface-muted px-3 py-2 text-sm text-text-muted">
-                  specify 模式不使用过滤候选：出口由每个账号自己的目标（节点或链路）决定。到「账号」里给账号选目标即可钉住出口。
-                </p>
+                <>
+                  <p className="rounded-md border border-border bg-surface-muted px-3 py-2 text-sm text-text-muted">
+                    specify 模式：下面是按该端口过滤条件、必需服务、延迟与质量门槛筛出的合格落地池，也是自动换绑的候选来源；每个账号仍按自己的当前绑定拨号。
+                  </p>
+                  {items.length === 0 ? (
+                    <p className="rounded-md border border-border bg-surface-muted px-3 py-2 text-sm text-text-muted">
+                      当前没有合格落地候选：可能节点都还没测出有效路径、超过延迟上限、必需服务未通过或证据过期、被国家 / 出口 IP 版本 / 质量条件排除，或全部落在上面那批「未进引擎」里。
+                    </p>
+                  ) : (
+                    <div className="overflow-x-auto rounded-md border border-border">
+                      <table
+                        className="w-full border-collapse text-left text-sm"
+                        aria-label="指定端口候选池"
+                      >
+                        <thead className="bg-surface-muted text-xs uppercase text-text-muted">
+                          <tr>
+                            <th scope="col" className="px-3 py-2 font-medium">
+                              排序
+                            </th>
+                            <th scope="col" className="px-3 py-2 font-medium">
+                              生效延迟
+                            </th>
+                            <th scope="col" className="px-3 py-2 font-medium">
+                              节点
+                            </th>
+                            <th scope="col" className="px-3 py-2 font-medium">
+                              国家
+                            </th>
+                            <th scope="col" className="px-3 py-2 font-medium">
+                              出口 IP
+                            </th>
+                            <th scope="col" className="px-3 py-2 font-medium">
+                              质量
+                            </th>
+                            <th scope="col" className="px-3 py-2 font-medium">
+                              占用
+                            </th>
+                            <th scope="col" className="px-3 py-2 font-medium">
+                              服务检测
+                            </th>
+                            <th scope="col" className="px-3 py-2 font-medium">
+                              状态
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-border">
+                          {items.map((row, index) => (
+                            <SpecifyCandidateRow
+                              key={row.node_key}
+                              row={row}
+                              index={index}
+                              qualityState={qualityState ?? 'ok'}
+                            />
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                  {failoverPreview ? (
+                    <FailoverPreviewBlock preview={failoverPreview} />
+                  ) : (
+                    <p className="rounded-md border border-border bg-surface-muted px-3 py-2 text-sm text-text-muted">
+                      {entry.failover
+                        ? '自动换绑已启用，但本次未返回账号影响预览。'
+                        : '该端口未启用自动换绑：specify 账号严格固定。开启自动换绑后，这里会显示开启后的预计影响。'}
+                    </p>
+                  )}
+                </>
               ) : null}
 
               {computedMode === 'chain' ? (

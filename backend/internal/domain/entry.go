@@ -71,6 +71,11 @@ type Filter struct {
 	// evaluation. Unlike the country/latency axes this one is entry-only; the
 	// chain filter schema does not expose it.
 	QualityTiers []NodeTier
+	// RequiredServices gates candidates by fresh AI-entry reachability results
+	// (openai/anthropic/gemini/grok): every listed service must have a fresh,
+	// explicit pass. Empty means no service constraint. Entry-only; chains do
+	// not expose it.
+	RequiredServices []string
 }
 
 // MaxLatencyLimitMS is the largest accepted MaxLatencyMS value (10 minutes).
@@ -117,6 +122,7 @@ func (f Filter) Normalize() Filter {
 		Tags:             normalizeStringSet(f.Tags, false),
 		IPFamilies:       normalizeStringSet(f.IPFamilies, true),
 		QualityTiers:     normalizeTierSet(f.QualityTiers),
+		RequiredServices: normalizeStringSet(f.RequiredServices, true),
 	}
 	if f.MaxLatencyMS != nil {
 		v := *f.MaxLatencyMS
@@ -130,6 +136,10 @@ func (f Filter) LatencyBounded() bool { return f.MaxLatencyMS != nil }
 
 // QualityBounded reports whether the filter carries a quality-tier constraint.
 func (f Filter) QualityBounded() bool { return len(f.QualityTiers) > 0 }
+
+// ServicesBounded reports whether the filter carries a required-service
+// constraint.
+func (f Filter) ServicesBounded() bool { return len(f.RequiredServices) > 0 }
 
 // normalizeTierSet dedupes and sorts the tier list. Invalid values are kept so
 // Validate can reject them: dropping them here would turn a bad request into a
@@ -218,6 +228,9 @@ type Entry struct {
 	Mode       EntryMode `json:"mode"`
 	Strategy   Strategy  `json:"strategy"`
 	Filter     Filter    `json:"filter"`
+	// Failover is the optional custom-port auto-failover policy. Nil keeps the
+	// entry strictly fixed (existing specify entries keep their old behavior).
+	Failover *EntryFailover `json:"failover,omitempty"`
 	// SystemSlot is the stable key of a permanent system port entry. Empty for
 	// ordinary entries; the store keeps it immutable and unique.
 	SystemSlot string         `json:"system_slot,omitempty"`
@@ -291,11 +304,30 @@ func (e Entry) Validate() error {
 			return fmt.Errorf("%w: quality tier must be 1 (T1), 2 (T2) or 3 (T3)", ErrInvalid)
 		}
 	}
+	for _, service := range e.Filter.RequiredServices {
+		if !ValidRequiredService(service) {
+			return fmt.Errorf("%w: unknown required service %q", ErrInvalid, service)
+		}
+	}
 	if e.CategoryID != nil && *e.CategoryID <= 0 {
 		return fmt.Errorf("%w: category_id must be positive", ErrInvalid)
 	}
 	if !ValidSystemSlotKey(e.SystemSlot) {
 		return fmt.Errorf("%w: unknown system_slot %q", ErrInvalid, e.SystemSlot)
+	}
+	// Auto-failover is only meaningful for a custom specify port: system ports
+	// keep their legacy fixed/random behavior and other modes select nodes per
+	// request, so a policy there would be silently ignored.
+	if e.Failover != nil {
+		if e.Mode != EntryModeSpecify {
+			return fmt.Errorf("%w: failover is only valid for specify entries", ErrInvalid)
+		}
+		if e.SystemSlot != "" {
+			return fmt.Errorf("%w: system entries cannot enable failover", ErrInvalid)
+		}
+		if e.Failover.RankBy != "" && !e.Failover.RankBy.Valid() {
+			return fmt.Errorf("%w: unknown failover rank_by %q", ErrInvalid, e.Failover.RankBy)
+		}
 	}
 	return nil
 }
@@ -341,12 +373,37 @@ func (r NodeRoute) EffectiveCountry() string {
 // caller has no quality index, which only matters for a filter with a
 // QualityTiers gate.
 func (f Filter) Matches(r NodeRoute, h Health, tier NodeTier) bool {
+	return f.MatchesWithReachability(r, h, tier, false)
+}
+
+// MatchesWithReachability is Matches with an end-to-end reachability override:
+// a node whose direct health is down still passes the health gate when
+// reachable is true, because a measured transit path to the same landing node
+// proved the landing reachable. Every other filter axis (latency, quality
+// tiers, IP family, countries, protocols, sources, tags) is unchanged: an
+// unreachable direct baseline cannot satisfy a latency gate.
+func (f Filter) MatchesWithReachability(r NodeRoute, h Health, tier NodeTier, reachable bool) bool {
 	if r.Disabled {
 		return false
 	}
-	if !h.State.Usable() {
+	if !h.State.Usable() && !reachable {
 		return false
 	}
+	return f.matchesAxes(r, h, tier)
+}
+
+// MatchesIgnoringHealth applies every filter axis except the node-health gate
+// (disabled nodes are still excluded). It is used to find nodes that match an
+// entry's filter and were excluded only because their direct probe failed, so
+// bounded exploration demand can be recorded without loosening routing.
+func (f Filter) MatchesIgnoringHealth(r NodeRoute, h Health, tier NodeTier) bool {
+	if r.Disabled {
+		return false
+	}
+	return f.matchesAxes(r, h, tier)
+}
+
+func (f Filter) matchesAxes(r NodeRoute, h Health, tier NodeTier) bool {
 	if f.MaxLatencyMS != nil {
 		if h.LatencyMS == nil || *h.LatencyMS > *f.MaxLatencyMS {
 			return false
@@ -364,6 +421,37 @@ func (f Filter) Matches(r NodeRoute, h Health, tier NodeTier) bool {
 			return false
 		}
 	}
+	return f.MatchesRoute(r)
+}
+
+// MatchesRoute reports whether a node's durable route properties satisfy the
+// filter axes that do not depend on runtime observations: protocol, exit IP
+// family, configured/measured country, sources and tags. A disabled node never
+// matches. It is shared by the health-aware Matches path and by write-time
+// admission checks, so the durable part of the filter has one implementation.
+func (f Filter) MatchesRoute(r NodeRoute) bool {
+	if r.Disabled {
+		return false
+	}
+	fail, missing, _ := routeAxisIssues(f, r)
+	if len(fail) > 0 {
+		return false
+	}
+	for _, m := range missing {
+		// An exclude-only filter keeps unprofiled nodes: only a positive match
+		// removes a country. A positive country allow-list still needs data.
+		if m == "country" && len(f.Countries) == 0 {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// routeAxisIssues reports the filter axes carried by the node route itself.
+// Missing means the node lacks the evidence needed to answer the axis (unknown
+// country or IP family); fail means the route is positively outside the filter.
+func routeAxisIssues(f Filter, r NodeRoute) (fail, missing []string, reasons []FailoverReason) {
 	if len(f.IPFamilies) > 0 {
 		family := IPFamilyOf(r.ExitIP)
 		found := false
@@ -374,7 +462,13 @@ func (f Filter) Matches(r NodeRoute, h Health, tier NodeTier) bool {
 			}
 		}
 		if !found {
-			return false
+			if family == "" {
+				missing = append(missing, "ip_family")
+				reasons = append(reasons, FailoverReasonIPFamilyUnknown)
+			} else {
+				fail = append(fail, "ip_family")
+				reasons = append(reasons, FailoverReasonIPFamily)
+			}
 		}
 	}
 	if len(f.Countries) > 0 {
@@ -387,14 +481,27 @@ func (f Filter) Matches(r NodeRoute, h Health, tier NodeTier) bool {
 			}
 		}
 		if !found {
-			return false
+			if country == "" {
+				missing = append(missing, "country")
+				reasons = append(reasons, FailoverReasonCountryUnknown)
+			} else {
+				fail = append(fail, "country")
+				reasons = append(reasons, FailoverReasonCountry)
+			}
 		}
 	}
 	if len(f.ExcludeCountries) > 0 {
 		country := r.EffectiveCountry()
-		for _, c := range f.ExcludeCountries {
-			if country != "" && strings.ToLower(strings.TrimSpace(c)) == country {
-				return false
+		if country == "" {
+			missing = append(missing, "country")
+			reasons = append(reasons, FailoverReasonCountryUnknown)
+		} else {
+			for _, c := range f.ExcludeCountries {
+				if strings.ToLower(strings.TrimSpace(c)) == country {
+					fail = append(fail, "country")
+					reasons = append(reasons, FailoverReasonCountry)
+					break
+				}
 			}
 		}
 	}
@@ -402,13 +509,14 @@ func (f Filter) Matches(r NodeRoute, h Health, tier NodeTier) bool {
 		proto := strings.ToLower(strings.TrimSpace(r.Protocol))
 		found := false
 		for _, p := range f.Protocols {
-			if strings.ToLower(strings.TrimSpace(p)) == proto {
+			if proto != "" && strings.ToLower(strings.TrimSpace(p)) == proto {
 				found = true
 				break
 			}
 		}
 		if !found {
-			return false
+			fail = append(fail, "protocol")
+			reasons = append(reasons, FailoverReasonProtocol)
 		}
 	}
 	if len(f.SourceIDs) > 0 {
@@ -425,7 +533,8 @@ func (f Filter) Matches(r NodeRoute, h Health, tier NodeTier) bool {
 			}
 		}
 		if !found {
-			return false
+			fail = append(fail, "source")
+			reasons = append(reasons, FailoverReasonSource)
 		}
 	}
 	if len(f.Tags) > 0 {
@@ -442,10 +551,11 @@ func (f Filter) Matches(r NodeRoute, h Health, tier NodeTier) bool {
 			}
 		}
 		if !found {
-			return false
+			fail = append(fail, "tag")
+			reasons = append(reasons, FailoverReasonTag)
 		}
 	}
-	return true
+	return fail, missing, reasons
 }
 
 // SelectCandidates returns the usable node keys matching the filter, sorted by
@@ -453,6 +563,13 @@ func (f Filter) Matches(r NodeRoute, h Health, tier NodeTier) bool {
 // tier per node; nil means no node has been evaluated yet (a quality-gated
 // filter then selects nothing).
 func SelectCandidates(routes []NodeRoute, health HealthIndex, quality QualityIndex, f Filter) []NodeKey {
+	return SelectCandidatesWithReachability(routes, health, quality, f, nil)
+}
+
+// SelectCandidatesWithReachability is SelectCandidates plus the transit-path
+// reachability override: a health-down landing node listed in reachable is
+// still a candidate. A nil or empty map behaves exactly like SelectCandidates.
+func SelectCandidatesWithReachability(routes []NodeRoute, health HealthIndex, quality QualityIndex, f Filter, reachable map[NodeKey]bool) []NodeKey {
 	out := make([]NodeKey, 0, len(routes))
 	for _, r := range routes {
 		h := Health{}
@@ -461,7 +578,7 @@ func SelectCandidates(routes []NodeRoute, health HealthIndex, quality QualityInd
 				h = v
 			}
 		}
-		if f.Matches(r, h, quality.Tier(r.Key)) {
+		if f.MatchesWithReachability(r, h, quality.Tier(r.Key), reachable[r.Key]) {
 			out = append(out, r.Key)
 		}
 	}

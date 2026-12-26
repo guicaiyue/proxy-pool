@@ -78,6 +78,32 @@ type TierNodeChainProber interface {
 	ProbeNodeChainsForTier(ctx context.Context, tier domain.NodeTier) error
 }
 
+// NodeAccessReconciler is the subset of app.NodeAccessService the periodic
+// managed node-access reconcile job needs: it creates/prunes managed chains
+// for landing nodes demanded by ordinary entry traffic. The app throttles the
+// call itself (MaybeReconcile), so the job only has to wake it periodically.
+type NodeAccessReconciler interface {
+	MaybeReconcile(ctx context.Context) error
+}
+
+// NodeAccessReconcileInterval is how often the scheduler wakes the managed
+// node-access reconcile pass. Newly used or pinned landing nodes are picked up
+// within this interval; the app-side throttle and single-flight keep repeated
+// wakes cheap.
+const NodeAccessReconcileInterval = 10 * time.Second
+
+// FailoverReconciler is the subset of app.FailoverService the periodic
+// failover job needs: it evaluates/commits automatic account switches and
+// schedules the service/latency retests that keep the pool evidence fresh. The
+// app-side single-flight keeps repeated wakes cheap.
+type FailoverReconciler interface {
+	MaybeReconcile(ctx context.Context) error
+	MaybeRetest(ctx context.Context) error
+}
+
+// FailoverInterval is how often the scheduler wakes the account-failover pass.
+const FailoverInterval = 10 * time.Second
+
 // Options configure a Scheduler.
 type Options struct {
 	// Store is used to enumerate sources and read their schedule/backoff state.
@@ -111,6 +137,8 @@ type Scheduler struct {
 	sweeper      Sweeper
 	autoProber   app.AutoChainProber
 	tierProber   TierNodeChainProber
+	nodeAccess   NodeAccessReconciler
+	failover     FailoverReconciler
 	scanJob      uuid.UUID
 	probeJob     uuid.UUID
 	probeSet     bool
@@ -185,6 +213,24 @@ func (s *Scheduler) BindAutoChainProber(prober app.AutoChainProber) {
 func (s *Scheduler) BindNodeChainTierProber(prober TierNodeChainProber) {
 	s.mu.Lock()
 	s.tierProber = prober
+	s.mu.Unlock()
+}
+
+// BindNodeAccessReconciler attaches the managed node-access reconciler invoked
+// by the periodic node-access job. It is separate from Bind so existing
+// callers keep their wiring unchanged.
+func (s *Scheduler) BindNodeAccessReconciler(reconciler NodeAccessReconciler) {
+	s.mu.Lock()
+	s.nodeAccess = reconciler
+	s.mu.Unlock()
+}
+
+// BindFailoverReconciler attaches the port-pool failover reconciler invoked
+// by the periodic failover job. It is separate from Bind so existing callers
+// keep their wiring unchanged.
+func (s *Scheduler) BindFailoverReconciler(reconciler FailoverReconciler) {
+	s.mu.Lock()
+	s.failover = reconciler
 	s.mu.Unlock()
 }
 
@@ -383,6 +429,36 @@ func (s *Scheduler) Start(ctx context.Context) error {
 		return fmt.Errorf("scheduler: register source scan: %w", err)
 	}
 	s.scanJob = scan.ID()
+	if s.nodeAccess != nil {
+		if _, err := s.sched.NewJob(
+			gocron.DurationJob(NodeAccessReconcileInterval),
+			gocron.NewTask(func() { s.triggerNodeAccessReconcile() }),
+			gocron.WithName("node_access.reconcile"),
+			gocron.WithTags("node_access"),
+			gocron.WithSingletonMode(gocron.LimitModeReschedule),
+		); err != nil {
+			_ = s.sched.RemoveJob(scan.ID())
+			s.started = false
+			s.baseStop()
+			s.mu.Unlock()
+			return fmt.Errorf("scheduler: register node-access reconcile: %w", err)
+		}
+	}
+	if s.failover != nil {
+		if _, err := s.sched.NewJob(
+			gocron.DurationJob(FailoverInterval),
+			gocron.NewTask(func() { s.triggerFailover() }),
+			gocron.WithName("failover.reconcile"),
+			gocron.WithTags("failover"),
+			gocron.WithSingletonMode(gocron.LimitModeReschedule),
+		); err != nil {
+			_ = s.sched.RemoveJob(scan.ID())
+			s.started = false
+			s.baseStop()
+			s.mu.Unlock()
+			return fmt.Errorf("scheduler: register failover reconcile: %w", err)
+		}
+	}
 	var addedTiers []domain.NodeTier
 	for _, tier := range []domain.NodeTier{domain.NodeTierT1, domain.NodeTierT2, domain.NodeTierT3} {
 		if _, ok := s.tierJobs[tier]; ok {
@@ -694,6 +770,76 @@ func (s *Scheduler) startAutoChainProbe(ctx context.Context) bool {
 		s.publishLog(ctx, "info", "auto-chain probe finished", map[string]any{})
 	}()
 	return true
+}
+
+// triggerNodeAccessReconcile runs one throttled managed node-access reconcile
+// pass in the background. A slow pass never piles up: the app-side single
+// flight makes a concurrent wake a cheap no-op.
+func (s *Scheduler) triggerNodeAccessReconcile() {
+	const key = "node_access_reconcile"
+	if !s.tryStart(key) {
+		return
+	}
+	s.mu.Lock()
+	reconciler := s.nodeAccess
+	ctx := s.baseCtx
+	s.mu.Unlock()
+	if reconciler == nil {
+		s.finish(key)
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer s.finish(key)
+		if err := reconciler.MaybeReconcile(ctx); err != nil {
+			if ctx.Err() == nil {
+				s.logger.Warn("scheduler: node-access reconcile failed", "error", err)
+				s.publishLog(ctx, "warn", "node-access reconcile failed", map[string]any{"error": err.Error()})
+			}
+		}
+	}()
+}
+
+// triggerFailover runs one allocation pass followed by one retest pass in the
+// background. The app-side single-flights make a concurrent wake a cheap
+// no-op; failures are logged and retried on the next tick.
+func (s *Scheduler) triggerFailover() {
+	const key = "failover_reconcile"
+	if !s.tryStart(key) {
+		return
+	}
+	s.mu.Lock()
+	reconciler := s.failover
+	ctx := s.baseCtx
+	s.mu.Unlock()
+	if reconciler == nil {
+		s.finish(key)
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer s.finish(key)
+		if err := reconciler.MaybeReconcile(ctx); err != nil {
+			if ctx.Err() == nil {
+				s.logger.Warn("scheduler: failover reconcile failed", "error", err)
+				s.publishLog(ctx, "warn", "failover reconcile failed", map[string]any{"error": err.Error()})
+			}
+		}
+		if err := reconciler.MaybeRetest(ctx); err != nil {
+			if ctx.Err() == nil {
+				s.logger.Warn("scheduler: failover retest failed", "error", err)
+				s.publishLog(ctx, "warn", "failover retest failed", map[string]any{"error": err.Error()})
+			}
+		}
+	}()
 }
 
 func (s *Scheduler) startNodeChainTierProbe(ctx context.Context, tier domain.NodeTier) bool {

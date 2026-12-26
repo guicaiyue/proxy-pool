@@ -756,6 +756,30 @@ func (f *fakeStore) GetChain(_ context.Context, id int64) (domain.Chain, error) 
 	return c, nil
 }
 
+func (f *fakeStore) CreateChainWithCandidates(_ context.Context, chain domain.Chain, now time.Time, build func(domain.Chain) []domain.ChainCandidate) (domain.Chain, error) {
+	if now.IsZero() {
+		return domain.Chain{}, domain.ErrInvalid
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.chainSeq++
+	chain.ID = f.chainSeq
+	rec := &fakeChain{chain: chain, rev: 1}
+	f.chains[chain.ID] = rec
+	chain.Revision = f.revString("chn", rec.rev)
+	rec.chain.Revision = chain.Revision
+	candidates := []domain.ChainCandidate{}
+	if build != nil {
+		candidates = build(chain)
+	}
+	if err := f.replaceChainCandidatesLocked(chain.ID, candidates, &now); err != nil {
+		delete(f.chains, chain.ID)
+		f.chainSeq--
+		return domain.Chain{}, err
+	}
+	return rec.chain, nil
+}
+
 func (f *fakeStore) CreateChain(_ context.Context, chain domain.Chain) (domain.Chain, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -814,15 +838,36 @@ func (f *fakeStore) SetChainHealth(_ context.Context, chainID int64, health doma
 	return nil
 }
 
-func (f *fakeStore) ReplaceChainCandidates(_ context.Context, chainID int64, candidates []domain.ChainCandidate, refreshedAt *time.Time) error {
+func (f *fakeStore) ReplaceNodeChainCandidates(_ context.Context, chainID int64, expectRevision string, candidates []domain.ChainCandidate, refreshedAt *time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if refreshedAt != nil && refreshedAt.IsZero() {
+		return domain.ErrInvalid
+	}
 	rec, ok := f.chains[chainID]
 	if !ok {
 		return domain.ErrNotFound
 	}
+	cur := f.revString("chn", rec.rev)
+	if expectRevision != cur {
+		return &domain.PreconditionError{Revision: cur}
+	}
+	return f.replaceChainCandidatesLocked(chainID, candidates, refreshedAt)
+}
+
+func (f *fakeStore) ReplaceChainCandidates(_ context.Context, chainID int64, candidates []domain.ChainCandidate, refreshedAt *time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if refreshedAt != nil && refreshedAt.IsZero() {
 		return domain.ErrInvalid
+	}
+	return f.replaceChainCandidatesLocked(chainID, candidates, refreshedAt)
+}
+
+func (f *fakeStore) replaceChainCandidatesLocked(chainID int64, candidates []domain.ChainCandidate, refreshedAt *time.Time) error {
+	rec, ok := f.chains[chainID]
+	if !ok {
+		return domain.ErrNotFound
 	}
 	oldIDs := map[string]int64{}
 	for _, old := range f.candidates[chainID] {
@@ -853,6 +898,47 @@ func (f *fakeStore) ReplaceChainCandidates(_ context.Context, chainID int64, can
 		rec.chain.CandidatesUpdatedAt = &v
 	}
 	return nil
+}
+
+func (f *fakeStore) UpdateChainWithCandidates(_ context.Context, id int64, expectRevision string, mutate func(*domain.Chain) error, refreshedAt *time.Time, build func(domain.Chain, []domain.ChainCandidate) []domain.ChainCandidate) (domain.Chain, error) {
+	if refreshedAt != nil && refreshedAt.IsZero() {
+		return domain.Chain{}, domain.ErrInvalid
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec, ok := f.chains[id]
+	if !ok {
+		return domain.Chain{}, domain.ErrNotFound
+	}
+	cur := f.revString("chn", rec.rev)
+	if expectRevision != cur {
+		return domain.Chain{}, &domain.PreconditionError{Revision: cur}
+	}
+	oldChain := rec.chain
+	oldRev := rec.rev
+	c := oldChain
+	if err := mutate(&c); err != nil {
+		return domain.Chain{}, err
+	}
+	oldCandidates := make([]domain.ChainCandidate, 0, len(f.candidates[id]))
+	for _, cand := range f.candidates[id] {
+		cand.Hops = append([]domain.NodeKey(nil), cand.Hops...)
+		oldCandidates = append(oldCandidates, cand)
+	}
+	rec.chain = c
+	rec.rev++
+	c.Revision = f.revString("chn", rec.rev)
+	rec.chain = c
+	candidates := []domain.ChainCandidate{}
+	if build != nil {
+		candidates = build(c, oldCandidates)
+	}
+	if err := f.replaceChainCandidatesLocked(id, candidates, refreshedAt); err != nil {
+		rec.chain = oldChain
+		rec.rev = oldRev
+		return domain.Chain{}, err
+	}
+	return rec.chain, nil
 }
 
 func (f *fakeStore) ListChainCandidates(_ context.Context, chainID int64) ([]domain.ChainCandidate, error) {

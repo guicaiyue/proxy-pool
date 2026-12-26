@@ -1,6 +1,6 @@
 # 节点质量、探测回退与 AI 入口可达性
 
-**整合实施方案 · 2026-12-24 · `rewrite/go` · 已实施并通过验收（未提交、未部署，见 §8）**
+**整合实施方案 · 2026-12-24 · `rewrite/go` · 已实施并通过验收（主体提交 `678b0ef`，未打 tag、未部署；2026-12-25 可达性经当前有效路径修订仍在工作树未提交，见 §8）**
 
 本文合并了高质量 T1 系统口优化方案、[探测回退与 AI 入口可达性草案 v3](drafts/reachability-probe-draft.md) 和两轮代码评审结论。当前工作树已有 T1 系统口、质量过滤和候选展示的基础实现。下文描述全部完成后的行为，不代表线上版本已经具备这些能力。
 
@@ -136,7 +136,7 @@
 
 ### 5.3 执行、缓存与资源限制
 
-1. 使用独立的 `ReachabilityService`，通过窄接口读取节点、保存最新结果并调用单目标 `URLProber`。生产请求必须经所选节点的 `DialNode` 出站。禁用节点保留上次结果，面板禁用检测。引擎未就绪、没有该出站时提示本地条件不足，禁止直连替代或写成四家服务均失败。
+1. 使用独立的 `ReachabilityService`，通过窄接口读取节点、保存最新结果并调用单目标 `URLProber`。生产请求必须经所选节点**当前有效路径**出站（2026-12-25：有 managed node 链时经其选中的终端 tag，否则用 `n:` 直连 tag，由 runtime `DialNodeAccess` 或等价接口选择；不再固定直连）。禁用节点保留上次结果，面板禁用检测。引擎未就绪、没有可用出站时提示本地条件不足，禁止直连替代或写成四家服务均失败。
 2. 同一节点已有检测进行时，后来的请求共用该次结果。锁内只登记状态，等待和网络请求在锁外进行。普通请求复用 600 秒内的结果，依据持久化时间判断，重启后仍可复用。已知出口 IP 变化时使旧结果失效，界面标明需要重测。
 3. `force=true` 只绕过结果缓存，仍遵守同节点合并与每 10 秒至多启动一次真实检测的限制。冷却期内不重新发请求，向操作返回可重试提示。每节点最多同时请求三个目标，每个请求各占一个全局 `probeLimiter` 低优先级槽位，任务外层不占槽。包括排队在内设整次操作截止时间，取消后释放槽位。
 4. 仅实际完成的检测写入最新结果并发布一次 `node.reachability_checked`，事件携带节点、状态和时间。复用缓存或等待同一检测不重复写入。全程不调用 `applyOutcome` 或 `ApplyProbe`，不加入常规 sweep，不在候选抽屉为每行发请求。
@@ -184,18 +184,18 @@
 
 **完成标准**：三个阶段全部通过，管理员能配置备用地址、核对端口候选、识别数据异常，并对单个节点执行四项 AI 入口检测。以上均为计划验收项，本文未执行发布或部署。
 
-## 8. 实施状态（2026-12-24，工作树未提交、未部署）
+## 8. 实施状态（2026-12-24 实施；主体提交 `678b0ef`，未打 tag、未部署；2026-12-26 核对）
 
 三个阶段已按上文实现，验收项逐条通过。验证方式与边界：
 
-**门禁（工作树实测）**
+**门禁（2026-12-24 实施时实测，数字为当时结果；当前门禁见 `AGENTS.md`）**
 
 - `make check-go`：gofmt、go vet、golangci-lint 0 issues、archtest 16 packages、`go test -race -count=1 -short ./...` 全 ok。
 - `make check-web`：`gen:check`、eslint、lint:deps、typecheck、vitest（24 文件 / 133 测试）全过。
 - `make e2e`：含新增 `backend/tests/e2e/reachability_e2e_test.go`（真实 sing-box 节点，4 目标各 1 次请求、经节点 4 条连接，检测前后 health/profile/quality/policy 与引擎代次不变）。
 - `cd frontend && pnpm e2e`：23 passed / 2 skipped。
 - `make check-build-config`（17 checks）、`make check-skill`（65 tests）。
-- 生成物：`make gen-api` 与 `pnpm gen` 连跑两次 sha256 一致（`make check-api` 在未提交工作树上必然 diff，按 §7 用两次生成比对代替；**2026-12-24 起 `check-api` 改为只读 `cmp` 比对、不再看 git 索引，此限制已不存在，现状见 `docs/api.md`**）。
+- 生成物：`make check-api` 以只读 `cmp` 校验生成物（现状见 `docs/api.md`）；2026-12-24 实施时曾用 `make gen-api` 与 `pnpm gen` 连跑两次 sha256 比对。
 
 **真实二进制空库实测（临时数据目录）**
 
@@ -216,4 +216,6 @@
 - AI 入口的判定特征（各家的错误信封、Cloudflare 挑战标记、Gemini Discovery 文档特征）仍是初始启发式，方案 5.2 要求发布前用经脱敏的真实响应样本核对；调整点集中在 `domain/reachability.go` 的 `has*Feature` 与目标的 `AllowedStatuses`。
 - 链路写入只显式拒绝 `max_latency_ms` 与 `quality_tiers`（方案范围）；`exclude_countries` / `ip_families` 不在链路 schema 里，未列入拒绝名单。
 - 可达性结果在出口变化时返回 200 + `stale=true`（`stale_reason=exit_changed`），不删除旧结果；TTL 600s、10s 启动冷却与 single-flight 为进程内状态（单实例假设），TTL 按持久化时间判断，重启后可复用。
-- 未提交、未打 tag、未部署到 NAS；发布与回滚按 §7 与 `docs/deploy.md`。
+- 主体已提交 `678b0ef`，未打 tag、未部署到 NAS；2026-12-25 可达性路径修订与 node 自动访问仍在工作树未提交（见下）；发布与回滚按 §7 与 `docs/deploy.md`。
+
+**2026-12-25 修订**：节点自动访问优化（managed node 链）接入后，可达性检查改为经落地当前有效路径（`DialNodeAccess`）；检测结果仍不写回 health/path health。实现与验收见 `docs/plans/node-chain-optimization.md` §10 与 `node-access-plan.md`；该改动在工作树，未提交、未打 tag、未发布。

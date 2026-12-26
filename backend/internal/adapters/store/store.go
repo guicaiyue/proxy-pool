@@ -461,6 +461,7 @@ var columnMigrations = []columnMigration{
 	{"chains", "probe_url", "ALTER TABLE chains ADD COLUMN probe_url TEXT NOT NULL DEFAULT ''"},
 	{"chains", "landing_node_key", "ALTER TABLE chains ADD COLUMN landing_node_key TEXT NOT NULL DEFAULT ''"},
 	{"chains", "candidates_updated_at", "ALTER TABLE chains ADD COLUMN candidates_updated_at TEXT"},
+	{"chains", "managed", "ALTER TABLE chains ADD COLUMN managed INTEGER NOT NULL DEFAULT 0"},
 	{"chain_candidate_health", "recent_samples", "ALTER TABLE chain_candidate_health ADD COLUMN recent_samples TEXT NOT NULL DEFAULT '[]'"},
 	{"node_profiles", "latitude", "ALTER TABLE node_profiles ADD COLUMN latitude REAL"},
 	{"node_profiles", "longitude", "ALTER TABLE node_profiles ADD COLUMN longitude REAL"},
@@ -476,6 +477,9 @@ var columnMigrations = []columnMigration{
 var indexMigrations = []string{
 	"CREATE INDEX IF NOT EXISTS idx_entries_category ON entries (category_id)",
 	"CREATE UNIQUE INDEX IF NOT EXISTS idx_entries_system_slot ON entries (system_slot) WHERE system_slot <> ''",
+	// At most one managed node-access chain per landing node. Explicit node
+	// chains (managed=0) may share a landing and are outside this index.
+	"CREATE UNIQUE INDEX IF NOT EXISTS idx_chains_managed_landing ON chains (landing_node_key) WHERE managed = 1",
 }
 
 func ensureIndexes(ctx context.Context, db *sql.DB) error {

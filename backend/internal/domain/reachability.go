@@ -206,6 +206,39 @@ type NodeReachability struct {
 // or routed exit country changed after the check ran.
 const ReachabilityStaleExitChanged = "exit_changed"
 
+// ReachabilityResultTTL is how long a persisted reachability result may be
+// reused as current evidence. It is shared by the reachability cache, the
+// published service index and the runtime/new-connection gate so every reader
+// applies one freshness rule.
+const ReachabilityResultTTL = 600 * time.Second
+
+// NormalizeExitCountry returns the canonical country code used when comparing
+// a node's current exit with the exit recorded by a reachability result.
+// Configured country codes and measured profiles use different casings (for
+// example "JP" vs "jp"), so every exit-signature comparison folds case.
+func NormalizeExitCountry(country string) string {
+	return strings.ToLower(strings.TrimSpace(country))
+}
+
+// ExitSignatureMatches reports whether a recorded exit IP/country still
+// describes the current exit. This is the single exit-signature comparison
+// shared by reachability reads and the published service index.
+func ExitSignatureMatches(recordedIP, recordedCountry, currentIP, currentCountry string) bool {
+	return strings.TrimSpace(recordedIP) == strings.TrimSpace(currentIP) &&
+		NormalizeExitCountry(recordedCountry) == NormalizeExitCountry(currentCountry)
+}
+
+// ReachabilityResultFresh reports whether a result checked at checkedAt is
+// still usable at now. A zero or future checked_at is not fresh (clock moved
+// backwards), and a result at or after ttl is expired.
+func ReachabilityResultFresh(checkedAt, now time.Time, ttl time.Duration) bool {
+	if checkedAt.IsZero() {
+		return false
+	}
+	age := now.Sub(checkedAt)
+	return age >= 0 && age < ttl
+}
+
 // AggregateReachability summarizes per-target items into the overall status:
 // every built-in target must pass for the aggregate to pass, otherwise the
 // worst item wins (challenge > fail > warn > unknown > pass).

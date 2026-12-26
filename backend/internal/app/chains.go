@@ -3,16 +3,18 @@ package app
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
-// NodeChainOutboundBudget caps the total candidate outbound count of enabled
-// referenced node chains: Σ(candidate_limit × hops). It is named so the
-// default (4096 after the 300-node load-test calibration) has one source of
-// truth and can be recalibrated later.
+// NodeChainOutboundBudget caps the total reserved candidate outbound count of enabled
+// node chains that are explicitly referenced or managed: Σ(candidate_limit ×
+// hops). It is named so the ceiling has one source of truth and can be
+// recalibrated later. All writes that add an effective explicit reference
+// (entry create/update, account create/update) are checked under the same
+// serialized budget gate as chain writes and Reconcile, so an over-budget
+// reference is rejected before it is committed.
 const NodeChainOutboundBudget = 4096
 
 // ChainInput creates a chain.
@@ -50,16 +52,19 @@ type ChainService struct {
 	bus         EventBus
 	catalog     *CatalogService
 	nodeFlights *nodeChainProbeCoordinator
+	budget      *nodeChainBudgetGate
 }
 
 // List returns all chains.
 func (s *ChainService) List(ctx context.Context) ([]domain.Chain, error) {
-	return s.ListFiltered(ctx, "", "")
+	return s.ListFiltered(ctx, "", "", false)
 }
 
 // ListFiltered returns chains optionally narrowed by mode and landing node
 // key. Both filters are exact matches; an empty value disables that filter.
-func (s *ChainService) ListFiltered(ctx context.Context, mode domain.ChainMode, landingNodeKey string) ([]domain.Chain, error) {
+// Managed node-access chains are hidden unless includeManaged is true: they
+// are system-maintained and only shown for operations and tests.
+func (s *ChainService) ListFiltered(ctx context.Context, mode domain.ChainMode, landingNodeKey string, includeManaged bool) ([]domain.Chain, error) {
 	m := domain.ChainMode(strings.ToLower(strings.TrimSpace(string(mode))))
 	if m != "" && !m.Valid() {
 		return nil, ValidationErrorf("mode", "mode must be fixed, auto or node")
@@ -69,19 +74,20 @@ func (s *ChainService) ListFiltered(ctx context.Context, mode domain.ChainMode, 
 	if err != nil {
 		return nil, mapStoreErr(err)
 	}
-	if m != "" || landing != "" {
-		filtered := make([]domain.Chain, 0, len(chains))
-		for _, c := range chains {
-			if m != "" && c.Mode != m {
-				continue
-			}
-			if landing != "" && string(c.LandingNodeKey) != landing {
-				continue
-			}
-			filtered = append(filtered, c)
+	filtered := make([]domain.Chain, 0, len(chains))
+	for _, c := range chains {
+		if !includeManaged && c.Managed {
+			continue
 		}
-		chains = filtered
+		if m != "" && c.Mode != m {
+			continue
+		}
+		if landing != "" && string(c.LandingNodeKey) != landing {
+			continue
+		}
+		filtered = append(filtered, c)
 	}
+	chains = filtered
 	if err := s.populateAutoChainHops(ctx, chains); err != nil {
 		return nil, err
 	}
@@ -130,6 +136,8 @@ func (s *ChainService) populateAutoChainHops(ctx context.Context, chains []domai
 		return mapStoreErr(err)
 	}
 	routes := nodeRoutesFromConfigs(configs)
+	autoStaleAfter := 3 * nodeChainProbeInterval(settings)
+	nodeStaleAfter := nodeChainSampleTTLs(ctx, s.store, chains)
 	for i := range chains {
 		switch chains[i].Mode {
 		case domain.ChainModeAuto:
@@ -138,14 +146,20 @@ func (s *ChainService) populateAutoChainHops(ctx context.Context, chains []domai
 				return mapStoreErr(err)
 			}
 			chains[i].Candidates = candidates
-			chains[i].Hops = selectAutoChainHops(candidates, pathHealthFromCandidates(candidates), routes, health, settings.AutoChainToleranceMS)
+			chains[i].Hops = selectAutoChainHopsAt(candidates, pathHealthFromCandidates(candidates), routes, health, s.clock.Now(), settings.AutoChainToleranceMS, autoStaleAfter)
 		case domain.ChainModeNode:
 			candidates, err := s.store.ListChainCandidates(ctx, chains[i].ID)
 			if err != nil {
 				return mapStoreErr(err)
 			}
 			chains[i].Candidates = candidates
-			chains[i].Hops = selectNodeChainHops(candidates, pathHealthFromCandidates(candidates), routes, health, settings.AutoChainToleranceMS)
+			now := s.clock.Now()
+			staleAfter := nodeStaleAfter[chains[i].ID]
+			if chains[i].Managed {
+				chains[i].Hops = selectNodeAccessHopsAt(candidates, pathHealthFromCandidates(candidates), routes, health, now, settings.AutoChainToleranceMS, staleAfter)
+			} else {
+				chains[i].Hops = selectNodeChainHopsAt(candidates, pathHealthFromCandidates(candidates), routes, health, now, settings.AutoChainToleranceMS, staleAfter)
+			}
 		}
 	}
 	return nil
@@ -212,40 +226,67 @@ func (s *ChainService) Create(ctx context.Context, in ChainInput) (domain.Chain,
 		LandingNodeKey: in.LandingNodeKey,
 	}
 	c = c.Normalize()
+	// The HTTP API never creates managed chains; NodeAccessService creates
+	// them directly through the store. Force the flag off so a caller that
+	// constructs ChainInput cannot mint one.
+	c.Managed = false
 	if err := c.Validate(); err != nil {
 		return domain.Chain{}, WrapInvalid("chain", err)
 	}
+	if err := validateUserChainName(c.Name); err != nil {
+		return domain.Chain{}, err
+	}
+	var created domain.Chain
 	switch c.Mode {
 	case domain.ChainModeFixed:
 		if err := s.validateHops(ctx, c.Hops); err != nil {
 			return domain.Chain{}, err
 		}
-	case domain.ChainModeNode:
-		if err := s.validateLandingNode(ctx, c.LandingNodeKey); err != nil {
-			return domain.Chain{}, err
+		var err error
+		created, err = s.store.CreateChain(ctx, c)
+		if err != nil {
+			return domain.Chain{}, mapStoreErr(err)
 		}
-		if err := s.checkNodeChainBudget(ctx, c); err != nil {
-			return domain.Chain{}, err
-		}
-	}
-	created, err := s.store.CreateChain(ctx, c)
-	if err != nil {
-		return domain.Chain{}, mapStoreErr(err)
-	}
-	switch created.Mode {
 	case domain.ChainModeAuto:
+		var err error
+		created, err = s.store.CreateChain(ctx, c)
+		if err != nil {
+			return domain.Chain{}, mapStoreErr(err)
+		}
 		if _, err := replaceAutoChainCandidates(ctx, s.store, created); err != nil {
 			return domain.Chain{}, mapStoreErr(err)
 		}
 	case domain.ChainModeNode:
-		if _, err := replaceNodeChainCandidates(ctx, s.store, created, s.clock.Now()); err != nil {
+		if err := s.validateLandingNode(ctx, c.LandingNodeKey); err != nil {
+			return domain.Chain{}, err
+		}
+		// Configuration, initial candidates and the refresh time commit in one
+		// transaction under the budget gate: a failed candidate write rolls the
+		// chain row back too, so no candidate-less chain or reserved budget is
+		// left behind.
+		unlockBudget := s.budget.lock()
+		if err := s.checkNodeChainBudget(ctx, nil, &c); err != nil {
+			unlockBudget()
+			return domain.Chain{}, err
+		}
+		configs, err := s.store.ListNodeConfigs(ctx)
+		if err != nil {
+			unlockBudget()
 			return domain.Chain{}, mapStoreErr(err)
 		}
-		reloaded, err := s.store.GetChain(ctx, created.ID)
+		health, err := s.store.GetHealthIndex(ctx)
+		if err != nil {
+			unlockBudget()
+			return domain.Chain{}, mapStoreErr(err)
+		}
+		now := s.clock.Now()
+		created, err = s.store.CreateChainWithCandidates(ctx, c, now, func(created domain.Chain) []domain.ChainCandidate {
+			return buildNodeChainCandidates(created, configs, health)
+		})
+		unlockBudget()
 		if err != nil {
 			return domain.Chain{}, mapStoreErr(err)
 		}
-		created = reloaded
 	}
 	if s.catalog != nil {
 		_ = s.catalog.Refresh(ctx)
@@ -270,6 +311,9 @@ func (s *ChainService) Update(ctx context.Context, id int64, expectRevision stri
 	if err != nil {
 		return domain.Chain{}, mapStoreErr(err)
 	}
+	if cur.Managed {
+		return domain.Chain{}, ConflictError("managed node-access chains are maintained automatically and cannot be patched")
+	}
 	if expectRevision == "" {
 		return domain.Chain{}, PreconditionError("If-Match revision is required", cur.Revision)
 	}
@@ -281,38 +325,65 @@ func (s *ChainService) Update(ctx context.Context, id int64, expectRevision stri
 	if err := next.Validate(); err != nil {
 		return domain.Chain{}, WrapInvalid("chain", err)
 	}
+	if err := validateUserChainRename(cur.Name, next.Name); err != nil {
+		return domain.Chain{}, err
+	}
+	var updated domain.Chain
 	switch next.Mode {
 	case domain.ChainModeFixed:
 		if err := s.validateHops(ctx, next.Hops); err != nil {
 			return domain.Chain{}, err
 		}
-	case domain.ChainModeNode:
-		if err := s.checkNodeChainBudget(ctx, next); err != nil {
-			return domain.Chain{}, err
-		}
-	}
-	updated, err := s.store.UpdateChain(ctx, id, expectRevision, func(c *domain.Chain) error {
-		*c = next
-		return nil
-	})
-	if err != nil {
-		return domain.Chain{}, mapStoreErr(err)
-	}
-	switch {
-	case updated.Mode == domain.ChainModeAuto:
-		if _, err := replaceAutoChainCandidates(ctx, s.store, updated); err != nil {
-			return domain.Chain{}, mapStoreErr(err)
-		}
-	case updated.Mode == domain.ChainModeNode:
-		if _, err := replaceNodeChainCandidates(ctx, s.store, updated, s.clock.Now()); err != nil {
-			return domain.Chain{}, mapStoreErr(err)
-		}
-		reloaded, err := s.store.GetChain(ctx, updated.ID)
+		updated, err = s.store.UpdateChain(ctx, id, expectRevision, func(c *domain.Chain) error {
+			*c = next
+			return nil
+		})
 		if err != nil {
 			return domain.Chain{}, mapStoreErr(err)
 		}
-		updated = reloaded
-	case cur.Mode == domain.ChainModeAuto:
+	case domain.ChainModeNode:
+		// Configuration and candidates commit in one transaction. The budget
+		// gate stays held across the transaction, so a failed candidate
+		// replacement cannot release budget while keeping the old candidates.
+		unlockBudget := s.budget.lock()
+		if err := s.checkNodeChainBudget(ctx, &cur, &next); err != nil {
+			unlockBudget()
+			return domain.Chain{}, err
+		}
+		configs, err := s.store.ListNodeConfigs(ctx)
+		if err != nil {
+			unlockBudget()
+			return domain.Chain{}, mapStoreErr(err)
+		}
+		health, err := s.store.GetHealthIndex(ctx)
+		if err != nil {
+			unlockBudget()
+			return domain.Chain{}, mapStoreErr(err)
+		}
+		now := s.clock.Now()
+		updated, err = s.store.UpdateChainWithCandidates(ctx, id, expectRevision, func(c *domain.Chain) error {
+			*c = next
+			return nil
+		}, &now, func(updated domain.Chain, old []domain.ChainCandidate) []domain.ChainCandidate {
+			return nodeChainCandidatesForReplace(updated, old, configs, health)
+		})
+		unlockBudget()
+		if err != nil {
+			return domain.Chain{}, mapStoreErr(err)
+		}
+	case domain.ChainModeAuto:
+		updated, err = s.store.UpdateChain(ctx, id, expectRevision, func(c *domain.Chain) error {
+			*c = next
+			return nil
+		})
+		if err != nil {
+			return domain.Chain{}, mapStoreErr(err)
+		}
+		if _, err := replaceAutoChainCandidates(ctx, s.store, updated); err != nil {
+			return domain.Chain{}, mapStoreErr(err)
+		}
+	}
+	if cur.Mode == domain.ChainModeAuto && updated.Mode == domain.ChainModeFixed {
 		// Fixed chains never carry candidate rows; clear rows left over from
 		// an auto -> fixed transition. Clearing candidates never stamps a
 		// refresh time (nil refreshedAt).
@@ -339,6 +410,9 @@ func (s *ChainService) Delete(ctx context.Context, id int64, expectRevision stri
 	cur, err := s.store.GetChain(ctx, id)
 	if err != nil {
 		return mapStoreErr(err)
+	}
+	if cur.Managed {
+		return ConflictError("managed node-access chains are maintained automatically and cannot be deleted")
 	}
 	if expectRevision == "" {
 		// If-Match is optional on DELETE; validate only when present.
@@ -390,69 +464,42 @@ func (s *ChainService) validateLandingNode(ctx context.Context, landing domain.N
 }
 
 // checkNodeChainBudget enforces the node-chain candidate outbound budget over
-// all enabled referenced node chains. The chain being created/updated is always
-// counted (replacing its previous row on update), so an update cannot hide its
-// new contribution.
-func (s *ChainService) checkNodeChainBudget(ctx context.Context, target domain.Chain) error {
+// all enabled node chains that are explicitly referenced or are managed
+// node-access chains (they are implicitly used by ordinary entries and built
+// unconditionally). The chain being created/updated is always counted
+// (replacing its previous row on update), so an update cannot hide its new
+// contribution. The committed total (old, nil on create) is compared with the
+// total after the write so a legacy over-limit database can still disable or
+// shrink chains without allowing further increases.
+func (s *ChainService) checkNodeChainBudget(ctx context.Context, old, target *domain.Chain) error {
 	chains, err := s.store.ListChains(ctx)
 	if err != nil {
 		return mapStoreErr(err)
 	}
-	referenced := map[int64]bool{}
-	entries, err := s.store.ListEntries(ctx)
+	referenced, err := referencedChainIDs(ctx, s.store)
 	if err != nil {
-		return mapStoreErr(err)
+		return err
 	}
-	for _, e := range entries {
-		if e.Mode == domain.EntryModeChain && e.ChainID != nil {
-			referenced[*e.ChainID] = true
-		}
-		accounts, err := s.store.ListAccounts(ctx, e.ID)
-		if err != nil {
-			return mapStoreErr(err)
-		}
-		for _, a := range accounts {
-			if a.Target != nil && a.Target.Kind == domain.TargetKindChain && a.Target.ChainID != nil {
-				referenced[*a.Target.ChainID] = true
-			}
-		}
-	}
-	total := 0
-	foundTarget := false
-	count := func(c domain.Chain) {
-		if c.Mode != domain.ChainModeNode || !c.Enabled {
-			return
-		}
-		hops := len(c.Hops)
-		if hops == 0 {
-			hops = c.MaxHops
-		}
-		if hops <= 0 {
-			hops = 1
-		}
-		limit := c.CandidateLimit
-		if limit < 2 {
-			limit = 2
-		}
-		total += limit * hops
-	}
-	for _, c := range chains {
-		if c.ID == target.ID {
-			c = target
-			foundTarget = true
-		}
-		if c.ID != target.ID && !referenced[c.ID] {
-			continue
-		}
-		count(c)
-	}
-	if !foundTarget {
-		count(target)
-	}
-	if total > NodeChainOutboundBudget {
-		return ConflictError(fmt.Sprintf("node chain outbound budget exceeded: %d of %d (sum of candidate_limit x hops over enabled referenced node chains)", total, NodeChainOutboundBudget))
-	}
-	return nil
+	oldTotal := nodeChainBudgetTotal(chains, referenced, old, nil)
+	newTotal := nodeChainBudgetTotal(chains, referenced, target, nil)
+	return nodeChainBudgetChangeError(oldTotal, newTotal)
+}
+
+// nodeChainOutboundCost delegates to the one domain reservation rule:
+// candidate_limit x max_hops for every node chain, regardless of any stored or
+// selected Hops view. All budget paths (create/update/reference/Reconcile) use
+// the same calculation.
+func nodeChainOutboundCost(c domain.Chain) int {
+	return domain.NodeChainOutboundCost(c)
+}
+
+// referencedChainIDs returns the chain IDs explicitly referenced by entries
+// (mode=chain's chain_id) or by specify accounts targeting a chain. Managed
+// chains are never in this set; they are counted separately because the
+// runtime builds every enabled managed chain.
+func referencedChainIDs(ctx context.Context, st Store) (map[int64]bool, error) {
+	full, _, err := referenceChainSets(ctx, st, referenceExclusion{})
+	return full, err
 }
 
 func normalizeHops(hops []domain.NodeKey) []domain.NodeKey {

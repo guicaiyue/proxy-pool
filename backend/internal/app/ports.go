@@ -113,7 +113,25 @@ type Store interface {
 	ListChains(ctx context.Context) ([]domain.Chain, error)
 	GetChain(ctx context.Context, id int64) (domain.Chain, error)
 	CreateChain(ctx context.Context, chain domain.Chain) (domain.Chain, error)
+	// CreateChainWithCandidates creates a chain and writes its initial
+	// candidates together with the refresh time in one transaction. A failed
+	// candidate write rolls the chain row back, so explicit and managed node
+	// chains never leave a candidate-less row behind.
+	CreateChainWithCandidates(ctx context.Context, chain domain.Chain, now time.Time, build func(domain.Chain) []domain.ChainCandidate) (domain.Chain, error)
 	UpdateChain(ctx context.Context, id int64, expectRevision string, mutate func(*domain.Chain) error) (domain.Chain, error)
+	// UpdateChainWithCandidates applies an If-Match chain update and replaces
+	// the chain's active candidates in one transaction. build receives the
+	// updated chain and the previously active candidates; refreshedAt stamps
+	// candidates_updated_at when non-nil. A failed candidate write rolls the
+	// chain row and revision back, so configuration and candidates never
+	// diverge.
+	UpdateChainWithCandidates(ctx context.Context, id int64, expectRevision string, mutate func(*domain.Chain) error, refreshedAt *time.Time, build func(domain.Chain, []domain.ChainCandidate) []domain.ChainCandidate) (domain.Chain, error)
+	// ReplaceNodeChainCandidates replaces a node chain's active candidates only
+	// if the chain still has expectRevision at commit time. The revision check
+	// and candidate/timestamp write share one transaction, so a refresh built
+	// from an outdated chain snapshot conflicts instead of overwriting a newer
+	// update; callers retry the refresh from fresh state.
+	ReplaceNodeChainCandidates(ctx context.Context, chainID int64, expectRevision string, candidates []domain.ChainCandidate, refreshedAt *time.Time) error
 	DeleteChain(ctx context.Context, id int64, expectRevision string) error
 	SetChainHealth(ctx context.Context, chainID int64, health domain.Health) error
 	// ReplaceChainCandidates replaces the active candidate paths of a chain.
@@ -304,6 +322,22 @@ type RoutingView struct {
 	// Outbounds reports which node outbounds the active engine generation
 	// contains.
 	Outbounds map[domain.NodeKey]bool
+	// Reachable reports the landing nodes whose direct health is down but that
+	// are still routable through a fresh end-to-end managed-path sample. It is
+	// the reachability override ordinary candidate selection applies so the
+	// candidate view matches what a connection would draw from.
+	Reachable map[domain.NodeKey]bool
+	// Services is the published AI-entry status index. Required-service gates
+	// read it so a fresh explicit pass is the only accepted evidence.
+	Services domain.ServiceIndex
+	// Effective is the effective path of every landing node right now (the
+	// managed path a new connection would select, else the direct route).
+	// Candidate views, pool decisions and routing all read this one map.
+	Effective map[domain.NodeKey]domain.EffectivePathObservation
+	// Generation increases whenever routing state that affects a decision is
+	// published (policy, health, quality, path health, services, outbounds).
+	// Optimistic failover commits compare it to abandon stale candidate sets.
+	Generation uint64
 }
 
 // RoutingViewSource is the single optional EngineRuntime capability the
@@ -313,6 +347,78 @@ type RoutingView struct {
 // snapshot and report that through view_source.
 type RoutingViewSource interface {
 	RoutingView() RoutingView
+}
+
+// ServiceIndexSetter is an optional EngineRuntime capability: the app publishes
+// the fresh AI-entry status index so required-service filters and runtime
+// routing use the same evidence.
+type ServiceIndexSetter interface {
+	SetServices(index domain.ServiceIndex)
+}
+
+// AccountGateSetter is an optional EngineRuntime capability: the app publishes
+// the per-account dial gate derived from the committed failover decision. The
+// runtime consults it before dialing a failover-managed specify account.
+type AccountGateSetter interface {
+	SetAccountGates(gates map[domain.AccountGateKey]domain.AccountGate)
+}
+
+// ObservationGenerationSource is an optional EngineRuntime capability used by
+// the failover allocator to detect that the routing observation set changed
+// between candidate evaluation and commit.
+type ObservationGenerationSource interface {
+	ObservationGeneration() uint64
+}
+
+// FailoverRetester is an optional capability the runtime invokes when a new
+// connection finds the committed target unusable. It runs the same allocation
+// pass (short locks, no network probes inside the lock) and reports whether a
+// new binding may already be committed, so the caller re-decides at most once.
+type FailoverRetester interface {
+	NotifyAccountUnavailable(entryID int64, username string) bool
+}
+
+// LandingDemand is one landing node demanded by ordinary entry traffic and
+// the last time the runtime routed to it. It drives on-demand creation of
+// managed node-access chains.
+type LandingDemand struct {
+	Key      domain.NodeKey
+	LastUsed time.Time
+}
+
+// LandingDemandSource is an optional EngineRuntime capability: the landing
+// nodes ordinary entries (random/sticky/specify node target) recently routed
+// to, most recently used first and bounded by the runtime. The app bounds and
+// prioritizes the set again before creating managed chains.
+type LandingDemandSource interface {
+	LandingDemand() []LandingDemand
+}
+
+// NodeAccessRuntimeView is the live runtime state of one managed node-access
+// chain: the currently selected path key, which candidate paths have all their
+// outbounds in the active engine generation, and whether an engine rebuild or
+// reconcile is pending (candidate tags may be transiently stale).
+type NodeAccessRuntimeView struct {
+	// CurrentPathKey is the managed candidate path the runtime would choose
+	// for the next connection (computed read-only with the same selection
+	// function routing uses) when Evaluated is true.
+	CurrentPathKey string
+	CandidateReady map[string]bool
+	Pending        bool
+	// Evaluated means the runtime computed CurrentPathKey as the next-selection
+	// prediction (an empty key means no managed candidate is selectable, not
+	// "fall back to an independent selector"). Older/fake runtimes leave it
+	// false so the view keeps its stateless fallback.
+	Evaluated bool
+}
+
+// NodeAccessRuntimeSource is an optional EngineRuntime capability used by the
+// node access view to report what a new connection would actually use. When a
+// runtime does not implement it, or has not evaluated a chain yet, the view
+// falls back to the same pure selection function (domain.SelectNodeAccessCandidate)
+// without mutating selection state.
+type NodeAccessRuntimeSource interface {
+	NodeAccessRuntimeView(chainID int64) NodeAccessRuntimeView
 }
 
 // EntryCandidateRow is one node the entry would route to right now.
@@ -326,10 +432,57 @@ type EntryCandidateRow struct {
 	IPFamily string `json:"ip_family"`
 	// QualityTier is the persisted quality tier (1 = T1 high value), or nil
 	// when the node was never evaluated.
-	QualityTier *domain.NodeTier   `json:"quality_tier,omitempty"`
+	QualityTier *domain.NodeTier `json:"quality_tier,omitempty"`
+	// LatencyMS is the effective-path latency a new connection would use
+	// (managed path sample when one is selected, else direct health latency).
 	LatencyMS   *int64             `json:"latency_ms"`
 	HealthState domain.HealthState `json:"health_state"`
 	CheckedAt   *time.Time         `json:"checked_at"`
+	// ExitIP is the node's measured exit IP ("" when unknown); ExitCountry is
+	// the measured exit country; Occupancy counts enabled accounts of this
+	// entry currently bound to the same normalized exit group.
+	ExitIP        string                  `json:"exit_ip,omitempty"`
+	ExitCountry   string                  `json:"exit_country,omitempty"`
+	Occupancy     int                     `json:"occupancy,omitempty"`
+	Services      []EntryCandidateService `json:"services,omitempty"`
+	SourceMissing bool                    `json:"source_missing,omitempty"`
+}
+
+// EntryCandidateService is one AI-entry evidence row for a candidate node.
+type EntryCandidateService struct {
+	Service     string                    `json:"service"`
+	Status      domain.ReachabilityStatus `json:"status"`
+	CheckedAt   *time.Time                `json:"checked_at"`
+	Fresh       bool                      `json:"fresh"`
+	Stale       bool                      `json:"stale"`
+	StaleReason string                    `json:"stale_reason"`
+}
+
+// EntryFailoverPreviewAccount is one account's would-be decision when the
+// entry's failover policy is enabled (or with its current policy when enabled).
+type EntryFailoverPreviewAccount struct {
+	AccountID          int64                        `json:"account_id"`
+	Username           string                       `json:"username"`
+	CurrentNodeKey     domain.NodeKey               `json:"current_node_key"`
+	Status             domain.AccountFailoverStatus `json:"status"`
+	Reason             domain.FailoverReason        `json:"reason"`
+	ReplacementNodeKey domain.NodeKey               `json:"replacement_node_key,omitempty"`
+	Detail             string                       `json:"detail"`
+}
+
+// EntryFailoverPreview summarizes which accounts would be affected before an
+// entry enables failover.
+type EntryFailoverPreview struct {
+	Enabled             bool                          `json:"enabled"`
+	RankBy              domain.FailoverRank           `json:"rank_by"`
+	MinimizeReuse       bool                          `json:"minimize_reuse"`
+	TotalAccounts       int                           `json:"total_accounts"`
+	KeepAccounts        int                           `json:"keep_accounts"`
+	DegradedAccounts    int                           `json:"degraded_accounts"`
+	SwitchAccounts      int                           `json:"switch_accounts"`
+	WaitingAccounts     int                           `json:"waiting_accounts"`
+	UnavailableAccounts int                           `json:"unavailable_accounts"`
+	Accounts            []EntryFailoverPreviewAccount `json:"accounts"`
 }
 
 // EntryCandidates is the live candidate set of one entry, computed on demand
@@ -360,6 +513,15 @@ type EntryCandidates struct {
 	// QualityUpdatedAt is the time of the last successful quality read, nil
 	// when unknown.
 	QualityUpdatedAt *time.Time `json:"quality_updated_at"`
+	// CandidateCount is len(Items). KnownExitCount is the number of distinct
+	// normalized exit IPs among the candidates; UnknownExitCount is the number
+	// of candidates whose exit IP is still unknown ("出口待确认").
+	CandidateCount   int `json:"candidate_count"`
+	KnownExitCount   int `json:"known_exit_count"`
+	UnknownExitCount int `json:"unknown_exit_count"`
+	// FailoverPreview is the account impact preview for specify entries (nil
+	// for other modes).
+	FailoverPreview *EntryFailoverPreview `json:"failover_preview,omitempty"`
 }
 
 // RequestReconciler is an optional EngineRuntime capability implemented by
@@ -383,6 +545,14 @@ type PathHealthSetter interface {
 // without dropping other chains and without rebuilding the engine.
 type PathHealthUpdater interface {
 	UpdatePathHealth(index domain.PathHealthIndex)
+}
+
+// CandidateSampleTTLSetter is an optional runtime capability used to publish
+// how long a successful candidate path sample stays fresh (three node-chain
+// probe intervals). Runtime routing/selection and the node-access view share
+// this validity window.
+type CandidateSampleTTLSetter interface {
+	SetCandidateSampleTTL(d time.Duration)
 }
 
 // AutoChainToleranceSetter is an optional runtime capability used to publish
@@ -434,6 +604,10 @@ const (
 	ProbeTargetChain          ProbeTargetKind = "chain"
 	ProbeTargetChainCandidate ProbeTargetKind = "chain_candidate"
 	ProbeTargetEntry          ProbeTargetKind = "entry"
+	// ProbeTargetNodeAccess dials one node through its current effective path
+	// (managed node-access path when present, else the direct node outbound).
+	// It never writes health or path health.
+	ProbeTargetNodeAccess ProbeTargetKind = "node_access"
 )
 
 // ProbeTarget identifies one probe target. Username/Password are only set for
@@ -443,6 +617,10 @@ type ProbeTarget struct {
 	NodeKey domain.NodeKey
 	ChainID int64
 	// Tag is the engine outbound tag for ProbeTargetChainCandidate.
+	// PathKey is the candidate path identity expected at Tag; the runtime
+	// candidate dialer rejects a tag whose active generation carries a
+	// different path, so a probe never measures a reused slot.
+	PathKey    string
 	Tag        string
 	EntryID    int64
 	ListenHost string

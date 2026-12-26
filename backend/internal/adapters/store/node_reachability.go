@@ -58,6 +58,26 @@ func (s *Store) GetNodeReachability(ctx context.Context, key domain.NodeKey) (do
 	return rec, true, nil
 }
 
+// ListNodeReachability returns every stored reachability result ordered by
+// node_key. The list is non-nil even when no node was ever checked.
+func (s *Store) ListNodeReachability(ctx context.Context) ([]domain.NodeReachability, error) {
+	rows, err := s.r.QueryContext(ctx,
+		`SELECT `+nodeReachabilityCols+` FROM node_reachability ORDER BY node_key`)
+	if err != nil {
+		return nil, mapDBErr(err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := make([]domain.NodeReachability, 0)
+	for rows.Next() {
+		rec, err := scanNodeReachability(rows)
+		if err != nil {
+			return nil, mapDBErr(err)
+		}
+		out = append(out, rec)
+	}
+	return out, mapDBErr(rows.Err())
+}
+
 // PutNodeReachability upserts one node's latest reachability result, replacing
 // any previous row. The node must exist (the foreign key maps to
 // domain.ErrInvalid when it does not). An empty status defaults to unknown and

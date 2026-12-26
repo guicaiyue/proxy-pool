@@ -31,6 +31,7 @@ func autoChainPolicy(entryID int64, chainID int64) domain.PolicySnapshot {
 
 func candidateHealth(ewma float64) domain.ChainCandidateHealth {
 	lat := int64(ewma)
+	now := time.Now().UTC()
 	return domain.ChainCandidateHealth{
 		State:        domain.HealthHealthy,
 		LatencyMS:    &lat,
@@ -39,7 +40,8 @@ func candidateHealth(ewma float64) domain.ChainCandidateHealth {
 		SampleCount:  10,
 		SuccessCount: 10,
 		Source:       "active",
-		UpdatedAt:    time.Now().UTC(),
+		CheckedAt:    &now,
+		UpdatedAt:    now,
 	}
 }
 

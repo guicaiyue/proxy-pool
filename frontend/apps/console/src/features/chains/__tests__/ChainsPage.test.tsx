@@ -50,6 +50,7 @@ function makeChain(overrides: Partial<Chain> = {}): Chain {
     enabled: true,
     hops: ['nk_a'],
     mode: 'fixed',
+    managed: false,
     min_hops: 1,
     max_hops: 2,
     candidate_limit: 8,

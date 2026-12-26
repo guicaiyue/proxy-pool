@@ -696,7 +696,7 @@ func TestReachabilityNodeMissingIsNotFound(t *testing.T) {
 	}
 }
 
-func TestReachabilityDisabledNodeAllowedButKeepsLastResult(t *testing.T) {
+func TestReachabilityDisabledNodeUnavailableButKeepsLastResult(t *testing.T) {
 	start := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 	clock := newManualClock(start)
 	store := newReachabilityTestStore()
@@ -704,7 +704,8 @@ func TestReachabilityDisabledNodeAllowedButKeepsLastResult(t *testing.T) {
 	seedReachabilityNode(store, "nk_disabled", true)
 	prober := newReachabilityTestProber()
 	// The engine still carries the disabled node's outbound (the disable has
-	// not rebuilt the generation yet), so the manual check may run.
+	// not rebuilt the generation yet). The manual check must still refuse it
+	// locally and send no request.
 	engine := newReachabilityTestEngine("nk_a", "nk_disabled")
 	a := newReachabilityTestApp(t, store, prober, engine, clock)
 
@@ -712,17 +713,33 @@ func TestReachabilityDisabledNodeAllowedButKeepsLastResult(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Check nk_a: %v", err)
 	}
+	callsBefore := prober.totalCalls()
+	putsBefore := store.putCount()
 	clock.Advance(reachabilityStartCooldown)
-	if _, err := a.Reachability.Check(context.Background(), "nk_disabled", false); err != nil {
-		t.Fatalf("Check disabled node: %v", err)
+	if _, err := a.Reachability.Check(context.Background(), "nk_disabled", false); err == nil {
+		t.Fatal("Check disabled node succeeded")
+	} else if code, _ := CodeOf(err); code != CodeTargetUnavailable {
+		t.Fatalf("Check disabled node code = %q, want %q (err=%v)", code, CodeTargetUnavailable, err)
+	}
+	if prober.totalCalls() != callsBefore || store.putCount() != putsBefore {
+		t.Fatalf("disabled check probed/wrote: calls %d->%d puts %d->%d", callsBefore, prober.totalCalls(), putsBefore, store.putCount())
 	}
 
-	// Disabling a node after a check keeps the previous result readable.
+	// Disabling a node after a check keeps the previous result readable, but
+	// a new check is refused locally without target requests.
 	store.tierTestStore.mu.Lock()
 	n := store.nodes["nk_a"]
 	n.Disabled = true
 	store.nodes["nk_a"] = n
 	store.tierTestStore.mu.Unlock()
+	if _, err := a.Reachability.Check(context.Background(), "nk_a", true); err == nil {
+		t.Fatal("Check on newly disabled node succeeded")
+	} else if code, _ := CodeOf(err); code != CodeTargetUnavailable {
+		t.Fatalf("Check newly disabled node code = %q, want %q (err=%v)", code, CodeTargetUnavailable, err)
+	}
+	if prober.totalCalls() != callsBefore {
+		t.Fatalf("newly disabled check probed: calls %d->%d", callsBefore, prober.totalCalls())
+	}
 	got, ok, err := a.Reachability.Get(context.Background(), "nk_a")
 	if err != nil || !ok {
 		t.Fatalf("Get disabled node: ok=%v err=%v", ok, err)
@@ -1101,5 +1118,64 @@ func TestAppReachabilityCapabilityWiring(t *testing.T) {
 	}
 	if a.Reachability == nil {
 		t.Fatal("App.Reachability is nil with all capabilities present")
+	}
+}
+
+// TestReachabilityCheckLocalPolicyInterruptionKeepsPreviousResult: a target
+// refused locally at dial time (for example the node was disabled mid-check)
+// aborts the whole batch with target_unavailable; the previous completed result
+// and timestamp stay intact and no second completion event is published. This
+// holds regardless of whether the node is re-enabled before completion.
+func TestReachabilityCheckLocalPolicyInterruptionKeepsPreviousResult(t *testing.T) {
+	start := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	clock := newManualClock(start)
+	store := newReachabilityTestStore()
+	seedReachabilityNode(store, "nk_a", false)
+	prober := newReachabilityTestProber()
+	engine := newReachabilityTestEngine("nk_a")
+	a := newReachabilityTestApp(t, store, prober, engine, clock)
+
+	first, err := a.Reachability.Check(context.Background(), "nk_a", false)
+	if err != nil {
+		t.Fatalf("first Check: %v", err)
+	}
+	if first.Status != domain.ReachabilityPass {
+		t.Fatalf("first status = %q, want pass", first.Status)
+	}
+	clock.Advance(reachabilityStartCooldown + 5*time.Second)
+	callsBefore := prober.totalCalls()
+	prober.setError(NewError(CodeTargetUnavailable, "node became disabled at dial"))
+	if _, err := a.Reachability.Check(context.Background(), "nk_a", true); err == nil {
+		t.Fatal("local policy interruption succeeded")
+	} else if code, _ := CodeOf(err); code != CodeTargetUnavailable {
+		t.Fatalf("interruption code = %q, want %q (err=%v)", code, CodeTargetUnavailable, err)
+	}
+	if prober.totalCalls() == callsBefore {
+		t.Fatal("forced check did not attempt any target before hitting the local refusal")
+	}
+	got, ok, err := a.Reachability.Get(context.Background(), "nk_a")
+	if err != nil || !ok {
+		t.Fatalf("Get after interruption: ok=%v err=%v", ok, err)
+	}
+	if got.Status != first.Status || !got.CheckedAt.Equal(first.CheckedAt) {
+		t.Fatalf("interruption overwrote previous result: before=%+v after=%+v", first, got)
+	}
+	if events := store.reachEvents(); len(events) != 1 {
+		t.Fatalf("completion events = %d, want 1 (no event on local interruption)", len(events))
+	}
+
+	// Re-enable and run a clean check: only then does a new result and event
+	// get committed.
+	prober.setError(nil)
+	clock.Advance(reachabilityStartCooldown + 5*time.Second)
+	next, err := a.Reachability.Check(context.Background(), "nk_a", true)
+	if err != nil {
+		t.Fatalf("clean Check after interruption: %v", err)
+	}
+	if next.CheckedAt.Equal(first.CheckedAt) || next.Status != domain.ReachabilityPass {
+		t.Fatalf("clean check = %+v, want new pass after %v", next, first.CheckedAt)
+	}
+	if events := store.reachEvents(); len(events) != 2 {
+		t.Fatalf("completion events after clean check = %d, want 2", len(events))
 	}
 }

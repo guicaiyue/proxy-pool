@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
@@ -333,8 +334,8 @@ func pathHealthFromCandidates(candidates []domain.ChainCandidate) domain.PathHea
 	return idx
 }
 
-func selectAutoChainHops(candidates []domain.ChainCandidate, pathHealth domain.PathHealthIndex, routes []domain.NodeRoute, health domain.HealthIndex, toleranceMS int) []domain.NodeKey {
-	chosen, ok := domain.PickAutoChainCandidate(candidates, pathHealth, routes, health, "", toleranceMS)
+func selectAutoChainHopsAt(candidates []domain.ChainCandidate, pathHealth domain.PathHealthIndex, routes []domain.NodeRoute, health domain.HealthIndex, now time.Time, toleranceMS int, staleAfter time.Duration) []domain.NodeKey {
+	chosen, ok := domain.PickAutoChainCandidateAt(candidates, pathHealth, routes, health, "", toleranceMS, now, staleAfter)
 	if !ok {
 		return []domain.NodeKey{}
 	}

@@ -137,6 +137,15 @@ const (
 // bestScore+tolerance >= currentScore, the current path is kept to avoid
 // flapping. Negative tolerance is treated as zero.
 func PickAutoChainCandidate(candidates []ChainCandidate, health PathHealthIndex, nodeRoutes []NodeRoute, nodeHealth HealthIndex, currentPathKey string, toleranceMS int) (ChainCandidate, bool) {
+	return PickAutoChainCandidateAt(candidates, health, nodeRoutes, nodeHealth, currentPathKey, toleranceMS, time.Time{}, 0)
+}
+
+// PickAutoChainCandidateAt is PickAutoChainCandidate with the caller's clock
+// and the shared successful-sample freshness window (see candidateScoreHealth).
+// Explicitly stale or aged samples are not trusted as measured evidence; the
+// zero time / zero maxAge wrapper keeps the legacy behavior for callers/tests
+// that do not have a clock.
+func PickAutoChainCandidateAt(candidates []ChainCandidate, health PathHealthIndex, nodeRoutes []NodeRoute, nodeHealth HealthIndex, currentPathKey string, toleranceMS int, now time.Time, staleAfter time.Duration) (ChainCandidate, bool) {
 	if toleranceMS < 0 {
 		toleranceMS = 0
 	}
@@ -157,7 +166,8 @@ func PickAutoChainCandidate(candidates []ChainCandidate, health PathHealthIndex,
 		if ok && h.State == HealthDown {
 			continue
 		}
-		score, measured := autoChainScore(h, ok)
+		scoreHealth, scoreOK := candidateScoreHealth(h, ok, now, staleAfter)
+		score, measured := autoChainScore(scoreHealth, scoreOK)
 		if !haveBest || score < bestScore || (score == bestScore && measured && !bestMeasured) {
 			best = cand
 			bestScore = score

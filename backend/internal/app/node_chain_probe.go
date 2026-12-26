@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -90,6 +91,13 @@ func (snap *nodeChainProbeSnapshot) tierOf(landing domain.NodeKey) domain.NodeTi
 	return domain.NodeTierNormal
 }
 
+// nodeChainSchedulingTier delegates to the one domain scheduling rule: a
+// managed node-access chain whose landing is T3 runs at T2 so transit paths to
+// that landing keep being explored; explicit chains keep their landing tier.
+func nodeChainSchedulingTier(chain domain.Chain, landingTier domain.NodeTier) domain.NodeTier {
+	return domain.NodeChainSchedulingTier(chain, landingTier)
+}
+
 // loadNodeChainProbeLight loads only chains and landing tiers, the minimum
 // needed to filter by tier and due state without touching refs/settings/
 // configs/health.
@@ -127,7 +135,7 @@ func (s *ProbeService) loadNodeChainProbeSnapshotFrom(ctx context.Context, light
 	if err != nil {
 		return nil, mapStoreErr(err)
 	}
-	refs, err := s.nodeChainReferences(ctx)
+	refs, err := s.nodeChainReferences(ctx, light.chains)
 	if err != nil {
 		return nil, err
 	}
@@ -182,6 +190,48 @@ type nodeChainProbeRoundOutcome struct {
 	earliestCooldown  time.Time
 }
 
+// nodeChainLandingProbeable is the pre-dial landing gate shared by the tier
+// pre-cap filter and the in-lock probe check. A missing, blank or disabled
+// landing is not probeable for any chain. An explicit chain also requires a
+// usable landing health; a managed node-access chain keeps exploring transit
+// when the landing direct probe is down (the landing must still exist and be
+// enabled). The tier filter applies this from the round's read-once snapshot so
+// clearly unprobeable chains do not consume a per-tick slot; the leader still
+// re-reads landing config/health under the chain lock and applies the same gate
+// again.
+func nodeChainLandingProbeable(chain domain.Chain, configByKey map[domain.NodeKey]domain.NodeConfig, health domain.HealthIndex) bool {
+	landing := chain.LandingNodeKey
+	if strings.TrimSpace(string(landing)) == "" {
+		return false
+	}
+	cfg, ok := configByKey[landing]
+	if !ok || cfg.Disabled {
+		return false
+	}
+	if !chain.Managed && !health.Usable(landing) {
+		return false
+	}
+	return true
+}
+
+// nodeChainProbeOldestFirst orders due chains by their last persisted probe
+// time (missing/zero first; ties deterministic by ID) so the per-tick cap
+// serves the longest-unmeasured chains first.
+func nodeChainProbeOldestFirst(a, b domain.Chain) bool {
+	at := time.Time{}
+	if a.Health.CheckedAt != nil {
+		at = *a.Health.CheckedAt
+	}
+	bt := time.Time{}
+	if b.Health.CheckedAt != nil {
+		bt = *b.Health.CheckedAt
+	}
+	if !at.Equal(bt) {
+		return at.Before(bt)
+	}
+	return a.ID < b.ID
+}
+
 // ProbeNodeChainsForTier probes enabled, referenced node chains whose landing
 // node belongs to tier and whose deterministic slot is due. T3 chains are
 // skipped entirely (node probes own recovery). Empty rounds read only chains
@@ -202,13 +252,14 @@ func (s *ProbeService) ProbeNodeChainsForTier(ctx context.Context, tier domain.N
 	stats := &nodeChainProbeRoundStats{}
 
 	matching := 0
-	dueChains := make([]domain.Chain, 0)
+	dueCandidates := make([]domain.Chain, 0)
 	for _, chain := range light.chains {
 		if chain.Mode != domain.ChainModeNode || !chain.Enabled {
 			continue
 		}
 		landingTier := light.tierOf(chain.LandingNodeKey)
-		if landingTier == domain.NodeTierBad || landingTier != tier {
+		schedulingTier := nodeChainSchedulingTier(chain, landingTier)
+		if schedulingTier == domain.NodeTierBad || schedulingTier != tier {
 			continue
 		}
 		matching++
@@ -216,15 +267,12 @@ func (s *ProbeService) ProbeNodeChainsForTier(ctx context.Context, tier domain.N
 			stats.chainsSkippedInflight.Add(1)
 			continue
 		}
-		if !s.nodeFlights.due(chain.ID, chain.Health.CheckedAt, interval, tick, now) {
+		firstManagedProbe := chain.Managed && chain.Health.CheckedAt == nil
+		if !firstManagedProbe && !s.nodeFlights.due(chain.ID, chain.Health.CheckedAt, interval, tick, now) {
 			stats.chainsSkippedNotDue.Add(1)
 			continue
 		}
-		if len(dueChains) >= nodeChainMaxDuePerTick {
-			// Defensive cap: remaining due chains wait for a later tick.
-			continue
-		}
-		dueChains = append(dueChains, chain)
+		dueCandidates = append(dueCandidates, chain)
 	}
 
 	logRound := func(workCount int) {
@@ -253,7 +301,7 @@ func (s *ProbeService) ProbeNodeChainsForTier(ctx context.Context, tier domain.N
 		s.logNodeChainProbe(ctx, "info", "node chain tier probe round finished", attrs)
 	}
 
-	if len(dueChains) == 0 {
+	if len(dueCandidates) == 0 {
 		logRound(0)
 		return nil
 	}
@@ -264,16 +312,41 @@ func (s *ProbeService) ProbeNodeChainsForTier(ctx context.Context, tier domain.N
 	}
 	s.applyProbeConcurrency(snap.settings)
 
-	work := make([]domain.Chain, 0, len(dueChains))
-	for _, chain := range dueChains {
+	// Apply the per-tick cap only after the reference and landing filters:
+	// unreferenced explicit chains and chains whose landing is clearly
+	// unprobeable this round never consume slots, and never sit ahead of real
+	// work. The in-lock check below re-verifies the landing state.
+	referenced := make([]domain.Chain, 0, len(dueCandidates))
+	for _, chain := range dueCandidates {
 		if !snap.refs[chain.ID] {
+			continue
+		}
+		referenced = append(referenced, chain)
+	}
+	if len(referenced) == 0 {
+		logRound(0)
+		return nil
+	}
+	work := make([]domain.Chain, 0, len(referenced))
+	for _, chain := range referenced {
+		if !nodeChainLandingProbeable(chain, snap.configByKey, snap.health) {
+			stats.chainsSkippedLanding.Add(1)
 			continue
 		}
 		work = append(work, chain)
 	}
 	if len(work) == 0 {
-		logRound(0)
+		// Keep a summary row for a referenced due round whose only chains
+		// were skipped for landing reasons (matching the in-lock skip count);
+		// a truly empty round still logs at debug level only.
+		logRound(len(referenced))
 		return nil
+	}
+	if len(work) > nodeChainMaxDuePerTick {
+		sort.SliceStable(work, func(i, j int) bool {
+			return nodeChainProbeOldestFirst(work[i], work[j])
+		})
+		work = work[:nodeChainMaxDuePerTick]
 	}
 
 	concurrency := snap.settings.ProbeConcurrency
@@ -363,11 +436,12 @@ func (s *ProbeService) probeNodeChainShared(ctx context.Context, chain domain.Ch
 		interval := domain.NodeChainTierInterval(domain.NodeTierNormal)
 		tick := domain.NodeChainTierTick(domain.NodeTierNormal)
 		if mode == nodeChainProbeTier && snap != nil {
-			tier := snap.tierOf(chain.LandingNodeKey)
+			tier := nodeChainSchedulingTier(chain, snap.tierOf(chain.LandingNodeKey))
 			interval = domain.NodeChainTierInterval(tier)
 			tick = domain.NodeChainTierTick(tier)
 		}
-		st := s.nodeFlights.start(chain.ID, mode, now, interval, tick, chain.Health.CheckedAt)
+		forceDue := mode == nodeChainProbeTier && chain.Managed && chain.Health.CheckedAt == nil
+		st := s.nodeFlights.start(chain.ID, mode, now, interval, tick, chain.Health.CheckedAt, forceDue)
 		switch {
 		case st.skip == "inflight":
 			if stats != nil {
@@ -430,7 +504,7 @@ func (s *ProbeService) probeNodeChainShared(ctx context.Context, chain domain.Ch
 // snapshot. The leader alone writes candidate health, chain health and pushes
 // the incremental evaluation; waiters only read the shared result.
 func (s *ProbeService) executeNodeChainFlight(ctx context.Context, chain domain.Chain, call *nodeChainFlightCall, snap *nodeChainProbeSnapshot, mode nodeChainProbeMode, priority probePriority, stats *nodeChainProbeRoundStats) (health domain.Health, err error) {
-	interval := domain.NodeChainTierInterval(snap.tierOf(chain.LandingNodeKey))
+	interval := domain.NodeChainTierInterval(nodeChainSchedulingTier(chain, snap.tierOf(chain.LandingNodeKey)))
 	round := &nodeChainProbeRoundOutcome{}
 	defer func() {
 		cache := !isNodeChainContextError(err) && ctx.Err() == nil
@@ -536,14 +610,21 @@ func (s *ProbeService) executeNodeChainFlight(ctx context.Context, chain domain.
 // exists, is enabled and is not health-down. Degraded/stale nodes remain
 // usable, matching the node routing rule. Candidates with an unavailable hop
 // can never be selected or routed, so probing them is wasted work.
-func nodeChainCandidateHopsUsable(hops []domain.NodeKey, snap *nodeChainProbeSnapshot) bool {
+func nodeChainCandidateHopsUsable(hops []domain.NodeKey, snap *nodeChainProbeSnapshot, managed bool) bool {
 	if len(hops) == 0 {
 		return false
 	}
-	for _, key := range hops {
+	for i, key := range hops {
 		cfg, ok := snap.configByKey[key]
 		if !ok || cfg.Disabled {
 			return false
+		}
+		// A managed node-access chain keeps exploring transit paths to a
+		// landing whose direct probe is down: the landing hop only has to
+		// exist and not be disabled (checked above), while transit hops still
+		// need usable node health.
+		if managed && i == len(hops)-1 {
+			continue
 		}
 		if !snap.health.Usable(key) {
 			return false
@@ -570,24 +651,8 @@ func (s *ProbeService) probeNodeChainLocked(ctx context.Context, chain domain.Ch
 	}
 	settings := snap.settings
 	landing := chain.LandingNodeKey
-	if strings.TrimSpace(string(landing)) == "" {
-		if stats != nil {
-			stats.chainsSkippedLanding.Add(1)
-		}
-		round.advanced = true
-		return domain.Health{}, landingUnavailableError(landing)
-	}
-
-	landingCfg, found := snap.configByKey[landing]
-	if !found || landingCfg.Disabled {
-		if stats != nil {
-			stats.chainsSkippedLanding.Add(1)
-		}
-		round.advanced = true
-		return domain.Health{}, landingUnavailableError(landing)
-	}
 	nodeHealth := snap.health
-	if !nodeHealth.Usable(landing) {
+	if !nodeChainLandingProbeable(chain, snap.configByKey, nodeHealth) {
 		if stats != nil {
 			stats.chainsSkippedLanding.Add(1)
 		}
@@ -632,7 +697,7 @@ func (s *ProbeService) probeNodeChainLocked(ctx context.Context, chain domain.Ch
 	}
 	usable := make([]domain.ChainCandidate, 0, len(valid))
 	for _, cand := range valid {
-		if !nodeChainCandidateHopsUsable(cand.Hops, snap) {
+		if !nodeChainCandidateHopsUsable(cand.Hops, snap, chain.Managed) {
 			if stats != nil {
 				stats.candidatesSkipped.Add(1)
 			}
@@ -642,13 +707,13 @@ func (s *ProbeService) probeNodeChainLocked(ctx context.Context, chain domain.Ch
 	}
 
 	now := s.clock.Now()
-	staleAfter := 3 * nodeChainProbeInterval(settings)
-	tierInterval := domain.NodeChainTierInterval(snap.tierOf(landing))
+	tierInterval := domain.NodeChainTierInterval(nodeChainSchedulingTier(chain, snap.tierOf(landing)))
+	staleAfter := nodeChainSampleTTL(chain, snap.tierOf(landing))
 
 	currentPathKey := ""
 	if p, ok := s.catalog.currentNodeChainPath(chain.ID); ok {
 		currentPathKey = p
-	} else if chosen, ok := domain.SelectNodeChainCandidate(usable, oldHealth, routes, nodeHealth, landing, domain.NodeChainSelection{}, now, 0); ok {
+	} else if chosen, ok := nodeChainSelectCandidate(chain, usable, oldHealth, routes, nodeHealth, landing, domain.NodeChainSelection{}, now, 0, staleAfter); ok {
 		currentPathKey = chosen.PathKey
 	}
 	selection := selectNodeChainProbeSet(usable, oldHealth, currentPathKey, now, tierInterval, staleAfter, nodeChainMaxProbeCandidates)
@@ -669,7 +734,7 @@ func (s *ProbeService) probeNodeChainLocked(ctx context.Context, chain domain.Ch
 		round.zeroProbeCooldown = true
 		round.earliestCooldown = selection.earliestCooldown
 		round.advanced = false
-		aggregate := aggregateNodeChainHealth(candidates, oldHealth, routes, nodeHealth, landing, settings.AutoChainToleranceMS, now)
+		aggregate := aggregateNodeChainHealth(chain, candidates, oldHealth, routes, nodeHealth, settings.AutoChainToleranceMS, now, staleAfter)
 		return aggregate, nil
 	} else {
 		if stats != nil {
@@ -700,6 +765,7 @@ func (s *ProbeService) probeNodeChainLocked(ctx context.Context, chain domain.Ch
 			Kind:    ProbeTargetChainCandidate,
 			ChainID: chain.ID,
 			Tag:     tag,
+			PathKey: cand.PathKey,
 		}, opts)
 		if perr != nil {
 			if ctx.Err() != nil {
@@ -719,6 +785,18 @@ func (s *ProbeService) probeNodeChainLocked(ctx context.Context, chain domain.Ch
 		samples = append(samples, nodeProbeSample{cand: cand, outcome: outcome, at: at})
 	}
 
+	if len(selection.probes) > 0 && len(samples) == 0 {
+		// Every scheduled probe was skipped for infrastructure reasons (the
+		// candidate outbound tag is not in the active engine yet, the engine
+		// is rebuilding, or the prober failed before measuring). Nothing was
+		// measured, so do not write candidate health, mark stale or update
+		// chain health, and do not advance the tier schedule: the next tick
+		// retries instead of waiting a whole interval.
+		round.advanced = false
+		aggregate := aggregateNodeChainHealth(chain, candidates, oldHealth, routes, nodeHealth, settings.AutoChainToleranceMS, now, staleAfter)
+		return aggregate, nil
+	}
+
 	failed := 0
 	for _, sm := range samples {
 		if !sm.outcome.OK {
@@ -734,7 +812,7 @@ func (s *ProbeService) probeNodeChainLocked(ctx context.Context, chain domain.Ch
 			"total":    len(samples),
 			"failed":   failed,
 		})
-		aggregate := aggregateNodeChainHealth(candidates, oldHealth, routes, nodeHealth, landing, settings.AutoChainToleranceMS, now)
+		aggregate := aggregateNodeChainHealth(chain, candidates, oldHealth, routes, nodeHealth, settings.AutoChainToleranceMS, now, staleAfter)
 		return aggregate, nil
 	}
 
@@ -794,7 +872,7 @@ func (s *ProbeService) probeNodeChainLocked(ctx context.Context, chain domain.Ch
 		}
 	}
 
-	aggregate := aggregateNodeChainHealth(candidates, newHealth, routes, nodeHealth, landing, settings.AutoChainToleranceMS, now)
+	aggregate := aggregateNodeChainHealth(chain, candidates, newHealth, routes, nodeHealth, settings.AutoChainToleranceMS, now, staleAfter)
 	if err := s.store.SetChainHealth(ctx, chain.ID, aggregate); err != nil {
 		return domain.Health{}, mapStoreErr(err)
 	}
@@ -855,13 +933,15 @@ func markNodeCandidateStale(h domain.ChainCandidateHealth, now time.Time, staleA
 	return h
 }
 
-func aggregateNodeChainHealth(candidates []domain.ChainCandidate, healthIdx domain.PathHealthIndex, routes []domain.NodeRoute, nodeHealth domain.HealthIndex, landing domain.NodeKey, toleranceMS int, now time.Time) domain.Health {
+func aggregateNodeChainHealth(chain domain.Chain, candidates []domain.ChainCandidate, healthIdx domain.PathHealthIndex, routes []domain.NodeRoute, nodeHealth domain.HealthIndex, toleranceMS int, now time.Time, staleAfter time.Duration) domain.Health {
+	landing := chain.LandingNodeKey
 	if len(candidates) == 0 {
 		return domain.Health{State: domain.HealthUnknown, CheckedAt: &now, Source: "active"}
 	}
-	chosen, ok := domain.SelectNodeChainCandidate(
+	chosen, ok := nodeChainSelectCandidate(
+		chain,
 		candidates, healthIdx, routes, nodeHealth, landing,
-		domain.NodeChainSelection{}, now, toleranceMS,
+		domain.NodeChainSelection{}, now, toleranceMS, staleAfter,
 	)
 	if !ok {
 		return domain.Health{
@@ -891,10 +971,21 @@ func aggregateNodeChainHealth(candidates []domain.ChainCandidate, healthIdx doma
 	return out
 }
 
+// nodeChainSelectCandidate selects the best candidate of one node chain with
+// the rule of its kind: managed node-access chains use the node-access
+// availability rule (a down direct probe does not exclude the landing), while
+// explicit chains keep the strict node-chain rule.
+func nodeChainSelectCandidate(chain domain.Chain, candidates []domain.ChainCandidate, healthIdx domain.PathHealthIndex, routes []domain.NodeRoute, nodeHealth domain.HealthIndex, landing domain.NodeKey, current domain.NodeChainSelection, now time.Time, toleranceMS int, staleAfter time.Duration) (domain.ChainCandidate, bool) {
+	if chain.Managed {
+		return domain.SelectNodeAccessCandidate(candidates, healthIdx, routes, nodeHealth, landing, current, now, toleranceMS, staleAfter)
+	}
+	return domain.SelectNodeChainCandidate(candidates, healthIdx, routes, nodeHealth, landing, current, now, toleranceMS, staleAfter)
+}
+
 // nodeChainReferences returns chain IDs referenced by an entry (mode=chain's
 // chain_id) or by a specify account targeting a chain, matching BuildSpec's
 // reference collection.
-func (s *ProbeService) nodeChainReferences(ctx context.Context) (map[int64]bool, error) {
+func (s *ProbeService) nodeChainReferences(ctx context.Context, chains []domain.Chain) (map[int64]bool, error) {
 	refs := map[int64]bool{}
 	entries, err := s.store.ListEntries(ctx)
 	if err != nil {
@@ -912,6 +1003,14 @@ func (s *ProbeService) nodeChainReferences(ctx context.Context) (map[int64]bool,
 			if a.Target != nil && a.Target.Kind == domain.TargetKindChain && a.Target.ChainID != nil && *a.Target.ChainID > 0 {
 				refs[*a.Target.ChainID] = true
 			}
+		}
+	}
+	// Enabled managed node-access chains are used implicitly by ordinary
+	// entries, matching BuildSpec's reference collection. The round's light
+	// snapshot already listed every chain, so no second read is needed.
+	for _, c := range chains {
+		if c.Mode == domain.ChainModeNode && c.Enabled && c.Managed {
+			refs[c.ID] = true
 		}
 	}
 	return refs, nil

@@ -1,4 +1,9 @@
-import { MOCK_TOKEN, NODE_KEYS } from './support/fixtures';
+import {
+  FIXTURE_TIME,
+  MOCK_TOKEN,
+  NODE_KEYS,
+  accountFailoverFixture,
+} from './support/fixtures';
 import { expect, isMockMode, seedSession, test } from './support/test';
 
 /** Ports page against the mocked entries/accounts API. Mock mode only. */
@@ -168,5 +173,139 @@ test.describe('端口页', () => {
     await form.getByRole('button', { name: '保存账号' }).click();
     await expect(drawer.getByText('账号 u4 已更新')).toBeVisible();
     await expect(drawer.getByRole('listitem').last()).toContainText('节点-不可用');
+  });
+
+  test('specify 端口显示合格落地池、出口占用、服务证据与自动换绑预览', async ({
+    page,
+    mockApi,
+  }) => {
+    mockApi.entries.push({
+      ...mockApi.entries[0],
+      id: 2,
+      name: '指定入口',
+      port: 18082,
+      mode: 'specify',
+      revision: 'e-specify',
+      filter: {
+        ...mockApi.entries[0].filter,
+        required_services: ['openai'],
+      },
+      failover: { rank_by: 'latency', minimize_reuse: true },
+    });
+    mockApi.accounts = [
+      {
+        id: 1,
+        entry_id: 2,
+        username: 'alice',
+        enabled: true,
+        target: { kind: 'node', node_key: NODE_KEYS.healthy },
+        revision: 'a1',
+      },
+    ];
+    await page.reload();
+
+    const table = page.getByRole('table', { name: '端口条目列表' });
+    const entryRow = table.getByRole('row').filter({ hasText: '指定入口' });
+    await expect(entryRow).toContainText('自动换绑：延迟优先 · 分散出口');
+    await expect(entryRow).toContainText('服务 OpenAI');
+
+    await page
+      .getByRole('button', { name: '查看 指定入口 的候选节点' })
+      .click();
+    const drawer = page.getByRole('dialog', { name: '候选节点 · 指定入口' });
+    await expect(drawer).toBeVisible();
+    await expect(drawer).toContainText(
+      '3 个候选节点 · 1 个已知独立出口 · 2 个出口待确认',
+    );
+    const pool = drawer.getByRole('table', { name: '指定端口候选池' });
+    const healthyRow = pool
+      .getByRole('row')
+      .filter({ hasText: '节点-健康' });
+    await expect(healthyRow).toContainText('#1');
+    await expect(healthyRow).toContainText('88 ms');
+    await expect(healthyRow).toContainText('203.0.113.10');
+    await expect(healthyRow).toContainText('1 个账号占用');
+    await expect(healthyRow).toContainText('OpenAI 通过');
+    await expect(healthyRow).toContainText('合格');
+    // The last two nodes have no measured exit yet.
+    await expect(pool.getByRole('row').filter({ hasText: '节点-未测速' }))
+      .toContainText('待确认');
+
+    await expect(drawer).toContainText(
+      '自动换绑已启用：1 个账号（保持 1、换绑 0、超限等待 0、等待数据 0、不可用 0）',
+    );
+    await expect(drawer).toContainText('alice');
+    await expect(drawer).toContainText('保持');
+  });
+
+  test('指定账号显示自动换绑证据，并可自动挑选节点', async ({ page, mockApi }) => {
+    mockApi.entries.push({
+      ...mockApi.entries[0],
+      id: 2,
+      name: '指定入口',
+      port: 18082,
+      mode: 'specify',
+      revision: 'e-specify',
+      failover: { rank_by: 'latency', minimize_reuse: true },
+    });
+    mockApi.accounts = [
+      {
+        id: 1,
+        entry_id: 2,
+        username: 'alice',
+        enabled: true,
+        target: { kind: 'node', node_key: NODE_KEYS.healthy },
+        revision: 'a1',
+        failover: accountFailoverFixture({
+          status: 'degraded',
+          reason: 'latency_exceeded',
+          detail: '等待替补',
+          needs_retest: true,
+          missing_evidence: ['service:openai', 'quality'],
+          occupancy: 2,
+          services: [
+            {
+              service: 'openai',
+              status: 'fail',
+              fresh: true,
+              stale_reason: '',
+              checked_at: FIXTURE_TIME,
+            },
+          ],
+          last_switch: {
+            old_node_key: NODE_KEYS.t3,
+            new_node_key: NODE_KEYS.healthy,
+            reason: 'replacement_selected',
+            basis: 'latency=900>600',
+            created_at: FIXTURE_TIME,
+          },
+        }),
+      },
+    ];
+    await page.reload();
+
+    await page.getByRole('button', { name: '管理 指定入口 的账号' }).click();
+    const drawer = page.getByRole('dialog', { name: '账号管理 · 指定入口' });
+    await expect(drawer).toBeVisible();
+    await expect(drawer).toContainText('超限等待替补');
+    await expect(drawer).toContainText('待复测');
+    await expect(drawer).toContainText('缺少证据：服务 OpenAI、质量');
+    await expect(drawer).toContainText('OpenAI 失败');
+    await expect(drawer).toContainText('该出口已有 2 个账号');
+    await expect(drawer).toContainText('上次换绑：');
+    await expect(drawer).toContainText('已选出替补（replacement_selected）');
+    await expect(drawer).toContainText('依据：latency=900>600');
+
+    await drawer.getByRole('button', { name: '新建账号' }).click();
+    const form = drawer.getByRole('form', { name: '新建账号' });
+    await form.getByLabel('用户名', { exact: true }).fill('bob');
+    await form.getByRole('button', { name: '自动挑选节点' }).click();
+    await expect(
+      drawer.getByText(/账号 bob 已创建，已自动分配到 节点-健康（nk_healthy）/),
+    ).toBeVisible();
+    await expect(drawer.getByRole('listitem').last()).toContainText('节点-健康');
+    expect(
+      mockApi.accounts.find((account) => account.username === 'bob')?.target,
+    ).toEqual({ kind: 'node', node_key: NODE_KEYS.healthy });
   });
 });

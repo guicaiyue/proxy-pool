@@ -21,6 +21,33 @@ import (
 	"github.com/oapi-codegen/runtime"
 )
 
+// Defines values for AccountFailoverStatus.
+const (
+	AccountFailoverStatusDegraded    AccountFailoverStatus = "degraded"
+	AccountFailoverStatusFixed       AccountFailoverStatus = "fixed"
+	AccountFailoverStatusKeep        AccountFailoverStatus = "keep"
+	AccountFailoverStatusUnavailable AccountFailoverStatus = "unavailable"
+	AccountFailoverStatusWaitingData AccountFailoverStatus = "waiting_data"
+)
+
+// Valid indicates whether the value is a known member of the AccountFailoverStatus enum.
+func (e AccountFailoverStatus) Valid() bool {
+	switch e {
+	case AccountFailoverStatusDegraded:
+		return true
+	case AccountFailoverStatusFixed:
+		return true
+	case AccountFailoverStatusKeep:
+		return true
+	case AccountFailoverStatusUnavailable:
+		return true
+	case AccountFailoverStatusWaitingData:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ChainMode.
 const (
 	ChainModeAuto  ChainMode = "auto"
@@ -147,6 +174,54 @@ func (e EngineState) Valid() bool {
 	}
 }
 
+// Defines values for EntryCandidateServiceStaleReason.
+const (
+	EntryCandidateServiceStaleReasonEmpty       EntryCandidateServiceStaleReason = ""
+	EntryCandidateServiceStaleReasonExitChanged EntryCandidateServiceStaleReason = "exit_changed"
+	EntryCandidateServiceStaleReasonExpired     EntryCandidateServiceStaleReason = "expired"
+)
+
+// Valid indicates whether the value is a known member of the EntryCandidateServiceStaleReason enum.
+func (e EntryCandidateServiceStaleReason) Valid() bool {
+	switch e {
+	case EntryCandidateServiceStaleReasonEmpty:
+		return true
+	case EntryCandidateServiceStaleReasonExitChanged:
+		return true
+	case EntryCandidateServiceStaleReasonExpired:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for EntryCandidateServiceStatus.
+const (
+	EntryCandidateServiceStatusChallenge EntryCandidateServiceStatus = "challenge"
+	EntryCandidateServiceStatusFail      EntryCandidateServiceStatus = "fail"
+	EntryCandidateServiceStatusPass      EntryCandidateServiceStatus = "pass"
+	EntryCandidateServiceStatusUnknown   EntryCandidateServiceStatus = "unknown"
+	EntryCandidateServiceStatusWarn      EntryCandidateServiceStatus = "warn"
+)
+
+// Valid indicates whether the value is a known member of the EntryCandidateServiceStatus enum.
+func (e EntryCandidateServiceStatus) Valid() bool {
+	switch e {
+	case EntryCandidateServiceStatusChallenge:
+		return true
+	case EntryCandidateServiceStatusFail:
+		return true
+	case EntryCandidateServiceStatusPass:
+		return true
+	case EntryCandidateServiceStatusUnknown:
+		return true
+	case EntryCandidateServiceStatusWarn:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for EntryCandidatesQualitySource.
 const (
 	EntryCandidatesQualitySourceNone    EntryCandidatesQualitySource = "none"
@@ -170,22 +245,22 @@ func (e EntryCandidatesQualitySource) Valid() bool {
 
 // Defines values for EntryCandidatesQualityState.
 const (
-	NotApplicable EntryCandidatesQualityState = "not_applicable"
-	Ok            EntryCandidatesQualityState = "ok"
-	Stale         EntryCandidatesQualityState = "stale"
-	Unavailable   EntryCandidatesQualityState = "unavailable"
+	EntryCandidatesQualityStateNotApplicable EntryCandidatesQualityState = "not_applicable"
+	EntryCandidatesQualityStateOk            EntryCandidatesQualityState = "ok"
+	EntryCandidatesQualityStateStale         EntryCandidatesQualityState = "stale"
+	EntryCandidatesQualityStateUnavailable   EntryCandidatesQualityState = "unavailable"
 )
 
 // Valid indicates whether the value is a known member of the EntryCandidatesQualityState enum.
 func (e EntryCandidatesQualityState) Valid() bool {
 	switch e {
-	case NotApplicable:
+	case EntryCandidatesQualityStateNotApplicable:
 		return true
-	case Ok:
+	case EntryCandidatesQualityStateOk:
 		return true
-	case Stale:
+	case EntryCandidatesQualityStateStale:
 		return true
-	case Unavailable:
+	case EntryCandidatesQualityStateUnavailable:
 		return true
 	default:
 		return false
@@ -204,6 +279,33 @@ func (e EntryCandidatesViewSource) Valid() bool {
 	case EntryCandidatesViewSourceRuntime:
 		return true
 	case EntryCandidatesViewSourceStore:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for EntryFailoverPreviewAccountStatus.
+const (
+	EntryFailoverPreviewAccountStatusDegraded    EntryFailoverPreviewAccountStatus = "degraded"
+	EntryFailoverPreviewAccountStatusKeep        EntryFailoverPreviewAccountStatus = "keep"
+	EntryFailoverPreviewAccountStatusSwitch      EntryFailoverPreviewAccountStatus = "switch"
+	EntryFailoverPreviewAccountStatusUnavailable EntryFailoverPreviewAccountStatus = "unavailable"
+	EntryFailoverPreviewAccountStatusWaitingData EntryFailoverPreviewAccountStatus = "waiting_data"
+)
+
+// Valid indicates whether the value is a known member of the EntryFailoverPreviewAccountStatus enum.
+func (e EntryFailoverPreviewAccountStatus) Valid() bool {
+	switch e {
+	case EntryFailoverPreviewAccountStatusDegraded:
+		return true
+	case EntryFailoverPreviewAccountStatusKeep:
+		return true
+	case EntryFailoverPreviewAccountStatusSwitch:
+		return true
+	case EntryFailoverPreviewAccountStatusUnavailable:
+		return true
+	case EntryFailoverPreviewAccountStatusWaitingData:
 		return true
 	default:
 		return false
@@ -249,6 +351,30 @@ func (e EntryFilterQualityTiers) Valid() bool {
 	}
 }
 
+// Defines values for EntryFilterRequiredServices.
+const (
+	Anthropic EntryFilterRequiredServices = "anthropic"
+	Gemini    EntryFilterRequiredServices = "gemini"
+	Grok      EntryFilterRequiredServices = "grok"
+	Openai    EntryFilterRequiredServices = "openai"
+)
+
+// Valid indicates whether the value is a known member of the EntryFilterRequiredServices enum.
+func (e EntryFilterRequiredServices) Valid() bool {
+	switch e {
+	case Anthropic:
+		return true
+	case Gemini:
+		return true
+	case Grok:
+		return true
+	case Openai:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for EntryMode.
 const (
 	EntryModeChain   EntryMode = "chain"
@@ -267,6 +393,27 @@ func (e EntryMode) Valid() bool {
 	case EntryModeSpecify:
 		return true
 	case EntryModeSticky:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for FailoverRank.
+const (
+	Country FailoverRank = "country"
+	Latency FailoverRank = "latency"
+	Quality FailoverRank = "quality"
+)
+
+// Valid indicates whether the value is a known member of the FailoverRank enum.
+func (e FailoverRank) Valid() bool {
+	switch e {
+	case Country:
+		return true
+	case Latency:
+		return true
+	case Quality:
 		return true
 	default:
 		return false
@@ -408,6 +555,87 @@ func (e NetworkType) Valid() bool {
 	case NetworkTypeResidential:
 		return true
 	case NetworkTypeUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for NodeAccessViewReasonCode.
+const (
+	NodeAccessViewReasonCodeBudgetExhausted        NodeAccessViewReasonCode = "budget_exhausted"
+	NodeAccessViewReasonCodeCapExceeded            NodeAccessViewReasonCode = "cap_exceeded"
+	NodeAccessViewReasonCodeDirectFaster           NodeAccessViewReasonCode = "direct_faster"
+	NodeAccessViewReasonCodeDirectUnavailable      NodeAccessViewReasonCode = "direct_unavailable"
+	NodeAccessViewReasonCodeDirectUnmeasured       NodeAccessViewReasonCode = "direct_unmeasured"
+	NodeAccessViewReasonCodeDisabled               NodeAccessViewReasonCode = "disabled"
+	NodeAccessViewReasonCodeLandingUnavailable     NodeAccessViewReasonCode = "landing_unavailable"
+	NodeAccessViewReasonCodeNoCandidates           NodeAccessViewReasonCode = "no_candidates"
+	NodeAccessViewReasonCodeNoUsablePath           NodeAccessViewReasonCode = "no_usable_path"
+	NodeAccessViewReasonCodeNotDemanded            NodeAccessViewReasonCode = "not_demanded"
+	NodeAccessViewReasonCodePendingEngine          NodeAccessViewReasonCode = "pending_engine"
+	NodeAccessViewReasonCodeTransitFaster          NodeAccessViewReasonCode = "transit_faster"
+	NodeAccessViewReasonCodeTransitUnmeasured      NodeAccessViewReasonCode = "transit_unmeasured"
+	NodeAccessViewReasonCodeWithinToleranceOrDwell NodeAccessViewReasonCode = "within_tolerance_or_dwell"
+)
+
+// Valid indicates whether the value is a known member of the NodeAccessViewReasonCode enum.
+func (e NodeAccessViewReasonCode) Valid() bool {
+	switch e {
+	case NodeAccessViewReasonCodeBudgetExhausted:
+		return true
+	case NodeAccessViewReasonCodeCapExceeded:
+		return true
+	case NodeAccessViewReasonCodeDirectFaster:
+		return true
+	case NodeAccessViewReasonCodeDirectUnavailable:
+		return true
+	case NodeAccessViewReasonCodeDirectUnmeasured:
+		return true
+	case NodeAccessViewReasonCodeDisabled:
+		return true
+	case NodeAccessViewReasonCodeLandingUnavailable:
+		return true
+	case NodeAccessViewReasonCodeNoCandidates:
+		return true
+	case NodeAccessViewReasonCodeNoUsablePath:
+		return true
+	case NodeAccessViewReasonCodeNotDemanded:
+		return true
+	case NodeAccessViewReasonCodePendingEngine:
+		return true
+	case NodeAccessViewReasonCodeTransitFaster:
+		return true
+	case NodeAccessViewReasonCodeTransitUnmeasured:
+		return true
+	case NodeAccessViewReasonCodeWithinToleranceOrDwell:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for NodeAccessViewState.
+const (
+	NodeAccessViewStateDirect      NodeAccessViewState = "direct"
+	NodeAccessViewStateDisabled    NodeAccessViewState = "disabled"
+	NodeAccessViewStateOptimized   NodeAccessViewState = "optimized"
+	NodeAccessViewStateUnavailable NodeAccessViewState = "unavailable"
+	NodeAccessViewStateUnmeasured  NodeAccessViewState = "unmeasured"
+)
+
+// Valid indicates whether the value is a known member of the NodeAccessViewState enum.
+func (e NodeAccessViewState) Valid() bool {
+	switch e {
+	case NodeAccessViewStateDirect:
+		return true
+	case NodeAccessViewStateDisabled:
+		return true
+	case NodeAccessViewStateOptimized:
+		return true
+	case NodeAccessViewStateUnavailable:
+		return true
+	case NodeAccessViewStateUnmeasured:
 		return true
 	default:
 		return false
@@ -809,19 +1037,64 @@ func (e ListLogsParamsLevel) Valid() bool {
 
 // Account defines model for Account.
 type Account struct {
-	Enabled  bool           `json:"enabled"`
-	EntryId  int64          `json:"entry_id"`
-	Id       int64          `json:"id"`
-	Revision string         `json:"revision"`
-	Target   *AccountTarget `json:"target"`
-	Username string         `json:"username"`
+	Enabled bool  `json:"enabled"`
+	EntryId int64 `json:"entry_id"`
+
+	// Failover Server-computed failover state for specify accounts whose entry enables failover; omitted when failover does not apply.
+	Failover *AccountFailover `json:"failover"`
+	Id       int64            `json:"id"`
+	Revision string           `json:"revision"`
+	Target   *AccountTarget   `json:"target"`
+	Username string           `json:"username"`
 }
 
 // AccountCreate defines model for AccountCreate.
 type AccountCreate struct {
-	Enabled  *bool          `json:"enabled,omitempty"`
-	Target   *AccountTarget `json:"target,omitempty"`
-	Username string         `json:"username"`
+	// AutoAssign Ask the server to pick the best admitted candidate from the entry's port pool using the same admission and ranking rules as failover. Mutually exclusive with target; the server returns 422/400 validation when both are supplied.
+	AutoAssign *bool          `json:"auto_assign,omitempty"`
+	Enabled    *bool          `json:"enabled,omitempty"`
+	Target     *AccountTarget `json:"target,omitempty"`
+	Username   string         `json:"username"`
+}
+
+// AccountFailover defines model for AccountFailover.
+type AccountFailover struct {
+	AdmissionLatencyMs *int64  `json:"admission_latency_ms"`
+	Detail             *string `json:"detail,omitempty"`
+
+	// EffectiveLatencyMs Effective path latency of the currently bound node; null when unknown or stale.
+	EffectiveLatencyMs *int64                 `json:"effective_latency_ms"`
+	Enabled            bool                   `json:"enabled"`
+	ExitCountry        *string                `json:"exit_country,omitempty"`
+	ExitIp             *string                `json:"exit_ip,omitempty"`
+	LastSwitch         *AccountFailoverSwitch `json:"last_switch"`
+	MinimizeReuse      bool                   `json:"minimize_reuse"`
+	MissingEvidence    *[]string              `json:"missing_evidence,omitempty"`
+	NeedsRetest        *bool                  `json:"needs_retest,omitempty"`
+	Occupancy          *int                   `json:"occupancy,omitempty"`
+
+	// RankBy Primary ordering of replacement candidates. latency orders by effective path latency ascending; quality orders by measured quality score descending; country prefers the current exit country, then country_order, then other allowed countries.
+	RankBy        FailoverRank             `json:"rank_by"`
+	Reason        *string                  `json:"reason,omitempty"`
+	Services      *[]EntryCandidateService `json:"services,omitempty"`
+	SourceMissing *bool                    `json:"source_missing,omitempty"`
+
+	// Status Server-computed binding state: fixed (failover disabled), keep, degraded (over the delay trigger line, waiting for a replacement), waiting_data (missing evidence) or unavailable (hard condition failed, no replacement).
+	Status           AccountFailoverStatus `json:"status"`
+	TriggerLatencyMs *int64                `json:"trigger_latency_ms"`
+}
+
+// AccountFailoverStatus Server-computed binding state: fixed (failover disabled), keep, degraded (over the delay trigger line, waiting for a replacement), waiting_data (missing evidence) or unavailable (hard condition failed, no replacement).
+type AccountFailoverStatus string
+
+// AccountFailoverSwitch defines model for AccountFailoverSwitch.
+type AccountFailoverSwitch struct {
+	// Basis Selection evidence recorded with the switch.
+	Basis      *string   `json:"basis,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	NewNodeKey string    `json:"new_node_key"`
+	OldNodeKey string    `json:"old_node_key"`
+	Reason     string    `json:"reason"`
 }
 
 // AccountList defines model for AccountList.
@@ -832,6 +1105,8 @@ type AccountList struct {
 
 // AccountPatch defines model for AccountPatch.
 type AccountPatch struct {
+	// AutoAssign Ask the server to re-pick the best admitted candidate from the entry's port pool using the same admission and ranking rules as failover. Mutually exclusive with target and clear_target; the server returns 422/400 validation when combined.
+	AutoAssign  *bool          `json:"auto_assign,omitempty"`
 	ClearTarget *bool          `json:"clear_target,omitempty"`
 	Enabled     *bool          `json:"enabled,omitempty"`
 	Target      *AccountTarget `json:"target,omitempty"`
@@ -883,12 +1158,15 @@ type Chain struct {
 	Filter              *Filter    `json:"filter,omitempty"`
 	Health              Health     `json:"health"`
 
-	// Hops Fixed chains require 1..4 hops; auto and node chains expose the currently selected path and may be empty. Node-chain paths always end at landing_node_key.
+	// Hops Fixed chains require 1..4 hops; auto and node chains expose the currently selected path and may be empty. Node-chain paths always end at landing_node_key. Read-only view; candidate generation uses candidate_limit with min_hops..max_hops, and the outbound budget always reserves candidate_limit x max_hops regardless of the stored/selected hops length.
 	Hops []string `json:"hops"`
 	Id   int64    `json:"id"`
 
 	// LandingNodeKey Fixed final hop of a node chain (required for mode=node, empty for fixed/auto). Immutable after creation.
 	LandingNodeKey *string `json:"landing_node_key,omitempty"`
+
+	// Managed Read-only. True for a system-maintained managed node-access chain of an ordinary landing node. Managed chains are hidden from listChains unless include_managed=true and cannot be patched or deleted (409 conflict).
+	Managed bool `json:"managed"`
 
 	// MaxHops Defaults to 2.
 	MaxHops *int `json:"max_hops,omitempty"`
@@ -961,7 +1239,7 @@ type ChainCreate struct {
 	Enabled        *bool   `json:"enabled,omitempty"`
 	Filter         *Filter `json:"filter,omitempty"`
 
-	// Hops Required for fixed chains (1..4 hops); optional for auto chains.
+	// Hops Required for fixed chains (1..4 hops). For auto and node chains hops is a read-only selected view; input hops do not limit candidate generation and the budget reserves candidate_limit x max_hops.
 	Hops *[]string `json:"hops,omitempty"`
 
 	// LandingNodeKey Landing node of a node chain (required for mode=node). Fixed final hop; immutable after creation.
@@ -1056,6 +1334,12 @@ type DialRoute struct {
 
 	// Country Effective exit country (configured, else measured) at dial time.
 	Country string `json:"country"`
+
+	// Hops Full path actually dialed, ending at the landing node. A direct fallback is [node_key]; a transit path lists the prefix hops then the landing node.
+	Hops *[]string `json:"hops,omitempty"`
+
+	// Managed True when the connection used the transparent node-access path of an ordinary entry (random/sticky/specify node target) instead of an explicit chain.
+	Managed *bool  `json:"managed,omitempty"`
 	NodeKey string `json:"node_key"`
 	PathKey string `json:"path_key"`
 	Tag     string `json:"tag"`
@@ -1076,10 +1360,13 @@ type EngineStatus struct {
 
 // Entry defines model for Entry.
 type Entry struct {
-	CategoryId *int64         `json:"category_id"`
-	ChainId    *int64         `json:"chain_id"`
-	CreatedAt  time.Time      `json:"created_at"`
-	Enabled    bool           `json:"enabled"`
+	CategoryId *int64    `json:"category_id"`
+	ChainId    *int64    `json:"chain_id"`
+	CreatedAt  time.Time `json:"created_at"`
+	Enabled    bool      `json:"enabled"`
+
+	// Failover Automatic account failover policy for this custom port. null means failover is disabled (specify bindings stay strictly fixed).
+	Failover   *EntryFailover `json:"failover"`
 	Filter     EntryFilter    `json:"filter"`
 	Id         int64          `json:"id"`
 	ListenHost string         `json:"listen_host"`
@@ -1097,30 +1384,81 @@ type Entry struct {
 
 // EntryCandidate defines model for EntryCandidate.
 type EntryCandidate struct {
-	CheckedAt   *time.Time  `json:"checked_at"`
-	Country     string      `json:"country"`
+	CheckedAt *time.Time `json:"checked_at"`
+	Country   string     `json:"country"`
+
+	// ExitCountry Measured exit country (ISO 3166 alpha-2, lowercase) of the node; empty when unknown.
+	ExitCountry *string `json:"exit_country,omitempty"`
+
+	// ExitIp Measured exit IP of the node; empty when the node has no exit profile yet.
+	ExitIp      *string     `json:"exit_ip,omitempty"`
 	HealthState HealthState `json:"health_state"`
 
 	// IpFamily Family of the node's measured exit IP; empty when the node has no exit profile yet.
 	IpFamily string `json:"ip_family"`
 
-	// LatencyMs Last measured latency; null when the node was never measured.
+	// LatencyMs Effective path latency a new connection would use (the managed path's sample when one is selected, else the direct route); null when unknown or stale.
 	LatencyMs *int64 `json:"latency_ms"`
 	Name      string `json:"name"`
 	NodeKey   string `json:"node_key"`
+
+	// Occupancy Number of enabled accounts of this entry currently bound to the same normalized exit IP group (IPv4-mapped IPv6 collapses to IPv4).
+	Occupancy *int   `json:"occupancy,omitempty"`
 	Protocol  string `json:"protocol"`
 
 	// QualityTier Persisted quality tier of the node (1 = T1 high value, 2 = T2 normal, 3 = T3 bad); null when the node was never evaluated.
 	QualityTier *int `json:"quality_tier"`
+
+	// Services Per-service AI-entry evidence for this node, one row per listed service.
+	Services *[]EntryCandidateService `json:"services,omitempty"`
+
+	// SourceMissing True when no configured source currently provides this node (the node survives only because a binding references it).
+	SourceMissing *bool `json:"source_missing,omitempty"`
 }
+
+// EntryCandidateService defines model for EntryCandidateService.
+type EntryCandidateService struct {
+	// CheckedAt Time the stored reachability check ran; null when the node was never checked.
+	CheckedAt *time.Time `json:"checked_at"`
+
+	// Fresh True when the stored result is current for the node's present exit and within its reuse window.
+	Fresh bool `json:"fresh"`
+
+	// Service Service identifier (openai, anthropic, gemini, grok).
+	Service string `json:"service"`
+
+	// Stale True when a stored result exists but is no longer current.
+	Stale *bool `json:"stale,omitempty"`
+
+	// StaleReason Why the stored result is stale: exit_changed when the node's exit IP changed, expired when the reuse window elapsed; empty when fresh or absent.
+	StaleReason EntryCandidateServiceStaleReason `json:"stale_reason"`
+
+	// Status Last recorded AI-entry reachability status.
+	Status EntryCandidateServiceStatus `json:"status"`
+}
+
+// EntryCandidateServiceStaleReason Why the stored result is stale: exit_changed when the node's exit IP changed, expired when the reuse window elapsed; empty when fresh or absent.
+type EntryCandidateServiceStaleReason string
+
+// EntryCandidateServiceStatus Last recorded AI-entry reachability status.
+type EntryCandidateServiceStatus string
 
 // EntryCandidates defines model for EntryCandidates.
 type EntryCandidates struct {
+	// CandidateCount Number of candidate rows in items.
+	CandidateCount int `json:"candidate_count"`
+
 	// EngineChecked Only meaningful for random/sticky entries. False when the runtime could not be asked, so items rest on filter and health only.
-	EngineChecked bool             `json:"engine_checked"`
-	EntryId       int64            `json:"entry_id"`
-	GeneratedAt   time.Time        `json:"generated_at"`
-	Items         []EntryCandidate `json:"items"`
+	EngineChecked bool  `json:"engine_checked"`
+	EntryId       int64 `json:"entry_id"`
+
+	// FailoverPreview Account impact preview for a custom-port specify entry when failover is enabled; null for other entries or when failover is disabled.
+	FailoverPreview *EntryFailoverPreview `json:"failover_preview"`
+	GeneratedAt     time.Time             `json:"generated_at"`
+	Items           []EntryCandidate      `json:"items"`
+
+	// KnownExitCount Number of distinct normalized exit IPs among the candidates.
+	KnownExitCount int `json:"known_exit_count"`
 
 	// MissingOutbound Nodes that pass the filter and health checks but have no outbound in the active engine generation yet, so they cannot be dialed.
 	MissingOutbound []string                     `json:"missing_outbound"`
@@ -1132,6 +1470,9 @@ type EntryCandidates struct {
 
 	// QualityUpdatedAt Time of the last successful quality read; null when unknown.
 	QualityUpdatedAt *time.Time `json:"quality_updated_at"`
+
+	// UnknownExitCount Number of candidates whose exit IP is still unknown.
+	UnknownExitCount int `json:"unknown_exit_count"`
 
 	// ViewSource Where this view was read from. runtime = the routing state the runtime has published right now; store = the persisted snapshot used only when the runtime view cannot be read.
 	ViewSource EntryCandidatesViewSource `json:"view_source"`
@@ -1179,16 +1520,65 @@ type EntryCategoryPatch struct {
 
 // EntryCreate defines model for EntryCreate.
 type EntryCreate struct {
-	CategoryId *int64       `json:"category_id"`
-	ChainId    *int64       `json:"chain_id"`
-	Enabled    *bool        `json:"enabled,omitempty"`
-	Filter     *EntryFilter `json:"filter,omitempty"`
-	ListenHost *string      `json:"listen_host,omitempty"`
-	Mode       EntryMode    `json:"mode"`
-	Name       string       `json:"name"`
-	Port       int          `json:"port"`
-	Strategy   *Strategy    `json:"strategy,omitempty"`
+	CategoryId *int64 `json:"category_id"`
+	ChainId    *int64 `json:"chain_id"`
+	Enabled    *bool  `json:"enabled,omitempty"`
+
+	// Failover Optional automatic account failover policy. Omitted or null keeps failover disabled.
+	Failover   *EntryFailover `json:"failover"`
+	Filter     *EntryFilter   `json:"filter,omitempty"`
+	ListenHost *string        `json:"listen_host,omitempty"`
+	Mode       EntryMode      `json:"mode"`
+	Name       string         `json:"name"`
+	Port       int            `json:"port"`
+	Strategy   *Strategy      `json:"strategy,omitempty"`
 }
+
+// EntryFailover defines model for EntryFailover.
+type EntryFailover struct {
+	// CountryOrder Order-preserving ISO 3166 alpha-2 preference list for the country rank. Codes must be within the allowed countries when countries is set; excluded codes are rejected.
+	CountryOrder *[]string `json:"country_order,omitempty"`
+
+	// MinimizeReuse Prefer exits used by fewer enabled accounts of this entry before applying rank_by.
+	MinimizeReuse bool `json:"minimize_reuse"`
+
+	// RankBy Primary ordering of replacement candidates. latency orders by effective path latency ascending; quality orders by measured quality score descending; country prefers the current exit country, then country_order, then other allowed countries.
+	RankBy FailoverRank `json:"rank_by"`
+}
+
+// EntryFailoverPreview defines model for EntryFailoverPreview.
+type EntryFailoverPreview struct {
+	Accounts         []EntryFailoverPreviewAccount `json:"accounts"`
+	DegradedAccounts int                           `json:"degraded_accounts"`
+	Enabled          bool                          `json:"enabled"`
+	KeepAccounts     int                           `json:"keep_accounts"`
+	MinimizeReuse    bool                          `json:"minimize_reuse"`
+
+	// RankBy Primary ordering of replacement candidates. latency orders by effective path latency ascending; quality orders by measured quality score descending; country prefers the current exit country, then country_order, then other allowed countries.
+	RankBy              FailoverRank `json:"rank_by"`
+	SwitchAccounts      int          `json:"switch_accounts"`
+	TotalAccounts       int          `json:"total_accounts"`
+	UnavailableAccounts int          `json:"unavailable_accounts"`
+	WaitingAccounts     int          `json:"waiting_accounts"`
+}
+
+// EntryFailoverPreviewAccount defines model for EntryFailoverPreviewAccount.
+type EntryFailoverPreviewAccount struct {
+	AccountId      int64  `json:"account_id"`
+	CurrentNodeKey string `json:"current_node_key"`
+	Detail         string `json:"detail"`
+	Reason         string `json:"reason"`
+
+	// ReplacementNodeKey Admitted replacement node key when status is switch.
+	ReplacementNodeKey *string `json:"replacement_node_key,omitempty"`
+
+	// Status Would-be decision under the entry's failover policy: keep, degraded (over the trigger line, no admissible replacement), waiting_data (missing evidence), unavailable (hard condition failed with no replacement) or switch (a replacement is ready).
+	Status   EntryFailoverPreviewAccountStatus `json:"status"`
+	Username string                            `json:"username"`
+}
+
+// EntryFailoverPreviewAccountStatus Would-be decision under the entry's failover policy: keep, degraded (over the trigger line, no admissible replacement), waiting_data (missing evidence), unavailable (hard condition failed with no replacement) or switch (a replacement is ready).
+type EntryFailoverPreviewAccountStatus string
 
 // EntryFilter defines model for EntryFilter.
 type EntryFilter struct {
@@ -1206,8 +1596,11 @@ type EntryFilter struct {
 
 	// QualityTiers Entry-only quality-tier gate on the node's persisted quality state: a node is a candidate only when its evaluated tier (1 = T1 high value, 2 = T2 normal, 3 = T3 bad) is in the list. Nodes that were never evaluated carry no tier and are excluded. Unset means no tier constraint. The seeded `high_quality` system port uses `[1]`, i.e. T1 nodes only.
 	QualityTiers *[]EntryFilterQualityTiers `json:"quality_tiers,omitempty"`
-	SourceIds    []int64                    `json:"source_ids"`
-	Tags         []string                   `json:"tags"`
+
+	// RequiredServices Entry-only service gate: every listed service must have a fresh explicit pass from the AI-entry reachability check for the node's current exit. Unset or empty means no service constraint. A partial pass (for example only one of several listed services) does not satisfy the filter.
+	RequiredServices *[]EntryFilterRequiredServices `json:"required_services,omitempty"`
+	SourceIds        []int64                        `json:"source_ids"`
+	Tags             []string                       `json:"tags"`
 }
 
 // EntryFilterIpFamilies defines model for EntryFilter.IpFamilies.
@@ -1215,6 +1608,9 @@ type EntryFilterIpFamilies string
 
 // EntryFilterQualityTiers defines model for EntryFilter.QualityTiers.
 type EntryFilterQualityTiers int
+
+// EntryFilterRequiredServices defines model for EntryFilter.RequiredServices.
+type EntryFilterRequiredServices string
 
 // EntryList defines model for EntryList.
 type EntryList struct {
@@ -1228,15 +1624,18 @@ type EntryMode string
 // EntryPatch defines model for EntryPatch.
 type EntryPatch struct {
 	// CategoryId Omitted keeps the current category; explicit null clears it (uncategorized). Entries of a system category cannot be moved out.
-	CategoryId *int64       `json:"category_id"`
-	ChainId    *int64       `json:"chain_id"`
-	Enabled    *bool        `json:"enabled,omitempty"`
-	Filter     *EntryFilter `json:"filter,omitempty"`
-	ListenHost *string      `json:"listen_host,omitempty"`
-	Mode       *EntryMode   `json:"mode,omitempty"`
-	Name       *string      `json:"name,omitempty"`
-	Port       *int         `json:"port,omitempty"`
-	Strategy   *Strategy    `json:"strategy,omitempty"`
+	CategoryId *int64 `json:"category_id"`
+	ChainId    *int64 `json:"chain_id"`
+	Enabled    *bool  `json:"enabled,omitempty"`
+
+	// Failover Omitted keeps the current failover policy; explicit null disables failover (specify bindings stay strictly fixed); an object sets the policy.
+	Failover   *EntryFailover `json:"failover"`
+	Filter     *EntryFilter   `json:"filter,omitempty"`
+	ListenHost *string        `json:"listen_host,omitempty"`
+	Mode       *EntryMode     `json:"mode,omitempty"`
+	Name       *string        `json:"name,omitempty"`
+	Port       *int           `json:"port,omitempty"`
+	Strategy   *Strategy      `json:"strategy,omitempty"`
 }
 
 // Event defines model for Event.
@@ -1252,6 +1651,9 @@ type EventList struct {
 	Items     []Event `json:"items"`
 	LatestSeq int64   `json:"latest_seq"`
 }
+
+// FailoverRank Primary ordering of replacement candidates. latency orders by effective path latency ascending; quality orders by measured quality score descending; country prefers the current exit country, then country_order, then other allowed countries.
+type FailoverRank string
 
 // FieldError defines model for FieldError.
 type FieldError struct {
@@ -1387,6 +1789,83 @@ type Node struct {
 	Tags             []string    `json:"tags"`
 	Transport        Transport   `json:"transport"`
 }
+
+// NodeAccessCandidate defines model for NodeAccessCandidate.
+type NodeAccessCandidate struct {
+	Active   bool                 `json:"active"`
+	Health   ChainCandidateHealth `json:"health"`
+	Hops     []string             `json:"hops"`
+	PathKey  string               `json:"path_key"`
+	Prefix   []string             `json:"prefix"`
+	Selected bool                 `json:"selected"`
+	Slot     int                  `json:"slot"`
+}
+
+// NodeAccessPath defines model for NodeAccessPath.
+type NodeAccessPath struct {
+	CheckedAt    *time.Time `json:"checked_at"`
+	Direct       bool       `json:"direct"`
+	EwmaMs       *float32   `json:"ewma_ms"`
+	FailureCount *int       `json:"failure_count,omitempty"`
+	Hops         []string   `json:"hops"`
+	LatencyMs    *int64     `json:"latency_ms"`
+	P95Ms        *float32   `json:"p95_ms"`
+	PathKey      string     `json:"path_key"`
+
+	// Prefix Transit prefix; an empty array means the direct landing.
+	Prefix       []string `json:"prefix"`
+	SampleCount  *int     `json:"sample_count,omitempty"`
+	Selected     *bool    `json:"selected,omitempty"`
+	Source       *string  `json:"source,omitempty"`
+	Stale        *bool    `json:"stale,omitempty"`
+	State        *string  `json:"state,omitempty"`
+	SuccessCount *int     `json:"success_count,omitempty"`
+}
+
+// NodeAccessView defines model for NodeAccessView.
+type NodeAccessView struct {
+	Candidates          []NodeAccessCandidate `json:"candidates"`
+	CandidatesUpdatedAt *time.Time            `json:"candidates_updated_at"`
+	ChainEnabled        *bool                 `json:"chain_enabled,omitempty"`
+
+	// ChainId ID of the managed node-access chain, null when none exists.
+	ChainId *int64 `json:"chain_id"`
+
+	// Current The path a new connection would use right now, as reported by the runtime's current selection state (or the same pure selection function when the runtime has not evaluated it yet). Null when no managed path is selected.
+	Current *NodeAccessPath `json:"current"`
+
+	// Demand True when the landing is demanded by an enabled specify account node target or recently used by ordinary entry traffic.
+	Demand bool `json:"demand"`
+
+	// Detail Human-readable Chinese explanation of the state and reason.
+	Detail *string `json:"detail,omitempty"`
+
+	// Direct Measurement of the direct candidate path (hops=[landing]).
+	Direct *NodeAccessPath `json:"direct"`
+
+	// GainMs direct baseline latency minus current path latency, computed only when both carry a valid end-to-end sample with the same measure (EWMA when positive, otherwise latency_ms); null otherwise.
+	GainMs      *float32 `json:"gain_ms"`
+	GainPercent *float32 `json:"gain_percent"`
+
+	// Managed Whether a managed node-access chain exists for this node.
+	Managed *bool `json:"managed,omitempty"`
+
+	// MeasuredAt When the current path was last measured.
+	MeasuredAt *time.Time `json:"measured_at"`
+	NodeKey    string     `json:"node_key"`
+
+	// ReasonCode Why the view is in its state: transit_faster / direct_unavailable (optimized through transit), direct_faster / direct_unmeasured / transit_unmeasured / within_tolerance_or_dwell (direct or transit kept), pending_engine (engine build or candidate outbound tags not ready), not_demanded (no managed chain and no demand), no_candidates, cap_exceeded / budget_exhausted (managed-chain cap or shared outbound budget), landing_unavailable / no_usable_path (unavailable), disabled.
+	ReasonCode NodeAccessViewReasonCode `json:"reason_code"`
+
+	// State optimized: the current new-connection path uses a transit prefix. direct: the current path is the direct landing. unmeasured: no usable path measurement yet (for example not demanded and never probed). unavailable: no usable path and the direct landing is down. disabled: the node is disabled.
+	State NodeAccessViewState `json:"state"`
+}
+
+// NodeAccessViewReasonCode Why the view is in its state: transit_faster / direct_unavailable (optimized through transit), direct_faster / direct_unmeasured / transit_unmeasured / within_tolerance_or_dwell (direct or transit kept), pending_engine (engine build or candidate outbound tags not ready), not_demanded (no managed chain and no demand), no_candidates, cap_exceeded / budget_exhausted (managed-chain cap or shared outbound budget), landing_unavailable / no_usable_path (unavailable), disabled.
+type NodeAccessViewReasonCode string
+
+// NodeAccessViewState optimized: the current new-connection path uses a transit prefix. direct: the current path is the direct landing. unmeasured: no usable path measurement yet (for example not demanded and never probed). unavailable: no usable path and the direct landing is down. disabled: the node is disabled.
+type NodeAccessViewState string
 
 // NodeBase defines model for NodeBase.
 type NodeBase struct {
@@ -1942,6 +2421,9 @@ type ListChainsParams struct {
 	Cursor         *Cursor               `form:"cursor,omitempty" json:"cursor,omitempty"`
 	Mode           *ListChainsParamsMode `form:"mode,omitempty" json:"mode,omitempty"`
 	LandingNodeKey *string               `form:"landing_node_key,omitempty" json:"landing_node_key,omitempty"`
+
+	// IncludeManaged Include system-maintained managed node-access chains. Default false: only explicit chains are listed.
+	IncludeManaged *bool `form:"include_managed,omitempty" json:"include_managed,omitempty"`
 }
 
 // ListChainsParamsMode defines parameters for ListChains.
@@ -2328,6 +2810,9 @@ type ServerInterface interface {
 	// PatchNode Update node disabled/tags/note/country
 	// (PATCH /api/v1/nodes/{key})
 	PatchNode(w http.ResponseWriter, r *http.Request, key string, params PatchNodeParams)
+	// GetNodeAccess Get the automatic path optimization view of one landing node
+	// (GET /api/v1/nodes/{key}/access)
+	GetNodeAccess(w http.ResponseWriter, r *http.Request, key string)
 	// ProbeNode Probe one node (202 Operation)
 	// (POST /api/v1/nodes/{key}/probe)
 	ProbeNode(w http.ResponseWriter, r *http.Request, key string, params ProbeNodeParams)
@@ -2488,6 +2973,19 @@ func (siw *ServerInterfaceWrapper) ListChains(w http.ResponseWriter, r *http.Req
 			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "landing_node_key"})
 		} else {
 			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "landing_node_key", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "include_managed" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "include_managed", r.URL.Query(), &params.IncludeManaged, runtime.BindQueryParameterOptions{Type: "boolean", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "include_managed"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "include_managed", Err: err})
 		}
 		return
 	}
@@ -4040,6 +4538,32 @@ func (siw *ServerInterfaceWrapper) PatchNode(w http.ResponseWriter, r *http.Requ
 	handler.ServeHTTP(w, r)
 }
 
+// GetNodeAccess operation middleware
+func (siw *ServerInterfaceWrapper) GetNodeAccess(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "key" -------------
+	var key string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "key", r.PathValue("key"), &key, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "key", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetNodeAccess(w, r, key)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // ProbeNode operation middleware
 func (siw *ServerInterfaceWrapper) ProbeNode(w http.ResponseWriter, r *http.Request) {
 
@@ -5094,6 +5618,7 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodPatch+" "+options.BaseURL+"/api/v1/nodes/{key}", wrapper.PatchNode)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/api/v1/nodes/{key}/probe", wrapper.ProbeNode)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/v1/nodes/{key}/profile", wrapper.GetNodeProfile)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/v1/nodes/{key}/access", wrapper.GetNodeAccess)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/v1/nodes/{key}/reachability", wrapper.GetNodeReachability)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/api/v1/nodes/{key}/reachability-check", wrapper.CheckNodeReachability)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/v1/entry-categories", wrapper.ListEntryCategories)
@@ -5138,216 +5663,272 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 // const string: with thousands of chunks the chained `+` fold is several
 // times slower for the Go compiler than parsing a slice literal.
 var swaggerSpec = []string{
-	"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",
+	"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",
 }
 
 // decodeSpec returns the embedded OpenAPI spec as raw JSON bytes,

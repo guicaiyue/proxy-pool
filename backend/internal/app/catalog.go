@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
@@ -57,6 +58,15 @@ type CatalogService struct {
 	engine      EngineRuntime
 	engineSvc   *EngineService
 	nodeFlights *nodeChainProbeCoordinator
+	// failover is woken asynchronously after a publication or state push so
+	// allocation decisions run against the newly published runtime state. It is
+	// never called synchronously while publishMu is held.
+	failover *FailoverService
+	// failoverRelevant records whether the last published policy contains any
+	// failover-managed specify entry. notifyFailover only wakes the allocation
+	// pass when it does, so catalogs without failover never pay for (or race
+	// tests with) an asynchronous store read after every publication.
+	failoverRelevant atomic.Bool
 
 	// publishMu serializes every policy publication: reading the policy and
 	// handing that read to the runtime (SetPolicy + recordExitSnapshot) happen
@@ -290,12 +300,20 @@ func (c *CatalogService) populateAutoChainView(ctx context.Context, chains []dom
 	if err != nil {
 		return mapStoreErr(err)
 	}
+	now := c.clock.Now()
+	autoStaleAfter := 3 * nodeChainProbeInterval(settings)
+	nodeStaleAfter := nodeChainSampleTTLs(ctx, c.store, chains)
 	for i := range chains {
 		switch chains[i].Mode {
 		case domain.ChainModeAuto:
-			chains[i].Hops = selectAutoChainHops(chains[i].Candidates, pathHealthFromCandidates(chains[i].Candidates), routes, health, settings.AutoChainToleranceMS)
+			chains[i].Hops = selectAutoChainHopsAt(chains[i].Candidates, pathHealthFromCandidates(chains[i].Candidates), routes, health, now, settings.AutoChainToleranceMS, autoStaleAfter)
 		case domain.ChainModeNode:
-			chains[i].Hops = selectNodeChainHops(chains[i].Candidates, pathHealthFromCandidates(chains[i].Candidates), routes, health, settings.AutoChainToleranceMS)
+			staleAfter := nodeStaleAfter[chains[i].ID]
+			if chains[i].Managed {
+				chains[i].Hops = selectNodeAccessHopsAt(chains[i].Candidates, pathHealthFromCandidates(chains[i].Candidates), routes, health, now, settings.AutoChainToleranceMS, staleAfter)
+			} else {
+				chains[i].Hops = selectNodeChainHopsAt(chains[i].Candidates, pathHealthFromCandidates(chains[i].Candidates), routes, health, now, settings.AutoChainToleranceMS, staleAfter)
+			}
 		default:
 			continue
 		}
@@ -376,6 +394,7 @@ func (c *CatalogService) Refresh(ctx context.Context) error {
 		_, reconcileErr = c.engineSvc.reconcile(ctx, false)
 	}
 	c.evaluateNodeChainSelectionsForStore(ctx)
+	c.notifyFailover()
 	// Only build/apply failures fail a refresh: they mean the runtime is not
 	// carrying the new catalog.
 	return reconcileErr
@@ -388,6 +407,16 @@ func (c *CatalogService) HealthSummary(ctx context.Context) (domain.HealthCounts
 		return domain.HealthCounts{}, mapStoreErr(err)
 	}
 	return domain.SummarizeHealth(idx), nil
+}
+
+// notifyFailover wakes the allocation pass after a policy/health/quality/path
+// publication. The pass is asynchronous and coalesced; it takes its own locks,
+// and its own PublishPolicy call comes back here as a no-op pass once there is
+// no switch left to commit.
+func (c *CatalogService) notifyFailover() {
+	if c != nil && c.failover != nil && c.failoverRelevant.Load() {
+		c.failover.MaybeReconcileAsync()
+	}
 }
 
 // PushHealth publishes the current health index, the quality index and the
@@ -407,6 +436,7 @@ func (c *CatalogService) PushHealth(ctx context.Context) error {
 	healthErr := c.pushHealth(ctx)
 	qualityErr := c.pushQuality(ctx)
 	pathErr := c.pushPathHealthState(ctx, true)
+	c.notifyFailover()
 	return errors.Join(healthErr, qualityErr, pathErr)
 }
 
@@ -589,6 +619,14 @@ func (c *CatalogService) publishCurrentPolicy(ctx context.Context) error {
 	}
 	c.engine.SetPolicy(snap)
 	c.recordExitSnapshot(snap)
+	relevant := false
+	for _, e := range snap.Entries {
+		if e.Enabled && e.Mode == domain.EntryModeSpecify && e.SystemSlot == "" && e.ChainID == nil && e.Failover != nil {
+			relevant = true
+			break
+		}
+	}
+	c.failoverRelevant.Store(relevant)
 	return nil
 }
 
@@ -601,6 +639,7 @@ func (c *CatalogService) PublishPolicy(ctx context.Context) error {
 		return err
 	}
 	_ = c.pushPathHealthState(ctx, true)
+	c.notifyFailover()
 	return nil
 }
 
@@ -734,7 +773,9 @@ func (c *CatalogService) PushPathHealth(ctx context.Context) error {
 	if c.engine == nil {
 		return nil
 	}
-	return c.pushAutoChainRuntimeState(ctx)
+	err := c.pushAutoChainRuntimeState(ctx)
+	c.notifyFailover()
+	return err
 }
 
 // PushNodeChainPathHealth publishes one node chain's candidate health to the
@@ -804,6 +845,9 @@ func (c *CatalogService) pushAutoChainRuntimeStateWithEval(ctx context.Context, 
 		if setter, ok := c.engine.(AutoChainToleranceSetter); ok {
 			setter.SetAutoChainTolerance(settings.AutoChainToleranceMS)
 		}
+		if setter, ok := c.engine.(CandidateSampleTTLSetter); ok {
+			setter.SetCandidateSampleTTL(3 * nodeChainProbeInterval(settings))
+		}
 	}
 	// Ask the runtime to re-evaluate node-chain selection after the new policy,
 	// health and path health are visible. Only real transitions publish events.
@@ -851,7 +895,14 @@ func (c *CatalogService) NodeChainHops(ctx context.Context, chainID int64) ([]do
 	if err != nil {
 		return nil, true
 	}
-	hops := selectNodeChainHops(candidates, pathHealthFromCandidates(candidates), nodeRoutesFromConfigs(configs), health, settings.AutoChainToleranceMS)
+	var hops []domain.NodeKey
+	now := c.clock.Now()
+	staleAfter := nodeChainSampleTTLs(ctx, c.store, []domain.Chain{chain})[chain.ID]
+	if chain.Managed {
+		hops = selectNodeAccessHopsAt(candidates, pathHealthFromCandidates(candidates), nodeRoutesFromConfigs(configs), health, now, settings.AutoChainToleranceMS, staleAfter)
+	} else {
+		hops = selectNodeChainHopsAt(candidates, pathHealthFromCandidates(candidates), nodeRoutesFromConfigs(configs), health, now, settings.AutoChainToleranceMS, staleAfter)
+	}
 	return hops, true
 }
 

@@ -120,7 +120,7 @@ func (s *ProbeService) probeAutoChainLocked(ctx context.Context, chain domain.Ch
 		return domain.Health{}, mapStoreErr(err)
 	}
 	routes := nodeRoutesFromConfigs(configs)
-	oldSelection := selectAutoChainForEvent(candidates, oldHealth, routes, nodeHealth, settings.AutoChainToleranceMS)
+	oldSelection := selectAutoChainForEvent(candidates, oldHealth, routes, nodeHealth, settings.AutoChainToleranceMS, s.clock.Now(), 3*nodeChainProbeInterval(settings))
 
 	// Candidate measurements use the chain's probe_url (or only the first global
 	// target when it is empty) and skip the extra exit-profile request.
@@ -164,6 +164,7 @@ func (s *ProbeService) probeAutoChainLocked(ctx context.Context, chain domain.Ch
 				Kind:    ProbeTargetChainCandidate,
 				ChainID: chain.ID,
 				Tag:     tag,
+				PathKey: cand.PathKey,
 			}, opts)
 		}(i)
 	}
@@ -193,8 +194,8 @@ func (s *ProbeService) probeAutoChainLocked(ctx context.Context, chain domain.Ch
 	if err != nil {
 		return domain.Health{}, mapStoreErr(err)
 	}
-	newSelection := selectAutoChainForEvent(candidates, healthIdx, routes, nodeHealth, settings.AutoChainToleranceMS)
-	aggregate := aggregateAutoChainHealth(candidates, healthIdx, routes, nodeHealth, settings.AutoChainToleranceMS, now)
+	newSelection := selectAutoChainForEvent(candidates, healthIdx, routes, nodeHealth, settings.AutoChainToleranceMS, now, 3*nodeChainProbeInterval(settings))
+	aggregate := aggregateAutoChainHealth(candidates, healthIdx, routes, nodeHealth, settings.AutoChainToleranceMS, now, 3*nodeChainProbeInterval(settings))
 	if err := s.store.SetChainHealth(ctx, chain.ID, aggregate); err != nil {
 		return domain.Health{}, mapStoreErr(err)
 	}
@@ -225,8 +226,8 @@ type autoChainEventSelection struct {
 	State   string
 }
 
-func selectAutoChainForEvent(candidates []domain.ChainCandidate, healthIdx domain.PathHealthIndex, routes []domain.NodeRoute, nodeHealth domain.HealthIndex, toleranceMS int) autoChainEventSelection {
-	chosen, ok := domain.PickAutoChainCandidate(candidates, healthIdx, routes, nodeHealth, "", toleranceMS)
+func selectAutoChainForEvent(candidates []domain.ChainCandidate, healthIdx domain.PathHealthIndex, routes []domain.NodeRoute, nodeHealth domain.HealthIndex, toleranceMS int, now time.Time, staleAfter time.Duration) autoChainEventSelection {
+	chosen, ok := domain.PickAutoChainCandidateAt(candidates, healthIdx, routes, nodeHealth, "", toleranceMS, now, staleAfter)
 	if !ok {
 		return autoChainEventSelection{State: "unavailable", Hops: []domain.NodeKey{}}
 	}
@@ -303,11 +304,11 @@ func applyChainCandidateProbe(old domain.ChainCandidateHealth, outcome ProbeOutc
 	return h
 }
 
-func aggregateAutoChainHealth(candidates []domain.ChainCandidate, healthIdx domain.PathHealthIndex, routes []domain.NodeRoute, nodeHealth domain.HealthIndex, toleranceMS int, now time.Time) domain.Health {
+func aggregateAutoChainHealth(candidates []domain.ChainCandidate, healthIdx domain.PathHealthIndex, routes []domain.NodeRoute, nodeHealth domain.HealthIndex, toleranceMS int, now time.Time, staleAfter time.Duration) domain.Health {
 	if len(candidates) == 0 {
 		return domain.Health{State: domain.HealthUnknown, CheckedAt: &now, Source: "active"}
 	}
-	chosen, ok := domain.PickAutoChainCandidate(candidates, healthIdx, routes, nodeHealth, "", toleranceMS)
+	chosen, ok := domain.PickAutoChainCandidateAt(candidates, healthIdx, routes, nodeHealth, "", toleranceMS, now, staleAfter)
 	if !ok {
 		return domain.Health{
 			State:     domain.HealthDown,

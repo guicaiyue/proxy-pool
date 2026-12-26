@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"testing"
+	"time"
 
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
@@ -29,9 +30,10 @@ func TestDecideHonoursEntryLatencyGate(t *testing.T) {
 
 	fast := int64(120)
 	slow := int64(800)
+	checkedAt := time.Now()
 	m.SetHealth(domain.HealthIndex{
-		"nk_fast":       {State: domain.HealthHealthy, LatencyMS: &fast},
-		"nk_slow":       {State: domain.HealthHealthy, LatencyMS: &slow},
+		"nk_fast":       {State: domain.HealthHealthy, LatencyMS: &fast, CheckedAt: &checkedAt},
+		"nk_slow":       {State: domain.HealthHealthy, LatencyMS: &slow, CheckedAt: &checkedAt},
 		"nk_unmeasured": {State: domain.HealthUnknown},
 	})
 	for i := 0; i < 8; i++ {
@@ -47,7 +49,7 @@ func TestDecideHonoursEntryLatencyGate(t *testing.T) {
 	// Only unmeasured/slow nodes: the entry has no candidate instead of
 	// silently falling back to a slow node.
 	m.SetHealth(domain.HealthIndex{
-		"nk_slow":       {State: domain.HealthHealthy, LatencyMS: &slow},
+		"nk_slow":       {State: domain.HealthHealthy, LatencyMS: &slow, CheckedAt: &checkedAt},
 		"nk_unmeasured": {State: domain.HealthUnknown},
 	})
 	if _, err := m.Decide(1, ""); err == nil {

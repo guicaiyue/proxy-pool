@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"testing"
+	"time"
 
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
@@ -102,10 +103,11 @@ func TestDecideHonoursQualityTierAxis(t *testing.T) {
 	applyBase(t, m, "nk_t1", "nk_t2", "nk_unevaluated")
 
 	fast := int64(100)
+	checkedAt := time.Now()
 	healthy := domain.HealthIndex{
-		"nk_t1":          {State: domain.HealthHealthy, LatencyMS: &fast},
-		"nk_t2":          {State: domain.HealthHealthy, LatencyMS: &fast},
-		"nk_unevaluated": {State: domain.HealthHealthy, LatencyMS: &fast},
+		"nk_t1":          {State: domain.HealthHealthy, LatencyMS: &fast, CheckedAt: &checkedAt},
+		"nk_t2":          {State: domain.HealthHealthy, LatencyMS: &fast, CheckedAt: &checkedAt},
+		"nk_unevaluated": {State: domain.HealthHealthy, LatencyMS: &fast, CheckedAt: &checkedAt},
 	}
 	limit := domain.SystemCategoryHighQualityMS
 	m.SetHealth(healthy)

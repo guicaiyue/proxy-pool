@@ -2,6 +2,7 @@ import { type QueryClient, queryOptions } from '@tanstack/react-query';
 import {
   fetchChainCandidates,
   fetchLandingChains,
+  fetchNodeAccess,
   fetchNodeProfile,
   fetchNodeReachability,
   fetchNodeStatus,
@@ -19,6 +20,9 @@ export const nodeQueryKeys = {
   profile: (key: string) => ['nodes', 'profile', key] as const,
   check: (key: string) => ['nodes', 'check', key] as const,
   reachability: (key: string) => ['nodes', 'reachability', key] as const,
+  /** Prefix of every node-access query; invalidate to refresh all mounted views. */
+  accessAll: ['nodes', 'access'] as const,
+  access: (key: string) => ['nodes', 'access', key] as const,
   landingChains: (key: string) => ['nodes', 'landing-chains', key] as const,
   chainCandidates: (chainId: number) => ['nodes', 'chain-candidates', chainId] as const,
 };
@@ -66,6 +70,22 @@ export function nodeChainCandidatesQueryOptions(chainId: number) {
     queryKey: nodeQueryKeys.chainCandidates(chainId),
     queryFn: () => fetchChainCandidates(chainId),
     staleTime: 10_000,
+  });
+}
+
+/**
+ * Automatic path optimization for one landing node. SSE events refresh this
+ * key with an explicit cancel+refetch (so an in-flight stale GET cannot
+ * overwrite the event's result). When no event arrives, the active query (an
+ * open node drawer) refetches every 15s; unmounting stops the interval.
+ */
+export function nodeAccessQueryOptions(key: string) {
+  return queryOptions({
+    queryKey: nodeQueryKeys.access(key),
+    queryFn: ({ signal }) => fetchNodeAccess(key, signal),
+    staleTime: 15_000,
+    refetchInterval: 15_000,
+    enabled: key !== '',
   });
 }
 

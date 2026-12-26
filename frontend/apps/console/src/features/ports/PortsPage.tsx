@@ -24,6 +24,8 @@ import {
   STRATEGY_LABELS,
   chainModeLabel,
   chainModeOf,
+  failoverRankLabel,
+  requiredServiceLabel,
 } from './labels';
 import { EntryFormDialog, type EntryFormPreset } from './EntryFormDialog';
 import { AccountsDrawer } from './AccountsDrawer';
@@ -80,6 +82,10 @@ function formatFilterSummary(filter: EntryFilter): string {
     parts.push(
       `质量 ${tiers.map((tier) => TIER_LABELS[tier] ?? `T${tier}`).join('/')}`,
     );
+  }
+  const services = filter.required_services ?? [];
+  if (services.length > 0) {
+    parts.push(`服务 ${services.map(requiredServiceLabel).join('/')}`);
   }
   return parts.length > 0 ? parts.join(' · ') : '未过滤（全部候选）';
 }
@@ -483,9 +489,26 @@ export function PortsPage() {
                             {STRATEGY_LABELS[entry.strategy]}
                           </div>
                         ) : null}
+                        {entry.mode === 'specify' ? (
+                          <div className="mt-1 text-xs text-text-muted">
+                            {entry.failover
+                              ? `自动换绑：${failoverRankLabel(entry.failover.rank_by)}${
+                                  entry.failover.minimize_reuse
+                                    ? ' · 分散出口'
+                                    : ''
+                                }${
+                                  (entry.failover.country_order ?? []).length > 0
+                                    ? ` · 国家顺序 ${(entry.failover.country_order ?? []).join('>')}`
+                                    : ''
+                                }`
+                              : '自动换绑：未启用（严格固定）'}
+                          </div>
+                        ) : null}
                       </td>
                       <td className="max-w-[16rem] px-4 py-3 text-xs text-text-muted">
-                        {entry.mode === 'random' || entry.mode === 'sticky'
+                        {entry.mode === 'random' ||
+                        entry.mode === 'sticky' ||
+                        entry.mode === 'specify'
                           ? formatFilterSummary(entry.filter)
                           : '—'}
                       </td>

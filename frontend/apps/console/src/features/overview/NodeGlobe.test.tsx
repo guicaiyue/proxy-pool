@@ -119,6 +119,7 @@ describe('NodeGlobe', () => {
             name: '链 A',
             enabled: true,
             hops: ['nk_tokyo', 'nk_japan'],
+            managed: false,
             revision: 'c1',
             health: {
               state: 'healthy',

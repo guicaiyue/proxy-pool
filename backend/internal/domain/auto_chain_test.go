@@ -371,3 +371,25 @@ func TestSettingsAutoChainProbeInterval(t *testing.T) {
 		}
 	}
 }
+
+// TestPickAutoChainCandidateAtSharesSampleFreshness keeps auto-chain selection
+// on the same recent-success rule as node access: an aged healthy sample is
+// not trusted as measured evidence, so a fresh slower candidate wins; with a
+// fresh fast sample the fast candidate wins again.
+func TestPickAutoChainCandidateAtSharesSampleFreshness(t *testing.T) {
+	now := time.Unix(6000, 0).UTC()
+	const maxAge = 15 * time.Minute
+	routes := []NodeRoute{{Key: "nk_a"}}
+	candidates := []ChainCandidate{autoCandidate(0, "a"), autoCandidate(1, "b")}
+	old := now.Add(-24 * time.Hour)
+	aged := healthySample(10, old)
+	fresh := healthySample(100, now)
+	got, ok := PickAutoChainCandidateAt(candidates, PathHealthIndex{"a": aged, "b": fresh}, routes, HealthIndex{}, "", 50, now, maxAge)
+	if !ok || got.PathKey != "b" {
+		t.Fatalf("aged sample chosen: got %+v, ok=%v, want fresh b", got, ok)
+	}
+	got, ok = PickAutoChainCandidateAt(candidates, PathHealthIndex{"a": healthySample(10, now), "b": fresh}, routes, HealthIndex{}, "", 50, now, maxAge)
+	if !ok || got.PathKey != "a" {
+		t.Fatalf("fresh faster sample lost: got %+v, ok=%v, want a", got, ok)
+	}
+}

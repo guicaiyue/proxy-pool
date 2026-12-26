@@ -48,11 +48,6 @@ func connectionToGen(c domain.Connection) gen.Connection {
 	if !state.Valid() {
 		state = gen.Active
 	}
-	var chainID *int64
-	if c.Route.ChainID > 0 {
-		v := c.Route.ChainID
-		chainID = &v
-	}
 	return gen.Connection{
 		Id:         int64(c.ID),
 		EntryId:    c.EntryID,
@@ -63,18 +58,37 @@ func connectionToGen(c domain.Connection) gen.Connection {
 		Network:    c.Network,
 		Host:       c.Host,
 		Port:       int(c.Port),
-		Route: gen.DialRoute{
-			NodeKey: string(c.Route.NodeKey),
-			ChainId: chainID,
-			PathKey: c.Route.PathKey,
-			Tag:     c.Route.Tag,
-			Country: c.Route.Country,
-		},
-		State:     state,
-		Error:     c.Error,
-		StartedAt: c.StartedAt,
-		ClosedAt:  c.ClosedAt,
-		BytesUp:   c.BytesUp,
-		BytesDown: c.BytesDown,
+		Route:      dialRouteToGen(c.Route),
+		State:      state,
+		Error:      c.Error,
+		StartedAt:  c.StartedAt,
+		ClosedAt:   c.ClosedAt,
+		BytesUp:    c.BytesUp,
+		BytesDown:  c.BytesDown,
 	}
+}
+
+func dialRouteToGen(r domain.DialRoute) gen.DialRoute {
+	out := gen.DialRoute{
+		NodeKey: string(r.NodeKey),
+		PathKey: r.PathKey,
+		Tag:     r.Tag,
+		Country: r.Country,
+	}
+	if r.ChainID > 0 {
+		v := r.ChainID
+		out.ChainId = &v
+	}
+	if r.Managed {
+		v := true
+		out.Managed = &v
+	}
+	if len(r.Hops) > 0 {
+		hops := make([]string, 0, len(r.Hops))
+		for _, h := range r.Hops {
+			hops = append(hops, string(h))
+		}
+		out.Hops = &hops
+	}
+	return out
 }

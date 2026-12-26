@@ -28,6 +28,13 @@ type DialRoute struct {
 	PathKey string
 	Tag     string
 	Country string
+	// Managed is true when the connection used the transparent node-access
+	// path of an ordinary entry (random/sticky/specify node target) instead of
+	// an explicitly referenced chain.
+	Managed bool
+	// Hops is the full path actually dialed: [landing] for a direct fallback
+	// or the selected node-access candidate's hops.
+	Hops []NodeKey
 }
 
 // Connection is one accepted entry connection as observed by the entry

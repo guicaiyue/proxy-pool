@@ -166,7 +166,7 @@ func TestProbeReachabilityTargetPassesAndSendsOneAnonymousRequest(t *testing.T) 
 		t.Fatalf("dialer provider calls = %d, want 1", provider.calls())
 	}
 	target := provider.lastTarget()
-	if target.Kind != app.ProbeTargetNode || target.NodeKey != "nk_a" {
+	if target.Kind != app.ProbeTargetNodeAccess || target.NodeKey != "nk_a" {
 		t.Errorf("probe target = %+v, want node nk_a", target)
 	}
 }
@@ -516,5 +516,85 @@ func TestProbeReachabilityTargetRejectsInvalidInput(t *testing.T) {
 	}
 	if item.Status != domain.ReachabilityPass {
 		t.Fatalf("empty method status = %q (message %q)", item.Status, item.Message)
+	}
+}
+
+// TestProbeReachabilityTargetLocalPolicyRefusalIsError: a local policy/outbound
+// refusal (disabled node or no effective local path) must stay a coded
+// target_unavailable error so the batch can stop and the last persisted result
+// is preserved. It is never downgraded to a per-target fail item; ordinary
+// network errors remain fail items (covered above).
+func TestProbeReachabilityTargetLocalPolicyRefusalIsError(t *testing.T) {
+	local := app.NewError(app.CodeTargetUnavailable, "landing node unavailable")
+	cases := []struct {
+		name     string
+		provider *reachabilityProvider
+	}{
+		{
+			name: "dial refused by local policy",
+			provider: &reachabilityProvider{
+				dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+					return nil, local
+				},
+			},
+		},
+		{
+			name:     "dialer provider refused locally",
+			provider: &reachabilityProvider{err: local},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &Prober{Dialers: tc.provider}
+			item, err := p.ProbeReachabilityTarget(context.Background(), "nk_a",
+				reachabilityTargetFor("openai", "https://api.openai.com/v1/models"))
+			if err == nil {
+				t.Fatalf("local refusal returned a fail item instead of an error: %+v", item)
+			}
+			if code, _ := app.CodeOf(err); code != app.CodeTargetUnavailable {
+				t.Fatalf("err code = %q, want %q (err=%v)", code, app.CodeTargetUnavailable, err)
+			}
+			if item.Target != "openai" {
+				t.Fatalf("item target = %q, want openai", item.Target)
+			}
+		})
+	}
+}
+
+// TestProbeReachabilityTargetDialStopsWithProbeContext: net/http dials with
+// context.WithoutCancel(requestCtx), so binding DialContext to its transport
+// context would let a dial outlive the probe's timeout/cancellation. The probe
+// owns this independent request; its dial must stop when pctx ends.
+func TestProbeReachabilityTargetDialStopsWithProbeContext(t *testing.T) {
+	started := make(chan struct{})
+	exited := make(chan struct{})
+	provider := &reachabilityProvider{
+		dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			close(started)
+			<-ctx.Done()
+			close(exited)
+			return nil, ctx.Err()
+		},
+	}
+	p := &Prober{Dialers: provider}
+	target := reachabilityTargetFor("openai", "https://api.openai.com/v1/models")
+	target.TimeoutMS = 50
+	target.HeaderTimeoutMS = 50
+	item, err := p.ProbeReachabilityTarget(context.Background(), "nk_a", target)
+	if err != nil {
+		t.Fatalf("probe returned unexpected error: %v", err)
+	}
+	select {
+	case <-started:
+	default:
+		t.Fatal("dial never started")
+	}
+	select {
+	case <-exited:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("dial did not stop when the probe context timed out")
+	}
+	if item.Status != domain.ReachabilityFail {
+		t.Fatalf("timeout item status = %q, want fail", item.Status)
 	}
 }

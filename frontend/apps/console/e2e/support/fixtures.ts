@@ -220,6 +220,7 @@ export const CHAIN_IDS = {
   fixed: 1,
   auto: 2,
   node: 3,
+  managed: 4,
 } as const;
 
 export type ChainCandidateSample = Schemas['ChainCandidateSample'];
@@ -299,6 +300,7 @@ export function chainsFixture(): Schemas['Chain'][] {
       enabled: true,
       hops: [NODE_KEYS.healthy],
       mode: 'fixed',
+      managed: false,
       min_hops: 1,
       max_hops: 2,
       candidate_limit: 8,
@@ -311,6 +313,7 @@ export function chainsFixture(): Schemas['Chain'][] {
       enabled: true,
       hops: [NODE_KEYS.healthy],
       mode: 'auto',
+      managed: false,
       filter: { countries: ['HK'], protocols: [], source_ids: [], tags: [] },
       min_hops: 1,
       max_hops: 2,
@@ -326,6 +329,7 @@ export function chainsFixture(): Schemas['Chain'][] {
       hops: [],
       mode: 'node',
       landing_node_key: NODE_KEYS.healthy,
+      managed: false,
       filter: { countries: [], protocols: [], source_ids: [], tags: [] },
       min_hops: 1,
       max_hops: 2,
@@ -333,6 +337,25 @@ export function chainsFixture(): Schemas['Chain'][] {
       candidates_updated_at: FIXTURE_TIME,
       revision: 'c3',
       health: healthyHealth(160),
+    },
+    {
+      // Managed chain: owned by the automatic path optimization, hidden from
+      // the default chain list (`include_managed=false`), shown only by the
+      // node detail access view.
+      id: CHAIN_IDS.managed,
+      name: 'node-access:nk_healthy',
+      enabled: true,
+      hops: [],
+      mode: 'node',
+      landing_node_key: NODE_KEYS.healthy,
+      managed: true,
+      filter: { countries: [], protocols: [], source_ids: [], tags: [] },
+      min_hops: 1,
+      max_hops: 2,
+      candidate_limit: 4,
+      candidates_updated_at: FIXTURE_TIME,
+      revision: 'c4',
+      health: healthyHealth(40),
     },
   ];
 }
@@ -496,6 +519,31 @@ export function accountsFixture(): Schemas['Account'][] {
       revision: 'a1',
     },
   ];
+}
+
+export function accountFailoverFixture(
+  overrides: Partial<Schemas['AccountFailover']> = {},
+): Schemas['AccountFailover'] {
+  return {
+    enabled: true,
+    status: 'keep',
+    reason: '',
+    detail: '实际路径延迟在保留范围内',
+    needs_retest: false,
+    missing_evidence: [],
+    rank_by: 'latency',
+    minimize_reuse: true,
+    admission_latency_ms: 300,
+    trigger_latency_ms: 600,
+    effective_latency_ms: 88,
+    exit_ip: '203.0.113.10',
+    exit_country: 'hk',
+    occupancy: 1,
+    source_missing: false,
+    services: [],
+    last_switch: null,
+    ...overrides,
+  };
 }
 
 /** Password returned only by POST .../reveal (once, no-store). */
@@ -681,5 +729,315 @@ export function operationFixture(overrides: Partial<Schemas['Operation']> = {}):
     started_at: null,
     finished_at: null,
     ...overrides,
+  };
+}
+
+export function nodeAccessHealthFixture(
+  overrides: Partial<Schemas['ChainCandidateHealth']> = {},
+): Schemas['ChainCandidateHealth'] {
+  return {
+    state: 'healthy',
+    latency_ms: 40,
+    ewma_ms: 40,
+    p95_ms: 44,
+    jitter_ms: 2,
+    success_count: 5,
+    failure_count: 0,
+    consecutive_failures: 0,
+    sample_count: 5,
+    last_error: '',
+    checked_at: FIXTURE_TIME,
+    stale: false,
+    source: 'probe',
+    cooldown_until: null,
+    updated_at: FIXTURE_TIME,
+    recent_samples: [],
+    ...overrides,
+  };
+}
+
+export function unmeasuredNodeAccessHealth(): Schemas['ChainCandidateHealth'] {
+  return nodeAccessHealthFixture({
+    state: 'unknown',
+    latency_ms: null,
+    ewma_ms: 0,
+    p95_ms: 0,
+    jitter_ms: 0,
+    success_count: 0,
+    failure_count: 0,
+    consecutive_failures: 0,
+    sample_count: 0,
+    last_error: '',
+    checked_at: null,
+  });
+}
+
+export function nodeAccessPathFixture(
+  overrides: Partial<Schemas['NodeAccessPath']> = {},
+): Schemas['NodeAccessPath'] {
+  return {
+    path_key: 'node-4-1',
+    hops: [NODE_KEYS.unknown, NODE_KEYS.healthy],
+    prefix: [NODE_KEYS.unknown],
+    direct: false,
+    selected: false,
+    latency_ms: 40,
+    ewma_ms: 40,
+    p95_ms: 44,
+    state: 'healthy',
+    sample_count: 5,
+    success_count: 5,
+    failure_count: 0,
+    stale: false,
+    checked_at: FIXTURE_TIME,
+    source: 'probe',
+    ...overrides,
+  };
+}
+
+export function nodeAccessCandidateFixture(
+  overrides: Partial<Schemas['NodeAccessCandidate']> = {},
+): Schemas['NodeAccessCandidate'] {
+  return {
+    path_key: 'node-4-1',
+    hops: [NODE_KEYS.unknown, NODE_KEYS.healthy],
+    prefix: [NODE_KEYS.unknown],
+    slot: 1,
+    active: true,
+    selected: false,
+    health: nodeAccessHealthFixture(),
+    ...overrides,
+  };
+}
+
+export function nodeAccessFixture(
+  overrides: Partial<Schemas['NodeAccessView']> = {},
+): Schemas['NodeAccessView'] {
+  return {
+    node_key: NODE_KEYS.healthy,
+    state: 'unmeasured',
+    reason_code: 'not_demanded',
+    detail: '该节点尚未被普通端口或指定端口使用，保持直连',
+    demand: false,
+    managed: false,
+    chain_id: null,
+    chain_enabled: false,
+    candidates_updated_at: null,
+    current: null,
+    direct: null,
+    gain_ms: null,
+    gain_percent: null,
+    candidates: [],
+    measured_at: null,
+    ...overrides,
+  };
+}
+
+/**
+ * Node-access views for the four fixture nodes, covering the visible states:
+ * optimized transit, direct with unmeasured transit, unavailable landing and
+ * disabled. `pending_engine` and the other reason codes are exercised by the
+ * component tests and by overriding one entry in a Playwright test.
+ */
+export function nodeAccessFixtures(): Record<string, Schemas['NodeAccessView']> {
+  const healthyDirectPath = nodeAccessPathFixture({
+    path_key: 'node-4-0',
+    hops: [NODE_KEYS.healthy],
+    prefix: [],
+    direct: true,
+    selected: false,
+    latency_ms: 280,
+    ewma_ms: 280,
+    p95_ms: 300,
+    sample_count: 4,
+    success_count: 4,
+  });
+  const healthyTransitPath = nodeAccessPathFixture({
+    path_key: 'node-4-1',
+    hops: [NODE_KEYS.unknown, NODE_KEYS.healthy],
+    prefix: [NODE_KEYS.unknown],
+    direct: false,
+    selected: true,
+    latency_ms: 40,
+    ewma_ms: 40,
+    p95_ms: 44,
+    sample_count: 5,
+    success_count: 5,
+  });
+  const unknownDirectPath = nodeAccessPathFixture({
+    path_key: 'node-5-0',
+    hops: [NODE_KEYS.unknown],
+    prefix: [],
+    direct: true,
+    selected: true,
+    latency_ms: 180,
+    ewma_ms: 180,
+    p95_ms: 200,
+    sample_count: 3,
+    success_count: 3,
+  });
+  const t3DirectPath = nodeAccessPathFixture({
+    path_key: 'node-6-0',
+    hops: [NODE_KEYS.t3],
+    prefix: [],
+    direct: true,
+    selected: false,
+    latency_ms: null,
+    ewma_ms: 0,
+    p95_ms: 0,
+    state: 'down',
+    sample_count: 3,
+    success_count: 0,
+    failure_count: 3,
+  });
+
+  return {
+    [NODE_KEYS.healthy]: nodeAccessFixture({
+      node_key: NODE_KEYS.healthy,
+      state: 'optimized',
+      reason_code: 'transit_faster',
+      detail: '中转快于直连，当前经 nk_unknown 中转',
+      demand: true,
+      managed: true,
+      chain_id: CHAIN_IDS.managed,
+      chain_enabled: true,
+      candidates_updated_at: FIXTURE_TIME,
+      current: healthyTransitPath,
+      direct: healthyDirectPath,
+      gain_ms: 240,
+      gain_percent: 85.7,
+      measured_at: FIXTURE_TIME,
+      candidates: [
+        nodeAccessCandidateFixture({
+          path_key: 'node-4-0',
+          hops: [NODE_KEYS.healthy],
+          prefix: [],
+          slot: 0,
+          health: nodeAccessHealthFixture({
+            latency_ms: 280,
+            ewma_ms: 280,
+            p95_ms: 300,
+            sample_count: 4,
+            success_count: 4,
+          }),
+        }),
+        nodeAccessCandidateFixture({
+          path_key: 'node-4-1',
+          slot: 1,
+          selected: true,
+          health: nodeAccessHealthFixture({
+            latency_ms: 40,
+            ewma_ms: 40,
+            p95_ms: 44,
+          }),
+        }),
+        nodeAccessCandidateFixture({
+          path_key: 'node-4-2',
+          hops: [NODE_KEYS.t3, NODE_KEYS.healthy],
+          prefix: [NODE_KEYS.t3],
+          slot: 2,
+          health: unmeasuredNodeAccessHealth(),
+        }),
+      ],
+    }),
+    [NODE_KEYS.unknown]: nodeAccessFixture({
+      node_key: NODE_KEYS.unknown,
+      state: 'direct',
+      reason_code: 'transit_unmeasured',
+      detail: '中转路径尚未测量，暂用直连',
+      demand: true,
+      managed: true,
+      chain_id: 5,
+      chain_enabled: true,
+      candidates_updated_at: FIXTURE_TIME,
+      current: unknownDirectPath,
+      direct: unknownDirectPath,
+      gain_ms: null,
+      gain_percent: null,
+      measured_at: FIXTURE_TIME,
+      candidates: [
+        nodeAccessCandidateFixture({
+          path_key: 'node-5-0',
+          hops: [NODE_KEYS.unknown],
+          prefix: [],
+          slot: 0,
+          selected: true,
+          health: nodeAccessHealthFixture({
+            latency_ms: 180,
+            ewma_ms: 180,
+            p95_ms: 200,
+            sample_count: 3,
+            success_count: 3,
+          }),
+        }),
+        nodeAccessCandidateFixture({
+          path_key: 'node-5-1',
+          hops: [NODE_KEYS.healthy, NODE_KEYS.unknown],
+          prefix: [NODE_KEYS.healthy],
+          slot: 1,
+          health: unmeasuredNodeAccessHealth(),
+        }),
+      ],
+    }),
+    [NODE_KEYS.t3]: nodeAccessFixture({
+      node_key: NODE_KEYS.t3,
+      state: 'unavailable',
+      reason_code: 'landing_unavailable',
+      detail: '落地节点直连不可用且无可用中转路径',
+      demand: true,
+      managed: true,
+      chain_id: 6,
+      chain_enabled: true,
+      candidates_updated_at: FIXTURE_TIME,
+      current: null,
+      direct: t3DirectPath,
+      gain_ms: null,
+      gain_percent: null,
+      measured_at: null,
+      candidates: [
+        nodeAccessCandidateFixture({
+          path_key: 'node-6-0',
+          hops: [NODE_KEYS.t3],
+          prefix: [],
+          slot: 0,
+          health: nodeAccessHealthFixture({
+            state: 'down',
+            latency_ms: null,
+            ewma_ms: 0,
+            p95_ms: 0,
+            jitter_ms: 0,
+            success_count: 0,
+            failure_count: 3,
+            consecutive_failures: 3,
+            sample_count: 3,
+            last_error: 'dial timeout',
+          }),
+        }),
+        nodeAccessCandidateFixture({
+          path_key: 'node-6-1',
+          hops: [NODE_KEYS.healthy, NODE_KEYS.t3],
+          prefix: [NODE_KEYS.healthy],
+          slot: 1,
+          health: unmeasuredNodeAccessHealth(),
+        }),
+      ],
+    }),
+    [NODE_KEYS.disabled]: nodeAccessFixture({
+      node_key: NODE_KEYS.disabled,
+      state: 'disabled',
+      reason_code: 'disabled',
+      detail: '节点已禁用，不参与自动路径优化',
+      demand: false,
+      managed: false,
+      chain_id: null,
+      chain_enabled: false,
+      candidates_updated_at: null,
+      current: null,
+      direct: null,
+      gain_ms: null,
+      gain_percent: null,
+      measured_at: null,
+      candidates: [],
+    }),
   };
 }

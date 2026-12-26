@@ -1,4 +1,4 @@
-import { useQueryClient } from '@tanstack/react-query';
+import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { useEffect } from 'react';
 import { streamManager, type SseEvent } from '../../shared/realtime';
 import { isTerminalOperationState, operationQueryKey } from '../../shared/operations';
@@ -60,6 +60,23 @@ export function parseNodeEvent(event: SseEvent): ParsedNodeEvent | null {
 }
 
 /**
+ * Refresh the access view(s) after a realtime event. Cancelling first aborts an
+ * in-flight GET and reverts its partial state, so the old response cannot land
+ * after the event and stick in the cache until the next event; the following
+ * invalidate then starts a fresh read for active (open) queries. One helper
+ * keeps the same cancel+refetch ordering for every event that affects the
+ * access view.
+ */
+function refreshNodeAccessView(queryClient: QueryClient, nodeKey?: string): void {
+  const queryKey = nodeKey ? nodeQueryKeys.access(nodeKey) : nodeQueryKeys.accessAll;
+  const exact = Boolean(nodeKey);
+  void queryClient
+    .cancelQueries({ queryKey, exact })
+    .then(() => queryClient.invalidateQueries({ queryKey, exact }))
+    .catch(() => undefined);
+}
+
+/**
  * Bind the nodes page to the single realtime stream:
  * - node.catalog_changed => refetch /snapshot
  * - node.health_changed / node.profile_updated => patch + refetch /node-status
@@ -94,6 +111,10 @@ export function useNodeRealtime(): void {
                 ...(latency !== undefined ? { latency_ms: latency } : {}),
               }),
             );
+            // The access view derives landing availability from node health,
+            // so only this node's open view needs a re-read (cancel stale
+            // in-flight read first).
+            refreshNodeAccessView(queryClient, nodeKey);
           }
           void queryClient.invalidateQueries({ queryKey: nodeQueryKeys.status });
           return;
@@ -126,6 +147,12 @@ export function useNodeRealtime(): void {
           return;
         }
         case 'chain.node_switched': {
+          // The event names the landing node (and the chain). Refresh only that
+          // landing's access view; a payload without a landing key (older
+          // emitter) refreshes every access view, which is cheap because only
+          // active (open drawer) queries refetch and inactive ones go stale.
+          const landingNodeKey = asString(payload.landing_node_key);
+          refreshNodeAccessView(queryClient, landingNodeKey);
           void queryClient.invalidateQueries({
             predicate: (query) =>
               query.queryKey[0] === 'nodes' &&
@@ -153,11 +180,16 @@ export function useNodeRealtime(): void {
         }
         case 'probe.sweep_finished': {
           void queryClient.invalidateQueries({ queryKey: nodeQueryKeys.status });
+          // Probe completion is the natural refresh point for access
+          // measurements. Scope to the access key: only active (open) access
+          // queries refetch, other cached views are merely marked stale.
+          refreshNodeAccessView(queryClient);
           return;
         }
         case 'stream.gap': {
           void queryClient.invalidateQueries({ queryKey: nodeQueryKeys.snapshot });
           void queryClient.invalidateQueries({ queryKey: nodeQueryKeys.status });
+          refreshNodeAccessView(queryClient);
           return;
         }
         default:

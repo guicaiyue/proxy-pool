@@ -277,6 +277,11 @@ func entryFilterToGen(f domain.Filter) gen.EntryFilter {
 		tiers = append(tiers, gen.EntryFilterQualityTiers(tier))
 	}
 	out.QualityTiers = &tiers
+	services := make([]gen.EntryFilterRequiredServices, 0, len(f.RequiredServices))
+	for _, service := range f.RequiredServices {
+		services = append(services, gen.EntryFilterRequiredServices(service))
+	}
+	out.RequiredServices = &services
 	return out
 }
 
@@ -307,7 +312,44 @@ func entryFilterFromGen(f *gen.EntryFilter) *domain.Filter {
 			out.QualityTiers = append(out.QualityTiers, domain.NodeTier(tier))
 		}
 	}
+	if f.RequiredServices != nil {
+		for _, service := range *f.RequiredServices {
+			out.RequiredServices = append(out.RequiredServices, string(service))
+		}
+	}
 	return &out
+}
+
+// entryFailoverToGen renders an entry's optional failover policy. A nil policy
+// stays nil (failover disabled). country_order is only emitted when set and
+// keeps its declared preference order.
+func entryFailoverToGen(f *domain.EntryFailover) *gen.EntryFailover {
+	if f == nil {
+		return nil
+	}
+	out := &gen.EntryFailover{
+		RankBy:        gen.FailoverRank(f.RankBy.Effective()),
+		MinimizeReuse: f.MinimizeReuse,
+	}
+	if len(f.CountryOrder) > 0 {
+		order := append([]string(nil), f.CountryOrder...)
+		out.CountryOrder = &order
+	}
+	return out
+}
+
+func entryFailoverFromGen(f *gen.EntryFailover) *domain.EntryFailover {
+	if f == nil {
+		return nil
+	}
+	out := &domain.EntryFailover{
+		RankBy:        domain.FailoverRank(f.RankBy),
+		MinimizeReuse: f.MinimizeReuse,
+	}
+	if f.CountryOrder != nil {
+		out.CountryOrder = append([]string(nil), (*f.CountryOrder)...)
+	}
+	return out
 }
 
 func entryToGen(e domain.Entry) gen.Entry {
@@ -322,6 +364,7 @@ func entryToGen(e domain.Entry) gen.Entry {
 		Mode:       mode,
 		Strategy:   strategy,
 		Filter:     entryFilterToGen(e.Filter),
+		Failover:   entryFailoverToGen(e.Failover),
 		SystemSlot: e.SystemSlot,
 		CategoryId: e.CategoryID,
 		ChainId:    e.ChainID,
@@ -330,6 +373,32 @@ func entryToGen(e domain.Entry) gen.Entry {
 		CreatedAt:  e.CreatedAt,
 		UpdatedAt:  e.UpdatedAt,
 	}
+}
+
+// entryCandidateServiceToGen renders one AI-entry evidence row for a candidate
+// node. Stale is optional (only sent when true); the status and stale reason
+// always land on a contract enum value.
+func entryCandidateServiceToGen(s app.EntryCandidateService) gen.EntryCandidateService {
+	status := gen.EntryCandidateServiceStatus(s.Status)
+	if !status.Valid() {
+		status = gen.EntryCandidateServiceStatusUnknown
+	}
+	reason := gen.EntryCandidateServiceStaleReason(s.StaleReason)
+	if !reason.Valid() {
+		reason = gen.EntryCandidateServiceStaleReasonEmpty
+	}
+	out := gen.EntryCandidateService{
+		Service:     s.Service,
+		Status:      status,
+		CheckedAt:   s.CheckedAt,
+		Fresh:       s.Fresh,
+		StaleReason: reason,
+	}
+	if s.Stale {
+		stale := true
+		out.Stale = &stale
+	}
+	return out
 }
 
 func entryCandidatesToGen(c app.EntryCandidates) gen.EntryCandidates {
@@ -353,6 +422,29 @@ func entryCandidatesToGen(c app.EntryCandidates) gen.EntryCandidates {
 			tier := int(*row.QualityTier)
 			item.QualityTier = &tier
 		}
+		if row.ExitIP != "" {
+			exitIP := row.ExitIP
+			item.ExitIp = &exitIP
+		}
+		if row.ExitCountry != "" {
+			exitCountry := row.ExitCountry
+			item.ExitCountry = &exitCountry
+		}
+		if row.Occupancy > 0 {
+			occupancy := row.Occupancy
+			item.Occupancy = &occupancy
+		}
+		if len(row.Services) > 0 {
+			services := make([]gen.EntryCandidateService, 0, len(row.Services))
+			for _, svc := range row.Services {
+				services = append(services, entryCandidateServiceToGen(svc))
+			}
+			item.Services = &services
+		}
+		if row.SourceMissing {
+			missing := true
+			item.SourceMissing = &missing
+		}
 		items = append(items, item)
 	}
 	missing := make([]string, 0, len(c.MissingOutbound))
@@ -372,7 +464,7 @@ func entryCandidatesToGen(c app.EntryCandidates) gen.EntryCandidates {
 	}
 	qualityState := gen.EntryCandidatesQualityState(c.QualityState)
 	if !qualityState.Valid() {
-		qualityState = gen.NotApplicable
+		qualityState = gen.EntryCandidatesQualityStateNotApplicable
 	}
 	qualitySource := gen.EntryCandidatesQualitySource(c.QualitySource)
 	if !qualitySource.Valid() {
@@ -389,6 +481,56 @@ func entryCandidatesToGen(c app.EntryCandidates) gen.EntryCandidates {
 		QualitySource:    qualitySource,
 		QualityUpdatedAt: c.QualityUpdatedAt,
 		GeneratedAt:      c.GeneratedAt,
+		CandidateCount:   c.CandidateCount,
+		KnownExitCount:   c.KnownExitCount,
+		UnknownExitCount: c.UnknownExitCount,
+		FailoverPreview:  entryFailoverPreviewToGen(c.FailoverPreview),
+	}
+}
+
+// entryFailoverPreviewToGen renders the account-impact preview of a specify
+// entry. Accounts is always an array (empty, never null).
+func entryFailoverPreviewToGen(p *app.EntryFailoverPreview) *gen.EntryFailoverPreview {
+	if p == nil {
+		return nil
+	}
+	rank := gen.FailoverRank(p.RankBy)
+	if !rank.Valid() {
+		rank = gen.FailoverRank(domain.FailoverRankLatency)
+	}
+	accounts := make([]gen.EntryFailoverPreviewAccount, 0, len(p.Accounts))
+	for _, a := range p.Accounts {
+		status := gen.EntryFailoverPreviewAccountStatus(a.Status)
+		if !status.Valid() {
+			// The preview has no "fixed" member; a disabled policy means no
+			// account moves, which reads as keep.
+			status = gen.EntryFailoverPreviewAccountStatusKeep
+		}
+		item := gen.EntryFailoverPreviewAccount{
+			AccountId:      a.AccountID,
+			Username:       a.Username,
+			CurrentNodeKey: string(a.CurrentNodeKey),
+			Status:         status,
+			Reason:         string(a.Reason),
+			Detail:         a.Detail,
+		}
+		if a.ReplacementNodeKey != "" {
+			key := string(a.ReplacementNodeKey)
+			item.ReplacementNodeKey = &key
+		}
+		accounts = append(accounts, item)
+	}
+	return &gen.EntryFailoverPreview{
+		Enabled:             p.Enabled,
+		RankBy:              rank,
+		MinimizeReuse:       p.MinimizeReuse,
+		TotalAccounts:       p.TotalAccounts,
+		KeepAccounts:        p.KeepAccounts,
+		DegradedAccounts:    p.DegradedAccounts,
+		SwitchAccounts:      p.SwitchAccounts,
+		WaitingAccounts:     p.WaitingAccounts,
+		UnavailableAccounts: p.UnavailableAccounts,
+		Accounts:            accounts,
 	}
 }
 
@@ -399,8 +541,128 @@ func accountToGen(a domain.Account) gen.Account {
 		Username: a.Username,
 		Enabled:  a.Enabled,
 		Target:   accountTargetToGen(a.Target),
+		Failover: accountFailoverToGen(a.Failover),
 		Revision: a.Revision,
 	}
+}
+
+// accountFailoverSwitchToGen renders the last committed switch of an account.
+func accountFailoverSwitchToGen(sw *domain.AccountFailoverSwitch) *gen.AccountFailoverSwitch {
+	if sw == nil {
+		return nil
+	}
+	out := &gen.AccountFailoverSwitch{
+		OldNodeKey: string(sw.OldNodeKey),
+		NewNodeKey: string(sw.NewNodeKey),
+		Reason:     string(sw.Reason),
+		CreatedAt:  sw.CreatedAt,
+	}
+	if sw.Basis != "" {
+		basis := sw.Basis
+		out.Basis = &basis
+	}
+	return out
+}
+
+// accountFailoverServiceToGen renders one per-service evidence row of an
+// account's failover view.
+func accountFailoverServiceToGen(s domain.AccountFailoverServiceStatus) gen.EntryCandidateService {
+	status := gen.EntryCandidateServiceStatus(s.Status)
+	if !status.Valid() {
+		status = gen.EntryCandidateServiceStatusUnknown
+	}
+	reason := gen.EntryCandidateServiceStaleReason(s.StaleReason)
+	if !reason.Valid() {
+		reason = gen.EntryCandidateServiceStaleReasonEmpty
+	}
+	out := gen.EntryCandidateService{
+		Service:     s.Service,
+		Status:      status,
+		CheckedAt:   s.CheckedAt,
+		Fresh:       s.Fresh,
+		StaleReason: reason,
+	}
+	if s.Stale {
+		stale := true
+		out.Stale = &stale
+	}
+	return out
+}
+
+// accountFailoverToGen renders the server-computed failover view of an account.
+// A nil view stays nil (failover does not apply to this account). Optional
+// fields are only emitted when set so an absent value never implies a
+// measurement; the three nullable latency fields and last_switch are always
+// present (JSON null when unknown).
+func accountFailoverToGen(v *domain.AccountFailoverView) *gen.AccountFailover {
+	if v == nil {
+		return nil
+	}
+	rank := gen.FailoverRank(v.RankBy)
+	if !rank.Valid() {
+		rank = gen.FailoverRank(domain.FailoverRankLatency)
+	}
+	status := gen.AccountFailoverStatus(v.Status)
+	if !status.Valid() {
+		// An empty or unknown state must not claim keep or switch. With
+		// failover disabled the binding is fixed; otherwise the honest reading
+		// is that evidence is still missing.
+		if v.Enabled {
+			status = gen.AccountFailoverStatusWaitingData
+		} else {
+			status = gen.AccountFailoverStatusFixed
+		}
+	}
+	out := &gen.AccountFailover{
+		Enabled:            v.Enabled,
+		Status:             status,
+		RankBy:             rank,
+		MinimizeReuse:      v.MinimizeReuse,
+		AdmissionLatencyMs: v.AdmissionLatencyMS,
+		TriggerLatencyMs:   v.TriggerLatencyMS,
+		EffectiveLatencyMs: v.EffectiveLatencyMS,
+		LastSwitch:         accountFailoverSwitchToGen(v.LastSwitch),
+	}
+	if v.Reason != "" {
+		reason := string(v.Reason)
+		out.Reason = &reason
+	}
+	if v.Detail != "" {
+		detail := v.Detail
+		out.Detail = &detail
+	}
+	if v.NeedsRetest {
+		needs := true
+		out.NeedsRetest = &needs
+	}
+	if len(v.MissingEvidence) > 0 {
+		evidence := append([]string(nil), v.MissingEvidence...)
+		out.MissingEvidence = &evidence
+	}
+	if v.ExitIP != "" {
+		exitIP := v.ExitIP
+		out.ExitIp = &exitIP
+	}
+	if v.ExitCountry != "" {
+		exitCountry := v.ExitCountry
+		out.ExitCountry = &exitCountry
+	}
+	if v.Occupancy > 0 {
+		occupancy := v.Occupancy
+		out.Occupancy = &occupancy
+	}
+	if v.SourceMissing {
+		missing := true
+		out.SourceMissing = &missing
+	}
+	if len(v.Services) > 0 {
+		services := make([]gen.EntryCandidateService, 0, len(v.Services))
+		for _, svc := range v.Services {
+			services = append(services, accountFailoverServiceToGen(svc))
+		}
+		out.Services = &services
+	}
+	return out
 }
 
 func accountTargetToGen(t *domain.AccountTarget) *gen.AccountTarget {
@@ -427,13 +689,14 @@ func chainToGen(c domain.Chain) gen.Chain {
 	filter := filterToGen(c.Filter)
 	out := gen.Chain{
 		Id:       c.ID,
-		Name:     c.Name,
+		Name:     app.ChainDisplayName(c),
 		Enabled:  c.Enabled,
 		Hops:     hops,
 		Revision: c.Revision,
 		Health:   healthToGen(c.Health),
 		Mode:     &mode,
 		Filter:   &filter,
+		Managed:  c.Managed,
 	}
 	if c.MinHops > 0 {
 		v := c.MinHops
@@ -459,19 +722,15 @@ func chainToGen(c domain.Chain) gen.Chain {
 	return out
 }
 
-func chainCandidateToGen(c domain.ChainCandidate) gen.ChainCandidate {
-	hops := make([]string, 0, len(c.Hops))
-	for _, h := range c.Hops {
-		hops = append(hops, string(h))
-	}
-	state := gen.HealthState(c.Health.State)
+func chainCandidateHealthToGen(h domain.ChainCandidateHealth) gen.ChainCandidateHealth {
+	state := gen.HealthState(h.State)
 	if state == "" || !state.Valid() {
 		state = gen.HealthStateUnknown
 	}
 	var recentSamples *[]gen.ChainCandidateSample
-	if len(c.Health.RecentSamples) > 0 {
-		samples := make([]gen.ChainCandidateSample, 0, len(c.Health.RecentSamples))
-		for _, s := range c.Health.RecentSamples {
+	if len(h.RecentSamples) > 0 {
+		samples := make([]gen.ChainCandidateSample, 0, len(h.RecentSamples))
+		for _, s := range h.RecentSamples {
 			samples = append(samples, gen.ChainCandidateSample{
 				At:        s.At,
 				LatencyMs: s.LatencyMS,
@@ -480,23 +739,30 @@ func chainCandidateToGen(c domain.ChainCandidate) gen.ChainCandidate {
 		}
 		recentSamples = &samples
 	}
-	health := gen.ChainCandidateHealth{
+	return gen.ChainCandidateHealth{
 		State:               state,
-		LatencyMs:           c.Health.LatencyMS,
-		EwmaMs:              float32(c.Health.EWMAms),
-		P95Ms:               float32(c.Health.P95ms),
-		JitterMs:            float32(c.Health.JitterMS),
-		SuccessCount:        c.Health.SuccessCount,
-		FailureCount:        c.Health.FailureCount,
-		ConsecutiveFailures: c.Health.ConsecutiveFailures,
-		SampleCount:         c.Health.SampleCount,
-		LastError:           c.Health.LastError,
-		CheckedAt:           c.Health.CheckedAt,
-		Stale:               c.Health.Stale,
-		Source:              c.Health.Source,
-		CooldownUntil:       c.Health.CooldownUntil,
-		UpdatedAt:           c.Health.UpdatedAt,
+		LatencyMs:           h.LatencyMS,
+		EwmaMs:              float32(h.EWMAms),
+		P95Ms:               float32(h.P95ms),
+		JitterMs:            float32(h.JitterMS),
+		SuccessCount:        h.SuccessCount,
+		FailureCount:        h.FailureCount,
+		ConsecutiveFailures: h.ConsecutiveFailures,
+		SampleCount:         h.SampleCount,
+		LastError:           h.LastError,
+		CheckedAt:           h.CheckedAt,
+		Stale:               h.Stale,
+		Source:              h.Source,
+		CooldownUntil:       h.CooldownUntil,
+		UpdatedAt:           h.UpdatedAt,
 		RecentSamples:       recentSamples,
+	}
+}
+
+func chainCandidateToGen(c domain.ChainCandidate) gen.ChainCandidate {
+	hops := make([]string, 0, len(c.Hops))
+	for _, h := range c.Hops {
+		hops = append(hops, string(h))
 	}
 	return gen.ChainCandidate{
 		Id:      c.ID,
@@ -505,8 +771,109 @@ func chainCandidateToGen(c domain.ChainCandidate) gen.ChainCandidate {
 		Hops:    hops,
 		PathKey: c.PathKey,
 		Active:  c.Active,
-		Health:  health,
+		Health:  chainCandidateHealthToGen(c.Health),
 	}
+}
+
+// nodeKeySlice converts a node-key slice to its API representation without
+// ever emitting null (the contract requires arrays).
+func nodeKeySlice(keys []domain.NodeKey) []string {
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, string(k))
+	}
+	return out
+}
+
+func nodeAccessPathToGen(p app.NodeAccessPath) gen.NodeAccessPath {
+	out := gen.NodeAccessPath{
+		PathKey: p.PathKey,
+		Hops:    nodeKeySlice(p.Hops),
+		Prefix:  nodeKeySlice(p.Prefix),
+		Direct:  p.Direct,
+	}
+	selected := p.Selected
+	out.Selected = &selected
+	out.LatencyMs = p.LatencyMS
+	if p.EWMAms != nil {
+		v := float32(*p.EWMAms)
+		out.EwmaMs = &v
+	}
+	if p.P95ms != nil {
+		v := float32(*p.P95ms)
+		out.P95Ms = &v
+	}
+	state := p.State
+	out.State = &state
+	sampleCount := p.SampleCount
+	out.SampleCount = &sampleCount
+	successCount := p.SuccessCount
+	out.SuccessCount = &successCount
+	failureCount := p.FailureCount
+	out.FailureCount = &failureCount
+	stale := p.Stale
+	out.Stale = &stale
+	out.CheckedAt = p.CheckedAt
+	source := p.Source
+	out.Source = &source
+	return out
+}
+
+func nodeAccessToGen(v app.NodeAccessView) gen.NodeAccessView {
+	out := gen.NodeAccessView{
+		NodeKey:             string(v.NodeKey),
+		State:               gen.NodeAccessViewState(v.State),
+		ReasonCode:          gen.NodeAccessViewReasonCode(v.ReasonCode),
+		Demand:              v.Demand,
+		ChainId:             v.ChainID,
+		CandidatesUpdatedAt: v.CandidatesUpdatedAt,
+		GainMs:              float32Ptr(v.GainMS),
+		GainPercent:         float32Ptr(v.GainPercent),
+		MeasuredAt:          v.MeasuredAt,
+		Candidates:          make([]gen.NodeAccessCandidate, 0, len(v.Candidates)),
+	}
+	if !out.State.Valid() {
+		out.State = gen.NodeAccessViewStateUnmeasured
+	}
+	if !out.ReasonCode.Valid() {
+		out.ReasonCode = gen.NodeAccessViewReasonCodeNoCandidates
+	}
+	if v.Detail != "" {
+		detail := v.Detail
+		out.Detail = &detail
+	}
+	managed := v.Managed
+	out.Managed = &managed
+	enabled := v.ChainEnabled
+	out.ChainEnabled = &enabled
+	if v.Current != nil {
+		p := nodeAccessPathToGen(*v.Current)
+		out.Current = &p
+	}
+	if v.Direct != nil {
+		p := nodeAccessPathToGen(*v.Direct)
+		out.Direct = &p
+	}
+	for _, c := range v.Candidates {
+		out.Candidates = append(out.Candidates, gen.NodeAccessCandidate{
+			PathKey:  c.PathKey,
+			Hops:     nodeKeySlice(c.Hops),
+			Prefix:   nodeKeySlice(c.Prefix),
+			Slot:     c.Slot,
+			Active:   c.Active,
+			Selected: c.Selected,
+			Health:   chainCandidateHealthToGen(c.Health),
+		})
+	}
+	return out
+}
+
+func float32Ptr(v *float64) *float32 {
+	if v == nil {
+		return nil
+	}
+	f := float32(*v)
+	return &f
 }
 
 func zoneToGen(z domain.Zone) gen.Zone {
@@ -766,13 +1133,14 @@ func entryInputFromCreate(in gen.EntryCreate) app.EntryInput {
 	if f := entryFilterFromGen(in.Filter); f != nil {
 		input.Filter = *f
 	}
+	input.Failover = entryFailoverFromGen(in.Failover)
 	return input
 }
 
 // entryPatchFromGen converts a PATCH body. keys are the raw top-level JSON
-// keys of the body: category_id is applied only when the caller actually sent
-// it, because an explicit null means "uncategorize" while an omitted field
-// means "leave unchanged".
+// keys of the body: category_id and failover are applied only when the caller
+// actually sent them, because an explicit null means "uncategorize"/"disable
+// failover" while an omitted field means "leave unchanged".
 func entryPatchFromGen(in gen.EntryPatch, keys map[string]json.RawMessage) app.EntryPatch {
 	patch := app.EntryPatch{
 		Name:       in.Name,
@@ -784,6 +1152,10 @@ func entryPatchFromGen(in gen.EntryPatch, keys map[string]json.RawMessage) app.E
 	}
 	if _, ok := keys["category_id"]; ok {
 		patch.CategorySet = true
+	}
+	if _, ok := keys["failover"]; ok {
+		patch.FailoverSet = true
+		patch.Failover = entryFailoverFromGen(in.Failover)
 	}
 	if in.Mode != nil {
 		m := domain.EntryMode(*in.Mode)
@@ -833,6 +1205,9 @@ func accountInputFromCreate(in gen.AccountCreate) app.AccountInput {
 	if in.Enabled != nil {
 		input.Enabled = *in.Enabled
 	}
+	if in.AutoAssign != nil {
+		input.AutoAssign = *in.AutoAssign
+	}
 	return input
 }
 
@@ -844,6 +1219,9 @@ func accountPatchFromGen(in gen.AccountPatch) app.AccountPatch {
 	}
 	if in.ClearTarget != nil {
 		patch.ClearTarget = *in.ClearTarget
+	}
+	if in.AutoAssign != nil {
+		patch.AutoAssign = *in.AutoAssign
 	}
 	return patch
 }

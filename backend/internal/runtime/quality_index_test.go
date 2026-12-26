@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"testing"
+	"time"
 
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
@@ -32,9 +33,10 @@ func TestQualityIndexPublishIsCopyIsolated(t *testing.T) {
 	applyBase(t, m, "nk_t1", "nk_t2")
 
 	fast := int64(100)
+	checkedAt := time.Now()
 	m.SetHealth(domain.HealthIndex{
-		"nk_t1": {State: domain.HealthHealthy, LatencyMS: &fast},
-		"nk_t2": {State: domain.HealthHealthy, LatencyMS: &fast},
+		"nk_t1": {State: domain.HealthHealthy, LatencyMS: &fast, CheckedAt: &checkedAt},
+		"nk_t2": {State: domain.HealthHealthy, LatencyMS: &fast, CheckedAt: &checkedAt},
 	})
 	m.SetPolicy(qualityGatePolicy())
 

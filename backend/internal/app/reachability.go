@@ -15,7 +15,7 @@ const (
 	// reachabilityResultTTL is how long a persisted reachability result is
 	// reused instead of probing again. It is a constant, not a setting: v1 has
 	// no operator tuning, and the check is read-only and on demand.
-	reachabilityResultTTL = 600 * time.Second
+	reachabilityResultTTL = domain.ReachabilityResultTTL
 	// reachabilityStartCooldown is the minimum interval between two real
 	// checks of the same node. force=true bypasses the result cache but never
 	// this limit, so a burst of forced clicks cannot turn into a request storm.
@@ -86,6 +86,9 @@ type ReachabilityService struct {
 	// domain.DefaultReachabilityTargets(); tests and e2e point the same target
 	// keys at local servers so no external service is contacted.
 	targets []domain.ReachabilityTarget
+	// afterExecute runs after a result is stored and its event published (used
+	// to refresh the published service index). It must not block the check.
+	afterExecute func(ctx context.Context)
 
 	mu     sync.Mutex
 	byNode map[domain.NodeKey]*reachabilityFlight
@@ -118,8 +121,10 @@ func (s *ReachabilityService) Get(ctx context.Context, key domain.NodeKey) (doma
 
 // Check runs (or reuses) the reachability check of one node.
 //
-//   - A missing node is a not_found error. A disabled node is accepted: the
-//     check itself decides whether the engine still carries its outbound.
+//   - A missing node is a not_found error. A disabled node is unavailable
+//     locally: Check and every actual dial refuse it, so no target request is
+//     sent even while the old engine generation still carries its outbound.
+//     Previously measured results stay readable through Get.
 //   - A result younger than reachabilityResultTTL is reused unless force is
 //     true. Freshness is judged from the persisted checked_at, so it survives
 //     a process restart.
@@ -137,6 +142,9 @@ func (s *ReachabilityService) Check(ctx context.Context, key domain.NodeKey, for
 	node, err := s.nodes.GetNode(ctx, key)
 	if err != nil {
 		return domain.NodeReachability{}, mapStoreErr(err)
+	}
+	if node.Disabled {
+		return domain.NodeReachability{}, NewError(CodeTargetUnavailable, "node is disabled; reachability check is unavailable")
 	}
 	cached, hasCached, err := s.store.GetNodeReachability(ctx, key)
 	if err != nil {
@@ -218,6 +226,15 @@ func (s *ReachabilityService) lead(ctx context.Context, key domain.NodeKey, node
 // the local conditions, probes the built-in targets through the node, and
 // persists plus publishes the completed result.
 func (s *ReachabilityService) execute(ctx context.Context, key domain.NodeKey, node domain.Node) (domain.NodeReachability, error) {
+	// Re-read at execution start as well: a queued check must not run after
+	// the node was disabled, and every dial re-checks the current policy.
+	current, err := s.nodes.GetNode(ctx, key)
+	if err != nil {
+		return domain.NodeReachability{}, mapStoreErr(err)
+	}
+	if current.Disabled {
+		return domain.NodeReachability{}, NewError(CodeTargetUnavailable, "node is disabled; reachability check is unavailable")
+	}
 	if err := s.localConditions(key); err != nil {
 		return domain.NodeReachability{}, err
 	}
@@ -250,6 +267,9 @@ func (s *ReachabilityService) execute(ctx context.Context, key domain.NodeKey, n
 		"status":     string(rec.Status),
 		"checked_at": rec.CheckedAt,
 	})
+	if s.afterExecute != nil {
+		s.afterExecute(ctx)
+	}
 	return rec, nil
 }
 
@@ -293,11 +313,7 @@ func (s *ReachabilityService) localConditions(key domain.NodeKey) error {
 // the reuse window. A zero or future checked_at (clock moved backwards) is not
 // treated as fresh.
 func reachabilityResultFresh(rec domain.NodeReachability, now time.Time) bool {
-	if rec.CheckedAt.IsZero() {
-		return false
-	}
-	age := now.Sub(rec.CheckedAt)
-	return age >= 0 && age < reachabilityResultTTL
+	return domain.ReachabilityResultFresh(rec.CheckedAt, now, reachabilityResultTTL)
 }
 
 // reachabilityExitOf returns the node's known exit IP and the exit country used
@@ -319,7 +335,7 @@ func reachabilityExitOf(node domain.Node) (exitIP, exitCountry string) {
 // result and asks for a re-check.
 func reachabilityExitChanged(rec domain.NodeReachability, node domain.Node) bool {
 	currentIP, currentCountry := reachabilityExitOf(node)
-	return strings.TrimSpace(rec.ExitIP) != currentIP || strings.TrimSpace(rec.ExitCountry) != currentCountry
+	return !domain.ExitSignatureMatches(rec.ExitIP, rec.ExitCountry, currentIP, currentCountry)
 }
 
 // reachabilityCooldownError is the retryable answer for a check requested

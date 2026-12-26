@@ -787,7 +787,12 @@ func (s *Store) nodeReferences(ctx context.Context, key domain.NodeKey) (nodeRef
 		return refs, mapDBErr(err)
 	}
 	_ = rows.Close()
-	rows, err = s.r.QueryContext(ctx, `SELECT id, hops, landing_node_key FROM chains`)
+	// Managed node-access chains are maintained on demand for ordinary landing
+	// nodes; they never pin a node in the catalog. Only explicit chains protect
+	// their hops/landing from source-refresh deletion, so a node that a source
+	// stops providing can disappear and the managed chain is then cleaned up
+	// (missing landing) or its candidates are pruned on the next refresh.
+	rows, err = s.r.QueryContext(ctx, `SELECT id, hops, landing_node_key FROM chains WHERE managed = 0`)
 	if err != nil {
 		return refs, mapDBErr(err)
 	}

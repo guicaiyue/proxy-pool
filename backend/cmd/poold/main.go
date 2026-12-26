@@ -220,6 +220,9 @@ func run(args []string) int {
 	sch.Bind(a.Sources, a.Probes)
 	sch.BindAutoChainProber(a.Probes)
 	sch.BindNodeChainTierProber(a.Probes)
+	sch.BindNodeAccessReconciler(a.NodeAccess)
+	sch.BindFailoverReconciler(a.Failover)
+	mgr.SetAccountUnavailableNotifier(a.Failover.NotifyAccountUnavailable)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -238,6 +241,13 @@ func run(args []string) int {
 	// policy change; it must not prevent the control plane from starting.
 	if err := a.Catalog.Refresh(ctx); err != nil {
 		logger.Warn("initial engine reconcile failed", "error", err)
+	}
+	// Build and publish the AI-entry service index, then run one failover
+	// allocation pass so committed bindings, dial gates and any stale account
+	// target are settled before listeners accept traffic.
+	a.Failover.RefreshServices(ctx)
+	if err := a.Failover.Reconcile(ctx); err != nil {
+		logger.Warn("initial failover reconcile failed", "error", err)
 	}
 	// Reconcile listeners for entries persisted from a previous run.
 	if entries, err := a.Entries.List(ctx); err != nil {

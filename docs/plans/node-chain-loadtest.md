@@ -7,7 +7,7 @@
 - `probe_timeout_ms=3000`，`probe_concurrency=16`，`probe_interval_s=300`，`auto_chain_probe_interval_s=0`。
 - 节点链：292 条，`mode=node`，每节点固定落地，`min_hops=1`、`max_hops=2`、`candidate_limit=4`，空 filter。
 - 每条 node 链通过一个 `enabled=false` 的 `entry.mode=chain` 引用，触发候选 outbound 构建；不启动监听端口。
-- 预算常量：`NodeChainOutboundBudget=4096`（原 512 按 292 节点无法容纳，已按本轮结果放宽）。
+- 预算常量：`NodeChainOutboundBudget=4096`（2026-12-25 第二次复核恢复有依据上限，撤回上轮为旧验收临时翻倍的 8192；所有 node 链统一按 `candidate_limit×max_hops` 预留，见 `node-chain-optimization.md` §1 #8 与第二次复核；原 512 按 292 节点无法容纳，已按本轮结果放宽到 4096）。
 
 ## 结果
 
@@ -40,7 +40,7 @@
 ## 结论与后续
 
 1. **候选生成/创建不是瓶颈**：292 条链创建 p95 < 0.2s；**真实探测是瓶颈**，单链最坏约 12s（3s 超时 × 4 候选），大规模必须靠 tier 降低频率/跳过 T3。
-2. **512 预算不足以覆盖 292 节点**：按 K=4/h=2 实际 2336 outbounds；已放宽到 4096，最终预算需结合引擎构建/内存与探测周期继续标定。
+2. **512 预算不足以覆盖 292 节点**：按 K=4/h=2 实际 2336 outbounds；已放宽到 4096（2026-12-25 第二次复核恢复该值，撤回临时 8192），最终预算需结合引擎构建/内存与探测周期继续标定。
 3. **T2 周期需调**：建议默认 T2 周期从 300s 放宽（如 600s）或按节点数/候选数动态限流；T1 60s、T3 900s 可保留。
 4. **未完成**：节点健康 sweep 本身未按 tier 拆分（仍统一 `probe_interval_s`）；T3 恢复依赖该 sweep，T3 900s job 目前轻量 no-op；真实后端页面闭环未在本轮跑。
 
@@ -106,7 +106,7 @@ v2 实现（single-flight/5s 手动复用、T1/T2 10s tick + chainID 确定性�
 
 - 候选探测数：每链每到期轮 ≤2（K=4 时约 50% 下降，目标 ≥30%）；down/cooldown 候选进一步跳过。
 - 同链重叠：手动 probe 与 tier 任务并发时只执行一次真实探测（tier 遇 in-flight 跳过；手动 5s 内复用最近结果，复用仅写日志），不再同链两边排队；验收口径为“并发及 5s 内只拨一次；重叠不重复排队、不因锁争用恶化 p95”。
-- 调度：T1/T2 job tick 10s，语义周期仍 60s/300s；按槽位分桶 + lastProbeStart+interval 到期，单 tick 最多 32 条到期链；空轮只读链列表与 tier（不读 refs/settings/configs/health）。
+- 调度：T1/T2 job tick 10s，语义周期仍 60s/300s；按槽位分桶 + lastProbeStart+interval 到期；有到期链才读完整快照，先过滤未引用显式链与本轮不可探测落地（2026-12-26 第四轮补：缺失/禁用落地，显式链落地 health 不可用；managed 链落地直连 down 仍保留）再应用单 tick 最多 32 条上限，超限按最久未测优先（第三次复核：未引用显式链不占名额）；空轮只读链列表与 tier（不读 refs/settings/configs/health）。
 - 复测尚未在本轮执行（需重新导入真实订阅/节点并运行本地 poold）；复测时应记录候选数、单 tick 到期数、空轮耗时、墙钟 p50/p95、EngineHash/事件/落地不变量。
 
 ## v2 复测结果（2026-12-19 20:38–20:42）

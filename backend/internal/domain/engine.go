@@ -29,6 +29,29 @@ type EngineSpec struct {
 	SingBoxVersion string         `json:"sing_box"`
 	DNS            EngineDNS      `json:"dns"`
 	Outbounds      []OutboundSpec `json:"outbounds"`
+	// CandidatePaths maps an outbound tag to the path identity that was built
+	// at that tag: the candidate PathKey for auto/node-chain candidates
+	// (ac:<chain>:<slot>:<hop> tags), and a hop-sequence identity for fixed
+	// chain hops (c:<chain>:<hop> tags). Slots can be reused for a different
+	// path while a rebuild is still pending, so runtime routing, reachability,
+	// candidate probing and the node-access view verify that the active
+	// generation's tag still carries the expected path before using it.
+	// It is part of the engine hash: the same outbound set with different path
+	// identities is a different generation.
+	CandidatePaths map[string]string `json:"candidate_paths,omitempty"`
+}
+
+// FixedChainPathIdentity returns the stable identity of one fixed chain's hop
+// sequence, stored in EngineSpec.CandidatePaths for its c:<chain>:<hop> tags.
+func FixedChainPathIdentity(chainID int64, hops []NodeKey) string {
+	var b strings.Builder
+	b.WriteString("fixed:")
+	b.WriteString(strconv.FormatInt(chainID, 10))
+	for _, h := range hops {
+		b.WriteByte('>')
+		b.WriteString(string(h))
+	}
+	return b.String()
 }
 
 // CanonicalizeEngineSpec returns a normalized copy: outbounds sorted by tag,
@@ -87,15 +110,24 @@ func CanonicalizeEngineSpec(spec EngineSpec) (EngineSpec, error) {
 		}
 	}
 	sort.Slice(out.Outbounds, func(i, j int) bool { return out.Outbounds[i].Tag < out.Outbounds[j].Tag })
+	if len(spec.CandidatePaths) > 0 {
+		out.CandidatePaths = make(map[string]string, len(spec.CandidatePaths))
+		for tag, pathKey := range spec.CandidatePaths {
+			out.CandidatePaths[tag] = pathKey
+		}
+	} else {
+		out.CandidatePaths = nil
+	}
 	return out, nil
 }
 
 type engineHashDoc struct {
-	V         int            `json:"v"`
-	Builder   string         `json:"builder"`
-	SingBox   string         `json:"sing_box"`
-	DNS       EngineDNS      `json:"dns"`
-	Outbounds []OutboundSpec `json:"outbounds"`
+	V              int               `json:"v"`
+	Builder        string            `json:"builder"`
+	SingBox        string            `json:"sing_box"`
+	DNS            EngineDNS         `json:"dns"`
+	Outbounds      []OutboundSpec    `json:"outbounds"`
+	CandidatePaths map[string]string `json:"candidate_paths,omitempty"`
 }
 
 // EngineHash returns the canonical hash of an engine spec. It includes the
@@ -107,11 +139,12 @@ func EngineHash(spec EngineSpec) (string, error) {
 		return "", err
 	}
 	doc := engineHashDoc{
-		V:         1,
-		Builder:   c.BuilderVersion,
-		SingBox:   c.SingBoxVersion,
-		DNS:       c.DNS,
-		Outbounds: c.Outbounds,
+		V:              1,
+		Builder:        c.BuilderVersion,
+		SingBox:        c.SingBoxVersion,
+		DNS:            c.DNS,
+		Outbounds:      c.Outbounds,
+		CandidatePaths: c.CandidatePaths,
 	}
 	raw, err := CanonicalJSON(doc)
 	if err != nil {

@@ -77,7 +77,7 @@ export function nodeLatency(node?: NodeDetail | null): number | null {
  * falling back to the measured exit country when the node config has none.
  */
 export function nodeCountry(
-  node?: NodeBase | null,
+  node?: Pick<NodeBase, 'country'> | null,
   detail?: NodeDetail | null,
 ): string {
   return node?.country || detail?.country || detail?.profile?.country || '';

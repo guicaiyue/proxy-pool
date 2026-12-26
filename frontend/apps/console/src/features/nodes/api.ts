@@ -20,6 +20,9 @@ export type NodeReachability = components['schemas']['NodeReachability'];
 export type ReachabilityItem = components['schemas']['ReachabilityItem'];
 export type ReachabilityStatus = components['schemas']['ReachabilityStatus'];
 export type ReachabilityCheckRequest = components['schemas']['ReachabilityCheckRequest'];
+export type NodeAccessView = components['schemas']['NodeAccessView'];
+export type NodeAccessPath = components['schemas']['NodeAccessPath'];
+export type NodeAccessCandidate = components['schemas']['NodeAccessCandidate'];
 
 /** PATCH requires the opaque revision quoted per the API contract. */
 export function quoteRevision(revision: string): string {
@@ -88,6 +91,9 @@ export async function fetchLandingChains(nodeKey: string): Promise<Chain[]> {
           ...pageQuery(cursor),
           mode: 'node',
           landing_node_key: nodeKey,
+          // Managed chains drive the automatic path optimization above; the
+          // explicit-chain section only lists user-created chains.
+          include_managed: false,
         },
       },
     });
@@ -155,6 +161,20 @@ export async function probeNode(key: string): Promise<Operation> {
 export async function fetchNodeReachability(key: string): Promise<NodeReachability> {
   const result = await apiClient.raw.GET('/api/v1/nodes/{key}/reachability', {
     params: { path: { key } },
+  });
+  return apiClient.unwrap(result);
+}
+
+/**
+ * Automatic path optimization view of one landing node: the path a new
+ * connection uses right now, the direct baseline, and every candidate with its
+ * measurement. The current path is chosen by the server; the UI never derives
+ * it from the candidate latencies.
+ */
+export async function fetchNodeAccess(key: string, signal?: AbortSignal): Promise<NodeAccessView> {
+  const result = await apiClient.raw.GET('/api/v1/nodes/{key}/access', {
+    params: { path: { key } },
+    signal,
   });
   return apiClient.unwrap(result);
 }

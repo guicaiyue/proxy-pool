@@ -13,6 +13,8 @@ import {
   MOCK_TOKEN,
   NODE_KEYS,
   nodeBases,
+  nodeAccessFixture,
+  nodeAccessFixtures,
   nodeQualityFixtures,
   nodeStatusView,
   operationFixture,
@@ -87,6 +89,82 @@ function emptyFilter(): Schemas['Filter'] {
   return { countries: [], protocols: [], source_ids: [], tags: [] };
 }
 
+function emptyEntryFilter(): Schemas['EntryFilter'] {
+  return {
+    countries: [],
+    exclude_countries: [],
+    protocols: [],
+    source_ids: [],
+    tags: [],
+    ip_families: [],
+    max_latency_ms: null,
+    quality_tiers: [],
+    required_services: [],
+  };
+}
+
+function parseEntryFilter(
+  value: unknown,
+  base: Schemas['EntryFilter'],
+): Schemas['EntryFilter'] {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return base;
+  }
+  const raw = value as Record<string, unknown>;
+  const strings = (input: unknown, fallback: string[] | undefined): string[] | undefined =>
+    isStringArray(input) ? input.map((item) => item.trim()).filter(Boolean) : fallback;
+  const numbers = (input: unknown, fallback: number[] | undefined): number[] | undefined =>
+    isNumberArray(input) ? [...input] : fallback;
+  return {
+    countries: strings(raw.countries, [...base.countries]) ?? [],
+    protocols: strings(raw.protocols, [...base.protocols]) ?? [],
+    source_ids: numbers(raw.source_ids, [...base.source_ids]) ?? [],
+    tags: strings(raw.tags, [...base.tags]) ?? [],
+    exclude_countries: strings(raw.exclude_countries, base.exclude_countries),
+    ip_families: Array.isArray(raw.ip_families)
+      ? (raw.ip_families.filter(
+          (family): family is 'v4' | 'v6' => family === 'v4' || family === 'v6',
+        ) as ('v4' | 'v6')[])
+      : base.ip_families,
+    max_latency_ms:
+      raw.max_latency_ms === null || typeof raw.max_latency_ms === 'number'
+        ? (raw.max_latency_ms as number | null)
+        : base.max_latency_ms,
+    quality_tiers: Array.isArray(raw.quality_tiers)
+      ? (raw.quality_tiers.filter(
+          (tier): tier is 1 | 2 | 3 => tier === 1 || tier === 2 || tier === 3,
+        ) as (1 | 2 | 3)[])
+      : base.quality_tiers,
+    required_services: Array.isArray(raw.required_services)
+      ? (raw.required_services.filter(
+          (service): service is 'openai' | 'anthropic' | 'gemini' | 'grok' =>
+            service === 'openai' ||
+            service === 'anthropic' ||
+            service === 'gemini' ||
+            service === 'grok',
+        ) as ('openai' | 'anthropic' | 'gemini' | 'grok')[])
+      : base.required_services,
+  };
+}
+
+function parseEntryFailover(
+  value: unknown,
+): Schemas['EntryFailover'] | null | undefined {
+  if (value === null) return null;
+  if (typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  const rank =
+    raw.rank_by === 'country' || raw.rank_by === 'quality' ? raw.rank_by : 'latency';
+  const countryOrder = isStringArray(raw.country_order)
+    ? raw.country_order.map((code) => code.toUpperCase())
+    : undefined;
+  return {
+    rank_by: rank,
+    minimize_reuse: raw.minimize_reuse === true,
+    ...(countryOrder && countryOrder.length > 0 ? { country_order: countryOrder } : {}),
+  };
+}
+
 interface ChainFields {
   name: string;
   enabled: boolean;
@@ -120,6 +198,7 @@ export class MockApi {
   chains: Schemas['Chain'][] = chainsFixture();
   chainCandidates: Map<number, ChainCandidateRecord[]> = chainCandidatesFixture();
   nodeQuality: Record<string, NodeQualityFields> = nodeQualityFixtures();
+  nodeAccess: Record<string, Schemas['NodeAccessView']> = nodeAccessFixtures();
   zones: Schemas['Zone'][] = zonesFixture();
   nodes: Schemas['NodeBase'][] = nodeBases();
   nodeStatus: Schemas['NodeStatusView'] = nodeStatusView();
@@ -309,7 +388,11 @@ export class MockApi {
       if (method === 'GET') {
         const mode = url.searchParams.get('mode');
         const landing = url.searchParams.get('landing_node_key');
+        // Managed chains drive automatic path optimization; the default list
+        // only returns explicit chains, like the real contract.
+        const includeManaged = url.searchParams.get('include_managed') === 'true';
         const items = this.chains.filter((chain) => {
+          if (!includeManaged && chain.managed === true) return false;
           if (mode && (chain.mode ?? 'fixed') !== mode) return false;
           if (landing && chain.landing_node_key !== landing) return false;
           return true;
@@ -676,6 +759,7 @@ export class MockApi {
       enabled: fields.enabled,
       hops: fields.mode === 'fixed' ? fields.hops : [],
       mode: fields.mode,
+      managed: false,
       ...(fields.mode === 'node'
         ? {
             landing_node_key: fields.landing_node_key,
@@ -1129,6 +1213,19 @@ export class MockApi {
       await this.notFound(route, url, `profile ${s1}`);
       return;
     }
+    if (s1 !== undefined && s2 === 'access' && method === 'GET') {
+      const node = this.nodes.find((item) => item.key === s1);
+      if (!node) {
+        await this.notFound(route, url, `node ${s1}`);
+        return;
+      }
+      await this.respond(
+        route,
+        200,
+        this.nodeAccess[s1] ?? nodeAccessFixture({ node_key: s1 }),
+      );
+      return;
+    }
     if (s1 !== undefined && s2 === undefined && method === 'GET') {
       const node = this.nodes.find((item) => item.key === s1);
       if (!node) {
@@ -1226,6 +1323,8 @@ export class MockApi {
           await this.preconditionFailed(route, url, entry.revision);
           return;
         }
+        const failover =
+          body.failover !== undefined ? parseEntryFailover(body.failover) : entry.failover;
         const updated: Schemas['Entry'] = {
           ...entry,
           name: typeof body.name === 'string' ? body.name : entry.name,
@@ -1236,10 +1335,12 @@ export class MockApi {
           strategy: (typeof body.strategy === 'string'
             ? body.strategy
             : entry.strategy) as Schemas['Entry']['strategy'],
+          filter: body.filter !== undefined ? parseEntryFilter(body.filter, entry.filter) : entry.filter,
           chain_id:
             body.chain_id === null || typeof body.chain_id === 'number'
               ? (body.chain_id as number | null)
               : entry.chain_id,
+          ...(failover !== undefined ? { failover } : {}),
           revision: `e${++this.entryRevision}`,
           updated_at: FIXTURE_TIME,
         };
@@ -1271,6 +1372,11 @@ export class MockApi {
       return;
     }
 
+    if (s2 === 'candidates' && s3 === undefined && method === 'GET') {
+      await this.respond(route, 200, this.entryCandidates(entry));
+      return;
+    }
+
     if (s2 === 'accounts') {
       await this.handleAccounts(route, method, url, body, entry, s3, s4);
       return;
@@ -1282,6 +1388,7 @@ export class MockApi {
   private createEntry(body: Record<string, unknown>): Schemas['Entry'] {
     const id = ++this.entrySeq;
     const mode = (typeof body.mode === 'string' ? body.mode : 'random') as Schemas['Entry']['mode'];
+    const failover = parseEntryFailover(body.failover);
     const entry: Schemas['Entry'] = {
       id,
       name: typeof body.name === 'string' && body.name ? body.name : `条目 ${id}`,
@@ -1290,17 +1397,11 @@ export class MockApi {
       enabled: typeof body.enabled === 'boolean' ? body.enabled : true,
       mode,
       strategy: (typeof body.strategy === 'string' ? body.strategy : 'rotate') as Schemas['Entry']['strategy'],
-      filter: {
-        countries: [],
-        exclude_countries: [],
-        protocols: [],
-        source_ids: [],
-        tags: [],
-        ip_families: [],
-      },
+      filter: parseEntryFilter(body.filter, emptyEntryFilter()),
       system_slot: '',
       category_id: typeof body.category_id === 'number' ? body.category_id : null,
       chain_id: typeof body.chain_id === 'number' ? body.chain_id : null,
+      ...(failover !== undefined ? { failover } : {}),
       listener: { state: 'running', error: '', since: FIXTURE_TIME },
       revision: `e${++this.entryRevision}`,
       created_at: FIXTURE_TIME,
@@ -1308,6 +1409,264 @@ export class MockApi {
     };
     this.entries = [...this.entries, entry];
     return entry;
+  }
+
+  /** Measured exit IP of the node an account is pinned to, or '' when unknown. */
+  private accountExitIp(account: Schemas['Account']): string {
+    if (account.target?.kind !== 'node') return '';
+    const key = account.target.node_key ?? '';
+    return (
+      this.nodeStatus.items.find((item) => item.node_key === key)?.profile?.exit_ip ?? ''
+    );
+  }
+
+  /**
+   * Server-computed failover view for a specify account. A test that sets
+   * `account.failover` explicitly keeps its own evidence; otherwise the view
+   * follows the entry's policy and the node fixtures.
+   */
+  private accountView(account: Schemas['Account']): Schemas['Account'] {
+    const entry = this.entries.find((item) => item.id === account.entry_id);
+    if (!entry || entry.mode !== 'specify') return account;
+    if (account.failover !== undefined) return account;
+    return { ...account, failover: this.accountFailover(account, entry) };
+  }
+
+  private accountFailover(
+    account: Schemas['Account'],
+    entry: Schemas['Entry'],
+  ): Schemas['AccountFailover'] {
+    const policy = entry.failover;
+    const enabled = policy != null;
+    const targetKey = account.target?.kind === 'node' ? (account.target.node_key ?? '') : '';
+    const status = this.nodeStatus.items.find((item) => item.node_key === targetKey);
+    const exitIp = status?.profile?.exit_ip ?? '';
+    const exitCountry = (
+      status?.profile?.country ??
+      this.nodes.find((node) => node.key === targetKey)?.country ??
+      ''
+    ).toLowerCase();
+    const admission = entry.filter.max_latency_ms ?? null;
+    const occupancy =
+      exitIp === ''
+        ? 0
+        : this.accounts.filter(
+            (item) =>
+              item.entry_id === entry.id &&
+              item.enabled &&
+              this.accountExitIp(item) === exitIp,
+          ).length;
+    const services = (entry.filter.required_services ?? []).map((service) => ({
+      service,
+      status: 'pass' as const,
+      checked_at: FIXTURE_TIME,
+      fresh: true,
+      stale: false,
+      stale_reason: '' as const,
+    }));
+    return {
+      enabled,
+      status: enabled ? 'keep' : 'fixed',
+      reason: '',
+      detail: enabled ? '实际路径延迟在保留范围内' : '',
+      needs_retest: false,
+      missing_evidence: [],
+      rank_by: policy?.rank_by ?? 'latency',
+      minimize_reuse: policy?.minimize_reuse ?? false,
+      admission_latency_ms: admission,
+      trigger_latency_ms: admission != null ? admission * 2 : null,
+      effective_latency_ms: status?.health.latency_ms ?? null,
+      exit_ip: exitIp,
+      exit_country: exitCountry,
+      occupancy,
+      source_missing: false,
+      services,
+      last_switch: null,
+    };
+  }
+
+  /**
+   * Candidate view for one entry: filter ∧ enabled nodes (plus the specify
+   * landing pool evidence and account-impact preview). Chain entries have no
+   * node candidate list.
+   */
+  private entryCandidates(entry: Schemas['Entry']): Schemas['EntryCandidates'] {
+    const isSpecify = entry.mode === 'specify';
+    const isFilterMode =
+      isSpecify || entry.mode === 'random' || entry.mode === 'sticky';
+    const filter = entry.filter;
+    const accounts = this.accounts.filter((account) => account.entry_id === entry.id);
+    const items: Schemas['EntryCandidate'][] = isFilterMode
+      ? this.nodes
+          .filter((node) => !node.disabled)
+          .filter(
+            (node) =>
+              filter.countries.length === 0 || filter.countries.includes(node.country),
+          )
+          .filter((node) => !(filter.exclude_countries ?? []).includes(node.country))
+          .filter(
+            (node) =>
+              filter.protocols.length === 0 || filter.protocols.includes(node.protocol),
+          )
+          .filter(
+            (node) =>
+              filter.tags.length === 0 ||
+              node.tags.some((tag) => filter.tags.includes(tag)),
+          )
+          .filter(
+            (node) =>
+              filter.source_ids.length === 0 ||
+              node.sources.some((source) => filter.source_ids.includes(source.source_id)),
+          )
+          .map((node) => {
+            const status = this.nodeStatus.items.find(
+              (item) => item.node_key === node.key,
+            );
+            const exitIp = status?.profile?.exit_ip ?? '';
+            const exitCountry = (
+              status?.profile?.country ?? node.country
+            ).toLowerCase();
+            const services = (filter.required_services ?? []).map((service) => ({
+              service,
+              status: 'pass' as const,
+              checked_at: FIXTURE_TIME,
+              fresh: true,
+              stale: false,
+              stale_reason: '' as const,
+            }));
+            const occupancy =
+              exitIp === ''
+                ? 0
+                : accounts.filter(
+                    (account) =>
+                      account.enabled && this.accountExitIp(account) === exitIp,
+                  ).length;
+            return {
+              node_key: node.key,
+              name: node.name,
+              protocol: node.protocol,
+              country: node.country,
+              ip_family: exitIp === '' ? '' : exitIp.includes(':') ? 'v6' : 'v4',
+              quality_tier: this.nodeQuality[node.key]?.quality_tier ?? null,
+              latency_ms: status?.health.latency_ms ?? null,
+              health_state: status?.health.state ?? 'unknown',
+              checked_at: FIXTURE_TIME,
+              exit_ip: exitIp,
+              exit_country: exitCountry,
+              occupancy,
+              services,
+              source_missing: false,
+            };
+          })
+          .filter(
+            (candidate) =>
+              filter.max_latency_ms == null ||
+              (candidate.latency_ms != null &&
+                candidate.latency_ms <= filter.max_latency_ms),
+          )
+          .filter(
+            (candidate) =>
+              (filter.ip_families ?? []).length === 0 ||
+              (filter.ip_families ?? []).includes(
+                candidate.ip_family as 'v4' | 'v6',
+              ),
+          )
+          .filter(
+            (candidate) =>
+              (filter.quality_tiers ?? []).length === 0 ||
+              (candidate.quality_tier != null &&
+                (filter.quality_tiers ?? []).includes(
+                  candidate.quality_tier as 1 | 2 | 3,
+                )),
+          )
+          // Server order: effective latency ascending, unknown last.
+          .sort(
+            (a, b) =>
+              (a.latency_ms ?? Number.POSITIVE_INFINITY) -
+              (b.latency_ms ?? Number.POSITIVE_INFINITY),
+          )
+      : [];
+    const knownExits = new Set(
+      items.map((item) => item.exit_ip).filter((ip): ip is string => Boolean(ip)),
+    );
+    return {
+      entry_id: entry.id,
+      mode: entry.mode,
+      items,
+      missing_outbound: [],
+      engine_checked: true,
+      view_source: 'runtime',
+      quality_state: 'ok',
+      quality_source: 'runtime',
+      quality_updated_at: FIXTURE_TIME,
+      generated_at: FIXTURE_TIME,
+      candidate_count: items.length,
+      known_exit_count: knownExits.size,
+      unknown_exit_count: items.filter((item) => !item.exit_ip).length,
+      failover_preview: isSpecify
+        ? this.entryFailoverPreview(entry, items, accounts)
+        : null,
+    };
+  }
+
+  private entryFailoverPreview(
+    entry: Schemas['Entry'],
+    items: Schemas['EntryCandidate'][],
+    accounts: Schemas['Account'][],
+  ): Schemas['EntryFailoverPreview'] {
+    const policy = entry.failover;
+    const enabled = policy != null;
+    const rows: Schemas['EntryFailoverPreviewAccount'][] = accounts.map((account) => {
+      const currentKey =
+        account.target?.kind === 'node' ? (account.target.node_key ?? '') : '';
+      const current = items.find((item) => item.node_key === currentKey);
+      const replacement = items.find((item) => item.node_key !== currentKey);
+      let status: Schemas['EntryFailoverPreviewAccount']['status'] = 'keep';
+      let reason = '';
+      let detail = '没有可替换的候选';
+      let replacementKey: string | undefined;
+      if (!current) {
+        if (replacement) {
+          status = 'switch';
+          reason = 'replacement_selected';
+          detail = '当前绑定节点不在合格落地池中，开启后将换到合格替补';
+          replacementKey = replacement.node_key;
+        } else {
+          status = 'unavailable';
+          reason = 'node_unavailable';
+          detail = '当前绑定节点不在合格落地池中';
+        }
+      } else if (!enabled && replacement) {
+        status = 'switch';
+        reason = 'latency_exceeded';
+        detail = '开启后按延迟阈值与排序换绑';
+        replacementKey = replacement.node_key;
+      } else if (enabled) {
+        status = 'keep';
+        detail = '实际路径延迟在保留范围内';
+      }
+      return {
+        account_id: account.id,
+        username: account.username,
+        current_node_key: currentKey,
+        status,
+        reason,
+        detail,
+        ...(replacementKey ? { replacement_node_key: replacementKey } : {}),
+      };
+    });
+    return {
+      enabled,
+      rank_by: policy?.rank_by ?? 'latency',
+      minimize_reuse: policy?.minimize_reuse ?? false,
+      total_accounts: rows.length,
+      keep_accounts: rows.filter((row) => row.status === 'keep').length,
+      degraded_accounts: rows.filter((row) => row.status === 'degraded').length,
+      switch_accounts: rows.filter((row) => row.status === 'switch').length,
+      waiting_accounts: rows.filter((row) => row.status === 'waiting_data').length,
+      unavailable_accounts: rows.filter((row) => row.status === 'unavailable').length,
+      accounts: rows,
+    };
   }
 
   private async handleAccounts(
@@ -1320,21 +1679,50 @@ export class MockApi {
     s4: string | undefined,
   ): Promise<void> {
     if (s3 === undefined && method === 'GET') {
-      const items = this.accounts.filter((account) => account.entry_id === entry.id);
+      const items = this.accounts
+        .filter((account) => account.entry_id === entry.id)
+        .map((account) => this.accountView(account));
       await this.respond(route, 200, { items, next_cursor: null });
       return;
     }
     if (s3 === undefined && method === 'POST') {
+      if (body.auto_assign === true && body.target !== undefined && body.target !== null) {
+        await this.problem(
+          route,
+          400,
+          'validation_failed',
+          '请求校验失败',
+          'auto_assign 与 target 互斥',
+          url.pathname,
+        );
+        return;
+      }
+      let target = (body.target as Schemas['Account']['target'] | undefined) ?? null;
+      if (body.auto_assign === true) {
+        const chosen = this.entryCandidates(entry).items[0];
+        if (!chosen) {
+          await this.problem(
+            route,
+            409,
+            'conflict',
+            '没有可自动分配的候选',
+            '当前没有合格落地候选，无法自动分配',
+            url.pathname,
+          );
+          return;
+        }
+        target = { kind: 'node', node_key: chosen.node_key };
+      }
       const account: Schemas['Account'] = {
         id: ++this.accountSeq,
         entry_id: entry.id,
         username: typeof body.username === 'string' ? body.username : `user${this.accountSeq}`,
         enabled: typeof body.enabled === 'boolean' ? body.enabled : true,
-        target: (body.target as Schemas['Account']['target'] | undefined) ?? null,
+        target,
         revision: 'a-new',
       };
       this.accounts = [...this.accounts, account];
-      await this.respond(route, 201, account);
+      await this.respond(route, 201, this.accountView(account));
       return;
     }
     const accountId = Number(s3);
@@ -1346,7 +1734,7 @@ export class MockApi {
       return;
     }
     if (s4 === undefined && method === 'GET') {
-      await this.respond(route, 200, account);
+      await this.respond(route, 200, this.accountView(account));
       return;
     }
     if (s4 === 'reveal' && method === 'POST') {
@@ -1374,20 +1762,47 @@ export class MockApi {
         await this.preconditionFailed(route, url, account.revision);
         return;
       }
+      if (body.auto_assign === true && body.target !== undefined && body.target !== null) {
+        await this.problem(
+          route,
+          400,
+          'validation_failed',
+          '请求校验失败',
+          'auto_assign 与 target 互斥',
+          url.pathname,
+        );
+        return;
+      }
+      let target =
+        body.target !== undefined
+          ? (body.target as Schemas['Account']['target'])
+          : account.target;
+      if (body.auto_assign === true) {
+        const chosen = this.entryCandidates(entry).items[0];
+        if (!chosen) {
+          await this.problem(
+            route,
+            409,
+            'conflict',
+            '没有可自动分配的候选',
+            '当前没有合格落地候选，无法自动分配',
+            url.pathname,
+          );
+          return;
+        }
+        target = { kind: 'node', node_key: chosen.node_key };
+      }
       const updated: Schemas['Account'] = {
         ...account,
         username: typeof body.username === 'string' ? body.username : account.username,
         enabled: typeof body.enabled === 'boolean' ? body.enabled : account.enabled,
         // specify 账号的全部意义就在 target：夹具不落这个字段，前端换节点后会
         // 假装成功（列表仍是旧节点），测试就抓不到“改了没生效”。
-        target:
-          body.target !== undefined
-            ? (body.target as Schemas['Account']['target'])
-            : account.target,
+        target,
         revision: `${account.revision}-next`,
       };
       this.accounts = this.accounts.map((item) => (item.id === account.id ? updated : item));
-      await this.respond(route, 200, updated);
+      await this.respond(route, 200, this.accountView(updated));
       return;
     }
     if (s4 === undefined && method === 'DELETE') {

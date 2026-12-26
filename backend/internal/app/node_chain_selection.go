@@ -12,16 +12,19 @@ import (
 type NodeChainSelectionTransition struct {
 	ChainID        int64
 	LandingNodeKey domain.NodeKey
-	OldPathKey     string
-	NewPathKey     string
-	OldHops        []domain.NodeKey
-	NewHops        []domain.NodeKey
-	OldSlot        int
-	NewSlot        int
-	OldState       string
-	NewState       string
-	Reason         string
-	ToleranceMS    int
+	// Managed is true when the transition belongs to a managed node-access
+	// chain (ordinary landing optimization) rather than an explicit node chain.
+	Managed     bool
+	OldPathKey  string
+	NewPathKey  string
+	OldHops     []domain.NodeKey
+	NewHops     []domain.NodeKey
+	OldSlot     int
+	NewSlot     int
+	OldState    string
+	NewState    string
+	Reason      string
+	ToleranceMS int
 }
 
 // NodeChainSelectionEvaluator is an optional EngineRuntime capability. The
@@ -65,7 +68,7 @@ func (c *CatalogService) evaluateNodeChainSelections(ctx context.Context, chains
 		if chain.Mode != domain.ChainModeNode {
 			continue
 		}
-		c.publishNodeChainSelectionTransition(ctx, evaluator, chain.ID)
+		c.publishNodeChainSelectionTransition(ctx, evaluator, chain.ID, chain.Managed)
 	}
 }
 
@@ -79,22 +82,32 @@ func (c *CatalogService) evaluateNodeChainSelection(ctx context.Context, chainID
 	if !ok {
 		return
 	}
-	c.publishNodeChainSelectionTransition(ctx, evaluator, chainID)
+	managed := false
+	if c.store != nil {
+		if ch, err := c.store.GetChain(ctx, chainID); err == nil {
+			managed = ch.Managed
+		}
+	}
+	c.publishNodeChainSelectionTransition(ctx, evaluator, chainID, managed)
 }
 
 // publishNodeChainSelectionTransition publishes the runtime-reported
 // transition. Publish failures are ignored (publish never fails the caller).
-func (c *CatalogService) publishNodeChainSelectionTransition(ctx context.Context, evaluator NodeChainSelectionEvaluator, chainID int64) {
+func (c *CatalogService) publishNodeChainSelectionTransition(ctx context.Context, evaluator NodeChainSelectionEvaluator, chainID int64, managed bool) {
 	transition, changed := evaluator.EvaluateNodeChainSelection(chainID)
 	if !changed {
 		return
 	}
+	// The chain row is authoritative for whether this is a managed chain; the
+	// runtime may or may not have set the field on the transition.
+	transition.Managed = transition.Managed || managed
 	publish(ctx, c.bus, c.clock, domain.EventChainNodeSwitched, nodeChainSwitchedEventData(transition))
 }
 
 func nodeChainSwitchedEventData(tr NodeChainSelectionTransition) map[string]any {
 	return map[string]any{
 		"chain_id":         tr.ChainID,
+		"managed":          tr.Managed,
 		"landing_node_key": string(tr.LandingNodeKey),
 		"old_hops":         autoChainHopsForEvent(tr.OldHops),
 		"new_hops":         autoChainHopsForEvent(tr.NewHops),

@@ -65,11 +65,18 @@ type App struct {
 	Operations    *OperationService
 	Probes        *ProbeService
 	Connections   *ConnectionService
+	// NodeAccess maintains the managed node-access chains of demanded landing
+	// nodes and renders the node access view.
+	NodeAccess *NodeAccessService
 	// Reachability is the on-demand AI-entry reachability check. It is nil
 	// when the store, the prober or the engine runtime lacks the optional
 	// capability it needs; the HTTP handler then answers 503
 	// target_unavailable instead of pretending the services are unreachable.
 	Reachability *ReachabilityService
+	// Failover evaluates and commits custom-port pool failover and previews
+	// the pool. It is always wired; the store must implement the optional
+	// account-switch capability for commits to succeed.
+	Failover *FailoverService
 }
 
 // New wires the application services. It does not start background work;
@@ -101,20 +108,22 @@ func New(deps Deps) (*App, error) {
 		bus:             bus,
 	}
 	nodeFlights := newNodeChainProbeCoordinator()
+	budgetGate := &nodeChainBudgetGate{}
 	a.Catalog = &CatalogService{clock: a.clock, store: a.store, bus: a.bus, engine: a.engine, nodeFlights: nodeFlights}
 	a.EngineService = &EngineService{clock: a.clock, store: a.store, bus: a.bus, engine: a.engine, catalog: a.Catalog}
 	a.Catalog.engineSvc = a.EngineService
 
 	a.Nodes = &NodeService{clock: a.clock, store: a.store, bus: a.bus, catalog: a.Catalog}
-	a.Entries = &EntryService{clock: a.clock, store: a.store, bus: a.bus, listeners: a.listeners, listenerDetails: a.listenerDetails, catalog: a.Catalog, engine: a.engine, bindProbe: defaultBindProbe}
+	a.Entries = &EntryService{clock: a.clock, store: a.store, bus: a.bus, listeners: a.listeners, listenerDetails: a.listenerDetails, catalog: a.Catalog, engine: a.engine, bindProbe: defaultBindProbe, budget: budgetGate}
 	a.Categories = &CategoryService{clock: a.clock, store: a.store}
-	a.Accounts = &AccountService{clock: a.clock, store: a.store, bus: a.bus, catalog: a.Catalog}
-	a.Chains = &ChainService{clock: a.clock, store: a.store, bus: a.bus, catalog: a.Catalog, nodeFlights: nodeFlights}
+	a.Accounts = &AccountService{clock: a.clock, store: a.store, bus: a.bus, catalog: a.Catalog, budget: budgetGate}
+	a.Chains = &ChainService{clock: a.clock, store: a.store, bus: a.bus, catalog: a.Catalog, nodeFlights: nodeFlights, budget: budgetGate}
 	a.Zones = &ZoneService{clock: a.clock, store: a.store, bus: a.bus, catalog: a.Catalog}
 	a.Settings = &SettingsService{clock: a.clock, store: a.store, bus: a.bus, scheduler: a.scheduler, catalog: a.Catalog}
 	a.Sources = &SourceService{clock: a.clock, store: a.store, bus: a.bus, fetcher: a.fetcher, converter: a.converter, blobs: a.blobs, flight: a.flight, scheduler: a.scheduler, catalog: a.Catalog}
 	a.Operations = &OperationService{clock: a.clock, store: a.store, bus: a.bus}
 	a.Probes = &ProbeService{clock: a.clock, store: a.store, bus: a.bus, prober: a.prober, geo: a.geo, catalog: a.Catalog, nodeFlights: nodeFlights, logger: deps.Logger}
+	a.NodeAccess = newNodeAccessService(a.clock, a.store, a.bus, a.Catalog, a.engine, nodeFlights, budgetGate)
 	a.Connections = &ConnectionService{registry: deps.Connections}
 	// Optional capability wiring: the reachability check needs the persisted
 	// result store (adapters/store), the per-target prober
@@ -133,6 +142,21 @@ func New(deps Deps) (*App, error) {
 					targets: append([]domain.ReachabilityTarget(nil), deps.ReachabilityTargets...),
 				}
 			}
+		}
+	}
+	a.Failover = newFailoverService(a.clock, a.store, a.bus, a.Catalog, a.engine)
+	a.Failover.SetEntries(a.Entries)
+	a.Failover.SetAccounts(a.Accounts)
+	a.Failover.SetReachability(a.Reachability)
+	a.Failover.SetNodeAccess(a.NodeAccess)
+	a.Failover.SetNodeProber(a.Probes.ProbeNode)
+	a.Catalog.failover = a.Failover
+	a.Entries.failover = a.Failover
+	a.Accounts.failover = a.Failover
+	if a.Reachability != nil {
+		a.Reachability.afterExecute = func(ctx context.Context) {
+			a.Failover.RefreshServices(ctx)
+			a.Failover.MaybeReconcileAsync()
 		}
 	}
 	return a, nil
@@ -233,6 +257,9 @@ func (a *App) ResolveTarget(ctx context.Context, target *domain.AccountTarget) e
 		chain, err := a.store.GetChain(ctx, *target.ChainID)
 		if err != nil {
 			return mapStoreErr(err)
+		}
+		if chain.Managed {
+			return ConflictError("managed node-access chains cannot be referenced by an account")
 		}
 		if !chain.Enabled {
 			return &Error{Code: CodeChainUnavailable, Detail: "target chain is disabled"}

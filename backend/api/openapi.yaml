@@ -733,6 +733,35 @@ paths:
           $ref: '#/components/responses/NotFound'
         '500':
           $ref: '#/components/responses/InternalError'
+  /api/v1/nodes/{key}/access:
+    parameters:
+      - name: key
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getNodeAccess
+      summary: Get the automatic path optimization view of one landing node
+      description: >
+        Reports the managed node-access path state of one node: the current
+        path a new ordinary connection would use, the direct baseline
+        measurement, the candidate paths with their health and the reason code
+        explaining the current state. Read-only; it never creates or mutates
+        chains or selection state.
+      responses:
+        '200':
+          description: Node access view
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NodeAccessView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
   /api/v1/nodes/{key}/reachability:
     parameters:
       - name: key
@@ -1031,9 +1060,12 @@ paths:
       description: >-
         Computed on demand from the entry filter, the node health index and the
         active engine generation; nothing is cached, so two calls can differ.
-        specify/chain entries return an empty list: their routing does not draw
-        from the filter (specify pins per account target, chain follows the
-        chain).
+        random and sticky entries list the nodes they would draw from. A
+        custom-port specify entry lists its admitted landing pool: the nodes
+        admitted by its filter (including required_services, latency and
+        quality gates) with exit IP, occupancy and per-service evidence, plus
+        an impact preview of its accounts when failover is enabled. Explicit
+        chain entries return an empty list: their routing follows the chain.
       responses:
         '200':
           description: Live candidate nodes ordered by measured latency
@@ -1274,6 +1306,15 @@ paths:
           required: false
           schema:
             type: string
+        - name: include_managed
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+          description: >
+            Include system-maintained managed node-access chains. Default
+            false: only explicit chains are listed.
       responses:
         '200':
           description: Chains
@@ -2256,6 +2297,17 @@ components:
                 Nodes that were never evaluated carry no tier and are excluded.
                 Unset means no tier constraint. The seeded `high_quality` system
                 port uses `[1]`, i.e. T1 nodes only.
+            required_services:
+              type: array
+              items:
+                type: string
+                enum: [openai, anthropic, gemini, grok]
+              description: >-
+                Entry-only service gate: every listed service must have a fresh
+                explicit pass from the AI-entry reachability check for the
+                node's current exit. Unset or empty means no service constraint.
+                A partial pass (for example only one of several listed
+                services) does not satisfy the filter.
     ListenerState:
       type: string
       enum: [starting, running, stopped, error]
@@ -2332,6 +2384,13 @@ components:
           nullable: true
         listener:
           $ref: '#/components/schemas/ListenerStatus'
+        failover:
+          allOf:
+            - $ref: '#/components/schemas/EntryFailover'
+          nullable: true
+          description: >-
+            Automatic account failover policy for this custom port. null means
+            failover is disabled (specify bindings stay strictly fixed).
         revision:
           type: string
         created_at:
@@ -2431,16 +2490,80 @@ components:
           type: integer
           format: int64
           nullable: true
-          description: Last measured latency; null when the node was never measured.
+          description: >-
+            Effective path latency a new connection would use (the managed
+            path's sample when one is selected, else the direct route); null
+            when unknown or stale.
         health_state:
           $ref: '#/components/schemas/HealthState'
         checked_at:
           type: string
           format: date-time
           nullable: true
+        exit_ip:
+          type: string
+          description: >-
+            Measured exit IP of the node; empty when the node has no exit
+            profile yet.
+        exit_country:
+          type: string
+          description: >-
+            Measured exit country (ISO 3166 alpha-2, lowercase) of the node;
+            empty when unknown.
+        occupancy:
+          type: integer
+          description: >-
+            Number of enabled accounts of this entry currently bound to the
+            same normalized exit IP group (IPv4-mapped IPv6 collapses to IPv4).
+        services:
+          type: array
+          items:
+            $ref: '#/components/schemas/EntryCandidateService'
+          description: >-
+            Per-service AI-entry evidence for this node, one row per listed
+            service.
+        source_missing:
+          type: boolean
+          description: >-
+            True when no configured source currently provides this node (the
+            node survives only because a binding references it).
+    EntryCandidateService:
+      type: object
+      additionalProperties: false
+      required: [service, status, fresh, stale_reason]
+      properties:
+        service:
+          type: string
+          description: Service identifier (openai, anthropic, gemini, grok).
+        status:
+          type: string
+          enum: [pass, warn, fail, challenge, unknown]
+          description: Last recorded AI-entry reachability status.
+        checked_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: >-
+            Time the stored reachability check ran; null when the node was
+            never checked.
+        fresh:
+          type: boolean
+          description: >-
+            True when the stored result is current for the node's present exit
+            and within its reuse window.
+        stale:
+          type: boolean
+          description: True when a stored result exists but is no longer current.
+        stale_reason:
+          type: string
+          enum: ['', exit_changed, expired]
+          description: >-
+            Why the stored result is stale: exit_changed when the node's exit
+            IP changed, expired when the reuse window elapsed; empty when fresh
+            or absent.
     EntryCandidates:
       type: object
-      required: [entry_id, mode, items, missing_outbound, engine_checked, view_source, quality_state, quality_source, quality_updated_at, generated_at]
+      required: [entry_id, mode, items, missing_outbound, engine_checked, view_source, quality_state, quality_source, quality_updated_at, generated_at, candidate_count, known_exit_count, unknown_exit_count]
       properties:
         entry_id:
           type: integer
@@ -2489,6 +2612,106 @@ components:
         generated_at:
           type: string
           format: date-time
+        candidate_count:
+          type: integer
+          description: Number of candidate rows in items.
+        known_exit_count:
+          type: integer
+          description: >-
+            Number of distinct normalized exit IPs among the candidates.
+        unknown_exit_count:
+          type: integer
+          description: Number of candidates whose exit IP is still unknown.
+        failover_preview:
+          allOf:
+            - $ref: '#/components/schemas/EntryFailoverPreview'
+          nullable: true
+          description: >-
+            Account impact preview for a custom-port specify entry when
+            failover is enabled; null for other entries or when failover is
+            disabled.
+    EntryFailover:
+      type: object
+      additionalProperties: false
+      required: [rank_by, minimize_reuse]
+      properties:
+        rank_by:
+          $ref: '#/components/schemas/FailoverRank'
+        minimize_reuse:
+          type: boolean
+          description: >-
+            Prefer exits used by fewer enabled accounts of this entry before
+            applying rank_by.
+        country_order:
+          type: array
+          items:
+            type: string
+          description: >-
+            Order-preserving ISO 3166 alpha-2 preference list for the country
+            rank. Codes must be within the allowed countries when countries is
+            set; excluded codes are rejected.
+    FailoverRank:
+      type: string
+      enum: [latency, country, quality]
+      description: >-
+        Primary ordering of replacement candidates. latency orders by effective
+        path latency ascending; quality orders by measured quality score
+        descending; country prefers the current exit country, then
+        country_order, then other allowed countries.
+    EntryFailoverPreview:
+      type: object
+      additionalProperties: false
+      required: [enabled, rank_by, minimize_reuse, total_accounts, keep_accounts, degraded_accounts, switch_accounts, waiting_accounts, unavailable_accounts, accounts]
+      properties:
+        enabled:
+          type: boolean
+        rank_by:
+          $ref: '#/components/schemas/FailoverRank'
+        minimize_reuse:
+          type: boolean
+        total_accounts:
+          type: integer
+        keep_accounts:
+          type: integer
+        degraded_accounts:
+          type: integer
+        switch_accounts:
+          type: integer
+        waiting_accounts:
+          type: integer
+        unavailable_accounts:
+          type: integer
+        accounts:
+          type: array
+          items:
+            $ref: '#/components/schemas/EntryFailoverPreviewAccount'
+    EntryFailoverPreviewAccount:
+      type: object
+      additionalProperties: false
+      required: [account_id, username, current_node_key, status, reason, detail]
+      properties:
+        account_id:
+          type: integer
+          format: int64
+        username:
+          type: string
+        current_node_key:
+          type: string
+        status:
+          type: string
+          enum: [keep, degraded, waiting_data, unavailable, switch]
+          description: >-
+            Would-be decision under the entry's failover policy: keep,
+            degraded (over the trigger line, no admissible replacement),
+            waiting_data (missing evidence), unavailable (hard condition failed
+            with no replacement) or switch (a replacement is ready).
+        reason:
+          type: string
+        replacement_node_key:
+          type: string
+          description: Admitted replacement node key when status is switch.
+        detail:
+          type: string
     EntryCreate:
       type: object
       additionalProperties: false
@@ -2520,6 +2743,13 @@ components:
           type: integer
           format: int64
           nullable: true
+        failover:
+          allOf:
+            - $ref: '#/components/schemas/EntryFailover'
+          nullable: true
+          description: >-
+            Optional automatic account failover policy. Omitted or null keeps
+            failover disabled.
     EntryPatch:
       type: object
       additionalProperties: false
@@ -2551,6 +2781,14 @@ components:
           type: integer
           format: int64
           nullable: true
+        failover:
+          allOf:
+            - $ref: '#/components/schemas/EntryFailover'
+          nullable: true
+          description: >-
+            Omitted keeps the current failover policy; explicit null disables
+            failover (specify bindings stay strictly fixed); an object sets the
+            policy.
     TargetKind:
       type: string
       enum: [node, chain]
@@ -2583,8 +2821,92 @@ components:
           allOf:
             - $ref: '#/components/schemas/AccountTarget'
           nullable: true
+        failover:
+          allOf:
+            - $ref: '#/components/schemas/AccountFailover'
+          nullable: true
+          description: >-
+            Server-computed failover state for specify accounts whose entry
+            enables failover; omitted when failover does not apply.
         revision:
           type: string
+    AccountFailover:
+      type: object
+      additionalProperties: false
+      required: [enabled, status, rank_by, minimize_reuse]
+      properties:
+        enabled:
+          type: boolean
+        status:
+          type: string
+          enum: [fixed, keep, degraded, waiting_data, unavailable]
+          description: >-
+            Server-computed binding state: fixed (failover disabled), keep,
+            degraded (over the delay trigger line, waiting for a replacement),
+            waiting_data (missing evidence) or unavailable (hard condition
+            failed, no replacement).
+        reason:
+          type: string
+        detail:
+          type: string
+        needs_retest:
+          type: boolean
+        missing_evidence:
+          type: array
+          items:
+            type: string
+        rank_by:
+          $ref: '#/components/schemas/FailoverRank'
+        minimize_reuse:
+          type: boolean
+        admission_latency_ms:
+          type: integer
+          format: int64
+          nullable: true
+        trigger_latency_ms:
+          type: integer
+          format: int64
+          nullable: true
+        effective_latency_ms:
+          type: integer
+          format: int64
+          nullable: true
+          description: >-
+            Effective path latency of the currently bound node; null when
+            unknown or stale.
+        exit_ip:
+          type: string
+        exit_country:
+          type: string
+        occupancy:
+          type: integer
+        source_missing:
+          type: boolean
+        services:
+          type: array
+          items:
+            $ref: '#/components/schemas/EntryCandidateService'
+        last_switch:
+          allOf:
+            - $ref: '#/components/schemas/AccountFailoverSwitch'
+          nullable: true
+    AccountFailoverSwitch:
+      type: object
+      additionalProperties: false
+      required: [old_node_key, new_node_key, reason, created_at]
+      properties:
+        old_node_key:
+          type: string
+        new_node_key:
+          type: string
+        reason:
+          type: string
+        basis:
+          type: string
+          description: Selection evidence recorded with the switch.
+        created_at:
+          type: string
+          format: date-time
     AccountList:
       type: object
       required: [items, next_cursor]
@@ -2608,6 +2930,13 @@ components:
           default: true
         target:
           $ref: '#/components/schemas/AccountTarget'
+        auto_assign:
+          type: boolean
+          description: >-
+            Ask the server to pick the best admitted candidate from the entry's
+            port pool using the same admission and ranking rules as failover.
+            Mutually exclusive with target; the server returns 422/400
+            validation when both are supplied.
     AccountPatch:
       type: object
       additionalProperties: false
@@ -2620,6 +2949,13 @@ components:
           $ref: '#/components/schemas/AccountTarget'
         clear_target:
           type: boolean
+        auto_assign:
+          type: boolean
+          description: >-
+            Ask the server to re-pick the best admitted candidate from the
+            entry's port pool using the same admission and ranking rules as
+            failover. Mutually exclusive with target and clear_target; the
+            server returns 422/400 validation when combined.
     AccountSecret:
       type: object
       required: [username, password]
@@ -2630,7 +2966,7 @@ components:
           type: string
     Chain:
       type: object
-      required: [id, name, enabled, hops, revision, health]
+      required: [id, name, enabled, hops, revision, health, managed]
       properties:
         id:
           type: integer
@@ -2645,7 +2981,7 @@ components:
           maxItems: 4
           items:
             type: string
-          description: Fixed chains require 1..4 hops; auto and node chains expose the currently selected path and may be empty. Node-chain paths always end at landing_node_key.
+          description: Fixed chains require 1..4 hops; auto and node chains expose the currently selected path and may be empty. Node-chain paths always end at landing_node_key. Read-only view; candidate generation uses candidate_limit with min_hops..max_hops, and the outbound budget always reserves candidate_limit x max_hops regardless of the stored/selected hops length.
         mode:
           type: string
           enum: [fixed, auto, node]
@@ -2653,6 +2989,13 @@ components:
         landing_node_key:
           type: string
           description: Fixed final hop of a node chain (required for mode=node, empty for fixed/auto). Immutable after creation.
+        managed:
+          type: boolean
+          description: >
+            Read-only. True for a system-maintained managed node-access chain
+            of an ordinary landing node. Managed chains are hidden from
+            listChains unless include_managed=true and cannot be patched or
+            deleted (409 conflict).
         candidates_updated_at:
           type: string
           format: date-time
@@ -2708,7 +3051,7 @@ components:
           maxItems: 4
           items:
             type: string
-          description: Required for fixed chains (1..4 hops); optional for auto chains.
+          description: Required for fixed chains (1..4 hops). For auto and node chains hops is a read-only selected view; input hops do not limit candidate generation and the budget reserves candidate_limit x max_hops.
         mode:
           type: string
           enum: [fixed, auto, node]
@@ -2768,6 +3111,169 @@ components:
           maximum: 32
         probe_url:
           type: string
+    NodeAccessView:
+      type: object
+      required: [node_key, state, reason_code, demand, candidates]
+      properties:
+        node_key:
+          type: string
+        state:
+          type: string
+          enum: [optimized, direct, unmeasured, unavailable, disabled]
+          description: >
+            optimized: the current new-connection path uses a transit prefix.
+            direct: the current path is the direct landing. unmeasured: no
+            usable path measurement yet (for example not demanded and never
+            probed). unavailable: no usable path and the direct landing is
+            down. disabled: the node is disabled.
+        reason_code:
+          type: string
+          enum:
+            - transit_faster
+            - direct_faster
+            - direct_unmeasured
+            - transit_unmeasured
+            - within_tolerance_or_dwell
+            - direct_unavailable
+            - landing_unavailable
+            - no_usable_path
+            - pending_engine
+            - not_demanded
+            - no_candidates
+            - cap_exceeded
+            - budget_exhausted
+            - disabled
+          description: >
+            Why the view is in its state: transit_faster / direct_unavailable
+            (optimized through transit), direct_faster / direct_unmeasured /
+            transit_unmeasured / within_tolerance_or_dwell (direct or transit
+            kept), pending_engine (engine build or candidate outbound tags not
+            ready), not_demanded (no managed chain and no demand),
+            no_candidates, cap_exceeded / budget_exhausted (managed-chain cap
+            or shared outbound budget), landing_unavailable / no_usable_path
+            (unavailable), disabled.
+        detail:
+          type: string
+          description: Human-readable Chinese explanation of the state and reason.
+        demand:
+          type: boolean
+          description: >
+            True when the landing is demanded by an enabled specify account
+            node target or recently used by ordinary entry traffic.
+        managed:
+          type: boolean
+          description: Whether a managed node-access chain exists for this node.
+        chain_id:
+          type: integer
+          format: int64
+          nullable: true
+          description: ID of the managed node-access chain, null when none exists.
+        chain_enabled:
+          type: boolean
+        candidates_updated_at:
+          type: string
+          format: date-time
+          nullable: true
+        current:
+          allOf:
+            - $ref: '#/components/schemas/NodeAccessPath'
+          nullable: true
+          description: >
+            The path a new connection would use right now, as reported by the
+            runtime's current selection state (or the same pure selection
+            function when the runtime has not evaluated it yet). Null when no
+            managed path is selected.
+        direct:
+          allOf:
+            - $ref: '#/components/schemas/NodeAccessPath'
+          nullable: true
+          description: Measurement of the direct candidate path (hops=[landing]).
+        gain_ms:
+          type: number
+          nullable: true
+          description: >
+            direct baseline latency minus current path latency, computed only
+            when both carry a valid end-to-end sample with the same measure
+            (EWMA when positive, otherwise latency_ms); null otherwise.
+        gain_percent:
+          type: number
+          nullable: true
+        candidates:
+          type: array
+          items:
+            $ref: '#/components/schemas/NodeAccessCandidate'
+        measured_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: When the current path was last measured.
+    NodeAccessPath:
+      type: object
+      required: [path_key, hops, prefix, direct]
+      properties:
+        path_key:
+          type: string
+        hops:
+          type: array
+          items:
+            type: string
+        prefix:
+          type: array
+          items:
+            type: string
+          description: Transit prefix; an empty array means the direct landing.
+        direct:
+          type: boolean
+        selected:
+          type: boolean
+        latency_ms:
+          type: integer
+          format: int64
+          nullable: true
+        ewma_ms:
+          type: number
+          nullable: true
+        p95_ms:
+          type: number
+          nullable: true
+        state:
+          type: string
+        sample_count:
+          type: integer
+        success_count:
+          type: integer
+        failure_count:
+          type: integer
+        stale:
+          type: boolean
+        checked_at:
+          type: string
+          format: date-time
+          nullable: true
+        source:
+          type: string
+    NodeAccessCandidate:
+      type: object
+      required: [path_key, hops, prefix, slot, active, selected, health]
+      properties:
+        path_key:
+          type: string
+        hops:
+          type: array
+          items:
+            type: string
+        prefix:
+          type: array
+          items:
+            type: string
+        slot:
+          type: integer
+        active:
+          type: boolean
+        selected:
+          type: boolean
+        health:
+          $ref: '#/components/schemas/ChainCandidateHealth'
     ChainCandidateSample:
       type: object
       required: [at, latency_ms, ok]
@@ -3585,6 +4091,20 @@ components:
         country:
           type: string
           description: Effective exit country (configured, else measured) at dial time.
+        managed:
+          type: boolean
+          description: >
+            True when the connection used the transparent node-access path of
+            an ordinary entry (random/sticky/specify node target) instead of
+            an explicit chain.
+        hops:
+          type: array
+          items:
+            type: string
+          description: >
+            Full path actually dialed, ending at the landing node. A direct
+            fallback is [node_key]; a transit path lists the prefix hops then
+            the landing node.
     Connection:
       type: object
       required:

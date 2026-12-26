@@ -515,3 +515,39 @@ func TestReachabilityConvertNullAndPointerFields(t *testing.T) {
 		}
 	}
 }
+
+// TestReachabilityCheckDisabledNodeRefusedBeforeOperation: a disabled node is
+// refused locally before an operation starts, even though the ready engine
+// still lists its outbound (pending rebuild window). No target request runs
+// and a previously stored result remains readable.
+func TestReachabilityCheckDisabledNodeRefusedBeforeOperation(t *testing.T) {
+	env, _, prober := newReachabilityHTTPEnv(t)
+	// First measure while enabled so a stored result exists.
+	resp, body := env.do(http.MethodPost, "/api/v1/nodes/nk_a/reachability-check", nil, nil)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("enabled check = %d %s", resp.StatusCode, body)
+	}
+	op := pollReachabilityOperation(t, env, resp.Header.Get("Location"))
+	if op["state"] != "succeeded" {
+		t.Fatalf("enabled check state = %v", op["state"])
+	}
+	callsBefore := prober.callCount()
+
+	// Disable in the catalog while the old engine still carries the outbound.
+	env.store.mu.Lock()
+	rec := env.store.nodes["nk_a"]
+	rec.node.Disabled = true
+	rec.cfg.Disabled = true
+	env.store.mu.Unlock()
+
+	resp, body = env.do(http.MethodPost, "/api/v1/nodes/nk_a/reachability-check", map[string]any{"force": true}, nil)
+	requireProblem(t, resp, body, http.StatusServiceUnavailable, "target_unavailable")
+	if prober.callCount() != callsBefore {
+		t.Fatalf("disabled check started %d target call(s), want 0", prober.callCount()-callsBefore)
+	}
+	// The previously persisted result is still readable.
+	resp, body = env.do(http.MethodGet, "/api/v1/nodes/nk_a/reachability", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET stored reachability after disable = %d %s", resp.StatusCode, body)
+	}
+}

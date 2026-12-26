@@ -12,6 +12,36 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
+// ReplaceNodeChainCandidates replaces a node chain's active candidates only if
+// the chain still has expectRevision at commit time. The revision check,
+// candidate rows and candidates_updated_at write run in one transaction: a
+// stale refresh built from an older chain snapshot (for example after a
+// candidate_limit shrink committed) fails as a precondition conflict instead of
+// overwriting newer candidates. Callers treat the conflict as a failed refresh
+// and retry from fresh chain state.
+func (s *Store) ReplaceNodeChainCandidates(ctx context.Context, chainID int64, expectRevision string, candidates []domain.ChainCandidate, refreshedAt *time.Time) error {
+	if refreshedAt != nil && refreshedAt.IsZero() {
+		return fmt.Errorf("%w: candidate refresh time must not be zero", domain.ErrInvalid)
+	}
+	return s.inTxOrSelf(ctx, func(tx *Store) error {
+		var mode, revision string
+		err := tx.r.QueryRowContext(ctx, `SELECT mode, revision FROM chains WHERE id = ?`, chainID).Scan(&mode, &revision)
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.ErrNotFound
+		}
+		if err != nil {
+			return mapDBErr(err)
+		}
+		if revision != expectRevision {
+			return precondition(revision)
+		}
+		if domain.ChainMode(mode) != domain.ChainModeNode {
+			return fmt.Errorf("%w: chain %d is not node mode", domain.ErrInvalid, chainID)
+		}
+		return tx.ReplaceChainCandidates(ctx, chainID, candidates, refreshedAt)
+	})
+}
+
 // ReplaceChainCandidates upserts the active candidate paths for a chain.
 // Candidates are matched by (chain_id, path_key), so candidate IDs and health
 // rows for paths that remain keep their identity. Paths absent from candidates

@@ -110,7 +110,10 @@ func (c *nodeChainProbeCoordinator) due(chainID int64, fallbackLast *time.Time, 
 //   - manual: wait for an in-flight leader, reuse a result younger than the
 //     reuse window, or become the leader;
 //   - tier: skip when in flight or not due, otherwise become the leader.
-func (c *nodeChainProbeCoordinator) start(chainID int64, mode nodeChainProbeMode, now time.Time, interval, tick time.Duration, fallbackLast *time.Time) nodeChainFlightStart {
+//   - forceDue bypasses the slot/due check for a managed chain's first probe so
+//     a newly created node-access chain is probed promptly instead of waiting
+//     for its deterministic tier slot.
+func (c *nodeChainProbeCoordinator) start(chainID int64, mode nodeChainProbeMode, now time.Time, interval, tick time.Duration, fallbackLast *time.Time, forceDue bool) nodeChainFlightStart {
 	if c == nil {
 		call := &nodeChainFlightCall{done: make(chan struct{}), startedAt: now}
 		return nodeChainFlightStart{leader: true, call: call}
@@ -129,7 +132,7 @@ func (c *nodeChainProbeCoordinator) start(chainID int64, mode nodeChainProbeMode
 		if st != nil && st.inFlight != nil {
 			return nodeChainFlightStart{skip: "inflight"}
 		}
-		if !c.dueLocked(chainID, fallbackLast, interval, tick, now) {
+		if !forceDue && !c.dueLocked(chainID, fallbackLast, interval, tick, now) {
 			return nodeChainFlightStart{skip: "not_due"}
 		}
 	}

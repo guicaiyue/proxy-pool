@@ -40,11 +40,14 @@ const (
 // MaxReachabilityBodyBytes of body retained. Latency is measured from request
 // start to response headers.
 //
-// A transport failure (DNS, connect, TLS) or an unusable local outbound is
-// returned as a fail item with the failing stage in its message, not as an
-// error, so one unreachable target never aborts the four-target check. Only
-// invalid input (unknown target key, empty node key, bad URL or method) returns
-// an error.
+// A transport failure (DNS, connect, TLS) is returned as a fail item with the
+// failing stage in its message, not as an error, so one unreachable target
+// never aborts the four-target check. A local policy/outbound refusal (the
+// node is disabled or has no effective local path) is returned as the coded
+// target_unavailable error instead of being misclassified as a target network
+// failure: the caller must stop the batch and keep the previous result. Invalid
+// input (unknown target key, empty node key, bad URL or method) also returns an
+// error.
 func (p *Prober) ProbeReachabilityTarget(ctx context.Context, key domain.NodeKey, target domain.ReachabilityTarget) (domain.ReachabilityItem, error) {
 	item := domain.ReachabilityItem{Target: strings.TrimSpace(target.Key), Name: target.Name}
 	if !domain.IsBuiltInReachabilityTarget(target.Key) {
@@ -80,10 +83,15 @@ func (p *Prober) ProbeReachabilityTarget(ctx context.Context, key domain.NodeKey
 	pctx, cancel := context.WithTimeout(ctx, totalTimeout)
 	defer cancel()
 
-	// Production dials through the node's outbound. There is no direct-dial
-	// fallback: a missing outbound is a local condition and is reported as such.
-	dial, err := p.dialerFor(pctx, app.ProbeTarget{Kind: app.ProbeTargetNode, NodeKey: domain.NodeKey(nodeKey)})
+	// Production dials through the node's effective path: the managed
+	// node-access candidate selected for new connections when one exists, else
+	// the node's direct outbound. There is no direct-dial fallback beyond that:
+	// a missing outbound is a local condition and is reported as such.
+	dial, err := p.dialerFor(pctx, app.ProbeTarget{Kind: app.ProbeTargetNodeAccess, NodeKey: domain.NodeKey(nodeKey)})
 	if err != nil {
+		if isLocalPolicyUnavailable(err) {
+			return item, err
+		}
 		item.Status = domain.ReachabilityFail
 		item.Message = "节点出站不可用，未能发起请求：" + sanitizeError(err)
 		return item, nil
@@ -91,8 +99,20 @@ func (p *Prober) ProbeReachabilityTarget(ctx context.Context, key domain.NodeKey
 
 	client := &http.Client{
 		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-				return dial(ctx, network, address)
+			// net/http dials with context.WithoutCancel(requestCtx), so a
+			// Transport-level dial would keep running after this probe's
+			// context is canceled (for example when a sibling target hits a
+			// local policy refusal and the batch aborts) while the worker has
+			// already returned and released its limiter slot. The probe owns
+			// this independent request, so bind the dial to pctx directly:
+			// cancellation and the total timeout release the underlying dial
+			// together with the batch.
+			DialContext: func(_ context.Context, network, address string) (net.Conn, error) {
+				conn, derr := dial(pctx, network, address)
+				if derr != nil && isLocalPolicyUnavailable(derr) {
+					return nil, &localUnavailableDialError{err: derr}
+				}
+				return conn, derr
 			},
 			// No connection reuse means no implicit retry on a reused
 			// connection: one check sends exactly one request per target.
@@ -119,6 +139,10 @@ func (p *Prober) ProbeReachabilityTarget(ctx context.Context, key domain.NodeKey
 	resp, err := client.Do(req)
 	elapsed := time.Since(start)
 	if err != nil {
+		var local *localUnavailableDialError
+		if errors.As(err, &local) {
+			return item, local.err
+		}
 		item.Status = domain.ReachabilityFail
 		item.Message = describeReachabilityTransportFailure(err, headerTimeout, totalTimeout)
 		return item, nil
@@ -143,6 +167,19 @@ func (p *Prober) ProbeReachabilityTarget(ctx context.Context, key domain.NodeKey
 	item.Message = message
 	item.CFRay = cfRay
 	return item, nil
+}
+
+// localUnavailableDialError keeps a local policy/outbound refusal recognizable
+// through net/http's transport wrapping so it can be returned as the original
+// coded error instead of a target network failure.
+type localUnavailableDialError struct{ err error }
+
+func (e *localUnavailableDialError) Error() string { return e.err.Error() }
+func (e *localUnavailableDialError) Unwrap() error { return e.err }
+
+func isLocalPolicyUnavailable(err error) bool {
+	code, _ := app.CodeOf(err)
+	return code == app.CodeTargetUnavailable
 }
 
 // normalizeHeaders lower-cases HTTP field names (joining values that only

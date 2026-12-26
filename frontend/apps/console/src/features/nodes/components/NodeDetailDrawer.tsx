@@ -25,6 +25,7 @@ import {
   NetworkTypeBadge,
   QualityTierBadge,
 } from './StatusBadges';
+import { NodeAccessSection } from './NodeAccessSection';
 import { NodeChainsSection } from './NodeChainsSection';
 import { NodeReachabilitySection } from './NodeReachabilitySection';
 
@@ -390,6 +391,8 @@ function DrawerContent({ node, onClose }: { node: NodeRow; onClose: () => void }
               ) : null}
             </dl>
           </section>
+
+          <NodeAccessSection key={`access-${node.key}`} node={node} />
 
           <section>
             <h3 className="mb-2 text-sm font-medium">出口画像</h3>
