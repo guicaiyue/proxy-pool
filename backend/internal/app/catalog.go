@@ -41,6 +41,19 @@ type NodeStatusItem struct {
 	NodeKey domain.NodeKey
 	Health  domain.Health
 	Profile *domain.NodeProfile
+	Access  *NodeAccessSummary
+}
+
+// NodeAccessSummary is the compact effective-path summary in /node-status so
+// the node list can show the effective latency and path type without opening
+// the detail drawer. Health.LatencyMS remains the direct baseline.
+type NodeAccessSummary struct {
+	PathType           string     `json:"path_type"`
+	EffectiveLatencyMS *int64     `json:"effective_latency_ms,omitempty"`
+	LatencyFresh       bool       `json:"latency_fresh"`
+	Usable             bool       `json:"usable"`
+	Managed            bool       `json:"managed"`
+	CheckedAt          *time.Time `json:"checked_at,omitempty"`
 }
 
 // NodeStatusView is the /node-status payload backing structure.
@@ -62,6 +75,9 @@ type CatalogService struct {
 	// allocation decisions run against the newly published runtime state. It is
 	// never called synchronously while publishMu is held.
 	failover *FailoverService
+	// nodeAccess is woken asynchronously after path-health changes so background
+	// discovery re-evaluates retention/priority without waiting for a UI poll.
+	nodeAccess *NodeAccessService
 	// failoverRelevant records whether the last published policy contains any
 	// failover-managed specify entry. notifyFailover only wakes the allocation
 	// pass when it does, so catalogs without failover never pay for (or race
@@ -332,6 +348,12 @@ func (c *CatalogService) NodeStatus(ctx context.Context) (NodeStatusView, error)
 	if err != nil {
 		return NodeStatusView{}, mapStoreErr(err)
 	}
+	var access map[domain.NodeKey]domain.EffectivePathObservation
+	if src, ok := c.engine.(RoutingViewSource); ok {
+		if v := src.RoutingView(); v.Loaded {
+			access = v.Effective
+		}
+	}
 	items := make([]NodeStatusItem, 0, len(nodes))
 	for _, n := range nodes {
 		h := domain.Health{State: domain.HealthUnknown}
@@ -347,7 +369,25 @@ func (c *CatalogService) NodeStatus(ctx context.Context) (NodeStatusView, error)
 			p := profile
 			pp = &p
 		}
-		items = append(items, NodeStatusItem{NodeKey: n.Key, Health: h, Profile: pp})
+		var summary *NodeAccessSummary
+		if access != nil {
+			ep := access[n.Key]
+			summary = &NodeAccessSummary{
+				PathType:     effectivePathType(ep),
+				Usable:       ep.Known && ep.Usable,
+				Managed:      ep.Managed,
+				LatencyFresh: ep.LatencyFresh && ep.LatencyMS != nil,
+			}
+			if ep.LatencyMS != nil {
+				ms := *ep.LatencyMS
+				summary.EffectiveLatencyMS = &ms
+			}
+			if ep.CheckedAt != nil {
+				at := *ep.CheckedAt
+				summary.CheckedAt = &at
+			}
+		}
+		items = append(items, NodeStatusItem{NodeKey: n.Key, Health: h, Profile: pp, Access: summary})
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].NodeKey < items[j].NodeKey })
 	raw, err := domain.CanonicalJSON(items)
@@ -419,6 +459,19 @@ func (c *CatalogService) notifyFailover() {
 	}
 }
 
+// notifyFailoverRetest wakes the bounded evidence retest pass asynchronously
+// after a direct/path measurement or engine rebuild. It always runs in its own
+// goroutine and is coalesced by the failover service's retry lock, so it is
+// safe to call from probe paths that still hold a per-chain lock.
+func (c *CatalogService) notifyFailoverRetest() {
+	if c == nil || c.failover == nil || !c.failoverRelevant.Load() {
+		return
+	}
+	go func() {
+		_ = c.failover.MaybeRetest(context.Background())
+	}()
+}
+
 // PushHealth publishes the current health index, the quality index and the
 // auto-chain runtime state to the runtime without rebuilding the engine.
 //
@@ -437,6 +490,10 @@ func (c *CatalogService) PushHealth(ctx context.Context) error {
 	qualityErr := c.pushQuality(ctx)
 	pathErr := c.pushPathHealthState(ctx, true)
 	c.notifyFailover()
+	c.notifyFailoverRetest()
+	if c.nodeAccess != nil {
+		c.nodeAccess.Wake()
+	}
 	return errors.Join(healthErr, qualityErr, pathErr)
 }
 
@@ -640,7 +697,17 @@ func (c *CatalogService) PublishPolicy(ctx context.Context) error {
 	}
 	_ = c.pushPathHealthState(ctx, true)
 	c.notifyFailover()
+	c.wakeNodeAccess()
 	return nil
+}
+
+// wakeNodeAccess coalesces a discovery pass after a catalog/port/account/exit
+// change. It never reconciles synchronously and never runs from Refresh itself
+// (Reconcile calls Refresh, so a wake inside it would loop).
+func (c *CatalogService) wakeNodeAccess() {
+	if c != nil && c.nodeAccess != nil {
+		c.nodeAccess.Wake()
+	}
 }
 
 // PublishPolicyForExitChange publishes the policy snapshot only when the exit
@@ -691,6 +758,7 @@ func (c *CatalogService) PublishPolicyForExitChange(ctx context.Context, keys ..
 	}
 	c.clearExitPending(pending)
 	c.noteRecovery(ctx, concernExit)
+	c.wakeNodeAccess()
 	return nil
 }
 
@@ -800,6 +868,23 @@ func (c *CatalogService) PushNodeChainPathHealth(ctx context.Context, chainID in
 		return err
 	}
 	c.evaluateNodeChainSelection(ctx, chainID)
+	// A managed chain's probe round just wrote new candidate samples: notify
+	// candidate views and wake account evaluation/service retesting without
+	// requiring a UI poll. The probe still holds its per-chain lock here, so
+	// these notifications are asynchronous and never reconcile synchronously.
+	if chain, cerr := c.store.GetChain(ctx, chainID); cerr == nil && chain.Managed && chain.Mode == domain.ChainModeNode {
+		publish(ctx, c.bus, c.clock, domain.EventNodeAccessMeasured, map[string]any{
+			"chain_id":              chain.ID,
+			"node_key":              string(chain.LandingNodeKey),
+			"managed":               true,
+			"candidates_updated_at": c.clock.Now(),
+		})
+		c.notifyFailover()
+		c.notifyFailoverRetest()
+		if c.nodeAccess != nil {
+			c.nodeAccess.Wake()
+		}
+	}
 	return nil
 }
 

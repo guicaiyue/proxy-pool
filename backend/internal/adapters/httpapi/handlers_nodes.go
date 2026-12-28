@@ -134,6 +134,33 @@ func (s *Server) ProbeNode(w http.ResponseWriter, r *http.Request, key string, p
 	})
 }
 
+// MeasureNodeAccess implements POST /api/v1/nodes/{key}/access/measure
+// (202 Operation). It raises the landing's discovery priority in the shared
+// queue and runs one reconcile + single-chain probe; it never writes accounts,
+// ports or chain configuration.
+func (s *Server) MeasureNodeAccess(w http.ResponseWriter, r *http.Request, key string, params gen.MeasureNodeAccessParams) {
+	ctx := r.Context()
+	k := domain.NodeKey(key)
+	if _, err := s.app.Nodes.Get(ctx, k); err != nil {
+		s.writeProblem(w, r, err)
+		return
+	}
+	s.startOperation(w, r, "node.access_measure", derefString(params.IdempotencyKey), func(ctx context.Context) (any, error) {
+		res, err := s.app.NodeAccess.MeasureNow(ctx, k)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"node_key":       string(res.NodeKey),
+			"created":        res.Created,
+			"managed":        res.Managed,
+			"probed":         res.Probed,
+			"waiting_reason": res.WaitingReason,
+			"view":           nodeAccessToGen(res.View),
+		}, nil
+	})
+}
+
 // GetNodeProfile implements GET /api/v1/nodes/{key}/profile.
 func (s *Server) GetNodeProfile(w http.ResponseWriter, r *http.Request, key string) {
 	profile, ok, err := s.app.Nodes.Profile(r.Context(), domain.NodeKey(key))

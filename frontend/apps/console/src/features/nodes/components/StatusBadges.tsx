@@ -5,8 +5,10 @@ import {
   networkTypeLabel,
   normalizeNetworkType,
   normalizeQualityTier,
+  nodePathTypeLabel,
   NODE_TIER_LABELS,
   NODE_TIER_SHORT,
+  type NodeAccessPathType,
   type NetworkType,
 } from '../model';
 
@@ -46,6 +48,38 @@ export function LatencyText({ latencyMs }: { latencyMs: number | null | undefine
     return <span className="text-xs text-text-muted">未测速</span>;
   }
   return <span className="font-mono text-xs">{latencyMs} ms</span>;
+}
+
+const PATH_TYPE_TONE: Record<NodeAccessPathType, BadgeTone> = {
+  direct: 'info',
+  transit: 'success',
+  unknown: 'neutral',
+};
+
+/**
+ * Effective-path type badge from the node-status access summary. Only the
+ * published enum is rendered; anything else degrades to 未知 (never inferred
+ * from a latency value).
+ */
+export function PathTypeBadge({
+  pathType,
+  title,
+}: {
+  pathType: string | null | undefined;
+  title?: string;
+}) {
+  const key: NodeAccessPathType =
+    pathType === 'direct' || pathType === 'transit' ? pathType : 'unknown';
+  return (
+    <Badge
+      tone={PATH_TYPE_TONE[key]}
+      variant="outline"
+      data-path-type={key}
+      title={title ?? `当前生效路径：${nodePathTypeLabel(key)}`}
+    >
+      {nodePathTypeLabel(key)}
+    </Badge>
+  );
 }
 
 export function EnabledBadge({ disabled }: { disabled: boolean }) {

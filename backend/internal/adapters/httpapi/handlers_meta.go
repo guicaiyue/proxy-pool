@@ -244,6 +244,7 @@ func (s *Server) GetNodeStatus(w http.ResponseWriter, r *http.Request) {
 			NodeKey: string(it.NodeKey),
 			Health:  healthToGen(it.Health),
 			Profile: profileToGenPtr(it.Profile),
+			Access:  nodeAccessSummaryToGen(it.Access),
 		})
 	}
 	writeJSON(w, http.StatusOK, gen.NodeStatusView{Revision: view.Revision, Items: items})

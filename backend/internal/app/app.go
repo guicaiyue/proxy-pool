@@ -124,6 +124,25 @@ func New(deps Deps) (*App, error) {
 	a.Operations = &OperationService{clock: a.clock, store: a.store, bus: a.bus}
 	a.Probes = &ProbeService{clock: a.clock, store: a.store, bus: a.bus, prober: a.prober, geo: a.geo, catalog: a.Catalog, nodeFlights: nodeFlights, logger: deps.Logger}
 	a.NodeAccess = newNodeAccessService(a.clock, a.store, a.bus, a.Catalog, a.engine, nodeFlights, budgetGate)
+	a.NodeAccess.SetChainProbeOutcome(func(ctx context.Context, chainID int64) (nodeAccessProbeOutcome, error) {
+		before := a.NodeAccess.chainSampleCount(ctx, chainID)
+		_, outcome, err := a.Probes.probeNodeChainWithOutcome(ctx, chainID)
+		if err != nil {
+			return nodeAccessProbeOutcome{}, err
+		}
+		if a.NodeAccess.chainSampleCount(ctx, chainID) > before {
+			return nodeAccessProbeOutcome{Probed: true}, nil
+		}
+		// Reused only means this call joined another flight; it does not prove
+		// that the shared result carried a sample. A zero-sample failure can
+		// also be reused (inflight wait or cached window), so only Sampled may
+		// suppress the measurement waiting reason.
+		if outcome.Sampled {
+			return nodeAccessProbeOutcome{Reused: true}, nil
+		}
+		return nodeAccessProbeOutcome{}, nil
+	})
+	a.Catalog.nodeAccess = a.NodeAccess
 	a.Connections = &ConnectionService{registry: deps.Connections}
 	// Optional capability wiring: the reachability check needs the persisted
 	// result store (adapters/store), the per-target prober

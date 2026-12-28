@@ -2,6 +2,7 @@ import { useId } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Badge, Button, ErrorBanner, type BadgeTone } from './ui';
 import {
+  PORT_QUERY_KEYS,
   candidatesQueryOptions,
   apiErrorDetail,
   apiErrorMessage,
@@ -19,8 +20,10 @@ import {
   failoverStatusTone,
 } from './labels';
 import { ServiceBadges } from './ServiceEvidence';
+import { PathTypeBadge } from './PathTypeBadge';
 import { formatTimestamp } from '../../shared/format/format';
 import { useEscapeKey } from './useEscapeKey';
+import { useCancelAbandonedRead } from './useCancelAbandonedRead';
 
 const HEALTH_LABELS: Record<string, string> = {
   healthy: '正常',
@@ -83,9 +86,15 @@ function CandidateRow({
   return (
     <tr className="align-top">
       <td className="px-3 py-2">
-        <Badge tone={latencyTone(row.latency_ms)}>
-          {row.latency_ms == null ? '未测速' : `${row.latency_ms} ms`}
-        </Badge>
+        <div className="flex flex-wrap items-center gap-1">
+          <Badge tone={latencyTone(row.latency_ms)}>
+            {row.latency_ms == null ? '未测速' : `${row.latency_ms} ms`}
+          </Badge>
+          <PathTypeBadge
+            pathType={row.path_type}
+            testId={`candidate-path-type-${row.node_key}`}
+          />
+        </div>
       </td>
       <td className="px-3 py-2">
         <div className="flex flex-wrap items-center gap-1">
@@ -148,9 +157,15 @@ function SpecifyCandidateRow({
         </div>
       </td>
       <td className="px-3 py-2">
-        <Badge tone={latencyTone(row.latency_ms)}>
-          {row.latency_ms == null ? '延迟未知' : `${row.latency_ms} ms`}
-        </Badge>
+        <div className="flex flex-wrap items-center gap-1">
+          <Badge tone={latencyTone(row.latency_ms)}>
+            {row.latency_ms == null ? '延迟未知' : `${row.latency_ms} ms`}
+          </Badge>
+          <PathTypeBadge
+            pathType={row.path_type}
+            testId={`candidate-path-type-${row.node_key}`}
+          />
+        </div>
       </td>
       <td className="px-3 py-2">
         <div className="flex flex-wrap items-center gap-1">
@@ -287,6 +302,10 @@ export function EntryCandidatesDrawer({
   useEscapeKey(onClose);
 
   const query = useQuery(candidatesQueryOptions(entry.id));
+  // Leaving the page while the first read is in flight must not let a later
+  // mount join that read after an off-page change; only cancel when no other
+  // observer (for example the accounts drawer) still watches this key.
+  useCancelAbandonedRead(PORT_QUERY_KEYS.candidates(entry.id));
   const data = query.data;
   const items = data?.items ?? [];
   const missing = data?.missing_outbound ?? [];
@@ -413,6 +432,33 @@ export function EntryCandidatesDrawer({
                 {data.candidate_count} 个候选节点 · {data.known_exit_count}{' '}
                 个已知独立出口 · {data.unknown_exit_count} 个出口待确认
               </p>
+
+              <div className="flex flex-wrap items-center gap-2 text-xs text-text-muted">
+                <Badge
+                  tone={(data.eligible_count ?? 0) > 0 ? 'info' : 'neutral'}
+                >
+                  <span data-testid="candidates-eligible-count">
+                    合格基础 {data.eligible_count ?? 0} 个
+                  </span>
+                </Badge>
+                <Badge
+                  tone={(data.to_explore_count ?? 0) > 0 ? 'warning' : 'neutral'}
+                >
+                  <span data-testid="candidates-to-explore-count">
+                    待探索 {data.to_explore_count ?? 0} 个
+                  </span>
+                </Badge>
+                <Badge
+                  tone={(data.over_limit_count ?? 0) > 0 ? 'warning' : 'neutral'}
+                >
+                  <span data-testid="candidates-over-limit-count">
+                    超限待优化 {data.over_limit_count ?? 0} 个
+                  </span>
+                </Badge>
+                <span>
+                  合格基础＝通过过滤/健康且有可用生效路径；待探索＝尚无新鲜生效延迟；超限待优化＝延迟高于上限、等待更快的已测路径。
+                </span>
+              </div>
 
               {!data.engine_checked && (computedMode === 'random' || computedMode === 'sticky') ? (
                 <p className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning">

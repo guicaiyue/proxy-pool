@@ -415,6 +415,7 @@ func entryCandidatesToGen(c app.EntryCandidates) gen.EntryCandidates {
 			Country:     row.Country,
 			IpFamily:    row.IPFamily,
 			LatencyMs:   row.LatencyMS,
+			PathType:    entryPathTypeToGen(row.PathType),
 			HealthState: state,
 			CheckedAt:   row.CheckedAt,
 		}
@@ -484,7 +485,23 @@ func entryCandidatesToGen(c app.EntryCandidates) gen.EntryCandidates {
 		CandidateCount:   c.CandidateCount,
 		KnownExitCount:   c.KnownExitCount,
 		UnknownExitCount: c.UnknownExitCount,
+		EligibleCount:    c.EligibleCount,
+		ToExploreCount:   c.ToExploreCount,
+		OverLimitCount:   c.OverLimitCount,
 		FailoverPreview:  entryFailoverPreviewToGen(c.FailoverPreview),
+	}
+}
+
+// entryPathTypeToGen maps the app's path type to the contract enum, falling
+// back to unknown so an absent value can never claim direct or transit.
+func entryPathTypeToGen(v string) gen.EntryCandidatePathType {
+	switch v {
+	case app.PathTypeDirect:
+		return gen.EntryCandidatePathTypeDirect
+	case app.PathTypeTransit:
+		return gen.EntryCandidatePathTypeTransit
+	default:
+		return gen.EntryCandidatePathTypeUnknown
 	}
 }
 
@@ -830,6 +847,12 @@ func nodeAccessToGen(v app.NodeAccessView) gen.NodeAccessView {
 		GainMs:              float32Ptr(v.GainMS),
 		GainPercent:         float32Ptr(v.GainPercent),
 		MeasuredAt:          v.MeasuredAt,
+		Stale:               v.Stale,
+		LastAttemptAt:       v.LastAttemptAt,
+		QueuedCount:         v.QueuedCount,
+		UntestedCount:       v.UntestedCount,
+		TransitBestMs:       v.TransitBestMS,
+		TransitMeasured:     v.TransitMeasured,
 		Candidates:          make([]gen.NodeAccessCandidate, 0, len(v.Candidates)),
 	}
 	if !out.State.Valid() {
@@ -841,6 +864,13 @@ func nodeAccessToGen(v app.NodeAccessView) gen.NodeAccessView {
 	if v.Detail != "" {
 		detail := v.Detail
 		out.Detail = &detail
+	}
+	if v.WaitingDetail != "" {
+		detail := v.WaitingDetail
+		out.WaitingDetail = &detail
+	}
+	if reason := gen.NodeAccessViewWaitingReason(v.WaitingReason); reason.Valid() {
+		out.WaitingReason = &reason
 	}
 	managed := v.Managed
 	out.Managed = &managed
@@ -866,6 +896,28 @@ func nodeAccessToGen(v app.NodeAccessView) gen.NodeAccessView {
 		})
 	}
 	return out
+}
+
+// nodeAccessSummaryToGen maps the /node-status effective-path summary.
+func nodeAccessSummaryToGen(s *app.NodeAccessSummary) *gen.NodeAccessSummary {
+	if s == nil {
+		return nil
+	}
+	pathType := gen.NodeAccessSummaryPathTypeUnknown
+	switch s.PathType {
+	case app.PathTypeDirect:
+		pathType = gen.NodeAccessSummaryPathTypeDirect
+	case app.PathTypeTransit:
+		pathType = gen.NodeAccessSummaryPathTypeTransit
+	}
+	return &gen.NodeAccessSummary{
+		PathType:           pathType,
+		EffectiveLatencyMs: s.EffectiveLatencyMS,
+		LatencyFresh:       s.LatencyFresh,
+		Usable:             s.Usable,
+		Managed:            s.Managed,
+		CheckedAt:          s.CheckedAt,
+	}
 }
 
 func float32Ptr(v *float64) *float32 {

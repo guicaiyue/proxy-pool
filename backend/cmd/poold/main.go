@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -121,6 +122,10 @@ func run(args []string) int {
 	}()
 
 	bus := app.NewHub(clock, st)
+	// The runtime event callback can fire before app.New returns; the atomic
+	// pointer lets the engine.rebuilt wake reach the app services only once
+	// they exist.
+	var appRef atomic.Pointer[app.App]
 
 	// --- engine runtime (sing-box) ---
 	// The drain timeout is read from persisted settings at startup; changes
@@ -145,6 +150,19 @@ func run(args []string) int {
 			}
 			if err := bus.Publish(context.Background(), domain.Event{Type: ev.Type, At: ev.At, Data: data}); err != nil {
 				logger.Debug("publish engine event", "error", err)
+			}
+			if ev.Type == domain.EventEngineRebuilt {
+				if a := appRef.Load(); a != nil {
+					if a.NodeAccess != nil {
+						a.NodeAccess.Wake()
+					}
+					if a.Failover != nil {
+						a.Failover.MaybeReconcileAsync()
+						go func() {
+							_ = a.Failover.MaybeRetest(context.Background())
+						}()
+					}
+				}
 			}
 		},
 	}
@@ -217,6 +235,7 @@ func run(args []string) int {
 		logger.Error("create app", "error", err)
 		return 1
 	}
+	appRef.Store(a)
 	sch.Bind(a.Sources, a.Probes)
 	sch.BindAutoChainProber(a.Probes)
 	sch.BindNodeChainTierProber(a.Probes)
@@ -242,6 +261,9 @@ func run(args []string) int {
 	if err := a.Catalog.Refresh(ctx); err != nil {
 		logger.Warn("initial engine reconcile failed", "error", err)
 	}
+	// Start background node-access discovery for the persisted landing pool.
+	// Wake is coalesced and the periodic scheduler job remains the fallback.
+	a.NodeAccess.Wake()
 	// Build and publish the AI-entry service index, then run one failover
 	// allocation pass so committed bindings, dial gates and any stale account
 	// target are settled before listeners accept traffic.

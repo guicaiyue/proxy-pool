@@ -16,17 +16,28 @@ func (restartReviewClock) Now() time.Time { return time.Now().UTC() }
 func newRestartReviewApp(t *testing.T, st *Store) *app.App {
 	t.Helper()
 	ctx := context.Background()
-	a, err := app.New(app.Deps{Store: st, Clock: restartReviewClock{}})
+	// Discovery is a no-op without a runtime (managed chains have to route
+	// through the engine), so this fixture needs a minimal EngineRuntime.
+	a, err := app.New(app.Deps{Store: st, Clock: restartReviewClock{}, Engine: &staleCatalogEngine{}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Use a system specify port: this fixture exercises node-access demand and
 	// budget accounting, not the custom-port admission gate.
-	e, err := a.Entries.Create(ctx, app.EntryInput{Name: "spec", Port: 1080, Enabled: true, Mode: domain.EntryModeSpecify, SystemSlot: domain.SystemSlotJapan})
+	// Seed the entry/account through the store so the fixture does not queue a
+	// background discovery wake before the test runs its own explicit passes.
+	e, err := st.CreateEntry(ctx, domain.Entry{
+		Name: "spec", ListenHost: "127.0.0.1", Port: 1080, Enabled: true,
+		Mode: domain.EntryModeSpecify, SystemSlot: domain.SystemSlotJapan,
+		Listener: domain.ListenerStatus{State: domain.ListenerStopped},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.Accounts.Create(ctx, e.ID, app.AccountInput{Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_land"}}); err != nil {
+	if _, err := st.CreateAccount(ctx, domain.Account{
+		EntryID: e.ID, Username: "alice", Enabled: true,
+		Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_land"},
+	}, "pass"); err != nil {
 		t.Fatal(err)
 	}
 	return a
@@ -41,7 +52,11 @@ func TestNodeAccessRestartAgedTransitUnavailable(t *testing.T) {
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 	src := mustCreateSource(t, st, tsrc("test", 1))
-	applySnapshot(t, st, src.ID, []domain.NodeRecord{trec("nk_land", "Land", "land.example", 443, "pass"), trec("nk_a", "A", "a.example", 443, "pass")}, domain.SourceRunApplied)
+	land := trec("nk_land", "Land", "land.example", 443, "pass")
+	hop := trec("nk_a", "A", "a.example", 443, "pass")
+	land.SourceIDs = []int64{src.ID}
+	hop.SourceIDs = []int64{src.ID}
+	applySnapshot(t, st, src.ID, []domain.NodeRecord{land, hop}, domain.SourceRunApplied)
 	a := newRestartReviewApp(t, st)
 	_, err := a.NodeAccess.Reconcile(ctx)
 	if err != nil {
@@ -53,7 +68,9 @@ func TestNodeAccessRestartAgedTransitUnavailable(t *testing.T) {
 	}
 	var chain domain.Chain
 	for _, c := range chains {
-		if c.Managed {
+		// Discovery now creates a managed chain for every eligible landing;
+		// this test is about the landing under the fixed specify account.
+		if c.Managed && c.LandingNodeKey == "nk_land" {
 			chain = c
 		}
 	}
@@ -96,7 +113,7 @@ func TestNodeAccessRestartAgedTransitUnavailable(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = st.Close() }()
-	a, err = app.New(app.Deps{Store: st, Clock: restartReviewClock{}})
+	a, err = app.New(app.Deps{Store: st, Clock: restartReviewClock{}, Engine: &staleCatalogEngine{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,6 +147,6 @@ func TestNodeAccessRestartAgedTransitUnavailable(t *testing.T) {
 		t.Fatal(err)
 	}
 	if view.Current == nil || view.Current.PathKey != transitKey || view.State != app.NodeAccessStateOptimized {
-		t.Fatalf("fresh sample after restart current=%+v state=%s reason=%s, want optimized transit", view.Current, view.State, view.ReasonCode)
+		t.Fatalf("fresh sample after restart current=%+v state=%s reason=%s want optimized transit", view.Current, view.State, view.ReasonCode)
 	}
 }

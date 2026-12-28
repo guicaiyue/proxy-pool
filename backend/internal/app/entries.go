@@ -167,6 +167,7 @@ func (s *EntryService) Create(ctx context.Context, in EntryInput) (domain.Entry,
 		}
 		if s.catalog != nil {
 			_ = s.catalog.Refresh(ctx)
+			s.catalog.wakeNodeAccess()
 		}
 		if s.failover != nil {
 			s.failover.MaybeReconcileAsync()
@@ -182,6 +183,7 @@ func (s *EntryService) Create(ctx context.Context, in EntryInput) (domain.Entry,
 	}
 	if s.catalog != nil {
 		_ = s.catalog.Refresh(ctx)
+		s.catalog.wakeNodeAccess()
 	}
 	if s.failover != nil {
 		s.failover.MaybeReconcileAsync()
@@ -253,6 +255,7 @@ func (s *EntryService) Update(ctx context.Context, id int64, expectRevision stri
 	}
 	if s.catalog != nil {
 		_ = s.catalog.Refresh(ctx)
+		s.catalog.wakeNodeAccess()
 	}
 	if s.failover != nil {
 		s.failover.MaybeReconcileAsync()
@@ -306,6 +309,7 @@ func (s *EntryService) Delete(ctx context.Context, id int64, expectRevision stri
 	}
 	if s.catalog != nil {
 		_ = s.catalog.Refresh(ctx)
+		s.catalog.wakeNodeAccess()
 	}
 	if s.failover != nil {
 		s.failover.MaybeReconcileAsync()

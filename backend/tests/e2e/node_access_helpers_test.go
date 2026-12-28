@@ -446,6 +446,7 @@ func nodeAccessFindConnection(t *testing.T, e *env, entryID int64, username stri
 	res := e.doOK(http.MethodGet, "/api/v1/connections", nil, nil, http.StatusOK)
 	items := nodeAccessMapItems(t, res["items"], "connections.items")
 	var match map[string]any
+	var matchID int64
 	for _, item := range items {
 		if int64(mustNumber(t, item["entry_id"], "connection.entry_id")) != entryID {
 			continue
@@ -459,7 +460,13 @@ func nodeAccessFindConnection(t *testing.T, e *env, entryID int64, username stri
 		if gotManaged != managed {
 			continue
 		}
-		match = item // keep the newest (list is oldest -> newest within state groups)
+		// Keep the newest by connection id; list ordering is grouped by state
+		// and a later connection can land in an earlier group.
+		id := int64(mustNumber(t, item["id"], "connection.id"))
+		if match == nil || id > matchID {
+			match = item
+			matchID = id
+		}
 	}
 	if match == nil {
 		t.Fatalf("no connection for entry %d username %q managed=%v (items=%v)", entryID, username, managed, items)

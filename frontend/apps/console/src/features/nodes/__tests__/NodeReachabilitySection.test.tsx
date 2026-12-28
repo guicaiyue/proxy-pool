@@ -70,6 +70,7 @@ function makeNode(overrides: Partial<NodeRow> & Pick<NodeRow, 'key' | 'name'>): 
       cooldown_until: null,
     },
     profile: null,
+    access: null,
     ...overrides,
   };
 }
@@ -184,6 +185,14 @@ function installBaseHandlers() {
         demand: false,
         managed: false,
         candidates: [],
+        stale: false,
+        waiting_reason: null,
+        waiting_detail: '',
+        last_attempt_at: null,
+        queued_count: 0,
+        untested_count: 0,
+        transit_best_ms: null,
+        transit_measured: 0,
       }),
     ),
   );

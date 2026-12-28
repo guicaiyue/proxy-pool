@@ -33,9 +33,18 @@ func (m *Manager) EffectivePaths() map[domain.NodeKey]domain.EffectivePathObserv
 // outbound view of the engine generation the caller is deciding against (the
 // active generation for Decide/RoutingView, the acquired handle for a dial).
 func (m *Manager) effectivePathsFor(p *domain.PolicySnapshot, health domain.HealthIndex, tags outboundView, now time.Time) map[domain.NodeKey]domain.EffectivePathObservation {
+	effective, _ := m.effectivePathsAndDirectFor(p, health, tags, now)
+	return effective
+}
+
+// effectivePathsAndDirectFor returns both the effective path (managed path
+// selected, else direct) and the direct fallback from the exact same snapshot.
+// Discovery compares the two when deciding whether a chain may be reclaimed.
+func (m *Manager) effectivePathsAndDirectFor(p *domain.PolicySnapshot, health domain.HealthIndex, tags outboundView, now time.Time) (map[domain.NodeKey]domain.EffectivePathObservation, map[domain.NodeKey]domain.EffectivePathObservation) {
 	out := make(map[domain.NodeKey]domain.EffectivePathObservation, len(p.Nodes))
+	direct := make(map[domain.NodeKey]domain.EffectivePathObservation, len(p.Nodes))
 	if p == nil {
-		return out
+		return out, direct
 	}
 	// Snapshot the current selection state of every managed node-access chain
 	// once, under the lock, so the selection math below runs without holding
@@ -43,13 +52,15 @@ func (m *Manager) effectivePathsFor(p *domain.PolicySnapshot, health domain.Heal
 	cur := m.nodeAccessSelectionSnapshot(p.Chains)
 	healthTTL := m.healthSampleTTL()
 	for _, route := range p.Nodes {
+		fallback := directEffectivePath(route, health, tags, now, healthTTL)
+		direct[route.Key] = fallback
 		ep, ok := m.managedEffectivePath(p, health, tags, route, now, cur, healthTTL)
 		if !ok {
-			ep = directEffectivePath(route, health, tags, now, healthTTL)
+			ep = fallback
 		}
 		out[route.Key] = ep
 	}
-	return out
+	return out, direct
 }
 
 // managedEffectivePath returns the effective path of a landing node whose
@@ -74,6 +85,7 @@ func (m *Manager) managedEffectivePath(p *domain.PolicySnapshot, health domain.H
 		Known:   true,
 		Usable:  true,
 		Managed: true,
+		Transit: len(chosen.Hops) > 1,
 		PathKey: chosen.PathKey,
 	}
 	// The selected path's own end-to-end sample is the latency gate input. A

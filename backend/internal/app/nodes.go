@@ -115,6 +115,7 @@ func (s *NodeService) Update(ctx context.Context, key domain.NodeKey, expectRevi
 		if err := s.catalog.Refresh(ctx); err != nil {
 			return n, err
 		}
+		s.catalog.wakeNodeAccess()
 	}
 	publish(ctx, s.bus, s.clock, domain.EventNodeCatalogChanged, map[string]any{"node_key": string(key)})
 	return n, nil
@@ -138,6 +139,7 @@ func (s *NodeService) Bulk(ctx context.Context, keys []domain.NodeKey, patch Nod
 		if err := s.catalog.Refresh(ctx); err != nil {
 			return items, err
 		}
+		s.catalog.wakeNodeAccess()
 	}
 	publish(ctx, s.bus, s.clock, domain.EventNodeCatalogChanged, map[string]any{"count": len(items)})
 	return items, nil

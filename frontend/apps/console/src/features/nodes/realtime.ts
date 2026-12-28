@@ -1,10 +1,14 @@
-import { useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
 import { useEffect } from 'react';
 import { streamManager, type SseEvent } from '../../shared/realtime';
 import { isTerminalOperationState, operationQueryKey } from '../../shared/operations';
 import type { NodeStatusView } from './api';
 import { patchStatusHealth, patchStatusProfilePurity } from './model';
-import { nodeQueryKeys, refreshReachability } from './queries';
+import {
+  nodeQueryKeys,
+  refreshNodeAccessView,
+  refreshReachability,
+} from './queries';
 
 type Payload = Record<string, unknown>;
 
@@ -60,26 +64,10 @@ export function parseNodeEvent(event: SseEvent): ParsedNodeEvent | null {
 }
 
 /**
- * Refresh the access view(s) after a realtime event. Cancelling first aborts an
- * in-flight GET and reverts its partial state, so the old response cannot land
- * after the event and stick in the cache until the next event; the following
- * invalidate then starts a fresh read for active (open) queries. One helper
- * keeps the same cancel+refetch ordering for every event that affects the
- * access view.
- */
-function refreshNodeAccessView(queryClient: QueryClient, nodeKey?: string): void {
-  const queryKey = nodeKey ? nodeQueryKeys.access(nodeKey) : nodeQueryKeys.accessAll;
-  const exact = Boolean(nodeKey);
-  void queryClient
-    .cancelQueries({ queryKey, exact })
-    .then(() => queryClient.invalidateQueries({ queryKey, exact }))
-    .catch(() => undefined);
-}
-
-/**
  * Bind the nodes page to the single realtime stream:
  * - node.catalog_changed => refetch /snapshot
  * - node.health_changed / node.profile_updated => patch + refetch /node-status
+ * - engine.rebuilt / node.access_measured => refresh node status/list/access and candidate views
  * - operation.updated => refresh the tracked operation and node status on completion
  */
 export function useNodeRealtime(): void {
@@ -153,6 +141,39 @@ export function useNodeRealtime(): void {
           // active (open drawer) queries refetch and inactive ones go stale.
           const landingNodeKey = asString(payload.landing_node_key);
           refreshNodeAccessView(queryClient, landingNodeKey);
+          void queryClient.invalidateQueries({
+            predicate: (query) =>
+              query.queryKey[0] === 'nodes' &&
+              (query.queryKey[1] === 'landing-chains' ||
+                query.queryKey[1] === 'chain-candidates'),
+          });
+          return;
+        }
+        case 'engine.rebuilt': {
+          // A new engine generation changes outbound availability and
+          // invalidates pending_engine waits, so refresh the node views and
+          // the candidate lists that depend on engine outbounds.
+          void queryClient.invalidateQueries({ queryKey: nodeQueryKeys.snapshot });
+          void queryClient.invalidateQueries({ queryKey: nodeQueryKeys.status });
+          void queryClient.invalidateQueries({ queryKey: nodeQueryKeys.list });
+          void refreshNodeAccessView(queryClient);
+          void queryClient.invalidateQueries({
+            predicate: (query) =>
+              query.queryKey[0] === 'nodes' &&
+              (query.queryKey[1] === 'landing-chains' ||
+                query.queryKey[1] === 'chain-candidates'),
+          });
+          return;
+        }
+        case 'node.access_measured': {
+          // One landing's managed path was measured: re-read its access view,
+          // node status/list (effective latency and path type), and candidate
+          // views. Port candidate views are invalidated by the ports page's
+          // own listener for the same event.
+          const nodeKey = asString(payload.node_key);
+          void refreshNodeAccessView(queryClient, nodeKey);
+          void queryClient.invalidateQueries({ queryKey: nodeQueryKeys.status });
+          void queryClient.invalidateQueries({ queryKey: nodeQueryKeys.list });
           void queryClient.invalidateQueries({
             predicate: (query) =>
               query.queryKey[0] === 'nodes' &&

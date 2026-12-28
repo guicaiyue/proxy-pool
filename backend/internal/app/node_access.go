@@ -60,6 +60,24 @@ const (
 	NodeAccessReasonCapExceeded            = "cap_exceeded"
 	NodeAccessReasonBudgetExhausted        = "budget_exhausted"
 	NodeAccessReasonDisabled               = "disabled"
+	NodeAccessReasonDirectWithinLimit      = "direct_within_limit"
+	NodeAccessReasonQueued                 = "queued"
+	NodeAccessReasonBackoff                = "backoff"
+	NodeAccessReasonNoSource               = "no_source"
+)
+
+// NodeAccessView waiting reasons (must match the openapi
+// NodeAccessView.waiting_reason enum). Empty means the landing is not waiting
+// for anything: its current path is a settled result.
+const (
+	NodeAccessWaitCapacity      = "capacity"
+	NodeAccessWaitBudget        = "budget"
+	NodeAccessWaitBackoff       = "backoff"
+	NodeAccessWaitMeasurement   = "measurement"
+	NodeAccessWaitDwell         = "dwell"
+	NodeAccessWaitPendingEngine = "pending_engine"
+	NodeAccessWaitNoSource      = "no_source"
+	NodeAccessWaitQueued        = "queued"
 )
 
 // NodeAccessView is the node-detail view of transparent path optimization for
@@ -80,6 +98,14 @@ type NodeAccessView struct {
 	GainPercent         *float64              `json:"gain_percent"`
 	Candidates          []NodeAccessCandidate `json:"candidates"`
 	MeasuredAt          *time.Time            `json:"measured_at"`
+	Stale               bool                  `json:"stale"`
+	WaitingReason       string                `json:"waiting_reason,omitempty"`
+	WaitingDetail       string                `json:"waiting_detail,omitempty"`
+	LastAttemptAt       *time.Time            `json:"last_attempt_at,omitempty"`
+	QueuedCount         int                   `json:"queued_count"`
+	UntestedCount       int                   `json:"untested_count"`
+	TransitBestMS       *int64                `json:"transit_best_ms,omitempty"`
+	TransitMeasured     int                   `json:"transit_measured"`
 }
 
 // NodeAccessPath is one end-to-end path of a landing node: a candidate path,
@@ -126,6 +152,8 @@ type NodeAccessSyncResult struct {
 	Failed     []domain.NodeKey `json:"failed"`
 	Pinned     int              `json:"pinned"`
 	Demanded   int              `json:"demanded"`
+	Eligible   int              `json:"eligible"`
+	Queued     int              `json:"queued"`
 	Managed    int              `json:"managed"`
 	Refreshed  bool             `json:"refreshed"`
 	At         time.Time        `json:"at"`
@@ -151,9 +179,30 @@ type NodeAccessService struct {
 	// the read-only View.
 	mu             sync.Mutex
 	observed       map[domain.NodeKey]time.Time
+	explore        map[domain.NodeKey]nodeAccessExploreRecord
+	rotationSeen   map[domain.NodeKey]bool
+	managedSince   map[domain.NodeKey]time.Time
+	boost          map[domain.NodeKey]time.Time
+	pairSeen       map[nodeAccessPair]bool
+	pairAttempt    map[nodeAccessPair]time.Time
+	portSig        map[int64]string
+	pending        map[nodeAccessPair]nodeAccessPendingRecord
+	inflight       map[domain.NodeKey]int
+	portCursor     int64
 	lastSync       NodeAccessSyncResult
 	haveSync       bool
 	publishPending bool
+
+	wakeMu      sync.Mutex
+	wakeRunning bool
+	wakePending bool
+	// wakeDisabled is a test-only hook: unit tests that drive manual clocks and
+	// mutate a nil/unsynchronized fixture store directly must not have a
+	// background discovery pass racing their assertions.
+	wakeDisabled bool
+
+	probeMu sync.Mutex
+	prober  func(ctx context.Context, chainID int64) (nodeAccessProbeOutcome, error)
 
 	landingLocks struct {
 		mu    sync.Mutex
@@ -163,14 +212,23 @@ type NodeAccessService struct {
 
 func newNodeAccessService(clock Clock, store Store, bus EventBus, catalog *CatalogService, engine EngineRuntime, flights *nodeChainProbeCoordinator, budget *nodeChainBudgetGate) *NodeAccessService {
 	return &NodeAccessService{
-		clock:       clock,
-		store:       store,
-		bus:         bus,
-		catalog:     catalog,
-		engine:      engine,
-		nodeFlights: flights,
-		budget:      budget,
-		observed:    map[domain.NodeKey]time.Time{},
+		clock:        clock,
+		store:        store,
+		bus:          bus,
+		catalog:      catalog,
+		engine:       engine,
+		nodeFlights:  flights,
+		budget:       budget,
+		observed:     map[domain.NodeKey]time.Time{},
+		explore:      map[domain.NodeKey]nodeAccessExploreRecord{},
+		rotationSeen: map[domain.NodeKey]bool{},
+		managedSince: map[domain.NodeKey]time.Time{},
+		boost:        map[domain.NodeKey]time.Time{},
+		pairSeen:     map[nodeAccessPair]bool{},
+		pairAttempt:  map[nodeAccessPair]time.Time{},
+		portSig:      map[int64]string{},
+		pending:      map[nodeAccessPair]nodeAccessPendingRecord{},
+		inflight:     map[domain.NodeKey]int{},
 	}
 }
 
@@ -191,6 +249,188 @@ func (s *NodeAccessService) MaybeReconcile(ctx context.Context) error {
 	s.maybeMu.Unlock()
 	_, err := s.Reconcile(ctx)
 	return err
+}
+
+// Wake schedules one coalesced background discovery pass. It is safe to call
+// from event paths (catalog refresh, source apply, port/account change, probe
+// completion, engine ready): a burst of wakes collapses into at most one
+// queued pass, and MaybeReconcile's interval throttle keeps the periodic
+// rotation the floor. It never blocks the caller or takes the reconcile lock.
+func (s *NodeAccessService) Wake() {
+	if s == nil {
+		return
+	}
+	s.wakeMu.Lock()
+	if s.wakeDisabled {
+		s.wakeMu.Unlock()
+		return
+	}
+	if s.wakeRunning {
+		s.wakePending = true
+		s.wakeMu.Unlock()
+		return
+	}
+	s.wakeRunning = true
+	s.wakeMu.Unlock()
+	go func() {
+		for {
+			ctx := context.Background()
+			if err := s.MaybeReconcile(ctx); err != nil {
+				s.logNodeAccess(ctx, "debug", "node access discovery wake failed", map[string]any{"error": err.Error()})
+			}
+			s.wakeMu.Lock()
+			if s.wakePending {
+				s.wakePending = false
+				s.wakeMu.Unlock()
+				continue
+			}
+			s.wakeRunning = false
+			s.wakeMu.Unlock()
+			return
+		}
+	}()
+}
+
+// nodeAccessProbeOutcome distinguishes a new sample from a valid reused
+// result. MeasureNow must not show a measurement wait when the coordinator
+// reused fresh samples, but must keep the wait when no sample exists.
+type nodeAccessProbeOutcome struct {
+	Probed bool
+	Reused bool
+}
+
+// SetChainProber wires the explicit single-chain probe used by the manual
+// "measure now" operation. It is kept as the simple bool adapter for callers
+// that only need "a new sample was written".
+func (s *NodeAccessService) SetChainProber(fn func(ctx context.Context, chainID int64) (bool, error)) {
+	if s == nil {
+		return
+	}
+	s.SetChainProbeOutcome(func(ctx context.Context, chainID int64) (nodeAccessProbeOutcome, error) {
+		probed, err := fn(ctx, chainID)
+		return nodeAccessProbeOutcome{Probed: probed}, err
+	})
+}
+
+// SetChainProbeOutcome wires the outcome-aware single-chain probe. App wiring
+// uses it to forward the probe coordinator's reused/sampled result.
+func (s *NodeAccessService) SetChainProbeOutcome(fn func(ctx context.Context, chainID int64) (nodeAccessProbeOutcome, error)) {
+	if s == nil {
+		return
+	}
+	s.probeMu.Lock()
+	s.prober = fn
+	s.probeMu.Unlock()
+}
+
+// NodeAccessMeasureResult is the outcome of an explicit "measure now"
+// request. It reports whether the landing already had a managed chain, was
+// created by this pass, and whether the single-chain probe ran.
+type NodeAccessMeasureResult struct {
+	NodeKey       domain.NodeKey `json:"node_key"`
+	Created       bool           `json:"created"`
+	Managed       bool           `json:"managed"`
+	Probed        bool           `json:"probed"`
+	WaitingReason string         `json:"waiting_reason,omitempty"`
+	View          NodeAccessView `json:"view"`
+}
+
+// MeasureNow is the explicit manual "measure this landing's path" action. It
+// raises the landing's priority in the same discovery queue, clears a
+// no-benefit backoff, runs one reconcile pass and, when a managed chain is now
+// available, runs the existing single-chain probe once. It changes no account,
+// port or chain configuration and never runs from a dial request.
+func (s *NodeAccessService) MeasureNow(ctx context.Context, key domain.NodeKey) (NodeAccessMeasureResult, error) {
+	out := NodeAccessMeasureResult{NodeKey: key}
+	cfg, err := s.store.GetNodeConfig(ctx, key)
+	if err != nil {
+		return out, mapStoreErr(err)
+	}
+	if cfg.Disabled {
+		view, verr := s.View(ctx, key)
+		if verr != nil {
+			return out, verr
+		}
+		out.View = view
+		out.WaitingReason = view.WaitingReason
+		return out, nil
+	}
+	now := s.clock.Now()
+	releaseInflight := s.nodeAccessInflightBegin(key)
+	defer releaseInflight()
+	s.mu.Lock()
+	if s.boost == nil {
+		s.boost = map[domain.NodeKey]time.Time{}
+	}
+	if s.explore == nil {
+		s.explore = map[domain.NodeKey]nodeAccessExploreRecord{}
+	}
+	s.boost[key] = now
+	rec := s.explore[key]
+	rec.BackoffUntil = time.Time{}
+	s.explore[key] = rec
+	s.mu.Unlock()
+	// A manual request must not wait behind MaybeReconcile's interval throttle.
+	s.maybeMu.Lock()
+	s.lastMaybe = time.Time{}
+	s.maybeMu.Unlock()
+	sync, rerr := s.Reconcile(ctx)
+	if rerr != nil {
+		return out, rerr
+	}
+	out.Created = keySetHas(sync.Created, key)
+	probeReused := false
+	chains, cerr := s.store.ListChains(ctx)
+	if cerr == nil {
+		for _, c := range chains {
+			if c.Managed && c.Mode == domain.ChainModeNode && c.LandingNodeKey == key {
+				out.Managed = true
+				chainID := c.ID
+				s.probeMu.Lock()
+				prober := s.prober
+				s.probeMu.Unlock()
+				if prober != nil {
+					outcome, perr := prober(ctx, chainID)
+					if perr != nil {
+						s.logNodeAccess(ctx, "warn", "node access manual probe failed", map[string]any{
+							"landing": string(key), "chain_id": chainID, "error": perr.Error(),
+						})
+					} else {
+						out.Probed = outcome.Probed
+						probeReused = outcome.Reused
+					}
+				}
+				break
+			}
+		}
+	}
+	view, verr := s.View(ctx, key)
+	if verr != nil {
+		return out, verr
+	}
+	out.View = view
+	out.WaitingReason = view.WaitingReason
+	if !out.Probed && !probeReused && out.WaitingReason == "" {
+		// A nil probe error only means the round finished; it does not prove a
+		// sample was written. Never present that as a successful measurement.
+		out.WaitingReason = NodeAccessWaitMeasurement
+	}
+	return out, nil
+}
+
+// chainSampleCount counts stored candidate samples for one chain. It is the
+// only evidence that a manual probe actually measured something; a not-ready
+// engine can finish without an error but writes no sample.
+func (s *NodeAccessService) chainSampleCount(ctx context.Context, chainID int64) int {
+	health, err := s.store.GetChainCandidateHealth(ctx, chainID)
+	if err != nil {
+		return 0
+	}
+	total := 0
+	for _, h := range health {
+		total += h.SampleCount
+	}
+	return total
 }
 
 // landingLock serializes create/delete/candidate refresh of one landing's
@@ -375,470 +615,6 @@ func nodeAccessMedianLatency(health domain.HealthIndex) int64 {
 //
 // A managed chain that already exists on startup is kept until this process
 // observes its demand disappear for the TTL, or until cap/budget eviction.
-func (s *NodeAccessService) Reconcile(ctx context.Context) (NodeAccessSyncResult, error) {
-	if s == nil {
-		return NodeAccessSyncResult{}, nil
-	}
-	s.reconcileMu.Lock()
-	defer s.reconcileMu.Unlock()
-	// Serialize budget accounting and managed-chain mutations with every
-	// explicit-reference write (entry/account/chain) under the shared gate, so
-	// a reference addition and a Reconcile cannot both fit while their sum
-	// exceeds the budget.
-	unlockBudget := s.budget.lock()
-	defer unlockBudget()
-
-	now := s.clock.Now()
-	result := NodeAccessSyncResult{
-		Created:    []domain.NodeKey{},
-		Removed:    []domain.NodeKey{},
-		Capped:     []domain.NodeKey{},
-		OverBudget: []domain.NodeKey{},
-		Failed:     []domain.NodeKey{},
-		At:         now,
-	}
-	var firstErr error
-	noteErr := func(err error) {
-		if err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-
-	configs, err := s.store.ListNodeConfigs(ctx)
-	if err != nil {
-		return result, mapStoreErr(err)
-	}
-	configByKey := make(map[domain.NodeKey]domain.NodeConfig, len(configs))
-	for _, cfg := range configs {
-		configByKey[cfg.Key] = cfg
-	}
-	health, err := s.store.GetHealthIndex(ctx)
-	if err != nil {
-		return result, mapStoreErr(err)
-	}
-	settings, err := s.store.GetSettings(ctx)
-	if err != nil {
-		return result, mapStoreErr(err)
-	}
-	demand, err := s.demandSet(ctx, configByKey, health)
-	if err != nil {
-		return result, err
-	}
-	result.Demanded = len(demand.entries)
-	for _, d := range demand.entries {
-		if d.Pinned {
-			result.Pinned++
-		}
-	}
-
-	chains, err := s.store.ListChains(ctx)
-	if err != nil {
-		return result, mapStoreErr(err)
-	}
-	refs, err := referencedChainIDs(ctx, s.store)
-	if err != nil {
-		return result, err
-	}
-	baseBudget := 0
-	allManaged := make([]domain.Chain, 0)
-	for _, c := range chains {
-		if c.Managed {
-			allManaged = append(allManaged, c)
-			continue
-		}
-		if c.Mode == domain.ChainModeNode && c.Enabled && refs[c.ID] {
-			baseBudget += nodeChainOutboundCost(c)
-		}
-	}
-	managedByLanding := map[domain.NodeKey]domain.Chain{}
-	for _, c := range allManaged {
-		if _, ok := managedByLanding[c.LandingNodeKey]; !ok {
-			managedByLanding[c.LandingNodeKey] = c
-		}
-	}
-
-	s.mu.Lock()
-	observed := make(map[domain.NodeKey]time.Time, len(s.observed))
-	for k, v := range s.observed {
-		observed[k] = v
-	}
-	prevCapped := keySet(s.lastSync.Capped)
-	prevOverBudget := keySet(s.lastSync.OverBudget)
-	s.mu.Unlock()
-
-	// Structural cleanup: invalid managed rows, disabled chains, and landings
-	// that are missing or disabled are removed unconditionally.
-	toDelete := map[int64]domain.Chain{}
-	for _, c := range allManaged {
-		if c.Mode != domain.ChainModeNode || !c.Enabled {
-			toDelete[c.ID] = c
-			continue
-		}
-		cfg, ok := configByKey[c.LandingNodeKey]
-		if !ok || cfg.Disabled {
-			toDelete[c.ID] = c
-			continue
-		}
-		// TTL cleanup only after this process has observed the landing
-		// demanded: a chain that existed before startup keeps its first grace.
-		if !demand.contains(c.LandingNodeKey) {
-			if seen, ok := observed[c.LandingNodeKey]; ok && now.Sub(seen) > NodeAccessDemandTTL {
-				toDelete[c.ID] = c
-			}
-		}
-	}
-
-	budget := NodeChainOutboundBudget - baseBudget
-	if budget < 0 {
-		budget = 0
-	}
-	used := 0
-	managedCount := 0
-	kept := map[int64]bool{}
-	createLandings := make([]domain.NodeKey, 0)
-	createSet := map[domain.NodeKey]bool{}
-	inDemand := map[domain.NodeKey]bool{}
-	for _, d := range demand.entries {
-		inDemand[d.Key] = true
-	}
-
-	// Pass 1: demanded landings. Existing managed chains are kept first; the
-	// rest are created in demand order while the cap and budget allow.
-	for _, d := range demand.entries {
-		key := d.Key
-		c, exists := managedByLanding[key]
-		_, deleted := toDelete[c.ID]
-		exists = exists && !deleted
-		if exists {
-			cost := nodeChainOutboundCost(c)
-			if managedCount < NodeAccessMaxLandings && used+cost <= budget {
-				kept[c.ID] = true
-				managedCount++
-				used += cost
-				continue
-			}
-			toDelete[c.ID] = c
-			if managedCount >= NodeAccessMaxLandings {
-				result.Capped = append(result.Capped, key)
-			} else {
-				result.OverBudget = append(result.OverBudget, key)
-			}
-			continue
-		}
-		newChain := nodeAccessManagedChain(key)
-		cost := nodeChainOutboundCost(newChain)
-		if managedCount >= NodeAccessMaxLandings {
-			result.Capped = append(result.Capped, key)
-			continue
-		}
-		if used+cost > budget {
-			result.OverBudget = append(result.OverBudget, key)
-			continue
-		}
-		managedCount++
-		used += cost
-		createLandings = append(createLandings, key)
-		createSet[key] = true
-	}
-
-	// Pass 2: retained managed chains not currently demanded (startup grace or
-	// demand that has not expired the TTL yet). They fill the remaining cap and
-	// budget, most recently used first; the rest are evicted (LRU).
-	retained := make([]domain.Chain, 0)
-	for _, c := range allManaged {
-		if _, del := toDelete[c.ID]; del || kept[c.ID] || inDemand[c.LandingNodeKey] || createSet[c.LandingNodeKey] {
-			continue
-		}
-		retained = append(retained, c)
-	}
-	recency := func(c domain.Chain) time.Time {
-		if t, ok := observed[c.LandingNodeKey]; ok {
-			return t
-		}
-		if c.CandidatesUpdatedAt != nil {
-			return *c.CandidatesUpdatedAt
-		}
-		return time.Time{}
-	}
-	sort.Slice(retained, func(i, j int) bool {
-		ti, tj := recency(retained[i]), recency(retained[j])
-		if !ti.Equal(tj) {
-			return ti.After(tj)
-		}
-		return retained[i].ID < retained[j].ID
-	})
-	for _, c := range retained {
-		cost := nodeChainOutboundCost(c)
-		if managedCount < NodeAccessMaxLandings && used+cost <= budget {
-			kept[c.ID] = true
-			managedCount++
-			used += cost
-			continue
-		}
-		toDelete[c.ID] = c
-	}
-	result.Managed = managedCount
-
-	changed := false
-
-	// Execute deletions first so a re-created landing cannot trip the unique
-	// landing index. The per-chain lock serializes with in-flight probes.
-	deleteList := make([]domain.Chain, 0, len(toDelete))
-	for _, c := range toDelete {
-		deleteList = append(deleteList, c)
-	}
-	sort.Slice(deleteList, func(i, j int) bool { return deleteList[i].ID < deleteList[j].ID })
-	removedIDs := make(map[int64]bool, len(deleteList))
-	for _, c := range deleteList {
-		landing := c.LandingNodeKey
-		unlockLanding := s.landingLock(landing)
-		unlockChain := lockNodeChain(c.ID)
-		fresh, gerr := s.store.GetChain(ctx, c.ID)
-		switch {
-		case errors.Is(gerr, domain.ErrNotFound):
-			changed = true
-			removedIDs[c.ID] = true
-		case gerr != nil:
-			noteErr(mapStoreErr(gerr))
-		case !fresh.Managed:
-			// The row is no longer a managed chain: never delete an explicit
-			// chain from here.
-		default:
-			if derr := s.store.DeleteChain(ctx, fresh.ID, fresh.Revision); derr != nil {
-				if errors.Is(derr, domain.ErrNotFound) {
-					removedIDs[c.ID] = true
-				} else {
-					if !errors.Is(derr, domain.ErrPrecondition) {
-						noteErr(mapStoreErr(derr))
-					}
-				}
-			} else {
-				changed = true
-				removedIDs[c.ID] = true
-				result.Removed = append(result.Removed, landing)
-				delete(observed, landing)
-			}
-		}
-		unlockChain()
-		unlockLanding()
-	}
-
-	// Execution is not atomic: a failed delete keeps the old row (and its
-	// reserved budget) in place. Recompute the capacity that actually remains
-	// from the rows present now, and admit a planned creation only when that
-	// real residual still fits the cap and the shared outbound budget. When
-	// the fault disappears the next pass can delete and create normally.
-	actualManagedCount := 0
-	actualManagedCost := 0
-	remaining, rerr := s.store.ListChains(ctx)
-	if rerr != nil {
-		noteErr(mapStoreErr(rerr))
-		for _, c := range allManaged {
-			if removedIDs[c.ID] || c.Mode != domain.ChainModeNode {
-				continue
-			}
-			actualManagedCount++
-			if c.Enabled {
-				actualManagedCost += nodeChainOutboundCost(c)
-			}
-		}
-		remaining = chains
-	}
-	// The fresh rows (or the pre-delete list when the re-read failed) also
-	// supply the current name set for internal-key collision avoidance and
-	// the count/cost used to admit each planned creation.
-	usedNames := make(map[string]bool, len(remaining)+len(createLandings))
-	for _, c := range remaining {
-		usedNames[c.Name] = true
-	}
-	if rerr == nil {
-		actualManagedCount = 0
-		actualManagedCost = 0
-		for _, c := range remaining {
-			if !c.Managed || c.Mode != domain.ChainModeNode {
-				continue
-			}
-			actualManagedCount++
-			if c.Enabled {
-				actualManagedCost += nodeChainOutboundCost(c)
-			}
-		}
-	}
-
-	slow := nodeChainSlowRefreshInterval(settings)
-	for _, landing := range createLandings {
-		cost := nodeChainOutboundCost(nodeAccessManagedChain(landing))
-		if actualManagedCount >= NodeAccessMaxLandings || baseBudget+actualManagedCost+cost > NodeChainOutboundBudget {
-			// The capacity planned for this creation was not actually released
-			// (for example a failed delete left the old managed chain in
-			// place). Do not over-admit; the next Reconcile retries.
-			result.Failed = append(result.Failed, landing)
-			continue
-		}
-		unlockLanding := s.landingLock(landing)
-		name := nodeAccessInternalNameFor(landing, usedNames)
-		chain := nodeAccessManagedChainNamed(landing, name)
-		_, cerr := s.store.CreateChainWithCandidates(ctx, chain, now, func(c domain.Chain) []domain.ChainCandidate {
-			return buildNodeChainCandidates(c, configs, health)
-		})
-		switch {
-		case cerr == nil:
-			changed = true
-			usedNames[name] = true
-			actualManagedCount++
-			actualManagedCost += cost
-			result.Created = append(result.Created, landing)
-		case errors.Is(cerr, domain.ErrConflict):
-			// Re-read: maybe a managed chain for this landing appeared.
-			reloaded, rerr := s.store.ListChains(ctx)
-			if rerr != nil {
-				noteErr(mapStoreErr(rerr))
-			} else {
-				found := false
-				for _, c := range reloaded {
-					if c.Managed && c.Mode == domain.ChainModeNode && c.LandingNodeKey == landing {
-						found = true
-						usedNames[c.Name] = true
-						// It may be a half-created chain from an interrupted
-						// attempt; ensure it has candidates.
-						if cchg, ferr := s.ensureManagedCandidates(ctx, c, configs, health, slow, now); ferr != nil {
-							result.Failed = append(result.Failed, landing)
-							noteErr(ferr)
-						} else if cchg {
-							changed = true
-						}
-						actualManagedCount++
-						if c.Enabled {
-							actualManagedCost += nodeChainOutboundCost(c)
-						}
-						break
-					}
-				}
-				if !found {
-					result.Failed = append(result.Failed, landing)
-					s.logNodeAccess(ctx, "warn", "node access managed chain create conflict", map[string]any{
-						"landing": string(landing), "error": cerr.Error(),
-					})
-				}
-			}
-		default:
-			// The atomic create rolled the chain row back together with the
-			// failed candidate write; there is nothing to keep or repair in
-			// this pass. Do not publish a fake success.
-			result.Failed = append(result.Failed, landing)
-			noteErr(mapStoreErr(cerr))
-		}
-		unlockLanding()
-	}
-
-	// Repair / refresh candidates of demanded managed chains. This covers a
-	// chain created without candidates, a chain that never refreshed, and the
-	// slow candidate refresh period. Failures leave the chain intact.
-	for _, d := range demand.entries {
-		c, ok := managedByLanding[d.Key]
-		if !ok {
-			continue
-		}
-		if _, del := toDelete[c.ID]; del {
-			continue
-		}
-		if createSet[d.Key] {
-			continue
-		}
-		if !kept[c.ID] {
-			continue
-		}
-		cchg, ferr := s.ensureManagedCandidates(ctx, c, configs, health, slow, now)
-		if ferr != nil {
-			result.Failed = append(result.Failed, d.Key)
-			s.logNodeAccess(ctx, "warn", "node access candidate refresh failed", map[string]any{
-				"landing": string(d.Key), "chain_id": c.ID, "error": ferr.Error(),
-			})
-			continue
-		}
-		if cchg {
-			changed = true
-		}
-	}
-
-	// Report Managed from the rows that actually exist after create/delete
-	// operations, not from the planned count: a failed create (conflict or
-	// candidate write error) must not be counted as a managed chain.
-	if rows, rerr := s.store.ListChains(ctx); rerr == nil {
-		actual := 0
-		for _, c := range rows {
-			if c.Managed && c.Mode == domain.ChainModeNode {
-				actual++
-			}
-		}
-		result.Managed = actual
-	} else {
-		noteErr(mapStoreErr(rerr))
-	}
-
-	// Update observed demand times for demanded landings and prune expired
-	// entries that no longer have a managed chain.
-	for _, d := range demand.entries {
-		if _, ok := observed[d.Key]; !ok {
-			observed[d.Key] = now
-			continue
-		}
-		if now.After(observed[d.Key]) {
-			observed[d.Key] = now
-		}
-	}
-	remainingChain := map[domain.NodeKey]bool{}
-	for _, c := range allManaged {
-		if _, del := toDelete[c.ID]; !del {
-			remainingChain[c.LandingNodeKey] = true
-		}
-	}
-	for k, t := range observed {
-		if inDemand[k] || remainingChain[k] {
-			continue
-		}
-		if now.Sub(t) > NodeAccessDemandTTL {
-			delete(observed, k)
-		}
-	}
-
-	// Publish catalog changes exactly once. A failed publish is remembered so
-	// the next Reconcile retries it even without further changes.
-	s.mu.Lock()
-	s.observed = observed
-	s.mu.Unlock()
-
-	s.mu.Lock()
-	pending := s.publishPending
-	s.mu.Unlock()
-	if (changed || pending) && s.catalog != nil {
-		if rerr := s.catalog.Refresh(ctx); rerr != nil {
-			s.mu.Lock()
-			s.publishPending = true
-			s.mu.Unlock()
-			noteErr(rerr)
-		} else {
-			s.mu.Lock()
-			s.publishPending = false
-			s.mu.Unlock()
-			result.Refreshed = true
-		}
-	}
-	result.Created = uniqueNodeKeys(result.Created)
-	result.Removed = uniqueNodeKeys(result.Removed)
-	result.Capped = uniqueNodeKeys(result.Capped)
-	result.OverBudget = uniqueNodeKeys(result.OverBudget)
-	result.Failed = uniqueNodeKeys(result.Failed)
-
-	s.mu.Lock()
-	s.lastSync = result
-	s.haveSync = true
-	s.mu.Unlock()
-
-	s.logReconcile(ctx, result, prevCapped, prevOverBudget)
-	return result, firstErr
-}
-
 // ensureManagedCandidates regenerates a managed chain's candidates when the
 // chain has none, was never refreshed, or its last refresh is older than the
 // slow refresh interval. It takes the per-chain lock so it cannot interleave
@@ -889,6 +665,8 @@ func (s *NodeAccessService) logReconcile(ctx context.Context, result NodeAccessS
 		"failed":          nodeKeysToStrings(result.Failed),
 		"pinned":          result.Pinned,
 		"demanded":        result.Demanded,
+		"eligible":        result.Eligible,
+		"queued":          result.Queued,
 		"managed":         result.Managed,
 		"max_landings":    NodeAccessMaxLandings,
 		"outbound_budget": NodeChainOutboundBudget,
@@ -958,8 +736,14 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 		Candidates: []NodeAccessCandidate{},
 	}
 	var chain *domain.Chain
+	managedByLanding := map[domain.NodeKey]domain.Chain{}
 	for i := range chains {
 		c := chains[i]
+		if c.Managed && c.Mode == domain.ChainModeNode {
+			if _, ok := managedByLanding[c.LandingNodeKey]; !ok {
+				managedByLanding[c.LandingNodeKey] = c
+			}
+		}
 		if c.Managed && c.Mode == domain.ChainModeNode && c.LandingNodeKey == key {
 			if chain == nil || c.ID < chain.ID {
 				cc := c
@@ -974,6 +758,19 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 		out.ChainEnabled = chain.Enabled
 		out.CandidatesUpdatedAt = chain.CandidatesUpdatedAt
 	}
+	queueInfo, queuedCount, untestedCount, qerr := s.nodeAccessQueueInfo(ctx, key, cfg, configs, health, demand, chains, managedByLanding)
+	if qerr != nil {
+		return NodeAccessView{}, qerr
+	}
+	out.QueuedCount = queuedCount
+	out.UntestedCount = untestedCount
+	if queueInfo != nil && !queueInfo.LastAttempt.IsZero() {
+		at := queueInfo.LastAttempt
+		out.LastAttemptAt = &at
+	} else if chain != nil && chain.CandidatesUpdatedAt != nil {
+		at := *chain.CandidatesUpdatedAt
+		out.LastAttemptAt = &at
+	}
 
 	nodeHealth := health[key]
 	if cfg.Disabled {
@@ -985,15 +782,40 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 	}
 	if chain == nil {
 		out.State = nodeAccessStateFromNodeHealth(nodeHealth)
-		out.ReasonCode = NodeAccessReasonNotDemanded
-		if out.Demand {
-			out.ReasonCode = NodeAccessReasonNoCandidates
+		eligible := queueInfo != nil
+		backoff := queueInfo != nil && queueInfo.backoffActive(now)
+		// "Direct already meets the port condition" only applies when a port
+		// actually matches this landing and its fresh direct sample satisfies
+		// every latency limit. Without a matching port the landing is still a
+		// background exploration target, so queue/backoff/capacity waits stay
+		// visible instead of being masked by a fresh direct sample.
+		directWithin := queueInfo != nil && queueInfo.PortMatched && !queueInfo.Need && queueInfo.DirectFresh
+		switch {
+		case !eligible:
+			out.ReasonCode = NodeAccessReasonNoSource
+			out.WaitingReason = NodeAccessWaitNoSource
+			out.WaitingDetail = "节点缺少有效来源或配置无效，暂不参与自动路径探索"
+		case directWithin:
+			out.ReasonCode = NodeAccessReasonDirectWithinLimit
+		case backoff:
+			out.ReasonCode = NodeAccessReasonBackoff
+			out.WaitingReason = NodeAccessWaitBackoff
+			out.WaitingDetail = fmt.Sprintf("上一轮探索未发现更优路径，等待退避至 %s 后重新排队", queueInfo.BackoffUntil.Local().Format("15:04:05"))
+		default:
 			snap := s.lastSyncSnapshot()
 			switch {
 			case keySetHas(snap.Capped, key):
 				out.ReasonCode = NodeAccessReasonCapExceeded
+				out.WaitingReason = NodeAccessWaitCapacity
+				out.WaitingDetail = fmt.Sprintf("受管落地上限 %d 已满，另有 %d 个落地排队等待探索名额", NodeAccessMaxLandings, out.QueuedCount)
 			case keySetHas(snap.OverBudget, key):
 				out.ReasonCode = NodeAccessReasonBudgetExhausted
+				out.WaitingReason = NodeAccessWaitBudget
+				out.WaitingDetail = fmt.Sprintf("共享出站预算已被占用，另有 %d 个落地排队等待探索名额", out.QueuedCount)
+			default:
+				out.ReasonCode = NodeAccessReasonQueued
+				out.WaitingReason = NodeAccessWaitQueued
+				out.WaitingDetail = fmt.Sprintf("排队等待自动路径探索调度，当前排队 %d 个落地", out.QueuedCount)
 			}
 		}
 		out.Detail = nodeAccessDetail(out.ReasonCode, out.State, nil)
@@ -1034,6 +856,13 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 	if directCand != nil {
 		p := nodeAccessPathFromCandidate(*directCand, directCand.Health, false)
 		out.Direct = &p
+	}
+	out.Stale = nodeAccessCandidatesStale(candidates, now, staleAfter)
+	anyTransitData, anyTransitValid, minTransit := nodeAccessTransitStats(candidates, "", now, staleAfter)
+	if best, count := nodeAccessHasFreshTransit(candidates, now, staleAfter); count > 0 {
+		b := best
+		out.TransitBestMS = &b
+		out.TransitMeasured = count
 	}
 
 	var rv NodeAccessRuntimeView
@@ -1123,23 +952,31 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 			out.State = nodeAccessStateFromNodeHealth(nodeHealth)
 			out.ReasonCode = NodeAccessReasonPendingEngine
 			out.Detail = nodeAccessDetail(out.ReasonCode, out.State, nil)
+			out.WaitingReason = NodeAccessWaitPendingEngine
+			out.WaitingDetail = "引擎尚未加载该路径的出站标签，等待引擎就绪后重新评估"
 			return out, nil
 		}
 		if len(candidates) == 0 {
 			out.State = nodeAccessStateFromNodeHealth(nodeHealth)
 			out.ReasonCode = NodeAccessReasonNoCandidates
 			out.Detail = nodeAccessDetail(out.ReasonCode, out.State, nil)
+			out.WaitingReason = NodeAccessWaitMeasurement
+			out.WaitingDetail = "等待候选路径生成后开始测量"
 			return out, nil
 		}
 		if nodeHealth.State == domain.HealthDown {
 			out.State = NodeAccessStateUnavailable
 			out.ReasonCode = NodeAccessReasonLandingUnavailable
 			out.Detail = nodeAccessDetail(out.ReasonCode, out.State, nil)
+			out.WaitingReason = NodeAccessWaitMeasurement
+			out.WaitingDetail = "暂无可用路径样本，等待下一轮路径探测"
 			return out, nil
 		}
 		out.State = nodeAccessStateFromNodeHealth(nodeHealth)
 		out.ReasonCode = NodeAccessReasonNoUsablePath
 		out.Detail = nodeAccessDetail(out.ReasonCode, out.State, nil)
+		out.WaitingReason = NodeAccessWaitMeasurement
+		out.WaitingDetail = "暂无可用路径样本，等待下一轮路径探测"
 		return out, nil
 	}
 
@@ -1173,6 +1010,7 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 	} else {
 		out.Detail = nodeAccessDetail(outcome.reason, outcome.state, chosen)
 	}
+	out.WaitingReason, out.WaitingDetail = nodeAccessWaitForOutcome(outcome.reason, chosen, directLatency, directValid, anyTransitData, anyTransitValid, minTransit, now, staleAfter)
 	return out, nil
 }
 
@@ -1335,6 +1173,14 @@ func nodeAccessDetail(reason, state string, chosen *domain.ChainCandidate) strin
 	switch reason {
 	case NodeAccessReasonDisabled:
 		return "节点已禁用，不参与自动路径优化"
+	case NodeAccessReasonNoSource:
+		return "节点缺少有效来源，不参与自动路径探索"
+	case NodeAccessReasonDirectWithinLimit:
+		return "直连延迟已满足端口条件，无需等待路径探索"
+	case NodeAccessReasonQueued:
+		return "已进入自动路径探索队列，等待调度名额"
+	case NodeAccessReasonBackoff:
+		return "上一轮探索未发现更优路径，等待退避结束后重新排队"
 	case NodeAccessReasonNotDemanded:
 		if state == NodeAccessStateUnavailable {
 			return "该节点直连不可用，且尚未被普通端口或指定端口使用"

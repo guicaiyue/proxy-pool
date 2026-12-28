@@ -409,19 +409,29 @@ func (f Filter) matchesAxes(r NodeRoute, h Health, tier NodeTier) bool {
 			return false
 		}
 	}
+	return f.MatchesDurable(r, tier)
+}
+
+// MatchesDurable reports whether a node's durable route properties and
+// persisted quality tier satisfy the filter axes that do not depend on runtime
+// observations (protocol, IP family, country, sources, tags and quality tier).
+// It deliberately ignores health, latency, required services and the disabled
+// flag is still enforced by MatchesRoute. Node-access exploration uses it to
+// decide which landings a port could use once a path is measured, without
+// requiring the direct route to already meet the port's latency limit.
+func (f Filter) MatchesDurable(r NodeRoute, tier NodeTier) bool {
+	if !f.MatchesRoute(r) {
+		return false
+	}
 	if len(f.QualityTiers) > 0 {
-		found := false
 		for _, want := range f.QualityTiers {
 			if tier.Valid() && tier == want {
-				found = true
-				break
+				return true
 			}
 		}
-		if !found {
-			return false
-		}
+		return false
 	}
-	return f.MatchesRoute(r)
+	return true
 }
 
 // MatchesRoute reports whether a node's durable route properties satisfy the

@@ -188,6 +188,11 @@ type nodeChainProbeRoundOutcome struct {
 	advanced          bool
 	zeroProbeCooldown bool
 	earliestCooldown  time.Time
+	// samples counts candidate measurements actually sent this round. A round
+	// that only met infrastructure errors must not be cached as a measured
+	// result: manual "measure now" would otherwise reuse the empty result and
+	// keep reporting success after the engine becomes ready.
+	samples int
 }
 
 // nodeChainLandingProbeable is the pre-dial landing gate shared by the tier
@@ -370,7 +375,7 @@ func (s *ProbeService) ProbeNodeChainsForTier(ctx context.Context, tier domain.N
 		go func() {
 			defer wg.Done()
 			for chain := range jobs {
-				if _, perr := s.probeNodeChainShared(ctx, chain, nodeChainProbeTier, snap, priority, stats); perr != nil {
+				if _, _, perr := s.probeNodeChainShared(ctx, chain, nodeChainProbeTier, snap, priority, stats); perr != nil {
 					if errors.Is(perr, errNodeChainProbeSkipped) {
 						continue
 					}
@@ -394,21 +399,31 @@ func (s *ProbeService) ProbeNodeChainsForTier(ctx context.Context, tier domain.N
 // ProbeNodeChain is the public entry point for probing one node chain's active
 // candidates (used by ProbeChain and callers/tests).
 func (s *ProbeService) ProbeNodeChain(ctx context.Context, chainID int64) (domain.Health, error) {
+	health, _, err := s.probeNodeChainWithOutcome(ctx, chainID)
+	return health, err
+}
+
+// probeNodeChainWithOutcome is ProbeNodeChain plus the coordinator outcome:
+// whether the call ran a fresh leader probe that wrote samples, or reused a
+// valid result from the reuse window / an in-flight leader. Manual MeasureNow
+// uses it so a reused sample is not misreported as "no measurement".
+func (s *ProbeService) probeNodeChainWithOutcome(ctx context.Context, chainID int64) (domain.Health, nodeChainProbeOutcome, error) {
 	chain, err := s.store.GetChain(ctx, chainID)
 	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
 			s.nodeFlights.forget(chainID)
 		}
-		return domain.Health{}, mapStoreErr(err)
+		return domain.Health{}, nodeChainProbeOutcome{}, mapStoreErr(err)
 	}
 	if chain.Mode != domain.ChainModeNode {
-		return domain.Health{}, WrapInvalid("chain", domain.ErrInvalid)
+		return domain.Health{}, nodeChainProbeOutcome{}, WrapInvalid("chain", domain.ErrInvalid)
 	}
 	return s.probeNodeChainShared(ctx, chain, nodeChainProbeManual, nil, probePriorityHigh, nil)
 }
 
 func (s *ProbeService) probeNodeChain(ctx context.Context, chain domain.Chain) (domain.Health, error) {
-	return s.probeNodeChainShared(ctx, chain, nodeChainProbeManual, nil, probePriorityHigh, nil)
+	health, _, err := s.probeNodeChainShared(ctx, chain, nodeChainProbeManual, nil, probePriorityHigh, nil)
+	return health, err
 }
 
 func isNodeChainContextError(err error) bool {
@@ -426,9 +441,9 @@ func nodeChainHealthState(h domain.Health) string {
 // probes. Waiters never hold the per-chain lock or a limiter slot. The leader
 // loads the snapshot (manual only; tier passes the round snapshot), takes the
 // per-chain lock, re-reads the chain/landing and then probes.
-func (s *ProbeService) probeNodeChainShared(ctx context.Context, chain domain.Chain, mode nodeChainProbeMode, snap *nodeChainProbeSnapshot, priority probePriority, stats *nodeChainProbeRoundStats) (domain.Health, error) {
+func (s *ProbeService) probeNodeChainShared(ctx context.Context, chain domain.Chain, mode nodeChainProbeMode, snap *nodeChainProbeSnapshot, priority probePriority, stats *nodeChainProbeRoundStats) (domain.Health, nodeChainProbeOutcome, error) {
 	if s.prober == nil {
-		return domain.Health{}, InternalError("prober is not configured", nil)
+		return domain.Health{}, nodeChainProbeOutcome{}, InternalError("prober is not configured", nil)
 	}
 	attempt := 0
 	for {
@@ -447,12 +462,12 @@ func (s *ProbeService) probeNodeChainShared(ctx context.Context, chain domain.Ch
 			if stats != nil {
 				stats.chainsSkippedInflight.Add(1)
 			}
-			return domain.Health{}, errNodeChainProbeSkipped
+			return domain.Health{}, nodeChainProbeOutcome{}, errNodeChainProbeSkipped
 		case st.skip == "not_due":
 			if stats != nil {
 				stats.chainsSkippedNotDue.Add(1)
 			}
-			return domain.Health{}, errNodeChainProbeSkipped
+			return domain.Health{}, nodeChainProbeOutcome{}, errNodeChainProbeSkipped
 		case st.reuse != nil:
 			s.logNodeChainProbe(ctx, "info", "node chain probe reused", map[string]any{
 				"chain_id":     chain.ID,
@@ -462,11 +477,11 @@ func (s *ProbeService) probeNodeChainShared(ctx context.Context, chain domain.Ch
 				"window_ms":    nodeChainProbeReuseWindow.Milliseconds(),
 				"health_state": nodeChainHealthState(st.reuse.health),
 			})
-			return st.reuse.health, st.reuse.err
+			return st.reuse.health, nodeChainProbeOutcome{Reused: true, Sampled: st.reuse.sampled}, st.reuse.err
 		case !st.leader:
 			select {
 			case <-ctx.Done():
-				return domain.Health{}, ctx.Err()
+				return domain.Health{}, nodeChainProbeOutcome{}, ctx.Err()
 			case <-st.call.done:
 				if ctx.Err() == nil && isNodeChainContextError(st.call.err) && attempt == 0 {
 					attempt++
@@ -479,7 +494,7 @@ func (s *ProbeService) probeNodeChainShared(ctx context.Context, chain domain.Ch
 					"age_ms":       s.clock.Now().Sub(now).Milliseconds(),
 					"health_state": nodeChainHealthState(st.call.health),
 				})
-				return st.call.health, st.call.err
+				return st.call.health, nodeChainProbeOutcome{Reused: true, Sampled: st.call.sampled}, st.call.err
 			}
 		default:
 			preloaded := snap
@@ -488,12 +503,13 @@ func (s *ProbeService) probeNodeChainShared(ctx context.Context, chain domain.Ch
 				if err != nil {
 					cache := !isNodeChainContextError(err) && ctx.Err() == nil
 					s.nodeFlights.complete(chain.ID, st.call, domain.Health{}, err, s.clock.Now(), cache, false, nil)
-					return domain.Health{}, err
+					return domain.Health{}, nodeChainProbeOutcome{}, err
 				}
 				s.applyProbeConcurrency(loaded.settings)
 				preloaded = loaded
 			}
-			return s.executeNodeChainFlight(ctx, chain, st.call, preloaded, mode, priority, stats)
+			health, err := s.executeNodeChainFlight(ctx, chain, st.call, preloaded, mode, priority, stats)
+			return health, nodeChainProbeOutcome{Sampled: st.call.sampled}, err
 		}
 	}
 }
@@ -507,10 +523,11 @@ func (s *ProbeService) executeNodeChainFlight(ctx context.Context, chain domain.
 	interval := domain.NodeChainTierInterval(nodeChainSchedulingTier(chain, snap.tierOf(chain.LandingNodeKey)))
 	round := &nodeChainProbeRoundOutcome{}
 	defer func() {
-		cache := !isNodeChainContextError(err) && ctx.Err() == nil
+		usable := !isNodeChainContextError(err) && ctx.Err() == nil
+		cache := usable && round.samples > 0
 		advanced := round.advanced && cache
 		var nextDue *time.Time
-		if round.zeroProbeCooldown && !round.earliestCooldown.IsZero() && cache {
+		if round.zeroProbeCooldown && !round.earliestCooldown.IsZero() && usable {
 			now := s.clock.Now()
 			wait := round.earliestCooldown.Sub(now)
 			if wait < 0 {
@@ -783,6 +800,7 @@ func (s *ProbeService) probeNodeChainLocked(ctx context.Context, chain domain.Ch
 			at = s.clock.Now()
 		}
 		samples = append(samples, nodeProbeSample{cand: cand, outcome: outcome, at: at})
+		round.samples++
 	}
 
 	if len(selection.probes) > 0 && len(samples) == 0 {

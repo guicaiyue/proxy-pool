@@ -23,6 +23,7 @@ type nodeChainFlightResult struct {
 	health      domain.Health
 	err         error
 	completedAt time.Time
+	sampled     bool
 }
 
 type nodeChainFlightCall struct {
@@ -30,6 +31,16 @@ type nodeChainFlightCall struct {
 	startedAt time.Time
 	health    domain.Health
 	err       error
+	sampled   bool
+}
+
+// nodeChainProbeOutcome tells a manual caller whether its probe really
+// measured samples, or whether it reused a valid shared result. A nil error
+// alone cannot distinguish "engine not ready, zero samples" from "fresh
+// samples already exist".
+type nodeChainProbeOutcome struct {
+	Reused  bool
+	Sampled bool
 }
 
 type nodeChainFlightState struct {
@@ -169,12 +180,13 @@ func (c *nodeChainProbeCoordinator) complete(chainID int64, call *nodeChainFligh
 				st.overrideDue = &t
 			}
 			if cache {
-				st.last = &nodeChainFlightResult{health: health, err: err, completedAt: now}
+				st.last = &nodeChainFlightResult{health: health, err: err, completedAt: now, sampled: true}
 			}
 		}
 	}
 	call.health = health
 	call.err = err
+	call.sampled = cache
 	close(call.done)
 	c.mu.Unlock()
 }

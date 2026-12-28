@@ -334,6 +334,11 @@ type RoutingView struct {
 	// managed path a new connection would select, else the direct route).
 	// Candidate views, pool decisions and routing all read this one map.
 	Effective map[domain.NodeKey]domain.EffectivePathObservation
+	// Direct is the path each landing would use without its managed chain,
+	// computed from the same policy/health/outbound snapshot as Effective.
+	// Discovery uses it to decide whether removing a chain would lose a port
+	// admission; it is not a second routing source.
+	Direct map[domain.NodeKey]domain.EffectivePathObservation
 	// Generation increases whenever routing state that affects a decision is
 	// published (policy, health, quality, path health, services, outbounds).
 	// Optimistic failover commits compare it to abandon stale candidate sets.
@@ -435,7 +440,11 @@ type EntryCandidateRow struct {
 	QualityTier *domain.NodeTier `json:"quality_tier,omitempty"`
 	// LatencyMS is the effective-path latency a new connection would use
 	// (managed path sample when one is selected, else direct health latency).
-	LatencyMS   *int64             `json:"latency_ms"`
+	LatencyMS *int64 `json:"latency_ms"`
+	// PathType describes the effective path behind LatencyMS: direct, transit
+	// (a managed transit prefix to the landing) or unknown when no path state
+	// is known yet. It is never inferred from the latency number.
+	PathType    string             `json:"path_type"`
 	HealthState domain.HealthState `json:"health_state"`
 	CheckedAt   *time.Time         `json:"checked_at"`
 	// ExitIP is the node's measured exit IP ("" when unknown); ExitCountry is
@@ -519,6 +528,18 @@ type EntryCandidates struct {
 	CandidateCount   int `json:"candidate_count"`
 	KnownExitCount   int `json:"known_exit_count"`
 	UnknownExitCount int `json:"unknown_exit_count"`
+	// EligibleCount counts nodes that satisfy the durable filter axes, a known
+	// usable effective path, a present source and (when checked) an active
+	// outbound. It intentionally excludes the latency gate and required-service
+	// evidence, so EligibleCount = admitted + ToExploreCount + OverLimitCount +
+	// service-pending fresh nodes.
+	EligibleCount int `json:"eligible_count"`
+	// ToExploreCount is the subset of EligibleCount whose effective path has no
+	// fresh latency sample yet.
+	ToExploreCount int `json:"to_explore_count"`
+	// OverLimitCount is the subset of EligibleCount with a fresh effective
+	// latency above the entry's max_latency_ms.
+	OverLimitCount int `json:"over_limit_count"`
 	// FailoverPreview is the account impact preview for specify entries (nil
 	// for other modes).
 	FailoverPreview *EntryFailoverPreview `json:"failover_preview,omitempty"`

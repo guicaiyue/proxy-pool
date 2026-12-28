@@ -121,9 +121,13 @@ func ValidRequiredService(name string) bool {
 // be confirmed (engine rebuilding, outbound set unavailable), which is missing
 // evidence rather than a confirmed failure.
 type EffectivePathObservation struct {
-	Known        bool
-	Usable       bool
-	Managed      bool
+	Known   bool
+	Usable  bool
+	Managed bool
+	// Transit is true when the selected managed path has more than one hop
+	// (a prefix node before the landing). A managed direct path (hops=[landing])
+	// and the direct fallback both report false.
+	Transit      bool
 	PathKey      string
 	LatencyMS    *int64
 	LatencyFresh bool

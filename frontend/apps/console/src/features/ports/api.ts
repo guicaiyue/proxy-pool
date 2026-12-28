@@ -53,6 +53,7 @@ export const PORT_QUERY_KEYS = {
   chains: ['ports', 'chains'] as const,
   zones: ['ports', 'zones'] as const,
   snapshot: ['ports', 'snapshot'] as const,
+  accountsRoot: ['ports', 'accounts'] as const,
   accounts: (entryId: number) => ['ports', 'accounts', entryId] as const,
   account: (entryId: number, accountId: number) =>
     ['ports', 'account', entryId, accountId] as const,
@@ -63,19 +64,27 @@ export const PORT_QUERY_KEYS = {
 const PAGE_LIMIT = 200;
 const MAX_PAGES = 50;
 
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+}
+
 /**
  * Follow cursor pagination until exhausted. The API pages are stable, so
- * repeating cursor values stop the loop defensively.
+ * repeating cursor values stop the loop defensively. Every page uses the same
+ * signal, and an aborted read stops before asking for the next page.
  */
 async function fetchAllPages<T>(
   fetchPage: (
     cursor: string | undefined,
   ) => Promise<{ items: T[]; next_cursor: string | null }>,
+  signal?: AbortSignal,
 ): Promise<T[]> {
   const items: T[] = [];
   let cursor: string | undefined;
   for (let page = 0; page < MAX_PAGES; page += 1) {
+    if (signal?.aborted) throw abortReason(signal);
     const data = await fetchPage(cursor);
+    if (signal?.aborted) throw abortReason(signal);
     items.push(...data.items);
     if (!data.next_cursor || data.next_cursor === cursor) {
       return items;
@@ -109,9 +118,11 @@ export async function fetchEntryCategories(): Promise<EntryCategory[]> {
 
 export async function fetchEntryCandidates(
   entryId: number,
+  signal?: AbortSignal,
 ): Promise<EntryCandidates> {
   const result = await apiClient.raw.GET('/api/v1/entries/{id}/candidates', {
     params: { path: { id: entryId } },
+    signal,
   });
   return apiClient.unwrap(result);
 }
@@ -128,20 +139,46 @@ export async function fetchChains(): Promise<Chain[]> {
 export async function fetchAccount(
   entryId: number,
   accountId: number,
+  signal?: AbortSignal,
 ): Promise<Account> {
   const result = await apiClient.raw.GET('/api/v1/entries/{id}/accounts/{accountId}', {
     params: { path: { id: entryId, accountId } },
+    signal,
   });
   return apiClient.unwrap(result);
 }
 
-export async function fetchAccounts(entryId: number): Promise<Account[]> {
-  return fetchAllPages(async (cursor) => {
-    const result = await apiClient.raw.GET('/api/v1/entries/{id}/accounts', {
-      params: { path: { id: entryId }, query: pageQuery(cursor) },
-    });
-    return apiClient.unwrap(result);
-  });
+/**
+ * The detail endpoint is allowed to answer with any stored revision. Editing
+ * starts from the list row the user clicked, so a detail for another revision
+ * is not a usable answer and must not initialize the form. Keeping it as a
+ * failed read also leaves the last matching detail in cache, so a later
+ * background refresh cannot replace a draft that already started from it.
+ */
+export class AccountDetailRevisionMismatchError extends Error {
+  constructor(
+    readonly expectedRevision: string,
+    readonly actualRevision: string,
+  ) {
+    super('账号详情版本与列表不一致');
+    this.name = 'AccountDetailRevisionMismatchError';
+  }
+}
+
+export async function fetchAccounts(
+  entryId: number,
+  signal?: AbortSignal,
+): Promise<Account[]> {
+  return fetchAllPages(
+    async (cursor) => {
+      const result = await apiClient.raw.GET('/api/v1/entries/{id}/accounts', {
+        params: { path: { id: entryId }, query: pageQuery(cursor) },
+        signal,
+      });
+      return apiClient.unwrap(result);
+    },
+    signal,
+  );
 }
 
 export async function fetchZones(): Promise<Zone[]> {
@@ -169,7 +206,7 @@ export const categoriesQueryOptions = queryOptions({
 export function candidatesQueryOptions(entryId: number) {
   return queryOptions({
     queryKey: PORT_QUERY_KEYS.candidates(entryId),
-    queryFn: () => fetchEntryCandidates(entryId),
+    queryFn: ({ signal }) => fetchEntryCandidates(entryId, signal),
     // The answer is computed per request; never serve a cached one.
     staleTime: 0,
     gcTime: 30_000,
@@ -236,15 +273,50 @@ export function nodeDetailQueryOptions(key: string) {
 export function accountsQueryOptions(entryId: number) {
   return queryOptions({
     queryKey: PORT_QUERY_KEYS.accounts(entryId),
-    queryFn: () => fetchAccounts(entryId),
+    queryFn: ({ signal }) => fetchAccounts(entryId, signal),
     staleTime: 5_000,
+    // The failover view is a live server snapshot. Reopening the accounts
+    // drawer must not serve a cached pre-switch answer for the rest of the
+    // short stale window (for example after navigating away before an event
+    // or before the first response arrived).
+    refetchOnMount: 'always',
   });
 }
 
-export function accountQueryOptions(entryId: number, accountId: number) {
+export function accountQueryOptions(
+  entryId: number,
+  accountId: number,
+  expectedRevision?: string,
+) {
   return queryOptions({
     queryKey: PORT_QUERY_KEYS.account(entryId, accountId),
-    queryFn: () => fetchAccount(entryId, accountId),
+    queryFn: async ({ signal, client }) => {
+      const account = await fetchAccount(entryId, accountId, signal);
+      if (
+        expectedRevision !== undefined &&
+        account.revision !== expectedRevision
+      ) {
+        // The detail is fresher than the completed list row. Start exactly
+        // one list refresh before surfacing the mismatch so the editor can
+        // move to the new expected revision instead of retrying forever.
+        if (
+          client.isFetching({
+            queryKey: PORT_QUERY_KEYS.accounts(entryId),
+            exact: true,
+          }) === 0
+        ) {
+          void client.refetchQueries({
+            queryKey: PORT_QUERY_KEYS.accounts(entryId),
+            exact: true,
+          });
+        }
+        throw new AccountDetailRevisionMismatchError(
+          expectedRevision,
+          account.revision,
+        );
+      }
+      return account;
+    },
     staleTime: 0,
   });
 }

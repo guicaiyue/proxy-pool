@@ -3,6 +3,7 @@ import type {
   HealthState,
   Node,
   NodeBase,
+  NodeAccessSummary,
   NodeProfile as SchemaNodeProfile,
   NodeStatusView,
   CatalogSnapshot,
@@ -34,7 +35,50 @@ export type NodeProfile = SchemaNodeProfile & NodeProfileExtras;
 
 export type NodeRow = Omit<Node, 'profile'> & {
   profile: NodeProfile | null;
+  /** Effective-path summary from /node-status; health.latency_ms stays the direct baseline. */
+  access: NodeAccessSummary | null;
 };
+
+export type NodeAccessPathType = NodeAccessSummary['path_type'];
+
+export const NODE_PATH_TYPE_LABELS: Record<NodeAccessPathType, string> = {
+  direct: '直连',
+  transit: '中转',
+  unknown: '未知',
+};
+
+export function nodePathTypeLabel(value: string | null | undefined): string {
+  switch (value) {
+    case 'direct':
+    case 'transit':
+    case 'unknown':
+      return NODE_PATH_TYPE_LABELS[value];
+    default:
+      return NODE_PATH_TYPE_LABELS.unknown;
+  }
+}
+
+/**
+ * Effective-path latency a new connection would use, taken only from a fresh
+ * usable sample of the published effective path. `health.latency_ms` is the
+ * direct baseline and is never substituted here: when the effective path has
+ * no fresh sample the value is genuinely unknown.
+ */
+export function effectiveLatency(node: NodeRow): number | null {
+  const access = node.access;
+  if (!access) return null;
+  if (!access.latency_fresh) return null;
+  const value = access.effective_latency_ms;
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return value;
+}
+
+/** Direct baseline latency from the node health record. */
+export function directLatency(node: NodeRow): number | null {
+  const value = node.health.latency_ms;
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return value;
+}
 
 export type NodeTier = 1 | 2 | 3;
 
@@ -184,6 +228,7 @@ export function mergeNodes(
       ...base,
       health: statusItem?.health ?? emptyHealth(),
       profile: statusItem?.profile ?? null,
+      access: statusItem?.access ?? null,
       ...(quality
         ? {
             quality_tier: quality.quality_tier,
@@ -366,10 +411,15 @@ function nodeCountry(node: NodeRow): string {
 }
 
 /**
- * Latency used for sorting. A node that is unknown or down has no usable
+ * Latency used for sorting: the effective-path latency when the status view
+ * publishes an access summary. Older payloads without an access summary fall
+ * back to the direct health baseline, where unknown/down nodes have no usable
  * latency even if a stale number lingers in the record.
  */
 export function sortableLatency(node: NodeRow): number | null {
+  const effective = effectiveLatency(node);
+  if (effective !== null) return effective;
+  if (node.access) return null;
   if (node.health.state === 'unknown' || node.health.state === 'down') return null;
   const value = node.health.latency_ms;
   if (typeof value !== 'number' || !Number.isFinite(value)) return null;
@@ -455,10 +505,12 @@ export function patchStatusNodes(
   if (!prev || updates.length === 0) return prev;
   const byKey = new Map(prev.items.map((item) => [item.node_key, item]));
   for (const update of updates) {
+    const existing = byKey.get(update.key);
     byKey.set(update.key, {
       node_key: update.key,
       health: update.health,
       profile: update.profile,
+      ...(existing?.access !== undefined ? { access: existing.access } : {}),
     });
   }
   return { ...prev, items: [...byKey.values()] };

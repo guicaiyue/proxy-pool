@@ -3,6 +3,7 @@ import type { paths } from '../schema';
 import {
   entryCandidatesFixture,
   nodeAccessFixture,
+  nodeAccessMeasureOperationFixture,
   problemFixture,
   sessionFixture,
 } from './fixtures';
@@ -36,6 +37,12 @@ export const handlers = [
   ),
   mockHttp.get('/api/v1/nodes/{key}/access', ({ params, response }) =>
     response(200).json({ ...nodeAccessFixture, node_key: params.key }),
+  ),
+  mockHttp.post('/api/v1/nodes/{key}/access/measure', ({ params, response }) =>
+    response(202).json({
+      ...nodeAccessMeasureOperationFixture,
+      id: `op-node-access-measure-${params.key}`,
+    }),
   ),
 ];
 

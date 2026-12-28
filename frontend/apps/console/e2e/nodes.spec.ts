@@ -29,7 +29,11 @@ test.describe('节点页', () => {
 
     const healthyRow = table.getByRole('row').filter({ hasText: '节点-健康' });
     await expect(healthyRow).toContainText('健康');
-    await expect(healthyRow).toContainText('88 ms');
+    // Effective transit path latency first; the direct health baseline stays
+    // visible separately.
+    await expect(healthyRow).toContainText('40 ms');
+    await expect(healthyRow).toContainText('中转');
+    await expect(healthyRow).toContainText('直连基线 88 ms');
     await expect(healthyRow).toContainText('203.0.113.10');
     await expect(healthyRow).toContainText('T1 高价值');
     await expect(healthyRow).toContainText('质量分 92.5');
@@ -115,6 +119,12 @@ test.describe('节点页', () => {
     );
     await expect(unmeasuredCandidate).toContainText('未测');
     await expect(unmeasuredCandidate).not.toContainText('0 ms');
+
+    // Manual measure submits a 202 operation, polls it and refreshes the view.
+    await accessSection.getByTestId('node-access-measure-button').click();
+    await expect(
+      accessSection.getByTestId('node-access-measure-notice'),
+    ).toContainText('测路径已完成', { timeout: 15_000 });
 
     // Explicit chains stay a separate, opt-in section. The managed chain
     // `node-access:nk_healthy` exists in the fixture but must not be listed.

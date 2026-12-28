@@ -59,6 +59,9 @@ function makeCandidates(
     candidate_count: items.length,
     known_exit_count: 0,
     unknown_exit_count: 0,
+    eligible_count: items.length,
+    to_explore_count: items.filter((item) => item.latency_ms == null).length,
+    over_limit_count: 0,
     failover_preview: null,
     ...overrides,
   };
@@ -98,6 +101,7 @@ describe('EntryCandidatesDrawer', () => {
           protocol: 'vless',
           country: 'JP',
           ip_family: 'v4',
+          path_type: 'direct',
           latency_ms: 120,
           health_state: 'healthy',
           quality_tier: 1,
@@ -109,6 +113,7 @@ describe('EntryCandidatesDrawer', () => {
           protocol: 'ss',
           country: 'HK',
           ip_family: 'v6',
+          path_type: 'direct',
           latency_ms: 430,
           health_state: 'degraded',
           checked_at: null,
@@ -175,6 +180,7 @@ describe('EntryCandidatesDrawer', () => {
             protocol: 'vless',
             country: 'JP',
             ip_family: 'v4',
+            path_type: 'direct',
             latency_ms: 120,
             health_state: 'healthy',
             quality_tier: 2,
@@ -210,6 +216,7 @@ describe('EntryCandidatesDrawer', () => {
             protocol: 'vless',
             country: 'JP',
             ip_family: 'v4',
+            path_type: 'direct',
             latency_ms: 120,
             health_state: 'healthy',
             checked_at: '2026-12-21T00:00:00Z',
@@ -240,6 +247,7 @@ describe('EntryCandidatesDrawer', () => {
             protocol: 'vless',
             country: 'JP',
             ip_family: 'v4',
+            path_type: 'direct',
             latency_ms: 120,
             health_state: 'healthy',
             quality_tier: 1,
@@ -268,6 +276,7 @@ describe('EntryCandidatesDrawer', () => {
             protocol: 'vless',
             country: 'JP',
             ip_family: 'v4',
+            path_type: 'direct',
             latency_ms: 120,
             health_state: 'healthy',
             checked_at: '2026-12-21T00:00:00Z',
@@ -343,6 +352,7 @@ describe('EntryCandidatesDrawer', () => {
             protocol: 'vless',
             country: 'JP',
             ip_family: 'v4',
+            path_type: 'direct',
             latency_ms: 120,
             health_state: 'healthy',
             quality_tier: 1,
@@ -397,6 +407,7 @@ describe('EntryCandidatesDrawer', () => {
             protocol: 'vless',
             country: 'JP',
             ip_family: 'v4',
+            path_type: 'direct',
             latency_ms: 120,
             health_state: 'healthy',
             quality_tier: 1,
@@ -427,6 +438,7 @@ describe('EntryCandidatesDrawer', () => {
             protocol: 'ss',
             country: 'HK',
             ip_family: 'v6',
+            path_type: 'direct',
             latency_ms: null,
             health_state: 'degraded',
             checked_at: null,
@@ -558,5 +570,68 @@ describe('EntryCandidatesDrawer', () => {
     expect(
       screen.getByText(/当前没有合格落地候选/),
     ).toBeInTheDocument();
+  });
+
+  it('shows eligible/to-explore/over-limit counts and per-candidate path type for specify candidates', async () => {
+    serveCandidates(
+      makeCandidates({
+        mode: 'specify',
+        candidate_count: 2,
+        known_exit_count: 1,
+        unknown_exit_count: 1,
+        eligible_count: 5,
+        to_explore_count: 2,
+        over_limit_count: 1,
+        items: [
+          {
+            node_key: 'nk_fast',
+            name: 'Fast 01',
+            protocol: 'vless',
+            country: 'JP',
+            ip_family: 'v4',
+            path_type: 'transit',
+            latency_ms: 120,
+            health_state: 'healthy',
+            quality_tier: 1,
+            checked_at: '2026-12-21T00:00:00Z',
+            exit_ip: '203.0.113.10',
+            exit_country: 'jp',
+            occupancy: 1,
+          },
+          {
+            node_key: 'nk_mid',
+            name: 'Mid 01',
+            protocol: 'ss',
+            country: 'HK',
+            ip_family: 'v6',
+            path_type: 'unknown',
+            latency_ms: null,
+            health_state: 'degraded',
+            checked_at: null,
+          },
+        ],
+      }),
+    );
+    await renderDrawer(makeEntry({ mode: 'specify' }));
+
+    expect(await screen.findByTestId('candidates-eligible-count')).toHaveTextContent(
+      '合格基础 5 个',
+    );
+    expect(
+      screen.getByTestId('candidates-to-explore-count'),
+    ).toHaveTextContent('待探索 2 个');
+    expect(
+      screen.getByTestId('candidates-over-limit-count'),
+    ).toHaveTextContent('超限待优化 1 个');
+
+    const fastRow = screen.getByRole('row', { name: /Fast 01/ });
+    const fastPath = within(fastRow).getByTestId('candidate-path-type-nk_fast');
+    expect(fastPath).toHaveAttribute('data-path-type', 'transit');
+    expect(fastPath).toHaveTextContent('中转');
+
+    const midRow = screen.getByRole('row', { name: /Mid 01/ });
+    const midPath = within(midRow).getByTestId('candidate-path-type-nk_mid');
+    expect(midPath).toHaveAttribute('data-path-type', 'unknown');
+    expect(midPath).toHaveTextContent('未知');
   });
 });

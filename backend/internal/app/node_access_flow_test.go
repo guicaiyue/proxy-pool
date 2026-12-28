@@ -63,10 +63,12 @@ func nodeAccessSeedManagedChain(t *testing.T, store *memStore, landing domain.No
 	return chain, cands
 }
 
-// TestNodeAccessReconcileCreatesSharedChainsAndPrunes covers the on-demand
-// lifecycle: pinned specify landings (two accounts on the same landing share
-// one managed chain), idempotent re-run, TTL pruning after demand disappears
-// (observed by this process) and immediate deletion of a disabled landing.
+// TestNodeAccessReconcileCreatesSharedChainsAndPrunes covers the all-eligible
+// discovery lifecycle: every enabled landing with a present source gets one
+// managed chain regardless of demand (two accounts on the same landing share
+// one chain), pinned demand raises priority, a re-run is idempotent, demand
+// disappearing does not remove an eligible landing's chain, and a disabled
+// landing is dropped immediately even while pinned.
 func TestNodeAccessReconcileCreatesSharedChainsAndPrunes(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
@@ -97,19 +99,26 @@ func TestNodeAccessReconcileCreatesSharedChainsAndPrunes(t *testing.T) {
 	for _, k := range res.Created {
 		created[k] = true
 	}
-	if len(res.Created) != 2 || !created["nk_l"] || !created["nk_a"] {
-		t.Fatalf("created = %v, want nk_l and nk_a", res.Created)
+	for _, want := range []domain.NodeKey{"nk_l", "nk_a", "nk_b", "nk_c"} {
+		if !created[want] {
+			t.Fatalf("created = %v, want every eligible landing including %s", res.Created, want)
+		}
 	}
-	if res.Demanded != 2 || res.Pinned != 2 || res.Managed != 2 || len(res.Failed) != 0 {
-		t.Fatalf("result = %+v, want 2 pinned/demanded/managed", res)
+	if len(res.Created) != 4 || res.Eligible != 4 || res.Demanded != 2 || res.Pinned != 2 || res.Managed != 4 || len(res.Failed) != 0 {
+		t.Fatalf("result = %+v, want 4 eligible/managed, 2 demanded/pinned", res)
+	}
+	// Pinned landings are ordered first; the remaining background landings
+	// follow by never-attempted then key.
+	if !nodeAccessKeySetEqual(res.Created[:2], "nk_a", "nk_l") {
+		t.Fatalf("created order = %v, want the two pinned landings first", res.Created)
 	}
 
 	all, err := a.Chains.ListFiltered(ctx, domain.ChainModeNode, "", true)
 	if err != nil {
 		t.Fatalf("ListFiltered includeManaged: %v", err)
 	}
-	if len(all) != 2 {
-		t.Fatalf("managed chains = %d, want 2 (two accounts on nk_l share one)", len(all))
+	if len(all) != 4 {
+		t.Fatalf("managed chains = %d, want 4 (two accounts on nk_l share one)", len(all))
 	}
 	visible, err := a.Chains.ListFiltered(ctx, "", "", false)
 	if err != nil {
@@ -153,18 +162,18 @@ func TestNodeAccessReconcileCreatesSharedChainsAndPrunes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Created) != 0 || len(res.Removed) != 0 || res.Managed != 2 || res.Refreshed {
+	if len(res.Created) != 0 || len(res.Removed) != 0 || res.Managed != 4 || res.Refreshed {
 		t.Fatalf("second reconcile = %+v, want no-op", res)
 	}
 
-	// Demand for nk_a disappears (account disabled). The chain is kept until the
-	// demand TTL after this process observed it, then pruned.
+	// Demand for nk_a disappears (account disabled). nk_a is still an eligible
+	// landing, so its chain is retained beyond the old demand TTL.
 	store.accounts[2][0].Enabled = false
 	res, err = a.NodeAccess.Reconcile(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Removed) != 0 || res.Managed != 2 {
+	if len(res.Removed) != 0 || res.Managed != 4 {
 		t.Fatalf("reconcile before TTL = %+v, want both retained", res)
 	}
 	clock.now = clock.now.Add(NodeAccessDemandTTL + time.Minute)
@@ -172,8 +181,8 @@ func TestNodeAccessReconcileCreatesSharedChainsAndPrunes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Removed) != 1 || res.Removed[0] != "nk_a" || res.Managed != 1 {
-		t.Fatalf("reconcile after TTL = %+v, want nk_a removed", res)
+	if len(res.Removed) != 0 || res.Managed != 4 {
+		t.Fatalf("reconcile after demand TTL = %+v, want all eligible retained", res)
 	}
 
 	// A disabled landing is dropped immediately, even while pinned.
@@ -182,7 +191,7 @@ func TestNodeAccessReconcileCreatesSharedChainsAndPrunes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Removed) != 1 || res.Removed[0] != "nk_l" || res.Managed != 0 {
+	if len(res.Removed) != 1 || res.Removed[0] != "nk_l" || res.Managed != 3 {
 		t.Fatalf("reconcile with disabled landing = %+v, want nk_l removed", res)
 	}
 }
@@ -197,7 +206,9 @@ type nodeAccessDemandEngine struct {
 func (e *nodeAccessDemandEngine) LandingDemand() []LandingDemand { return e.demand }
 
 // TestNodeAccessReconcileRuntimeDemandPriorityAndCap covers runtime-recorded
-// demand, the priority order (pinned > direct-abnormal > recent) and the cap.
+// demand, the cap and the all-eligible scope: every enabled landing with a
+// source is eligible, pinned demand leads, recent traffic outranks background
+// landings, and over-cap landings wait without a managed chain.
 func TestNodeAccessReconcileRuntimeDemandPriorityAndCap(t *testing.T) {
 	ctx := context.Background()
 	const total = 66
@@ -251,24 +262,24 @@ func TestNodeAccessReconcileRuntimeDemandPriorityAndCap(t *testing.T) {
 	if res.Created[0] != "nk_000" {
 		t.Fatalf("first created = %s, want pinned nk_000", res.Created[0])
 	}
-	// Direct-abnormal landings (nk_001 down, nk_002 stale) must outrank healthy
-	// recent landings when the cap cuts the demand set.
-	// Both abnormal landings outrank healthy ones; nk_002 is staler/newer in
-	// recency than nk_001 so it sorts first among the abnormal group.
-	if res.Created[1] != "nk_002" || res.Created[2] != "nk_001" {
-		t.Fatalf("first created = %v, want pinned then abnormal nk_002/nk_001", res.Created[:4])
+	// Every runtime-recorded landing is recent traffic (priority 1), so after
+	// the pinned landing the tied priority resolves by never-attempted then
+	// key order. Direct-abnormal landings are still eligible; they no longer
+	// outrank recent traffic because traffic is the stronger hint.
+	for i, want := range res.Created[1:] {
+		if want != domain.NodeKey(fmt.Sprintf("nk_%03d", i+1)) {
+			t.Fatalf("created[%d] = %s, want key order nk_%03d", i+1, want, i+1)
+		}
 	}
-	// 64 kept = pinned + 2 abnormal + 61 most recent healthy (nk_065..nk_005);
-	// the two oldest healthy landings (nk_004, nk_003) are capped.
-	if res.Created[len(res.Created)-1] != "nk_005" {
-		t.Fatalf("last created = %s, want oldest kept healthy nk_005", res.Created[len(res.Created)-1])
+	if res.Created[len(res.Created)-1] != "nk_063" {
+		t.Fatalf("last created = %s, want nk_063", res.Created[len(res.Created)-1])
 	}
 	cappedSet := map[domain.NodeKey]bool{}
 	for _, k := range res.Capped {
 		cappedSet[k] = true
 	}
-	if len(cappedSet) != 2 || !cappedSet["nk_004"] || !cappedSet["nk_003"] {
-		t.Fatalf("capped = %v, want nk_004 and nk_003", res.Capped)
+	if len(cappedSet) != 2 || !cappedSet["nk_064"] || !cappedSet["nk_065"] {
+		t.Fatalf("capped = %v, want nk_064 and nk_065", res.Capped)
 	}
 	// Every capped landing stays on direct: no managed chain for it.
 	capped := map[domain.NodeKey]bool{}
@@ -474,7 +485,8 @@ func TestNodeAccessViewStatesAndGain(t *testing.T) {
 	}
 	store.configs[0].Disabled = false
 
-	// 8) No demand and no managed chain: not demanded, direct/unmeasured.
+	// 8) No demand and no managed chain: still eligible for discovery, so the
+	// view reports the shared queue wait instead of the old not_demanded.
 	store2 := newMemStore()
 	store2.configs = nodeTestConfigs()
 	store2.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
@@ -483,11 +495,34 @@ func TestNodeAccessViewStatesAndGain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view.Managed || view.Demand || view.ReasonCode != NodeAccessReasonNotDemanded {
-		t.Fatalf("not-demanded view = %+v", view)
+	if view.Managed || view.Demand || view.ReasonCode != NodeAccessReasonQueued || view.WaitingReason != NodeAccessWaitQueued {
+		t.Fatalf("queued view = %+v", view)
+	}
+	if view.QueuedCount != 4 {
+		t.Fatalf("queued_count = %d, want 4 eligible landings", view.QueuedCount)
 	}
 	if view.Current != nil || len(view.Candidates) != 0 {
-		t.Fatalf("not-demanded view should have no current/candidates: %+v", view)
+		t.Fatalf("queued view should have no current/candidates: %+v", view)
+	}
+
+	// A fresh direct baseline that already meets the matching port limit is
+	// settled: no exploration wait is needed and no gain is predicted.
+	directNow := time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)
+	lat := int64(40)
+	store2.health["nk_l"] = domain.Health{State: domain.HealthHealthy, LatencyMS: &lat, CheckedAt: &directNow}
+	store2.entries = []domain.Entry{{
+		ID: 1, Name: "spec", Enabled: true, Mode: domain.EntryModeSpecify,
+		Filter: domain.Filter{MaxLatencyMS: int64Ptr(100)},
+	}}
+	view, err = a4.NodeAccess.View(ctx, "nk_l")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.ReasonCode != NodeAccessReasonDirectWithinLimit || view.WaitingReason != "" {
+		t.Fatalf("direct-within-limit view = %+v, want settled direct_within_limit", view)
+	}
+	if view.GainMS != nil || view.GainPercent != nil || view.Current != nil {
+		t.Fatalf("direct-within-limit view should not predict a path/gain: %+v", view)
 	}
 }
 
@@ -587,6 +622,13 @@ func TestNodeAccessManagedProbeInfraSkipDoesNotAdvanceDue(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
+	// Keep nk_l as the only eligible landing so a background wake-triggered
+	// Reconcile cannot add unrelated managed chains to the probe count.
+	for i := range store.configs {
+		if store.configs[i].Key != "nk_l" {
+			store.configs[i].SourceIDs = nil
+		}
+	}
 	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
 	store.health["nk_a"] = domain.Health{State: domain.HealthHealthy}
 	store.health["nk_b"] = domain.Health{State: domain.HealthHealthy}
@@ -746,9 +788,11 @@ func hasErrorCode(err error, code string) bool {
 }
 
 // TestNodeAccessReconcileRestartGraceAndLRU: managed chains that existed before
-// startup are kept (not deleted immediately) even without observed demand, and
-// when a new demanded landing exceeds the cap the least recently used retained
-// chain is evicted.
+// startup survive the first pass inside their measurement dwell; when the
+// dwell has passed, untried landings (and recent traffic) win the next slots
+// and rotating chains beyond the cap are reclaimed with a no-benefit backoff.
+// Fixed/pinned protection is covered by the priority test; here every landing
+// is eligible and background traffic rotates fairly.
 func TestNodeAccessReconcileRestartGraceAndLRU(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
@@ -767,7 +811,7 @@ func TestNodeAccessReconcileRestartGraceAndLRU(t *testing.T) {
 		}
 	}
 	engine := &nodeAccessDemandEngine{fakeEngine: &fakeEngine{}}
-	a, _ := newNodeProbeApp(t, store, newNodeFakeProber(), engine)
+	a, clock := newNodeProbeApp(t, store, newNodeFakeProber(), engine)
 
 	res, err := a.NodeAccess.Reconcile(ctx)
 	if err != nil {
@@ -776,21 +820,81 @@ func TestNodeAccessReconcileRestartGraceAndLRU(t *testing.T) {
 	if res.Managed != NodeAccessMaxLandings || len(res.Removed) != 0 {
 		t.Fatalf("startup reconcile = %+v, want 64 managed and no removals", res)
 	}
-	// New demand nk_065 arrives: it is created in pass 1 and the oldest
-	// retained chain (lowest ID, no recency) is evicted to stay at the cap.
+	if len(res.Capped) != 2 || res.Capped[0] != "nk_064" || res.Capped[1] != "nk_065" {
+		t.Fatalf("startup capped = %v, want nk_064/nk_065 waiting for capacity", res.Capped)
+	}
+	// New demand nk_065 arrives inside the dwell: existing chains are still
+	// protected, so the fixed first 64 are not immediately churned.
 	engine.demand = []LandingDemand{{Key: "nk_065", LastUsed: time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)}}
 	res, err = a.NodeAccess.Reconcile(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Created) != 1 || res.Created[0] != "nk_065" {
-		t.Fatalf("created = %v, want nk_065", res.Created)
+	if len(res.Created) != 0 || len(res.Removed) != 0 || res.Managed != NodeAccessMaxLandings {
+		t.Fatalf("reconcile inside dwell = %+v, want no churn while the batch is measured", res)
 	}
-	if len(res.Removed) != 1 || res.Removed[0] != "nk_063" {
-		t.Fatalf("removed = %v, want LRU nk_063 (last created retained chain)", res.Removed)
+
+	// After the dwell expires, the newly demanded nk_065 and the never-attempted
+	// nk_064 take slots; the tied background chains rotate by key, so the last
+	// two (nk_062, nk_063) are reclaimed with a no-benefit backoff.
+	clock.now = clock.now.Add(nodeAccessExploreDwellFor(0) + time.Minute)
+	res, err = a.NodeAccess.Reconcile(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created := map[domain.NodeKey]bool{}
+	for _, k := range res.Created {
+		created[k] = true
+	}
+	if len(res.Created) != 2 || !created["nk_065"] || !created["nk_064"] {
+		t.Fatalf("created after dwell = %v, want nk_065 and nk_064", res.Created)
+	}
+	removed := map[domain.NodeKey]bool{}
+	for _, k := range res.Removed {
+		removed[k] = true
+	}
+	if len(res.Removed) != 2 || !removed["nk_062"] || !removed["nk_063"] {
+		t.Fatalf("removed after dwell = %v, want rotating nk_062/nk_063", res.Removed)
 	}
 	if res.Managed != NodeAccessMaxLandings {
 		t.Fatalf("managed = %d, want cap %d", res.Managed, NodeAccessMaxLandings)
+	}
+	// Reclaimed landings wait in no-benefit backoff (view shows backoff and a
+	// capacity wait) instead of holding a slot forever.
+	view, err := a.NodeAccess.View(ctx, "nk_062")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.ReasonCode != NodeAccessReasonBackoff || view.WaitingReason != NodeAccessWaitBackoff {
+		t.Fatalf("reclaimed view = %+v, want backoff/backoff", view)
+	}
+	if view.ChainID != nil || view.Managed {
+		t.Fatalf("reclaimed landing still has a chain: %+v", view)
+	}
+	// After the backoff expires, rotation advances again: the older
+	// never-benefiting landings (nk_062 then nk_063) compete with the newer
+	// nk_064 chain; nk_062 returns and nk_064 rotates out.
+	clock.now = clock.now.Add(nodeAccessNoBenefitBackoff + time.Minute)
+	res, err = a.NodeAccess.Reconcile(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created = map[domain.NodeKey]bool{}
+	for _, k := range res.Created {
+		created[k] = true
+	}
+	if len(res.Created) != 1 || !created["nk_062"] {
+		t.Fatalf("created after backoff = %v, want nk_062 back in", res.Created)
+	}
+	removed = map[domain.NodeKey]bool{}
+	for _, k := range res.Removed {
+		removed[k] = true
+	}
+	if len(res.Removed) != 1 || !removed["nk_064"] {
+		t.Fatalf("removed after backoff = %v, want nk_064 rotated out", res.Removed)
+	}
+	if res.Managed != NodeAccessMaxLandings {
+		t.Fatalf("managed after backoff = %d, want cap %d", res.Managed, NodeAccessMaxLandings)
 	}
 }
 
@@ -812,7 +916,10 @@ func (s *nodeAccessPublishFaultStore) setFail(fail bool) {
 func (s *nodeAccessPublishFaultStore) ListEntries(ctx context.Context) ([]domain.Entry, error) {
 	s.mu.Lock()
 	s.calls++
-	fail := s.fail && s.calls >= 3
+	// Reconcile itself reads entries three times before creation (demand,
+	// plan, explicit-chain references); the fourth read is the catalog publish
+	// refresh, so the injected failure lands after the chains were created.
+	fail := s.fail && s.calls >= 4
 	s.mu.Unlock()
 	if fail {
 		return nil, errors.New("injected catalog read failure")
@@ -832,12 +939,15 @@ func TestNodeAccessReconcilePublishFailureRetries(t *testing.T) {
 	base.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Mode: domain.EntryModeSpecify}}
 	base.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_l"}}}
 	fault := &nodeAccessPublishFaultStore{memStore: base}
-	fault.setFail(true)
 	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
 	a, err := New(Deps{Clock: clock, Store: fault, Prober: newNodeFakeProber(), Engine: &fakeEngine{}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	fault.mu.Lock()
+	fault.calls = 0
+	fault.mu.Unlock()
+	fault.setFail(true)
 
 	res, err := a.NodeAccess.Reconcile(ctx)
 	if err == nil {
@@ -846,8 +956,8 @@ func TestNodeAccessReconcilePublishFailureRetries(t *testing.T) {
 	if res.Refreshed {
 		t.Fatalf("Refreshed = true despite failure: %+v", res)
 	}
-	if len(res.Created) != 1 || res.Created[0] != "nk_l" || res.Managed != 1 {
-		t.Fatalf("created/managed after failed publish = %v/%d, want chain kept", res.Created, res.Managed)
+	if len(res.Created) != 4 || res.Managed != 4 {
+		t.Fatalf("created/managed after failed publish = %v/%d, want all 4 chains kept", res.Created, res.Managed)
 	}
 
 	fault.setFail(false)
@@ -858,12 +968,12 @@ func TestNodeAccessReconcilePublishFailureRetries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("retry Reconcile: %v", err)
 	}
-	if !res.Refreshed || len(res.Created) != 0 || res.Managed != 1 {
+	if !res.Refreshed || len(res.Created) != 0 || res.Managed != 4 {
 		t.Fatalf("retry reconcile = %+v, want publish-only retry", res)
 	}
 	all, err := a.Chains.ListFiltered(ctx, domain.ChainModeNode, "", true)
-	if err != nil || len(all) != 1 {
-		t.Fatalf("managed chains after retry = %d err=%v, want 1", len(all), err)
+	if err != nil || len(all) != 4 {
+		t.Fatalf("managed chains after retry = %d err=%v, want 4", len(all), err)
 	}
 }
 

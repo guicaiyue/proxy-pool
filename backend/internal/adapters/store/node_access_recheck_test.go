@@ -16,7 +16,11 @@ func recheckApp(t *testing.T, keys ...string) (*app.App, *Store) {
 	src := mustCreateSource(t, st, tsrc("test", 1))
 	records := make([]domain.NodeRecord, 0, len(keys))
 	for _, k := range keys {
-		records = append(records, trec("nk_"+k, k, k+".example", 443, "pass"))
+		rec := trec("nk_"+k, k, k+".example", 443, "pass")
+		// Discovery only optimizes landings that still have a present source;
+		// attach the source ID the way a real source apply does.
+		rec.SourceIDs = []int64{src.ID}
+		records = append(records, rec)
 	}
 	applySnapshot(t, st, src.ID, records, domain.SourceRunApplied)
 	return newRestartReviewApp(t, st), st
@@ -57,9 +61,13 @@ func TestNodeAccessReconcileDeleteFailureKeepsBudgetAndConverges(t *testing.T) {
 			t.Fatalf("create chain %d: %v", i, err)
 		}
 		id := c.ID
-		if _, err := a.Entries.Create(ctx, app.EntryInput{
+		// Seed the reference directly: the app entry API queues a background
+		// discovery wake that would race the explicit budget assertions.
+		if _, err := st.CreateEntry(ctx, domain.Entry{
 			Name: fmt.Sprintf("port%d", i), Port: 20000 + i, Mode: domain.EntryModeChain,
 			Enabled: true, ChainID: &id,
+			ListenHost: "127.0.0.1",
+			Listener:   domain.ListenerStatus{State: domain.ListenerStopped},
 		}); err != nil {
 			t.Fatalf("reference chain %d: %v", i, err)
 		}
@@ -86,8 +94,9 @@ func TestNodeAccessReconcileDeleteFailureKeepsBudgetAndConverges(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := a.Accounts.Update(ctx, e.ID, users[0].ID, users[0].Revision, app.AccountPatch{
-			Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_a"},
+		if _, err := st.UpdateAccount(ctx, users[0].EntryID, users[0].ID, users[0].Revision, func(acc *domain.Account) error {
+			acc.Target = &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_a"}
+			return nil
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -159,9 +168,11 @@ func TestNodeChainShrinkFailurePreservesConfigCandidatesAndBudget(t *testing.T) 
 			first = c
 		}
 		id := c.ID
-		if _, err := a.Entries.Create(ctx, app.EntryInput{
+		if _, err := st.CreateEntry(ctx, domain.Entry{
 			Name: fmt.Sprintf("port-%d", i), Port: 20000 + i, Mode: domain.EntryModeChain,
 			Enabled: true, ChainID: &id,
+			ListenHost: "127.0.0.1",
+			Listener:   domain.ListenerStatus{State: domain.ListenerStopped},
 		}); err != nil {
 			t.Fatalf("reference chain %d: %v", i, err)
 		}
@@ -215,8 +226,17 @@ func TestNodeChainShrinkFailurePreservesConfigCandidatesAndBudget(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Created) != 0 || res.Managed != 0 || len(res.OverBudget) != 1 {
-		t.Fatalf("reconcile after failed shrink = %+v, want no created managed chain (overbudget=nk_land)", res)
+	if len(res.Created) != 0 || res.Managed != 0 || len(res.OverBudget) != 5 {
+		t.Fatalf("reconcile after failed shrink = %+v, want no created managed chain and 5 over-budget landings", res)
+	}
+	hasOverBudget := false
+	for _, k := range res.OverBudget {
+		if k == "nk_land" {
+			hasOverBudget = true
+		}
+	}
+	if !hasOverBudget {
+		t.Fatalf("reconcile after failed shrink over_budget = %v, want nk_land among waiting landings", res.OverBudget)
 	}
 
 	// Remove the fault: retry succeeds, the limit shrinks, and only now can the
@@ -245,10 +265,19 @@ func TestNodeChainShrinkFailurePreservesConfigCandidatesAndBudget(t *testing.T) 
 	if err != nil {
 		t.Fatalf("reconcile after shrink: %v", err)
 	}
-	if res.Managed != 1 || len(res.Created) != 1 || res.Created[0] != "nk_land" {
-		t.Fatalf("reconcile after successful shrink = %+v, want managed nk_land created", res)
+	if res.Managed != 5 || len(res.Created) != 5 {
+		t.Fatalf("reconcile after successful shrink = %+v, want all five eligible landings managed", res)
 	}
-	if got := recheckChainCostTotal(t, st); got != 4048 || got > app.NodeChainOutboundBudget {
-		t.Fatalf("reserved cost after managed creation = %d, want 4048 <= %d", got, app.NodeChainOutboundBudget)
+	hasCreated := false
+	for _, k := range res.Created {
+		if k == "nk_land" {
+			hasCreated = true
+		}
+	}
+	if !hasCreated {
+		t.Fatalf("reconcile after successful shrink created = %v, want nk_land among them", res.Created)
+	}
+	if got := recheckChainCostTotal(t, st); got != 4080 || got > app.NodeChainOutboundBudget {
+		t.Fatalf("reserved cost after managed creation = %d, want 4080 <= %d", got, app.NodeChainOutboundBudget)
 	}
 }

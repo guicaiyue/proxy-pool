@@ -3,6 +3,7 @@ import type { Health, HealthState, Node } from '../api';
 import {
   countryFlag,
   DEFAULT_NODE_SORT,
+  effectiveLatency,
   formatCoordinates,
   networkTypeLabel,
   normalizeNetworkType,
@@ -58,7 +59,7 @@ function makeNode(
     health: makeHealth(state, latency),
     profile,
   };
-  return node;
+  return { ...node, access: null };
 }
 
 describe('node sorting', () => {
@@ -92,6 +93,53 @@ describe('node sorting', () => {
       'nk_down_stale',
       'nk_nan',
       'nk_unknown',
+    ]);
+  });
+
+  it('sorts by effective path latency and treats a missing fresh effective sample as missing', () => {
+    const withAccess = (
+      node: NodeRow,
+      access: NodeRow['access'],
+    ): NodeRow => ({ ...node, access });
+    const nodes = [
+      // Direct baseline is fastest (50) but its effective transit path is 200.
+      withAccess(makeNode('nk_transit', 'Transit', 'healthy', 50), {
+        path_type: 'transit',
+        effective_latency_ms: 200,
+        latency_fresh: true,
+        usable: true,
+        managed: true,
+        checked_at: TIMESTAMP,
+      }),
+      // Direct baseline is slow (480) but the effective path is 40.
+      withAccess(makeNode('nk_effective', 'Effective', 'healthy', 480), {
+        path_type: 'direct',
+        effective_latency_ms: 40,
+        latency_fresh: true,
+        usable: true,
+        managed: false,
+        checked_at: TIMESTAMP,
+      }),
+      // A stale effective sample is unknown even though health has a value.
+      withAccess(makeNode('nk_stale', 'Stale', 'healthy', 10), {
+        path_type: 'direct',
+        effective_latency_ms: 10,
+        latency_fresh: false,
+        usable: false,
+        managed: false,
+        checked_at: TIMESTAMP,
+      }),
+      makeNode('nk_legacy', 'Legacy', 'healthy', 120),
+    ];
+
+    expect(effectiveLatency(nodes[0]!)).toBe(200);
+    expect(effectiveLatency(nodes[2]!)).toBeNull();
+    expect(effectiveLatency(nodes[3]!)).toBeNull();
+    expect(sortNodes(nodes, { field: 'latency', dir: 'asc' }).map((node) => node.key)).toEqual([
+      'nk_effective',
+      'nk_legacy',
+      'nk_transit',
+      'nk_stale',
     ]);
   });
 

@@ -146,8 +146,8 @@ tools/archtest           依赖方向 + 直接调用断言
      无候选时还会为“符合过滤规则、仅因直探 down 被排除”的落地登记有界探索需求（每次决策
      最多 1 个、多候轮转，禁用/过滤掉的不登记；首次连接仍拒绝，新成功样本出现后才可拨号）；
      `app.NodeAccessService.Reconcile`
-     由 scheduler job `node_access.reconcile`（10s 节流、单飞）驱动，创建/删除/刷新 managed 链（候选与刷新时间同事务提交）；落地 T3 时 managed 链经 `nodeChainSchedulingTier`
-     按 T2 调度、新建首轮不受槽位/到期限制（显式链 T3 跳过）；受管链数量上限 64、
+     由 scheduler job `node_access.reconcile`（10s 节流、单飞）驱动，创建/删除/刷新 managed 链（候选与刷新时间同事务提交）。调度采用每轮从只读快照生成唯一目标集合、按差集执行：`buildNodeAccessSnapshot` 收集配置、路由视图、实际链、预算与历史，`nodeAccessAssess`/`planNodeAccessAllocation` 纯规划给出每落地唯一目标、受益端口和等待原因，`Reconcile` 只执行与发布，不再保留旧的分阶段抢占或二次排序；显式 node 链只共享 outbound 预算，不进入规划器的目标、删除或候选刷新集合。路径与服务证据按 `(entry, 落地)` 独立判断，普通端口与 specify 各自走真实候选/准入逻辑；候选落地使用单一稳定排序（未看过 → 非待验证 → 最久未尝试），空池按稳定 entryID 轮转并在**实际获配**后推进游标，同一落地共享给多个端口时只记一个主提名者和一份获配，受益端口不推游标；每端口只有一个“本轮需要探索”集合，由 `nodeAccessPairNeedsExploration` 同时供空池提名和覆盖轮次完成判定使用：仅 `ExplorePath` 算未完成，显式服务 FAIL（`Blocked`）、只等服务补测（`RetestService`）和已准入（`Ready`）不占覆盖名额；只有实际获配/已存在链才记为已看，获配失败不虚记。失败证据过期或恢复后该配对自动重新进入集合；按端口维护的覆盖轮次在集合内全部看过后重置，配对历史按当前端口/过滤规则签名及当前有效配对裁剪，同一 entry ID 改配清空旧尝试。空池端口完成第一圈覆盖后，重复提名让位于全局从未尝试的后台落地：先由通用轮转覆盖未测节点，容量仍有剩余时再恢复有限重试，不通过提高 64 上限或固定节点解决。待复测保护按 `(entry, 落地)` 合并：任一对仍在窗口内即保护落地，全部过期后才允许作为 donor；窗口从首次进入时的服务记录版本起算、约 60s 上限，重复 Challenge 不续期；同落地并发手动测量按落地引用计数保护在途。删除提交前对可回收主链用一次当前有效读取（路由、质量 tier、有效/直连路径、服务索引）重建该落地的完整复核视图，并在读到最新观测后取判定时间：刚发布的 PASS/质量提升/国家变更都按当前事实重新准入；普通端口与 specify 共用该视图，specify 的 `ServiceEvidence` 与 `ServiceEntry` 同源重建，持久化质量表缺行时预览回退同一当前质量视图。未知路由、质量状态不可用或证据无法对齐时取消本次删除并唤醒下一轮；真实未来时间戳仍按“非新鲜证据”处理，不会一律拒绝回收。结构失效/额外链仍按清理处理；有保护或复核失败则取消本次删除并留待下一轮；删除/创建冲突时重读，删除失败不超额创建。最终回读失败时以本轮已确认创建/接管及剩余行作为回退并返回错误；若删除后回读也失败则不覆盖已发布的 `lastSync`，读恢复后的下一轮收敛。落地 T3 时 managed 链经 `nodeChainSchedulingTier`
+     按 T2 调度、新建首轮不受槽位/到期限制（显式链 T3 跳过）；同时维护的受管落地数上限 64（每落地至多一条 managed 链）、
      与显式 node 链共享 `NodeChainOutboundBudget=4096`（2026-12-25 第二次复核恢复有依据上限；
      所有 node 链统一按 `candidate_limit×max_hops` 预留，输入/存储的 `hops` 是只读选中视图，
      短 hops 记录不少计）；共享 `nodeChainBudgetGate` 将 chain/entry/account 的
@@ -258,6 +258,10 @@ tools/archtest           依赖方向 + 直接调用断言
   账号 `deny`；新连接发现已提交目标不可用或仍被 gate 时，通知 `FailoverService`
   同步重算一次，提交后最多重新决策一次。未开启 `failover` 的 specify 仍严格固定
   （`target_unavailable`，无 gate、无自动换绑）；目标类型为 chain 的账号不参与自动换绑。
+  面板账号编辑只在详情 revision 与点击的列表行一致后初始化表单，离开页面会取消已废弃的
+  账户详情读取，后续列表/详情刷新不重建已开始编辑的表单。详情比已完成列表更新时，
+  详情读取触发一次账号列表刷新；未修改表单在列表与详情对齐到新 revision 后自动初始化，
+  已编辑草稿保留旧 revision 并提示，只有用户明确重载才丢弃草稿。
 - **节点自动访问（managed，2026-12-25）**：普通端口选落地 `L` 后由
   `resolveNodeAccess` 解析：在 `Policy.Chains` 找 `managed && enabled &&
   landing_node_key==L`（至多一条）；有则用 `evalNodeAccess`（复用

@@ -121,7 +121,8 @@ test.describe('端口页', () => {
       .getByRole('option');
     const healthy = options.filter({ hasText: '节点-健康' });
     await expect(healthy).toContainText('HK');
-    await expect(healthy).toContainText('88 ms');
+    await expect(healthy).toContainText('40 ms');
+    await expect(healthy).toContainText('中转');
     const unmeasured = options.filter({ hasText: '节点-不可用' });
     await expect(unmeasured).toContainText('US');
     await expect(unmeasured).toContainText('未测速');
@@ -222,7 +223,8 @@ test.describe('端口页', () => {
       .getByRole('row')
       .filter({ hasText: '节点-健康' });
     await expect(healthyRow).toContainText('#1');
-    await expect(healthyRow).toContainText('88 ms');
+    await expect(healthyRow).toContainText('40 ms');
+    await expect(healthyRow).toContainText('中转');
     await expect(healthyRow).toContainText('203.0.113.10');
     await expect(healthyRow).toContainText('1 个账号占用');
     await expect(healthyRow).toContainText('OpenAI 通过');

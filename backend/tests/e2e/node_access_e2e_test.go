@@ -231,13 +231,45 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	baseEngine := e.waitEngineReady("")
 	baseHash := mustString(t, baseEngine["hash"], "engine.hash")
 
-	// --- zero chain records: the program owns every managed chain ----------
+	// --- all-eligible discovery: the program owns every managed chain ------
+	// Discovery covers every enabled landing with a source, so all four nodes
+	// (including transit A as its own landing and the never-demanded E3) get a
+	// managed chain without waiting for traffic. Startup/wake may already have
+	// created them; run one explicit pass to make the scope deterministic.
+	discovery, err := stack.app.NodeAccess.Reconcile(ctx)
+	if err != nil {
+		t.Fatalf("NodeAccess.Reconcile initial discovery: %v", err)
+	}
+	e.waitEngineReady("")
+	if len(discovery.Created) > 0 || len(discovery.Removed) > 0 {
+		// The explicit pass changed the policy after baseEngine was captured;
+		// wait for that rebuild to load the new managed candidates.
+		e.waitEngineReady(baseHash)
+	}
 	if got := nodeAccessListChains(t, e, false); len(got) != 0 {
-		t.Fatalf("default chain list before optimization = %v, want empty", got)
+		t.Fatalf("managed chains leaked into the default chain list: %v", got)
 	}
-	if got := nodeAccessListChains(t, e, true); len(got) != 0 {
-		t.Fatalf("include_managed chain list before optimization = %v, want empty", got)
+	managedChains := nodeAccessListChains(t, e, true)
+	if len(managedChains) != 4 {
+		t.Fatalf("managed chains after all-eligible discovery = %d, want 4: %v", len(managedChains), managedChains)
 	}
+	for _, key := range []string{keyA, keyE1, keyE2, keyE3} {
+		if chain := nodeAccessChainByLanding(t, managedChains, key); chain == nil {
+			t.Fatalf("managed chain for eligible landing %s missing: %v", key, managedChains)
+		}
+	}
+	managedE1 := nodeAccessChainByLanding(t, managedChains, keyE1)
+	managedE2 := nodeAccessChainByLanding(t, managedChains, keyE2)
+	managedE3 := nodeAccessChainByLanding(t, managedChains, keyE3)
+	chainE1ID := int64(mustNumber(t, managedE1["id"], "managed E1 chain id"))
+	chainE2ID := int64(mustNumber(t, managedE2["id"], "managed E2 chain id"))
+	chainE3ID := int64(mustNumber(t, managedE3["id"], "managed E3 chain id"))
+	nodeAccessAssertManagedChain(t, managedE1, keyE1)
+	nodeAccessAssertManagedChain(t, managedE2, keyE2)
+	nodeAccessAssertManagedChain(t, managedE3, keyE3)
+	nodeAccessAssertManagedCandidates(t, e.listCandidates(chainE1ID), keyE1, keyA)
+	nodeAccessAssertManagedCandidates(t, e.listCandidates(chainE2ID), keyE2, keyA)
+	nodeAccessAssertManagedCandidates(t, e.listCandidates(chainE3ID), keyE3, keyA)
 
 	// --- simulate a dead direct path: E1/E2 node health goes down ----------
 	// A landing whose direct probe is down must still be optimized through
@@ -256,35 +288,20 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 		t.Fatalf("E3 node health = down, want directly reachable (slow)")
 	}
 
-	// --- Reconcile #1: static demand from the specify accounts -------------
+	// --- Reconcile #1: a second pass is idempotent -------------------------
 	sync1, err := stack.app.NodeAccess.Reconcile(ctx)
 	if err != nil {
 		t.Fatalf("NodeAccess.Reconcile #1: %v", err)
 	}
-	if !sameNodeKeySet(sync1.Created, keyE1, keyE2) {
-		t.Fatalf("reconcile #1 created = %v, want %s and %s", sync1.Created, keyE1, keyE2)
+	if len(sync1.Created) != 0 || len(sync1.Removed) != 0 || sync1.Managed != 4 {
+		t.Fatalf("reconcile #1 = created %v removed %v managed %d, want idempotent 4 managed", sync1.Created, sync1.Removed, sync1.Managed)
 	}
-	engineE1 := e.waitEngineReady(baseHash)
-
-	if got := nodeAccessListChains(t, e, false); len(got) != 0 {
-		t.Fatalf("managed chains leaked into the default chain list: %v", got)
-	}
-	managedChains := nodeAccessListChains(t, e, true)
-	if len(managedChains) != 2 {
-		t.Fatalf("managed chains after reconcile #1 = %d, want 2: %v", len(managedChains), managedChains)
-	}
-	managedE1 := nodeAccessChainByLanding(t, managedChains, keyE1)
-	managedE2 := nodeAccessChainByLanding(t, managedChains, keyE2)
-	chainE1ID := int64(mustNumber(t, managedE1["id"], "managed E1 chain id"))
-	chainE2ID := int64(mustNumber(t, managedE2["id"], "managed E2 chain id"))
-	nodeAccessAssertManagedChain(t, managedE1, keyE1)
-	nodeAccessAssertManagedChain(t, managedE2, keyE2)
-	nodeAccessAssertManagedCandidates(t, e.listCandidates(chainE1ID), keyE1, keyA)
-	nodeAccessAssertManagedCandidates(t, e.listCandidates(chainE2ID), keyE2, keyA)
 
 	// --- random + sticky first traffic: direct fallback to E3 --------------
-	// E3 has no managed chain yet, so the ordinary landing decision records
-	// runtime demand for it; no chain exists before that traffic.
+	// E3 has a discovered chain but no measured candidate yet, so the ordinary
+	// landing decision falls back to direct and records runtime demand for it.
+	accessE3Initial := nodeAccessGet(t, e, keyE3)
+	e3InitPath, e3InitHops, _, e3InitTag := nodeAccessExpectedRoute(t, accessE3Initial, chainE3ID)
 	echoBefore := echoHits.Load()
 	aBefore := upA.connects.Load()
 	e3DirectBefore := upE3Direct.connects.Load()
@@ -315,47 +332,45 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 		{randomID, ""},
 		{stickyID, "sticky-user"},
 	} {
-		conn := nodeAccessFindConnection(t, e, want.entryID, want.username, false)
+		conn := nodeAccessFindConnection(t, e, want.entryID, want.username, true)
 		route := mustMap(t, conn["route"], "connection.route")
 		if route["node_key"] != keyE3 {
 			t.Fatalf("direct fallback route node_key = %v, want %s", route["node_key"], keyE3)
 		}
-		if route["managed"] == true {
-			t.Fatalf("direct fallback route managed = true: %v", route)
+		// The discovered managed chain selects its unmeasured direct candidate
+		// (one hop to E3); the actual listener is still E3's slow direct exit.
+		if hops := nodeAccessStrings(t, route["hops"], "route.hops"); !sameStrings(hops, e3InitHops) {
+			t.Fatalf("direct fallback route hops = %v, want %v", hops, e3InitHops)
 		}
-		if hops := nodeAccessStrings(t, route["hops"], "route.hops"); !sameStrings(hops, []string{keyE3}) {
-			t.Fatalf("direct fallback route hops = %v, want [%s]", hops, keyE3)
+		if pk, _ := route["path_key"].(string); pk != e3InitPath {
+			t.Fatalf("direct fallback route path_key = %q, want %q", pk, e3InitPath)
 		}
-		if pk, _ := route["path_key"].(string); pk != "" {
-			t.Fatalf("direct fallback route path_key = %q, want empty", pk)
+		if route["chain_id"] == nil || int64(mustNumber(t, route["chain_id"], "route.chain_id")) != chainE3ID {
+			t.Fatalf("direct fallback route chain_id = %v, want %d", route["chain_id"], chainE3ID)
 		}
-		if route["chain_id"] != nil {
-			t.Fatalf("direct fallback route chain_id = %v, want null", route["chain_id"])
-		}
-		if route["tag"] != "n:"+keyE3 {
-			t.Fatalf("direct fallback route tag = %v, want n:%s", route["tag"], keyE3)
+		if route["tag"] != e3InitTag {
+			t.Fatalf("direct fallback route tag = %v, want %s", route["tag"], e3InitTag)
 		}
 		if conn["host"] != "127.0.0.1" || int64(mustNumber(t, conn["port"], "connection.port")) != int64(targetPort) {
 			t.Fatalf("connection target = %v:%v, want 127.0.0.1:%d", conn["host"], conn["port"], targetPort)
 		}
 	}
 
-	// --- Reconcile #2: runtime demand adds the E3 managed chain ------------
+	// --- Reconcile #2: runtime demand was recorded but E3 already had a chain
 	sync2, err := stack.app.NodeAccess.Reconcile(ctx)
 	if err != nil {
 		t.Fatalf("NodeAccess.Reconcile #2: %v", err)
 	}
-	if !sameNodeKeySet(sync2.Created, keyE3) {
-		t.Fatalf("reconcile #2 created = %v, want %s (runtime landing demand)", sync2.Created, keyE3)
+	if len(sync2.Created) != 0 || sync2.Managed != 4 {
+		t.Fatalf("reconcile #2 = created %v managed %d, want no new chain (E3 discovered before traffic)", sync2.Created, sync2.Managed)
 	}
-	engineE3 := e.waitEngineReady(mustString(t, engineE1["hash"], "engine.hash"))
+	engineE3 := e.waitEngineReady("")
 
 	managedChains = nodeAccessListChains(t, e, true)
-	if len(managedChains) != 3 {
-		t.Fatalf("managed chains after reconcile #2 = %d, want 3: %v", len(managedChains), managedChains)
+	if len(managedChains) != 4 {
+		t.Fatalf("managed chains after reconcile #2 = %d, want 4: %v", len(managedChains), managedChains)
 	}
-	managedE3 := nodeAccessChainByLanding(t, managedChains, keyE3)
-	chainE3ID := int64(mustNumber(t, managedE3["id"], "managed E3 chain id"))
+	managedE3 = nodeAccessChainByLanding(t, managedChains, keyE3)
 	nodeAccessAssertManagedChain(t, managedE3, keyE3)
 	nodeAccessAssertManagedCandidates(t, e.listCandidates(chainE3ID), keyE3, keyA)
 
@@ -759,8 +774,8 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 		}
 	}
 	allChains := nodeAccessListChains(t, e, true)
-	if len(allChains) != 5 {
-		t.Fatalf("include_managed chain list = %d, want 5 (3 managed + 2 explicit): %v", len(allChains), allChains)
+	if len(allChains) != 6 {
+		t.Fatalf("include_managed chain list = %d, want 6 (4 managed + 2 explicit): %v", len(allChains), allChains)
 	}
 	landingFiltered := e.doOK(http.MethodGet, "/api/v1/chains?landing_node_key="+keyE3, nil, nil, http.StatusOK)
 	landingItems := nodeAccessMapItems(t, landingFiltered["items"], "chains.items")
@@ -923,18 +938,23 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 		t.Fatalf("E3 node health changed by path probing: %q", state)
 	}
 
-	// The transit node is not a demanded landing: its node detail must not
-	// fabricate an optimization path.
+	// The transit node is also an eligible landing: background discovery gives
+	// it a chain and measures its own candidates, but no traffic demanded it and
+	// its direct path stays selected (no fabricated transit win).
 	accessA := nodeAccessGet(t, e, keyA)
-	if accessA["demand"] != false || accessA["managed"] != false || accessA["reason_code"] != "not_demanded" {
-		t.Fatalf("transit node A access = demand %v managed %v reason %v, want false/false/not_demanded",
-			accessA["demand"], accessA["managed"], accessA["reason_code"])
+	if accessA["demand"] != false || accessA["managed"] != true {
+		t.Fatalf("transit node A access = demand %v managed %v, want false/true (background discovery only)",
+			accessA["demand"], accessA["managed"])
 	}
-	if accessA["current"] != nil || accessA["direct"] != nil {
-		t.Fatalf("transit node A access exposes a path: %v", accessA)
+	if reason := accessA["reason_code"]; reason != "direct_faster" && reason != "within_tolerance_or_dwell" {
+		t.Fatalf("transit node A reason = %v, want direct selected (direct_faster or dwell)", reason)
 	}
-	if cands := nodeAccessMapItems(t, accessA["candidates"], "transit A candidates"); len(cands) != 0 {
-		t.Fatalf("transit node A access candidates = %d, want 0", len(cands))
+	curA := mustMap(t, accessA["current"], "transit A current")
+	if hops := nodeAccessStrings(t, curA["hops"], "transit A current.hops"); !sameStrings(hops, []string{keyA}) {
+		t.Fatalf("transit node A current hops = %v, want direct [%s]", hops, keyA)
+	}
+	if cands := nodeAccessMapItems(t, accessA["candidates"], "transit A candidates"); len(cands) == 0 {
+		t.Fatalf("transit node A access candidates = 0, want measured discovery candidates")
 	}
 
 	// Evidence summary for the acceptance record.

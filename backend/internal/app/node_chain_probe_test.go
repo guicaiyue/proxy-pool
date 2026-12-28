@@ -62,7 +62,26 @@ func newNodeProbeApp(t *testing.T, store *memStore, prober Prober, engine Engine
 	if err != nil {
 		t.Fatal(err)
 	}
+	// These fixtures drive probes and the injected clock synchronously and
+	// mutate the fixture store between steps; keep background discovery from
+	// racing those assertions. Tests that exercise a real wake call
+	// resumeNodeAccessWake explicitly.
+	pauseNodeAccessWake(a)
 	return a, clock
+}
+
+// pauseNodeAccessWake stops background discovery wakes for tests that mutate
+// a manual fixture store/clock between synchronous probe iterations.
+func pauseNodeAccessWake(a *App) {
+	a.NodeAccess.wakeMu.Lock()
+	a.NodeAccess.wakeDisabled = true
+	a.NodeAccess.wakeMu.Unlock()
+}
+
+func resumeNodeAccessWake(a *App) {
+	a.NodeAccess.wakeMu.Lock()
+	a.NodeAccess.wakeDisabled = false
+	a.NodeAccess.wakeMu.Unlock()
 }
 
 // nodeChainTestRefreshAt is a fixture refresh time ahead of the fixed clocks in

@@ -338,10 +338,11 @@ func (m *Manager) RoutingView() app.RoutingView {
 			if reach := m.nodeAccessReachable(p, health, tags); len(reach) > 0 {
 				view.Reachable = reach
 			}
-			view.Effective = m.effectivePathsFor(p, health, tags, m.opts.Now())
+			view.Effective, view.Direct = m.effectivePathsAndDirectFor(p, health, tags, m.opts.Now())
 		} else {
 			view.Outbounds = map[domain.NodeKey]bool{}
 			view.Effective = map[domain.NodeKey]domain.EffectivePathObservation{}
+			view.Direct = map[domain.NodeKey]domain.EffectivePathObservation{}
 		}
 		after := m.obsGen.Load()
 		view.Generation = after

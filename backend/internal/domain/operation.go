@@ -72,9 +72,13 @@ const (
 	EventSettingsChanged     = "settings.changed"
 	EventChainAutoSwitched   = "chain.auto_switched"
 	EventChainNodeSwitched   = "chain.node_switched"
-	EventNodeTierChanged     = "node.tier_changed"
-	EventStreamGap           = "stream.gap"
-	EventLog                 = "log"
+	// EventNodeAccessMeasured is published after a managed node-access chain's
+	// probe round wrote candidate health, so candidate views and account
+	// evaluation can refresh without a UI poll.
+	EventNodeAccessMeasured = "node.access_measured"
+	EventNodeTierChanged    = "node.tier_changed"
+	EventStreamGap          = "stream.gap"
+	EventLog                = "log"
 	// Audit-only event types (not part of the documented SSE event list).
 	EventAccountPasswordRevealed = "account.password_revealed"
 	EventAccountPasswordRotated  = "account.password_rotated"

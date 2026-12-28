@@ -1,11 +1,12 @@
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { components } from '@proxy-pool/api-client';
 import { mockHttp } from '@proxy-pool/api-client/mocks';
 import { server } from '../../../shared/test-utils/server';
 import { formatTimestamp } from '../../../shared/format/format';
+import { streamManager, type SseEvent } from '../../../shared/realtime';
 import type {
   Account,
   Chain,
@@ -20,6 +21,7 @@ import type {
   Operation,
   Zone,
 } from '../api';
+import { PORT_QUERY_KEYS } from '../api';
 
 type Problem = components['schemas']['Problem'];
 type CatalogSnapshot = components['schemas']['CatalogSnapshot'];
@@ -198,6 +200,7 @@ function makeEntryCandidate(
     protocol: 'vmess',
     country: 'JP',
     ip_family: 'v4',
+    path_type: 'direct',
     quality_tier: 2,
     latency_ms: 120,
     health_state: 'healthy',
@@ -232,6 +235,9 @@ function makeEntryCandidates(
     candidate_count: items.length,
     known_exit_count: knownExitIps.size,
     unknown_exit_count: items.filter((item) => !item.exit_ip).length,
+    eligible_count: items.length,
+    to_explore_count: items.filter((item) => item.latency_ms == null).length,
+    over_limit_count: 0,
     failover_preview: null,
     ...overrides,
   };
@@ -935,6 +941,72 @@ describe('PortsPage', () => {
         target: { kind: 'node', node_key: 'nk_osaka' },
       }),
     );
+  });
+
+  it('shows effective candidate latency and path type in the picker, not the direct health baseline', async () => {
+    const entry = makeEntry({ id: 1, name: '指定入口', mode: 'specify' });
+    const accountsState: { items: Account[] } = { items: [] };
+    installReferenceHandlers();
+    installSpecifyDrawerHandlers(entry, accountsState);
+    server.use(
+      mockHttp.get('/api/v1/snapshot', ({ response }) =>
+        response(200).json(
+          makeSnapshot({
+            nodes: [makeNode({ key: 'nk_tokyo', name: '东京 01' })],
+          }),
+        ),
+      ),
+      mockHttp.get('/api/v1/nodes', ({ response }) =>
+        response(200).json({
+          items: [
+            makeNodeDetail({
+              health: { ...HEALTH, latency_ms: 450 },
+            }),
+          ],
+          next_cursor: null,
+        }),
+      ),
+      mockHttp.get('/api/v1/entries/{id}/candidates', ({ response }) =>
+        response(200).json(
+          makeEntryCandidates([
+            makeEntryCandidate({
+              latency_ms: 120,
+              path_type: 'transit',
+            }),
+          ]),
+        ),
+      ),
+    );
+
+    const { user } = await renderPortsPage();
+    expect(await screen.findByText('指定入口')).toBeInTheDocument();
+    await user.click(
+      screen.getByRole('button', { name: '管理 指定入口 的账号' }),
+    );
+    const drawer = await screen.findByRole('dialog', {
+      name: '账号管理 · 指定入口',
+    });
+    await user.click(within(drawer).getByRole('button', { name: '新建账号' }));
+    const form = await within(drawer).findByRole('form', { name: '新建账号' });
+    const picker = within(form).getByRole('combobox', { name: '目标节点' });
+    await waitFor(() => expect(picker).not.toBeDisabled());
+    await user.click(picker);
+    const listbox = await within(form).findByRole('listbox', {
+      name: '目标节点选项',
+    });
+    const option = within(listbox).getAllByRole('option')[0]!;
+    // Effective path latency (from the candidate) and path type are shown;
+    // the direct health baseline (450 ms) is not substituted.
+    expect(option).toHaveTextContent('120 ms');
+    expect(option).toHaveTextContent('中转');
+    expect(option).not.toHaveTextContent('450 ms');
+
+    await user.click(option);
+    expect(picker).toHaveTextContent('120 ms');
+    expect(picker).toHaveTextContent('中转');
+    expect(
+      within(picker).getByTestId('picker-selected-path-type'),
+    ).toHaveAttribute('data-path-type', 'transit');
   });
 
   it('probes an entry (202 Operation), polls progress and shows the result', async () => {
@@ -1918,6 +1990,7 @@ describe('PortsPage', () => {
               protocol: 'vmess',
               country: 'JP',
               ip_family: 'v4',
+              path_type: 'direct',
               quality_tier: 2,
               latency_ms: 120,
               health_state: 'healthy',
@@ -1939,6 +2012,9 @@ describe('PortsPage', () => {
           candidate_count: 1,
           known_exit_count: 1,
           unknown_exit_count: 0,
+          eligible_count: 1,
+          to_explore_count: 0,
+          over_limit_count: 0,
           failover_preview: null,
         } satisfies EntryCandidates),
       ),
@@ -2302,7 +2378,7 @@ describe('PortsPage', () => {
     ).toBeInTheDocument();
   });
 
-  it('keeps the global snapshot picker for system specify ports', async () => {
+  it('offers only entry candidates for system specify ports, never the global snapshot', async () => {
     const entry = makeEntry({
       id: 1,
       name: '系统指定',
@@ -2342,7 +2418,8 @@ describe('PortsPage', () => {
           next_cursor: null,
         }),
       ),
-      // A system port ignores this admission answer and uses the snapshot.
+      // System ports also pick from the entry candidate pool; the snapshot
+      // contains an extra node (大阪 02) that must not be offered.
       mockHttp.get('/api/v1/entries/{id}/candidates', ({ response }) =>
         response(200).json(makeEntryCandidates([makeEntryCandidate()])),
       ),
@@ -2365,10 +2442,9 @@ describe('PortsPage', () => {
       name: '目标节点选项',
     });
     const options = within(listbox).getAllByRole('option');
-    expect(options.map((option) => option.textContent)).toEqual([
-      expect.stringContaining('东京 01'),
-      expect.stringContaining('大阪 02'),
-    ]);
+    expect(options).toHaveLength(1);
+    expect(options[0]).toHaveTextContent('东京 01');
+    expect(listbox).not.toHaveTextContent('大阪 02');
   });
 
   it('refreshes occupancy after a manual pick is saved and allows another save on the same exit', async () => {
@@ -2462,5 +2538,1397 @@ describe('PortsPage', () => {
       enabled: true,
       target: { kind: 'node', node_key: 'nk_tokyo' },
     });
+  });
+
+  it('invalidates port candidate views on node.access_measured and engine.rebuilt', async () => {
+    installReferenceHandlers([], []);
+    server.use(
+      mockHttp.get('/api/v1/entries', ({ response }) =>
+        response(200).json({ items: [], next_cursor: null }),
+      ),
+    );
+    let listener: ((event: SseEvent) => void) | undefined;
+    const streamSpy = vi
+      .spyOn(streamManager, 'addEventListener')
+      .mockImplementation((fn) => {
+        listener = fn;
+        return () => {
+          if (listener === fn) listener = undefined;
+        };
+      });
+    try {
+      const { queryClient } = await renderPortsPage();
+      await screen.findByTestId('ports-summary');
+      // Seed inactive caches (no drawer is open) so the live pass has exact
+      // per-entry keys to invalidate.
+      queryClient.setQueryData(
+        PORT_QUERY_KEYS.candidates(1),
+        makeEntryCandidates([]),
+      );
+      queryClient.setQueryData(PORT_QUERY_KEYS.accounts(1), []);
+      const invalidate = vi.spyOn(queryClient, 'invalidateQueries');
+      const send = (type: string) => {
+        if (!listener) throw new Error('ports page did not subscribe to SSE');
+        act(() => {
+          listener!({
+            event: type,
+            data: JSON.stringify({
+              seq: 1,
+              type,
+              at: '2026-12-18T00:00:00.000Z',
+              data: {},
+            }),
+          });
+        });
+      };
+      const expectExactInvalidation = async () => {
+        await waitFor(() =>
+          expect(invalidate).toHaveBeenCalledWith(
+            expect.objectContaining({
+              queryKey: PORT_QUERY_KEYS.candidates(1),
+              exact: true,
+              refetchType: 'none',
+            }),
+          ),
+        );
+        expect(invalidate).toHaveBeenCalledWith(
+          expect.objectContaining({
+            queryKey: PORT_QUERY_KEYS.accounts(1),
+            exact: true,
+            refetchType: 'none',
+          }),
+        );
+        // Inactive caches are marked stale, never fetched through the root.
+        expect(invalidate).not.toHaveBeenCalledWith(
+          expect.objectContaining({
+            queryKey: PORT_QUERY_KEYS.candidatesRoot,
+          }),
+        );
+        expect(
+          queryClient.getQueryState(PORT_QUERY_KEYS.candidates(1))
+            ?.isInvalidated,
+        ).toBe(true);
+        expect(
+          queryClient.getQueryState(PORT_QUERY_KEYS.accounts(1))?.isInvalidated,
+        ).toBe(true);
+      };
+
+      send('node.access_measured');
+      await expectExactInvalidation();
+
+      invalidate.mockClear();
+      queryClient.setQueryData(
+        PORT_QUERY_KEYS.candidates(1),
+        makeEntryCandidates([]),
+      );
+      queryClient.setQueryData(PORT_QUERY_KEYS.accounts(1), []);
+      send('engine.rebuilt');
+      await expectExactInvalidation();
+    } finally {
+      streamSpy.mockRestore();
+    }
+  });
+
+  it.each(['cold', 'account'])(
+    'refreshes port candidate and account views on node.access_measured (%s)',
+    async (scenario) => {
+      const entry = makeEntry({
+        id: 1,
+        name: '指定入口',
+        mode: 'specify',
+        failover: { rank_by: 'latency', minimize_reuse: false },
+      });
+      let candidateCalls = 0;
+      let accountCalls = 0;
+      let measured = false;
+      const account = () =>
+        makeAccount({
+          target: { kind: 'node', node_key: 'nk_tokyo' },
+          failover: {
+            enabled: true,
+            status: 'keep',
+            rank_by: 'latency',
+            minimize_reuse: false,
+            effective_latency_ms: measured ? 65 : 275,
+            missing_evidence: [],
+            services: [],
+          } as Account['failover'],
+        });
+      let resume!: () => void;
+      const hold = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      installReferenceHandlers();
+      installSpecifyDrawerHandlers(entry, { items: [] });
+      server.use(
+        mockHttp.get('/api/v1/nodes/{key}', ({ response }) =>
+          response(200).json(
+            makeNodeDetail({ health: { ...HEALTH, latency_ms: 275 } }),
+          ),
+        ),
+        mockHttp.get('/api/v1/entries/{id}/accounts', ({ response }) => {
+          accountCalls++;
+          return response(200).json({
+            items: scenario === 'account' ? [account()] : [],
+            next_cursor: null,
+          });
+        }),
+        mockHttp.get('/api/v1/entries/{id}/candidates', async ({ response }) => {
+          const before = !measured;
+          candidateCalls++;
+          // The cold scenario holds the very first candidate request until
+          // after the SSE event, so the invalidation lands while the query has
+          // no data yet and must be followed by a post-settle refetch.
+          if (before && scenario === 'cold') await hold;
+          return response(200).json(
+            makeEntryCandidates(
+              before
+                ? scenario === 'cold'
+                  ? []
+                  : [makeEntryCandidate({ latency_ms: 275 })]
+                : [
+                    makeEntryCandidate({
+                      latency_ms: 65,
+                      path_type: 'transit',
+                    }),
+                  ],
+            ),
+          );
+        }),
+      );
+      let listener: ((event: SseEvent) => void) | undefined;
+      const streamSpy = vi
+        .spyOn(streamManager, 'addEventListener')
+        .mockImplementation((fn) => {
+          listener = fn;
+          return () => {
+            if (listener === fn) listener = undefined;
+          };
+        });
+      try {
+        const { user, queryClient } = await renderPortsPage();
+        await screen.findByText('指定入口');
+        await user.click(
+          screen.getByRole('button', { name: '管理 指定入口 的账号' }),
+        );
+        const drawer = await screen.findByRole('dialog', {
+          name: '账号管理 · 指定入口',
+        });
+        await waitFor(() => expect(candidateCalls).toBe(1));
+        if (scenario === 'account') {
+          await waitFor(() =>
+            expect(
+              within(drawer).getByLabelText('账号 alice 的自动换绑状态'),
+            ).toHaveTextContent('275 ms'),
+          );
+        }
+        measured = true;
+        act(() => {
+          listener!({
+            event: 'node.access_measured',
+            data: JSON.stringify({
+              seq: 1,
+              type: 'node.access_measured',
+              at: new Date().toISOString(),
+              data: { node_key: 'nk_tokyo', managed: true, chain_id: 21 },
+            }),
+          });
+        });
+        resume();
+        await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+        await user.click(within(drawer).getByRole('button', { name: '新建账号' }));
+        const picker = await within(drawer).findByRole('combobox', {
+          name: '目标节点',
+        });
+        if (!picker.hasAttribute('disabled')) await user.click(picker);
+        if (scenario === 'cold') {
+          await within(drawer).findByText('65 ms');
+        } else {
+          await waitFor(() =>
+            expect(
+              within(drawer).getByLabelText('账号 alice 的自动换绑状态'),
+            ).toHaveTextContent('65 ms'),
+          );
+        }
+        expect(candidateCalls).toBeGreaterThanOrEqual(2);
+        expect(accountCalls).toBeGreaterThanOrEqual(2);
+      } finally {
+        resume();
+        streamSpy.mockRestore();
+      }
+    },
+  );
+
+  it.each(['first_account', 'first_account_burst', 'warm_burst'])(
+    'keeps account and candidate views current on a measured event burst (%s)',
+    async (scenario) => {
+      const entry = makeEntry({
+        id: 1,
+        name: '指定入口',
+        mode: 'specify',
+        failover: { rank_by: 'latency', minimize_reuse: false },
+      });
+      let calls = 0;
+      let accounts = 0;
+      let fresh = false;
+      const account = () =>
+        makeAccount({
+          target: { kind: 'node', node_key: 'nk_tokyo' },
+          failover: {
+            enabled: true,
+            status: 'keep',
+            rank_by: 'latency',
+            minimize_reuse: false,
+            effective_latency_ms: fresh ? 65 : 275,
+            missing_evidence: [],
+            services: [],
+          } as Account['failover'],
+        });
+      let resume!: () => void;
+      const hold = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      installReferenceHandlers();
+      installSpecifyDrawerHandlers(entry, { items: [] });
+      server.use(
+        mockHttp.get('/api/v1/nodes/{key}', ({ response }) =>
+          response(200).json(
+            makeNodeDetail({ health: { ...HEALTH, latency_ms: 275 } }),
+          ),
+        ),
+        mockHttp.get('/api/v1/entries/{id}/accounts', async ({ response }) => {
+          accounts++;
+          const snapshot = account();
+          if (accounts === 1 && scenario !== 'warm_burst') await hold;
+          return response(200).json({ items: [snapshot], next_cursor: null });
+        }),
+        mockHttp.get('/api/v1/entries/{id}/candidates', ({ response }) => {
+          calls++;
+          return response(200).json(
+            makeEntryCandidates([
+              makeEntryCandidate(
+                fresh
+                  ? { latency_ms: 65, path_type: 'transit' }
+                  : { latency_ms: 275 },
+              ),
+            ]),
+          );
+        }),
+      );
+      let listener: ((event: SseEvent) => void) | undefined;
+      const streamSpy = vi
+        .spyOn(streamManager, 'addEventListener')
+        .mockImplementation((fn) => {
+          listener = fn;
+          return () => {
+            if (listener === fn) listener = undefined;
+          };
+        });
+      try {
+        const { user, queryClient } = await renderPortsPage();
+        await screen.findByText('指定入口');
+        await user.click(
+          screen.getByRole('button', { name: '管理 指定入口 的账号' }),
+        );
+        const drawer = await screen.findByRole('dialog', {
+          name: '账号管理 · 指定入口',
+        });
+        await waitFor(() => expect(accounts).toBe(1));
+        await waitFor(() =>
+          expect(
+            queryClient.getQueryState(PORT_QUERY_KEYS.candidates(1))?.status,
+          ).toBe('success'),
+        );
+        if (scenario === 'warm_burst') {
+          await waitFor(() =>
+            expect(
+              within(drawer).getByLabelText('账号 alice 的自动换绑状态'),
+            ).toHaveTextContent('275 ms'),
+          );
+        }
+        fresh = true;
+        const events = scenario === 'first_account' ? 1 : 8;
+        act(() => {
+          for (let seq = 1; seq <= events; seq += 1) {
+            listener!({
+              event: 'node.access_measured',
+              data: JSON.stringify({
+                seq,
+                type: 'node.access_measured',
+                at: new Date().toISOString(),
+                data: { node_key: 'nk_tokyo', managed: true, chain_id: 21 },
+              }),
+            });
+          }
+        });
+        resume();
+        await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+        await user.click(
+          within(drawer).getByRole('button', { name: '新建账号' }),
+        );
+        const picker = await within(drawer).findByRole('combobox', {
+          name: '目标节点',
+        });
+        await user.click(picker);
+        await within(within(drawer).getByRole('listbox')).findByText('65 ms');
+        await waitFor(() =>
+          expect(
+            within(drawer).getByLabelText('账号 alice 的自动换绑状态'),
+          ).toHaveTextContent('65 ms'),
+        );
+        if (scenario === 'warm_burst') {
+          expect(calls).toBeLessThan(events + 1);
+          expect(accounts).toBeLessThan(events + 1);
+        }
+      } finally {
+        resume();
+        streamSpy.mockRestore();
+      }
+    },
+  );
+
+  it('refreshes the active account and candidate list on account.failover_switched', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '自动切换',
+      mode: 'specify',
+      failover: { rank_by: 'latency', minimize_reuse: false },
+    });
+    let fresh = false;
+    let accountCalls = 0;
+    let candidateCalls = 0;
+    installReferenceHandlers();
+    installSpecifyDrawerHandlers(entry, { items: [] });
+    server.use(
+      mockHttp.get('/api/v1/entries/{id}/accounts', ({ response }) => {
+        accountCalls++;
+        return response(200).json({
+          items: [
+            makeAccount({
+              target: {
+                kind: 'node',
+                node_key: fresh ? 'nk_osaka' : 'nk_tokyo',
+              },
+              failover: {
+                enabled: true,
+                status: 'keep',
+                rank_by: 'latency',
+                minimize_reuse: false,
+                effective_latency_ms: fresh ? 65 : 275,
+                missing_evidence: [],
+                services: [],
+              } as Account['failover'],
+            }),
+          ],
+          next_cursor: null,
+        });
+      }),
+      mockHttp.get('/api/v1/entries/{id}/candidates', ({ response }) => {
+        candidateCalls++;
+        return response(200).json(
+          makeEntryCandidates([
+            makeEntryCandidate({
+              node_key: fresh ? 'nk_osaka' : 'nk_tokyo',
+              name: fresh ? '大阪 02' : '东京 01',
+              latency_ms: fresh ? 65 : 275,
+            }),
+          ]),
+        );
+      }),
+      mockHttp.get('/api/v1/nodes/{key}', ({ params, response }) =>
+        response(200).json(
+          makeNodeDetail({
+            key: params.key,
+            name: params.key === 'nk_osaka' ? '大阪 02' : '东京 01',
+          }),
+        ),
+      ),
+    );
+    let listener: ((event: SseEvent) => void) | undefined;
+    const streamSpy = vi
+      .spyOn(streamManager, 'addEventListener')
+      .mockImplementation((fn) => {
+        listener = fn;
+        return () => {
+          if (listener === fn) listener = undefined;
+        };
+      });
+    try {
+      const { user, queryClient } = await renderPortsPage();
+      await user.click(
+        await screen.findByRole('button', { name: '管理 自动切换 的账号' }),
+      );
+      const drawer = await screen.findByRole('dialog', {
+        name: '账号管理 · 自动切换',
+      });
+      await waitFor(() => expect(drawer).toHaveTextContent('东京 01'));
+      await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+      fresh = true;
+      act(() => {
+        listener!({
+          event: 'account.failover_switched',
+          data: JSON.stringify({
+            seq: 20,
+            type: 'account.failover_switched',
+            at: new Date().toISOString(),
+            data: {
+              entry_id: 1,
+              account_id: 11,
+              username: 'alice',
+              old_node_key: 'nk_tokyo',
+              new_node_key: 'nk_osaka',
+              reason: 'latency',
+              basis: 'latency',
+              since: '',
+              admission_ms: 100,
+              trigger_ms: 200,
+            },
+          }),
+        });
+      });
+      await waitFor(() => expect(drawer).toHaveTextContent('大阪 02'));
+      expect(accountCalls).toBeGreaterThanOrEqual(2);
+      expect(candidateCalls).toBeGreaterThanOrEqual(2);
+    } finally {
+      streamSpy.mockRestore();
+    }
+  });
+
+  it.each(['before-unmount', 'after-unmount', 'return-before-response', 'control'])(
+    'refreshes the account drawer after navigating around a failover switch: %s',
+    async (scenario) => {
+      let resume!: () => void;
+      const hold = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      const entry = makeEntry({
+        id: 1,
+        name: '自动切换',
+        mode: 'specify',
+        failover: { rank_by: 'latency', minimize_reuse: false },
+      });
+      let fresh = false;
+      let accounts = 0;
+      let candidates = 0;
+      installReferenceHandlers();
+      installSpecifyDrawerHandlers(entry, { items: [] });
+      const target = () => (fresh ? 'nk_osaka' : 'nk_tokyo');
+      server.use(
+        mockHttp.get('/api/v1/nodes/{key}', ({ params, response }) =>
+          response(200).json(
+            makeNodeDetail({
+              key: params.key,
+              name: params.key === 'nk_osaka' ? '大阪 02' : '东京 01',
+            }),
+          ),
+        ),
+        mockHttp.get('/api/v1/entries/{id}/accounts', async ({ response }) => {
+          accounts++;
+          const item = makeAccount({
+            revision: fresh ? 'acc-2' : 'acc-1',
+            target: { kind: 'node', node_key: target() },
+            failover: {
+              enabled: true,
+              status: 'keep',
+              rank_by: 'latency',
+              minimize_reuse: false,
+              effective_latency_ms: fresh ? 65 : 275,
+              missing_evidence: [],
+              services: [],
+            } as Account['failover'],
+          });
+          if (!fresh && scenario !== 'after-unmount') await hold;
+          return response(200).json({ items: [item], next_cursor: null });
+        }),
+        mockHttp.get('/api/v1/entries/{id}/candidates', ({ response }) => {
+          candidates++;
+          return response(200).json(
+            makeEntryCandidates([
+              makeEntryCandidate({
+                node_key: target(),
+                name: fresh ? '大阪 02' : '东京 01',
+                latency_ms: fresh ? 65 : 275,
+              }),
+            ]),
+          );
+        }),
+      );
+      let listener: ((event: SseEvent) => void) | undefined;
+      const streamSpy = vi.spyOn(streamManager, 'addEventListener').mockImplementation((fn) => {
+        listener = fn;
+        return () => {
+          listener = undefined;
+        };
+      });
+      try {
+        const { user, queryClient, unmount } = await renderPortsPage();
+        await user.click(await screen.findByRole('button', { name: '管理 自动切换 的账号' }));
+        let drawer = await screen.findByRole('dialog', { name: '账号管理 · 自动切换' });
+        await waitFor(() => expect(accounts).toBe(1));
+        if (scenario === 'after-unmount') {
+          await waitFor(() => expect(drawer).toHaveTextContent('东京 01'));
+          await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+          unmount();
+        }
+        fresh = true;
+        const data =
+          scenario === 'control'
+            ? {
+                node_key: 'nk_tokyo',
+                managed: true,
+                chain_id: 21,
+              }
+            : {
+                entry_id: 1,
+                account_id: 11,
+                username: 'alice',
+                old_node_key: 'nk_tokyo',
+                new_node_key: 'nk_osaka',
+                reason: 'latency',
+                basis: 'latency',
+                since: '',
+                admission_ms: 100,
+                trigger_ms: 200,
+              };
+        await act(async () => {
+          listener?.({
+            event: 'account.failover_switched',
+            data: JSON.stringify({
+              seq: 20,
+              type: 'account.failover_switched',
+              at: new Date().toISOString(),
+              data,
+            }),
+          });
+        });
+        if (scenario === 'before-unmount' || scenario === 'return-before-response') unmount();
+        if (scenario !== 'return-before-response') {
+          resume();
+          await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+        }
+        if (scenario !== 'control') {
+          const { PortsPage } = await import('../PortsPage');
+          render(
+            <QueryClientProvider client={queryClient}>
+              <PortsPage />
+            </QueryClientProvider>,
+          );
+          await user.click(await screen.findByRole('button', { name: '管理 自动切换 的账号' }));
+          drawer = await screen.findByRole('dialog', { name: '账号管理 · 自动切换' });
+        }
+        resume();
+        await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+        await waitFor(() => expect(drawer).toHaveTextContent('大阪 02'));
+        expect(drawer).not.toHaveTextContent('东京 01');
+        expect(accounts).toBeGreaterThanOrEqual(2);
+        expect(candidates).toBeGreaterThanOrEqual(2);
+      } finally {
+        resume();
+        streamSpy.mockRestore();
+      }
+    },
+  );
+
+  it.each(['accounts', 'candidates'])(
+    'cancels an abandoned first read on page leave and reads fresh on return (%s)',
+    async (held) => {
+      const entry = makeEntry({
+        id: 1,
+        name: '自动切换',
+        mode: 'specify',
+        failover: { rank_by: 'latency', minimize_reuse: false },
+      });
+      let fresh = false;
+      let accounts = 0;
+      let candidates = 0;
+      const signals: {
+        accounts?: AbortSignal;
+        candidates?: AbortSignal;
+      } = {};
+      let resumeAccounts!: () => void;
+      const heldAccounts = new Promise<void>((resolve) => {
+        resumeAccounts = resolve;
+      });
+      let resumeCandidates!: () => void;
+      const heldCandidates = new Promise<void>((resolve) => {
+        resumeCandidates = resolve;
+      });
+      const target = () => (fresh ? 'nk_osaka' : 'nk_tokyo');
+      installReferenceHandlers();
+      installSpecifyDrawerHandlers(entry, { items: [] });
+      server.use(
+        mockHttp.get('/api/v1/nodes/{key}', ({ params, response }) =>
+          response(200).json(
+            makeNodeDetail({
+              key: params.key,
+              name: params.key === 'nk_osaka' ? '大阪 02' : '东京 01',
+            }),
+          ),
+        ),
+        mockHttp.get(
+          '/api/v1/entries/{id}/accounts',
+          async ({ request, response }) => {
+            accounts++;
+            signals.accounts = request.signal;
+            if (!fresh && held === 'accounts') await heldAccounts;
+            return response(200).json({
+              items: [
+                makeAccount({
+                  target: { kind: 'node', node_key: target() },
+                  failover: {
+                    enabled: true,
+                    status: 'keep',
+                    rank_by: 'latency',
+                    minimize_reuse: false,
+                    effective_latency_ms: fresh ? 65 : 275,
+                    missing_evidence: [],
+                    services: [],
+                  } as Account['failover'],
+                }),
+              ],
+              next_cursor: null,
+            });
+          },
+        ),
+        mockHttp.get(
+          '/api/v1/entries/{id}/candidates',
+          async ({ request, response }) => {
+            candidates++;
+            signals.candidates = request.signal;
+            if (!fresh && held === 'candidates') await heldCandidates;
+            return response(200).json(
+              makeEntryCandidates([
+                makeEntryCandidate({
+                  node_key: target(),
+                  name: fresh ? '大阪 02' : '东京 01',
+                  latency_ms: fresh ? 65 : 275,
+                }),
+              ]),
+            );
+          },
+        ),
+      );
+      // No event reaches the unmounted views: the failover switch happens on
+      // another page, so only cancelling the abandoned read can keep the old
+      // response from landing after the return.
+      const streamSpy = vi
+        .spyOn(streamManager, 'addEventListener')
+        .mockImplementation(() => () => undefined);
+      const { PortsPage } = await import('../PortsPage');
+      const queryClient = new QueryClient({
+        defaultOptions: {
+          // Production retries transient failures; a cancelled read must not
+          // be treated as one, so the exact request count below proves no retry.
+          queries: { retry: 1, retryDelay: 0 },
+          mutations: { retry: false },
+        },
+      });
+      const user = userEvent.setup();
+      try {
+        const first = render(
+          <QueryClientProvider client={queryClient}>
+            <PortsPage />
+          </QueryClientProvider>,
+        );
+        await user.click(
+          await screen.findByRole('button', { name: '管理 自动切换 的账号' }),
+        );
+        await screen.findByRole('dialog', { name: '账号管理 · 自动切换' });
+        await waitFor(() => expect(accounts).toBe(1));
+        await waitFor(() => expect(candidates).toBe(1));
+
+        first.unmount();
+        await waitFor(() =>
+          expect(signals[held as keyof typeof signals]?.aborted).toBe(true),
+        );
+
+        fresh = true;
+        render(
+          <QueryClientProvider client={queryClient}>
+            <PortsPage />
+          </QueryClientProvider>,
+        );
+        await user.click(
+          await screen.findByRole('button', { name: '管理 自动切换 的账号' }),
+        );
+        const drawer = await screen.findByRole('dialog', {
+          name: '账号管理 · 自动切换',
+        });
+        resumeAccounts();
+        resumeCandidates();
+        await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+
+        await waitFor(() => expect(drawer).toHaveTextContent('大阪 02'));
+        expect(drawer).not.toHaveTextContent('东京 01');
+        expect(accounts).toBe(2);
+        expect(candidates).toBe(2);
+        expect(drawer).not.toHaveTextContent('加载失败');
+
+        if (held === 'candidates') {
+          await user.click(
+            within(drawer).getByRole('button', { name: '新建账号' }),
+          );
+          const form = await within(drawer).findByRole('form', {
+            name: '新建账号',
+          });
+          const picker = within(form).getByRole('combobox', {
+            name: '目标节点',
+          });
+          await waitFor(() => expect(picker).not.toBeDisabled());
+          await user.click(picker);
+          const listbox = await within(form).findByRole('listbox', {
+            name: '目标节点选项',
+          });
+          expect(listbox).toHaveTextContent('大阪 02');
+        }
+      } finally {
+        resumeAccounts();
+        resumeCandidates();
+        streamSpy.mockRestore();
+      }
+    },
+  );
+
+  it('keeps a shared candidates read alive when only the accounts drawer closes', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '指定入口',
+      mode: 'specify',
+      failover: { rank_by: 'latency', minimize_reuse: false },
+    });
+    let accounts = 0;
+    let candidates = 0;
+    let accountSignal: AbortSignal | undefined;
+    let candidateSignal: AbortSignal | undefined;
+    let resumeAccounts!: () => void;
+    const heldAccounts = new Promise<void>((resolve) => {
+      resumeAccounts = resolve;
+    });
+    let resumeCandidates!: () => void;
+    const heldCandidates = new Promise<void>((resolve) => {
+      resumeCandidates = resolve;
+    });
+    const alice = makeAccount({
+      target: { kind: 'node', node_key: 'nk_tokyo' },
+      failover: {
+        enabled: true,
+        status: 'keep',
+        rank_by: 'latency',
+        minimize_reuse: false,
+        effective_latency_ms: 275,
+        missing_evidence: [],
+        services: [],
+      } as Account['failover'],
+    });
+    installReferenceHandlers();
+    installSpecifyDrawerHandlers(entry, { items: [alice] });
+    server.use(
+      mockHttp.get(
+        '/api/v1/entries/{id}/accounts',
+        async ({ request, response }) => {
+          accounts++;
+          accountSignal = request.signal;
+          if (accounts === 1) await heldAccounts;
+          return response(200).json({ items: [alice], next_cursor: null });
+        },
+      ),
+      mockHttp.get(
+        '/api/v1/entries/{id}/candidates',
+        async ({ request, response }) => {
+          candidates++;
+          candidateSignal = request.signal;
+          await heldCandidates;
+          return response(200).json(
+            makeEntryCandidates([makeEntryCandidate()]),
+          );
+        },
+      ),
+      mockHttp.get('/api/v1/nodes/{key}', ({ response }) =>
+        response(200).json(makeNodeDetail()),
+      ),
+    );
+    const [{ AccountsDrawer }, { EntryCandidatesDrawer }] = await Promise.all([
+      import('../AccountsDrawer'),
+      import('../EntryCandidatesDrawer'),
+    ]);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    function BothDrawers({ accountsOpen }: { accountsOpen: boolean }) {
+      return (
+        <>
+          {accountsOpen ? (
+            <AccountsDrawer entry={entry} onClose={() => undefined} />
+          ) : null}
+          <EntryCandidatesDrawer entry={entry} onClose={() => undefined} />
+        </>
+      );
+    }
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <BothDrawers accountsOpen />
+      </QueryClientProvider>,
+    );
+    try {
+      await waitFor(() => expect(accounts).toBe(1));
+      await waitFor(() => expect(candidates).toBe(1));
+
+      view.rerender(
+        <QueryClientProvider client={queryClient}>
+          <BothDrawers accountsOpen={false} />
+        </QueryClientProvider>,
+      );
+      await waitFor(() => expect(accountSignal?.aborted).toBe(true));
+      // The candidates drawer still observes the same query, so its request
+      // must keep running even though the accounts drawer unmounted.
+      expect(candidateSignal?.aborted).toBe(false);
+      // Cancellation reverts the abandoned read instead of turning it into an
+      // error the user could see or a retry.
+      expect(
+        queryClient.getQueryState(PORT_QUERY_KEYS.accounts(1))?.status,
+      ).toBe('pending');
+
+      resumeCandidates();
+      expect(await screen.findByText('当前候选 1 个')).toBeInTheDocument();
+      expect(candidates).toBe(1);
+      expect(
+        queryClient.getQueryState(PORT_QUERY_KEYS.candidates(1))?.status,
+      ).toBe('success');
+    } finally {
+      resumeAccounts();
+      resumeCandidates();
+    }
+  });
+
+  it.each(['old-read-pending', 'old-read-done'])(
+    'cancels an account detail read abandoned on page leave and opens the fresh target (%s)',
+    async (scenario) => {
+      const entry = makeEntry({
+        id: 1,
+        name: '自动切换',
+        mode: 'specify',
+        failover: { rank_by: 'latency', minimize_reuse: false },
+      });
+      const state: { items: Account[] } = {
+        items: [
+          makeAccount({ target: { kind: 'node', node_key: 'nk_tokyo' } }),
+        ],
+      };
+      let details = 0;
+      let firstDetailSignal: AbortSignal | undefined;
+      let checkSignal: AbortSignal | undefined;
+      let resume!: () => void;
+      const hold = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      installReferenceHandlers();
+      installSpecifyDrawerHandlers(entry, state);
+      const tokyo = { key: 'nk_tokyo', name: '东京 01' };
+      const osaka = { key: 'nk_osaka', name: '大阪 02' };
+      server.use(
+        mockHttp.get('/api/v1/nodes/{key}', ({ params, response }) =>
+          response(200).json(
+            makeNodeDetail(params.key === 'nk_osaka' ? osaka : tokyo),
+          ),
+        ),
+        mockHttp.get(
+          '/api/v1/entries/{id}/accounts/{accountId}',
+          async ({ request, response }) => {
+            details += 1;
+            checkSignal = request.signal;
+            if (details === 1) {
+              firstDetailSignal = request.signal;
+              await hold;
+            }
+            return response(200).json(state.items[0]!);
+          },
+        ),
+        mockHttp.get('/api/v1/entries/{id}/candidates', ({ response }) =>
+          response(200).json(
+            makeEntryCandidates(
+              [tokyo, osaka].map((node) =>
+                makeEntryCandidate({ node_key: node.key, name: node.name }),
+              ),
+            ),
+          ),
+        ),
+      );
+      const { user, queryClient, unmount } = await renderPortsPage();
+      const open = async () => {
+        await user.click(
+          await screen.findByRole('button', { name: '管理 自动切换 的账号' }),
+        );
+        return await screen.findByRole('dialog', {
+          name: '账号管理 · 自动切换',
+        });
+      };
+      try {
+        let drawer = await open();
+        await waitFor(() => expect(drawer).toHaveTextContent('东京 01'));
+        await user.click(
+          within(drawer).getByRole('button', { name: '编辑账号 alice' }),
+        );
+        await waitFor(() => expect(details).toBe(1));
+        unmount();
+        await waitFor(() => expect(firstDetailSignal?.aborted).toBe(true));
+        state.items = [
+          makeAccount({
+            revision: 'acc-2',
+            target: { kind: 'node', node_key: 'nk_osaka' },
+          }),
+        ];
+        if (scenario === 'old-read-done') {
+          resume();
+          await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+        }
+
+        const { PortsPage } = await import('../PortsPage');
+        const view = render(
+          <QueryClientProvider client={queryClient}>
+            <PortsPage />
+          </QueryClientProvider>,
+        );
+        try {
+          drawer = await open();
+          await waitFor(() => expect(drawer).toHaveTextContent('大阪 02'));
+          await user.click(
+            within(drawer).getByRole('button', { name: '编辑账号 alice' }),
+          );
+          await waitFor(() => expect(details).toBe(2));
+          resume();
+          await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+          const form = await within(drawer).findByRole('form', {
+            name: '编辑账号 alice',
+          });
+          const picker = within(form).getByRole('combobox', {
+            name: '目标节点',
+          });
+          await waitFor(() => expect(picker).toHaveTextContent('大阪 02'));
+          expect(checkSignal?.aborted).toBe(false);
+          expect(drawer).not.toHaveTextContent('东京 01');
+        } finally {
+          view.unmount();
+        }
+      } finally {
+        resume();
+      }
+    },
+  );
+
+  it('ignores a cached stale account detail and waits for the matching revision', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '指定入口',
+      mode: 'specify',
+    });
+    const state: { items: Account[] } = {
+      items: [
+        makeAccount({ target: { kind: 'node', node_key: 'nk_tokyo' } }),
+      ],
+    };
+    let details = 0;
+    let resumeSecond!: () => void;
+    const holdSecond = new Promise<void>((resolve) => {
+      resumeSecond = resolve;
+    });
+    installReferenceHandlers();
+    installSpecifyDrawerHandlers(entry, state);
+    const tokyo = { key: 'nk_tokyo', name: '东京 01' };
+    const osaka = { key: 'nk_osaka', name: '大阪 02' };
+    server.use(
+      mockHttp.get('/api/v1/nodes/{key}', ({ params, response }) =>
+        response(200).json(
+          makeNodeDetail(params.key === 'nk_osaka' ? osaka : tokyo),
+        ),
+      ),
+      mockHttp.get(
+        '/api/v1/entries/{id}/accounts/{accountId}',
+        async ({ response }) => {
+          details += 1;
+          if (details === 2) await holdSecond;
+          return response(200).json(state.items[0]!);
+        },
+      ),
+      mockHttp.get('/api/v1/entries/{id}/candidates', ({ response }) =>
+        response(200).json(
+          makeEntryCandidates(
+            [tokyo, osaka].map((node) =>
+              makeEntryCandidate({ node_key: node.key, name: node.name }),
+            ),
+          ),
+        ),
+      ),
+    );
+    const { user, queryClient, unmount } = await renderPortsPage();
+    try {
+      await user.click(
+        await screen.findByRole('button', { name: '管理 指定入口 的账号' }),
+      );
+      let drawer = await screen.findByRole('dialog', {
+        name: '账号管理 · 指定入口',
+      });
+      await waitFor(() => expect(drawer).toHaveTextContent('东京 01'));
+      await user.click(
+        within(drawer).getByRole('button', { name: '编辑账号 alice' }),
+      );
+      const firstForm = await within(drawer).findByRole('form', {
+        name: '编辑账号 alice',
+      });
+      await waitFor(() =>
+        expect(
+          within(firstForm).getByRole('combobox', { name: '目标节点' }),
+        ).toHaveTextContent('东京 01'),
+      );
+      expect(details).toBe(1);
+      await user.click(
+        within(firstForm).getByRole('button', { name: '取消' }),
+      );
+      await waitFor(() =>
+        expect(
+          within(drawer).queryByRole('form', { name: '编辑账号 alice' }),
+        ).toBeNull(),
+      );
+      unmount();
+
+      state.items = [
+        makeAccount({
+          revision: 'acc-2',
+          target: { kind: 'node', node_key: 'nk_osaka' },
+        }),
+      ];
+      const { PortsPage } = await import('../PortsPage');
+      const view = render(
+        <QueryClientProvider client={queryClient}>
+          <PortsPage />
+        </QueryClientProvider>,
+      );
+      try {
+        await user.click(
+          await screen.findByRole('button', { name: '管理 指定入口 的账号' }),
+        );
+        drawer = await screen.findByRole('dialog', {
+          name: '账号管理 · 指定入口',
+        });
+        await waitFor(() => expect(drawer).toHaveTextContent('大阪 02'));
+        await user.click(
+          within(drawer).getByRole('button', { name: '编辑账号 alice' }),
+        );
+        await waitFor(() => expect(details).toBe(2));
+        // The old revision is still cached, but it must not initialize a new
+        // edit form while the fresh detail is still in flight.
+        expect(
+          within(drawer).queryByRole('form', { name: '编辑账号 alice' }),
+        ).toBeNull();
+        expect(
+          within(drawer).getByText('账号 alice 已更新，正在加载最新详情…'),
+        ).toBeInTheDocument();
+        resumeSecond();
+        await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+        const form = await within(drawer).findByRole('form', {
+          name: '编辑账号 alice',
+        });
+        const picker = within(form).getByRole('combobox', {
+          name: '目标节点',
+        });
+        await waitFor(() => expect(picker).toHaveTextContent('大阪 02'));
+        expect(details).toBe(2);
+      } finally {
+        view.unmount();
+      }
+    } finally {
+      resumeSecond();
+    }
+  });
+
+  it('preserves an account edit draft when the detail refreshes to a later revision', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '指定入口',
+      mode: 'specify',
+    });
+    const state: { items: Account[] } = {
+      items: [
+        makeAccount({ target: { kind: 'node', node_key: 'nk_tokyo' } }),
+      ],
+    };
+    let details = 0;
+    installReferenceHandlers();
+    installSpecifyDrawerHandlers(entry, state);
+    const tokyo = { key: 'nk_tokyo', name: '东京 01' };
+    const osaka = { key: 'nk_osaka', name: '大阪 02' };
+    server.use(
+      mockHttp.get('/api/v1/nodes/{key}', ({ params, response }) =>
+        response(200).json(
+          makeNodeDetail(params.key === 'nk_osaka' ? osaka : tokyo),
+        ),
+      ),
+      mockHttp.get(
+        '/api/v1/entries/{id}/accounts/{accountId}',
+        ({ response }) => {
+          details += 1;
+          return response(200).json(
+            details === 1
+              ? state.items[0]!
+              : makeAccount({
+                  revision: 'acc-2',
+                  target: { kind: 'node', node_key: 'nk_osaka' },
+                }),
+          );
+        },
+      ),
+      mockHttp.get('/api/v1/entries/{id}/candidates', ({ response }) =>
+        response(200).json(
+          makeEntryCandidates(
+            [tokyo, osaka].map((node) =>
+              makeEntryCandidate({ node_key: node.key, name: node.name }),
+            ),
+          ),
+        ),
+      ),
+    );
+    const { user, queryClient } = await renderPortsPage();
+    await user.click(
+      await screen.findByRole('button', { name: '管理 指定入口 的账号' }),
+    );
+    const drawer = await screen.findByRole('dialog', {
+      name: '账号管理 · 指定入口',
+    });
+    await waitFor(() => expect(drawer).toHaveTextContent('东京 01'));
+    await user.click(
+      within(drawer).getByRole('button', { name: '编辑账号 alice' }),
+    );
+    const form = await within(drawer).findByRole('form', {
+      name: '编辑账号 alice',
+    });
+    await waitFor(() =>
+      expect(
+        within(form).getByRole('combobox', { name: '目标节点' }),
+      ).toHaveTextContent('东京 01'),
+    );
+    const usernameInput = within(form).getByLabelText('用户名');
+    await user.clear(usernameInput);
+    await user.type(usernameInput, 'alice-draft');
+
+    await act(async () => {
+      await queryClient.refetchQueries({
+        queryKey: PORT_QUERY_KEYS.account(1, 11),
+        exact: true,
+      });
+    });
+    await waitFor(() => expect(details).toBe(2));
+    // The refetched detail belongs to a newer revision than the row this edit
+    // started from, so it is rejected and the matching snapshot stays cached.
+    expect(
+      queryClient.getQueryData<Account>(PORT_QUERY_KEYS.account(1, 11))
+        ?.revision,
+    ).toBe('acc-1');
+    // The refreshed detail must not remount the form or reset the draft; the
+    // account row on the list may now describe the Osaka binding.
+    expect(
+      within(drawer).getByRole('form', { name: '编辑账号 alice' }),
+    ).toBe(form);
+    expect(within(form).getByLabelText('用户名')).toHaveValue('alice-draft');
+    const picker = within(form).getByRole('combobox', {
+      name: '目标节点',
+    });
+    await waitFor(() => expect(picker).toHaveTextContent('东京 01'));
+    expect(picker).not.toHaveTextContent('大阪 02');
+  });
+
+  it.each([false, true])(
+    'refreshes the account list and initializes the latest revision when detail is fresher (cached=%s)',
+    async (cachedDetail) => {
+      const entry = makeEntry({
+        id: 1,
+        name: '指定入口',
+        mode: 'specify',
+        failover: { rank_by: 'latency', minimize_reuse: false },
+      });
+      const state = {
+        items: [makeAccount({ target: { kind: 'node', node_key: 'nk_tokyo' } })],
+      };
+      const tokyo = { key: 'nk_tokyo', name: '东京 01' };
+      const osaka = { key: 'nk_osaka', name: '大阪 02' };
+      let lists = 0;
+      let details = 0;
+      installReferenceHandlers();
+      installSpecifyDrawerHandlers(entry, state);
+      server.use(
+        mockHttp.get('/api/v1/nodes/{key}', ({ params, response }) =>
+          response(200).json(
+            makeNodeDetail(params.key === 'nk_osaka' ? osaka : tokyo),
+          ),
+        ),
+        mockHttp.get('/api/v1/entries/{id}/candidates', ({ response }) =>
+          response(200).json(
+            makeEntryCandidates(
+              [tokyo, osaka].map((node) =>
+                makeEntryCandidate({ node_key: node.key, name: node.name }),
+              ),
+            ),
+          ),
+        ),
+        mockHttp.get('/api/v1/entries/{id}/accounts', ({ response }) => {
+          lists += 1;
+          return response(200).json({ items: state.items, next_cursor: null });
+        }),
+        mockHttp.get(
+          '/api/v1/entries/{id}/accounts/{accountId}',
+          ({ response }) => {
+            details += 1;
+            return response(200).json(state.items[0]!);
+          },
+        ),
+      );
+      const { user, queryClient, unmount } = await renderPortsPage();
+      try {
+        await user.click(
+          await screen.findByRole('button', { name: '管理 指定入口 的账号' }),
+        );
+        const drawer = await screen.findByRole('dialog', {
+          name: '账号管理 · 指定入口',
+        });
+        await waitFor(() => expect(drawer).toHaveTextContent('东京 01'));
+        if (cachedDetail) {
+          await user.click(
+            within(drawer).getByRole('button', { name: '编辑账号 alice' }),
+          );
+          const old = await within(drawer).findByRole('form', {
+            name: '编辑账号 alice',
+          });
+          await user.click(within(old).getByRole('button', { name: '取消' }));
+        }
+        await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+
+        // The completed list is stale now; the editor's own detail read sees
+        // the newer revision and must refresh the list instead of looping.
+        state.items = [
+          makeAccount({
+            revision: 'acc-2',
+            target: { kind: 'node', node_key: 'nk_osaka' },
+          }),
+        ];
+        const beforeLists = lists;
+        await user.click(
+          within(drawer).getByRole('button', { name: '编辑账号 alice' }),
+        );
+        await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+        for (let i = 0; i < 2; i += 1) {
+          const retry = within(drawer).queryByRole('button', { name: '重试' });
+          if (!retry) break;
+          await user.click(retry);
+          await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+        }
+        const picker = await within(drawer).findByRole('combobox', {
+          name: '目标节点',
+        });
+        await waitFor(() => expect(picker).toHaveTextContent('大阪 02'));
+        expect(details).toBeGreaterThanOrEqual(cachedDetail ? 2 : 1);
+        expect(lists).toBeGreaterThan(beforeLists);
+        expect(
+          queryClient.getQueryData<Account[]>(PORT_QUERY_KEYS.accounts(1))?.[0]
+            ?.revision,
+        ).toBe('acc-2');
+      } finally {
+        unmount();
+      }
+    },
+  );
+
+  it('keeps a dirty account draft and warns instead of silently rebasing to the newer revision', async () => {
+    const entry = makeEntry({
+      id: 1,
+      name: '指定入口',
+      mode: 'specify',
+      failover: { rank_by: 'latency', minimize_reuse: false },
+    });
+    const state = {
+      items: [makeAccount({ target: { kind: 'node', node_key: 'nk_tokyo' } })],
+    };
+    const tokyo = { key: 'nk_tokyo', name: '东京 01' };
+    const osaka = { key: 'nk_osaka', name: '大阪 02' };
+    installReferenceHandlers();
+    installSpecifyDrawerHandlers(entry, state);
+    server.use(
+      mockHttp.get('/api/v1/nodes/{key}', ({ params, response }) =>
+        response(200).json(
+          makeNodeDetail(params.key === 'nk_osaka' ? osaka : tokyo),
+        ),
+      ),
+      mockHttp.get('/api/v1/entries/{id}/candidates', ({ response }) =>
+        response(200).json(
+          makeEntryCandidates(
+            [tokyo, osaka].map((node) =>
+              makeEntryCandidate({ node_key: node.key, name: node.name }),
+            ),
+          ),
+        ),
+      ),
+    );
+    const { user, queryClient, unmount } = await renderPortsPage();
+    try {
+      await user.click(
+        await screen.findByRole('button', { name: '管理 指定入口 的账号' }),
+      );
+      const drawer = await screen.findByRole('dialog', {
+        name: '账号管理 · 指定入口',
+      });
+      await waitFor(() => expect(drawer).toHaveTextContent('东京 01'));
+      await user.click(
+        within(drawer).getByRole('button', { name: '编辑账号 alice' }),
+      );
+      const form = await within(drawer).findByRole('form', {
+        name: '编辑账号 alice',
+      });
+      const username = within(form).getByLabelText('用户名');
+      await user.clear(username);
+      await user.type(username, 'alice-draft');
+
+      state.items = [
+        makeAccount({
+          revision: 'acc-2',
+          target: { kind: 'node', node_key: 'nk_osaka' },
+        }),
+      ];
+      await act(async () => {
+        await queryClient.refetchQueries({
+          queryKey: PORT_QUERY_KEYS.account(1, 11),
+          exact: true,
+        });
+      });
+      await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+      await waitFor(() =>
+        expect(within(drawer).getByText(/账号已在别处更新/)).toBeInTheDocument(),
+      );
+      // Draft and its original row remain mounted; the newer list/detail must
+      // not silently overwrite the user's typed text.
+      expect(
+        within(drawer).getByRole('form', { name: '编辑账号 alice' }),
+      ).toBe(form);
+      expect(within(form).getByLabelText('用户名')).toHaveValue('alice-draft');
+      expect(
+        within(form).getByRole('combobox', { name: '目标节点' }),
+      ).toHaveTextContent('东京 01');
+      expect(
+        within(drawer).getByRole('button', {
+          name: '丢弃草稿并加载最新详情',
+        }),
+      ).toBeInTheDocument();
+
+      await user.click(
+        within(drawer).getByRole('button', {
+          name: '丢弃草稿并加载最新详情',
+        }),
+      );
+      const picker = await within(drawer).findByRole('combobox', {
+        name: '目标节点',
+      });
+      await waitFor(() => expect(picker).toHaveTextContent('大阪 02'));
+      expect(
+        within(drawer).queryByText(/账号已在别处更新/),
+      ).not.toBeInTheDocument();
+    } finally {
+      unmount();
+    }
   });
 });

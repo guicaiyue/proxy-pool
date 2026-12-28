@@ -40,6 +40,7 @@ func TestSweepDoesNotReadHealthIndexPerNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pauseNodeAccessWake(a)
 	result, err := a.Probes.Sweep(context.Background())
 	if err != nil {
 		t.Fatalf("Sweep: %v", err)

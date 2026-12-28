@@ -189,6 +189,7 @@ func (s *SourceService) Update(ctx context.Context, id int64, expectRevision str
 		if err := s.catalog.Refresh(ctx); err != nil {
 			return updated, err
 		}
+		s.catalog.wakeNodeAccess()
 	}
 	return updated, nil
 }
@@ -226,6 +227,7 @@ func (s *SourceService) Delete(ctx context.Context, id int64, expectRevision str
 	}
 	if s.catalog != nil {
 		_ = s.catalog.Refresh(ctx)
+		s.catalog.wakeNodeAccess()
 	}
 	return nil
 }
@@ -470,6 +472,9 @@ func (s *SourceService) refreshOnce(ctx context.Context, sourceID int64, trigger
 	if s.catalog != nil {
 		_ = s.catalog.Refresh(ctx)
 	}
+	if s.catalog != nil {
+		s.catalog.wakeNodeAccess()
+	}
 	return run, nil
 }
 
@@ -525,6 +530,9 @@ func (s *SourceService) Approve(ctx context.Context, sourceID, runID int64) (dom
 	})
 	if s.catalog != nil {
 		_ = s.catalog.Refresh(ctx)
+	}
+	if s.catalog != nil {
+		s.catalog.wakeNodeAccess()
 	}
 	return updated, nil
 }

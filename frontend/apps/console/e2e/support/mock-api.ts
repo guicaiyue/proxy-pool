@@ -1183,7 +1183,7 @@ export class MockApi {
     body: Record<string, unknown>,
     s1: string | undefined,
     s2: string | undefined,
-    _s3: string | undefined,
+    s3: string | undefined,
   ): Promise<void> {
     if (s1 === undefined && method === 'GET') {
       await this.respond(route, 200, {
@@ -1223,6 +1223,40 @@ export class MockApi {
         route,
         200,
         this.nodeAccess[s1] ?? nodeAccessFixture({ node_key: s1 }),
+      );
+      return;
+    }
+    if (s1 !== undefined && s2 === 'access' && s3 === 'measure' && method === 'POST') {
+      const node = this.nodes.find((item) => item.key === s1);
+      if (!node) {
+        await this.notFound(route, url, `node ${s1}`);
+        return;
+      }
+      const current = this.nodeAccess[s1] ?? nodeAccessFixture({ node_key: s1 });
+      const refreshed: Schemas['NodeAccessView'] = {
+        ...current,
+        stale: false,
+        waiting_reason: null,
+        waiting_detail: '',
+        last_attempt_at: FIXTURE_TIME,
+        measured_at: FIXTURE_TIME,
+      };
+      const created = current.managed !== true;
+      await this.respondAccepted(
+        route,
+        this.createOperation('node.access_measure', {
+          result: () => {
+            this.nodeAccess = { ...this.nodeAccess, [s1]: refreshed };
+            return {
+              node_key: s1,
+              created,
+              managed: refreshed.managed === true,
+              probed: true,
+              waiting_reason: refreshed.waiting_reason ?? null,
+              view: refreshed,
+            };
+          },
+        }),
       );
       return;
     }
@@ -1496,7 +1530,7 @@ export class MockApi {
       isSpecify || entry.mode === 'random' || entry.mode === 'sticky';
     const filter = entry.filter;
     const accounts = this.accounts.filter((account) => account.entry_id === entry.id);
-    const items: Schemas['EntryCandidate'][] = isFilterMode
+    const eligibleItems: Schemas['EntryCandidate'][] = isFilterMode
       ? this.nodes
           .filter((node) => !node.disabled)
           .filter(
@@ -1522,6 +1556,12 @@ export class MockApi {
             const status = this.nodeStatus.items.find(
               (item) => item.node_key === node.key,
             );
+            const access = status?.access;
+            const effectiveLatency =
+              access && access.latency_fresh && typeof access.effective_latency_ms === 'number'
+                ? access.effective_latency_ms
+                : null;
+            const pathType = access?.path_type ?? 'unknown';
             const exitIp = status?.profile?.exit_ip ?? '';
             const exitCountry = (
               status?.profile?.country ?? node.country
@@ -1548,7 +1588,8 @@ export class MockApi {
               country: node.country,
               ip_family: exitIp === '' ? '' : exitIp.includes(':') ? 'v6' : 'v4',
               quality_tier: this.nodeQuality[node.key]?.quality_tier ?? null,
-              latency_ms: status?.health.latency_ms ?? null,
+              latency_ms: effectiveLatency,
+              path_type: pathType,
               health_state: status?.health.state ?? 'unknown',
               checked_at: FIXTURE_TIME,
               exit_ip: exitIp,
@@ -1558,6 +1599,20 @@ export class MockApi {
               source_missing: false,
             };
           })
+      : [];
+    const toExploreCount = eligibleItems.filter(
+      (candidate) => candidate.latency_ms == null,
+    ).length;
+    const overLimitCount =
+      filter.max_latency_ms == null
+        ? 0
+        : eligibleItems.filter(
+            (candidate) =>
+              candidate.latency_ms != null &&
+              candidate.latency_ms > (filter.max_latency_ms ?? 0),
+          ).length;
+    const items: Schemas['EntryCandidate'][] = isFilterMode
+      ? eligibleItems
           .filter(
             (candidate) =>
               filter.max_latency_ms == null ||
@@ -1603,6 +1658,9 @@ export class MockApi {
       candidate_count: items.length,
       known_exit_count: knownExits.size,
       unknown_exit_count: items.filter((item) => !item.exit_ip).length,
+      eligible_count: eligibleItems.length,
+      to_explore_count: toExploreCount,
+      over_limit_count: overLimitCount,
       failover_preview: isSpecify
         ? this.entryFailoverPreview(entry, items, accounts)
         : null,

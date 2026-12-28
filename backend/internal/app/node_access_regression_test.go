@@ -278,6 +278,11 @@ func TestNodeAccessManagedNameIsolationAndActualCount(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
+	for i := range store.configs {
+		if store.configs[i].Key != "nk_l" {
+			store.configs[i].SourceIDs = nil
+		}
+	}
 	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
 	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Mode: domain.EntryModeSpecify}}
 	store.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_l"}}}
@@ -369,6 +374,11 @@ func TestNodeChainReferenceWritesShareBudget(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
+	for i := range store.configs {
+		if store.configs[i].Key != "nk_l" {
+			store.configs[i].SourceIDs = nil
+		}
+	}
 	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
 	store.entries = []domain.Entry{{ID: 1, Name: "spec", Port: 1080, Enabled: true, Mode: domain.EntryModeSpecify}}
 	store.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_l"}}}
@@ -482,6 +492,13 @@ func TestNodeAccessReservedNameExistingUserChainAvoided(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
+	// Only nk_l is an eligible landing in this fixture; the other nodes keep
+	// their roles as transit candidates but carry no source.
+	for i := range store.configs {
+		if store.configs[i].Key != "nk_l" {
+			store.configs[i].SourceIDs = nil
+		}
+	}
 	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
 	store.entries = []domain.Entry{{ID: 1, Name: "spec", Port: 1080, Enabled: true, Mode: domain.EntryModeSpecify}}
 	store.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_l"}}}
@@ -674,6 +691,7 @@ func TestNodeAccessProbeRecoveryFollowsTierSchedule(t *testing.T) {
 			}
 			directTag := domain.AutoChainTerminalTag(chain.ID, direct.Slot, len(direct.Hops))
 			a, clock := newNodeProbeApp(t, store, prober, &fakeEngine{})
+			pauseNodeAccessWake(a)
 			if a.Probes == nil {
 				t.Fatal("ProbeService missing")
 			}
@@ -757,6 +775,7 @@ func TestNodeAccessProbeSlotsExcludeUnreferencedChains(t *testing.T) {
 			store.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierBad}
 			prober := newNodeFakeProber()
 			a, clock := newNodeProbeApp(t, store, prober, &fakeEngine{})
+			pauseNodeAccessWake(a)
 			tier := domain.NodeTierNormal
 			interval := domain.NodeChainTierInterval(tier)
 			tick := domain.NodeChainTierTick(tier)
@@ -1050,6 +1069,7 @@ func TestNodeChainTierProbeExcludesDisabledLandingBeforeCap(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			pauseNodeAccessWake(a)
 			tier := domain.NodeTierT2
 			interval := domain.NodeChainTierInterval(tier)
 			tick := domain.NodeChainTierTick(tier)

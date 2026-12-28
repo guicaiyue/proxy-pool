@@ -1,4 +1,12 @@
-import { useId, useState, type FormEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from 'react';
 import {
   useMutation,
   useQueries,
@@ -8,7 +16,9 @@ import {
 } from '@tanstack/react-query';
 import { Button, Badge, ErrorBanner } from './ui';
 import { useEscapeKey } from './useEscapeKey';
+import { useCancelAbandonedRead } from './useCancelAbandonedRead';
 import {
+  AccountDetailRevisionMismatchError,
   PORT_QUERY_KEYS,
   accountQueryOptions,
   accountsQueryOptions,
@@ -342,6 +352,10 @@ function AccountForm({
   accounts,
   onSaved,
   onCancel,
+  onDirtyChange,
+  outdated,
+  onReloadLatest,
+  onRefreshLatest,
 }: {
   entry: Entry;
   account: Account | null;
@@ -353,6 +367,10 @@ function AccountForm({
   accounts: Account[];
   onSaved: (saved: Account, created: boolean, autoAssigned: boolean) => void;
   onCancel: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
+  outdated?: boolean;
+  onReloadLatest?: () => void;
+  onRefreshLatest?: () => void;
 }) {
   const queryClient = useQueryClient();
   const idPrefix = useId();
@@ -363,6 +381,25 @@ function AccountForm({
   );
   const [fieldError, setFieldError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const initial = useRef({
+    username: account?.username ?? '',
+    enabled: account?.enabled ?? true,
+    nodeKey:
+      account?.target?.kind === 'node' ? account.target.node_key ?? '' : '',
+  });
+  const baseRevision = useRef(account?.revision ?? '');
+
+  // A draft belongs to the revision it started from. If the list moves to a
+  // newer revision while the user is typing, keep the draft and its original
+  // If-Match value; saving then fails the same way any other concurrent write
+  // does instead of silently rebasing the draft onto the new row.
+  useEffect(() => {
+    const changed =
+      username !== initial.current.username ||
+      enabled !== initial.current.enabled ||
+      nodeKey !== initial.current.nodeKey;
+    onDirtyChange?.(changed);
+  }, [username, enabled, nodeKey, onDirtyChange]);
 
   const mutation = useMutation({
     mutationFn: (payload: AccountSubmit) => {
@@ -376,7 +413,7 @@ function AccountForm({
               ? { target: payload.target }
               : {}),
         };
-        return patchAccount(entry.id, account.id, account.revision, patch);
+        return patchAccount(entry.id, account.id, baseRevision.current, patch);
       }
       const body: AccountCreate = {
         username: payload.username,
@@ -412,8 +449,7 @@ function AccountForm({
     account?.target?.kind === 'chain'
       ? (account.target.chain_id ?? null)
       : null;
-  const isCustomSpecify =
-    entry.mode === 'specify' && (entry.system_slot ?? '') === '';
+  const isSpecify = entry.mode === 'specify';
   const nodeIndexQuery = useQuery({
     ...nodeIndexQueryOptions,
     enabled: entry.mode === 'specify',
@@ -438,12 +474,12 @@ function AccountForm({
   // rebind: the form submits the unchanged node key, and the server skips
   // admission for an unchanged target. Only changing the target is re-checked.
   const currentTargetOutsideCandidates =
-    isCustomSpecify &&
+    isSpecify &&
     currentTargetKey !== '' &&
     admittedCandidates != null &&
     !admittedCandidates.has(currentTargetKey);
   const noAdmittedCandidates =
-    isCustomSpecify &&
+    isSpecify &&
     admittedCandidates != null &&
     admittedCandidates.size === 0;
 
@@ -527,6 +563,29 @@ function AccountForm({
       aria-label={title}
     >
       <h3 className="text-sm font-semibold">{title}</h3>
+      {outdated ? (
+        <div
+          role="status"
+          className="space-y-2 rounded-md border border-warning/40 bg-warning/10 p-3 text-xs text-warning"
+        >
+          <p>
+            账号已在别处更新。当前草稿仍基于旧版本，保存会按并发写入冲突处理，
+            不会覆盖新版本。
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              type="button"
+              onClick={onReloadLatest ?? onRefreshLatest}
+              disabled={saving}
+            >
+              {onReloadLatest ? '丢弃草稿并加载最新详情' : '重试加载最新详情'}
+            </Button>
+            <Button type="button" onClick={onCancel} disabled={saving}>
+              退出编辑
+            </Button>
+          </div>
+        </div>
+      ) : null}
       <div className="grid gap-3 sm:grid-cols-[1fr_auto]">
         <div>
           <label htmlFor={`${idPrefix}-username`} className={LABEL_CLASS}>
@@ -581,12 +640,10 @@ function AccountForm({
             value={nodeKey}
             onChange={setNodeKey}
             nodesLoading={nodesLoading}
-            loadingLabel={isCustomSpecify ? '候选节点加载中…' : undefined}
-            emptyLabel={
-              isCustomSpecify ? '本端口暂无准入候选节点' : undefined
-            }
-            disabled={isCustomSpecify && nodesError != null}
-            disabledLabel={isCustomSpecify ? '候选节点不可用' : undefined}
+            loadingLabel={isSpecify ? '候选节点加载中…' : undefined}
+            emptyLabel={isSpecify ? '本端口暂无准入候选节点' : undefined}
+            disabled={isSpecify && nodesError != null}
+            disabledLabel={isSpecify ? '候选节点不可用' : undefined}
             fallbackSelectedLabel={
               currentTargetFallbackLabel && nodeKey === currentTargetKey
                 ? currentTargetFallbackLabel
@@ -611,7 +668,7 @@ function AccountForm({
           ) : null}
           {nodesError ? (
             <p className="text-xs text-danger">
-              {isCustomSpecify ? '准入候选加载失败' : '节点列表加载失败'}：{nodesError}
+              {isSpecify ? '准入候选加载失败' : '节点列表加载失败'}：{nodesError}
             </p>
           ) : null}
         </fieldset>
@@ -659,6 +716,7 @@ function AccountForm({
 function AccountEditPanel({
   entry,
   account,
+  expectedRevision,
   nodes,
   nodesLoading,
   nodesError,
@@ -670,6 +728,7 @@ function AccountEditPanel({
 }: {
   entry: Entry;
   account: Account;
+  expectedRevision: string;
   nodes: PickerNode[];
   nodesLoading: boolean;
   nodesError: string | null;
@@ -679,27 +738,108 @@ function AccountEditPanel({
   onSaved: (saved: Account, created: boolean, autoAssigned: boolean) => void;
   onCancel: () => void;
 }) {
-  const detailQuery = useQuery(accountQueryOptions(entry.id, account.id));
+  const queryClient = useQueryClient();
+  const detailQuery = useQuery(
+    accountQueryOptions(entry.id, account.id, expectedRevision),
+  );
+  useCancelAbandonedRead(PORT_QUERY_KEYS.account(entry.id, account.id));
+  const detail = detailQuery.data;
+  const matchedDetail =
+    detail != null && detail.revision === expectedRevision ? detail : null;
+  const detailMatchesList = matchedDetail != null;
+  const [frozenAccount, setFrozenAccount] = useState<Account | null>(null);
+  const dirty = frozenAccount != null;
+  const dirtyRef = useRef(false);
+  const lastRevision = useRef(expectedRevision);
+  const displayedAccount = frozenAccount ?? matchedDetail;
+  const conflictError =
+    detailQuery.error instanceof AccountDetailRevisionMismatchError;
 
-  if (detailQuery.isPending) {
+  const handleDirtyChange = useCallback(
+    (next: boolean) => {
+      dirtyRef.current = next;
+      setFrozenAccount((previous) => {
+        if (!next) return null;
+        return previous ?? displayedAccount ?? null;
+      });
+    },
+    [displayedAccount],
+  );
+
+  // The query key is shared across revisions; a list refresh that advances the
+  // row must explicitly re-read the detail for the new expected revision.
+  useLayoutEffect(() => {
+    if (lastRevision.current === expectedRevision) return;
+    lastRevision.current = expectedRevision;
+    // With no detail cached there is nothing to invalidate yet; keep the
+    // explicit retry path instead of firing another request the user did not
+    // ask for. A cached detail, by contrast, is known stale and must be
+    // replaced as soon as the list names the new revision. Fetch with the new
+    // revision explicitly: the observer's refetch closure can still carry the
+    // previous expected revision during the layout-effect commit.
+    if (detail == null) return;
+    void queryClient
+      .fetchQuery(accountQueryOptions(entry.id, account.id, expectedRevision))
+      .catch(() => undefined);
+  }, [account.id, detail, entry.id, expectedRevision, queryClient]);
+
+  const showForm =
+    displayedAccount != null && !(conflictError && !dirty);
+  const outdated =
+    showForm &&
+    (displayedAccount.revision !== expectedRevision || conflictError);
+
+  function retryConflict(): void {
+    void queryClient
+      .fetchQuery(accountQueryOptions(entry.id, account.id, expectedRevision))
+      .catch(() => undefined);
+  }
+
+  function reloadLatest(): void {
+    if (!matchedDetail) {
+      retryConflict();
+      return;
+    }
+    dirtyRef.current = false;
+    setFrozenAccount(null);
+  }
+
+  if (showForm) {
     return (
-      <p
-        role="status"
-        className="rounded-md border border-border p-3 text-sm text-text-muted"
-      >
-        账号 {account.username} 加载中…
-      </p>
+      <AccountForm
+        key={`edit-${displayedAccount.id}-${displayedAccount.revision}`}
+        entry={entry}
+        account={displayedAccount}
+        nodes={nodes}
+        nodesLoading={nodesLoading}
+        nodesError={nodesError}
+        admittedCandidates={admittedCandidates}
+        candidateByNode={candidateByNode}
+        accounts={accounts}
+        onSaved={onSaved}
+        onCancel={onCancel}
+        onDirtyChange={handleDirtyChange}
+        outdated={outdated}
+        onReloadLatest={
+          matchedDetail != null ? reloadLatest : undefined
+        }
+        onRefreshLatest={retryConflict}
+      />
     );
   }
 
-  if (detailQuery.isError) {
+  const revisionMismatch =
+    detailQuery.error instanceof AccountDetailRevisionMismatchError ||
+    (detail != null && !detailMatchesList);
+
+  if (detailQuery.isError && !revisionMismatch) {
     return (
       <div className="space-y-2">
         <ErrorBanner
           message={`账号加载失败：${apiErrorMessage(detailQuery.error)}`}
         />
         <div className="flex justify-end gap-2">
-          <Button onClick={() => void detailQuery.refetch()}>重试</Button>
+          <Button onClick={retryConflict}>重试</Button>
           <Button onClick={onCancel}>取消</Button>
         </div>
       </div>
@@ -707,19 +847,22 @@ function AccountEditPanel({
   }
 
   return (
-    <AccountForm
-      key={`edit-${detailQuery.data.id}-${detailQuery.data.revision}`}
-      entry={entry}
-      account={detailQuery.data}
-      nodes={nodes}
-      nodesLoading={nodesLoading}
-      nodesError={nodesError}
-      admittedCandidates={admittedCandidates}
-      candidateByNode={candidateByNode}
-      accounts={accounts}
-      onSaved={onSaved}
-      onCancel={onCancel}
-    />
+    <div
+      role="status"
+      className="space-y-2 rounded-md border border-border p-3 text-sm text-text-muted"
+    >
+      <p>
+        {revisionMismatch
+          ? `账号 ${account.username} 已更新，正在加载最新详情…`
+          : `账号 ${account.username} 加载中…`}
+      </p>
+      {detailQuery.isFetching ? null : (
+        <Button onClick={retryConflict}>重试</Button>
+      )}
+      <div className="flex justify-end">
+        <Button onClick={onCancel}>取消</Button>
+      </div>
+    </div>
   );
 }
 
@@ -751,6 +894,11 @@ export function AccountsDrawer({
     ...snapshotQueryOptions,
     enabled: entry.mode === 'specify',
   });
+  // Opening and closing the drawer must not leave a first read in flight that
+  // a later mount would join after an off-page failover switch (the candidate
+  // query is shared with the candidates drawer and stays alive for it).
+  useCancelAbandonedRead(PORT_QUERY_KEYS.accounts(entry.id));
+  useCancelAbandonedRead(PORT_QUERY_KEYS.candidates(entry.id));
 
   const accounts = accountsQuery.data ?? [];
   const chains = chainsQuery.data ?? [];
@@ -758,27 +906,19 @@ export function AccountsDrawer({
   const candidateByNode = new Map(
     (candidatesQuery.data?.items ?? []).map((row) => [row.node_key, row]),
   );
-  const isCustomSpecify =
-    entry.mode === 'specify' && (entry.system_slot ?? '') === '';
+  const isSpecify = entry.mode === 'specify';
   const admittedCandidates =
-    isCustomSpecify && candidatesQuery.isSuccess ? candidateByNode : undefined;
-  // Custom specify ports can only offer admitted candidates; system specify
-  // ports keep the global snapshot picker.
-  const nodes: PickerNode[] = isCustomSpecify
-    ? candidatesQuery.isSuccess
-      ? (candidatesQuery.data?.items ?? []).map(candidatePickerNode)
-      : []
-    : snapshotNodes;
-  const pickerLoading = isCustomSpecify
-    ? candidatesQuery.isPending
-    : snapshotQuery.isPending;
-  const pickerError = isCustomSpecify
-    ? candidatesQuery.isError
-      ? apiErrorMessage(candidatesQuery.error)
-      : null
-    : snapshotQuery.isError
-      ? apiErrorMessage(snapshotQuery.error)
-      : null;
+    isSpecify && candidatesQuery.isSuccess ? candidateByNode : undefined;
+  // Both custom and system specify ports pick targets from the preview pool
+  // (GET /entries/{id}/candidates), never from the global /snapshot list: only
+  // genuinely available targets may be offered.
+  const nodes: PickerNode[] = candidatesQuery.isSuccess
+    ? (candidatesQuery.data?.items ?? []).map(candidatePickerNode)
+    : [];
+  const pickerLoading = candidatesQuery.isPending;
+  const pickerError = candidatesQuery.isError
+    ? apiErrorMessage(candidatesQuery.error)
+    : null;
   const nodeNames = new Map(
     snapshotNodes.map((node) => [node.key, node.name]),
   );
@@ -1035,18 +1175,21 @@ export function AccountsDrawer({
 
           <ul className="space-y-2">
             {accounts.map((account) => {
-              const editing =
+              const editingAccount =
                 formState?.mode === 'edit' &&
-                formState.account.id === account.id;
+                formState.account.id === account.id
+                  ? account
+                  : null;
               // The edit form replaces its own row: the reaction to a tap on
               // 编辑 then appears exactly where the user looked, instead of at
               // the top of a drawer that may be scrolled away from it.
-              if (editing) {
+              if (editingAccount) {
                 return (
                   <li key={account.id}>
                     <AccountEditPanel
                       entry={entry}
                       account={account}
+                      expectedRevision={editingAccount.revision}
                       nodes={nodes}
                       nodesLoading={pickerLoading}
                       nodesError={pickerError}

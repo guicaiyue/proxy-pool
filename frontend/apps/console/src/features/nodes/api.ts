@@ -23,6 +23,7 @@ export type ReachabilityCheckRequest = components['schemas']['ReachabilityCheckR
 export type NodeAccessView = components['schemas']['NodeAccessView'];
 export type NodeAccessPath = components['schemas']['NodeAccessPath'];
 export type NodeAccessCandidate = components['schemas']['NodeAccessCandidate'];
+export type NodeAccessSummary = components['schemas']['NodeAccessSummary'];
 
 /** PATCH requires the opaque revision quoted per the API contract. */
 export function quoteRevision(revision: string): string {
@@ -175,6 +176,22 @@ export async function fetchNodeAccess(key: string, signal?: AbortSignal): Promis
   const result = await apiClient.raw.GET('/api/v1/nodes/{key}/access', {
     params: { path: { key } },
     signal,
+  });
+  return apiClient.unwrap(result);
+}
+
+/**
+ * Explicit "measure the path now" action (202 + pollable operation). The
+ * operation result carries `{node_key, created, managed, probed,
+ * waiting_reason, view}`; the UI polls the shared operation detail and then
+ * re-reads the access view. Never changes account, port or chain config.
+ */
+export async function measureNodeAccess(key: string): Promise<Operation> {
+  const result = await apiClient.raw.POST('/api/v1/nodes/{key}/access/measure', {
+    params: {
+      path: { key },
+      header: { 'Idempotency-Key': idempotencyKey() },
+    },
   });
   return apiClient.unwrap(result);
 }

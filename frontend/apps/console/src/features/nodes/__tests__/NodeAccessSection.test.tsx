@@ -9,7 +9,7 @@ import { streamManager, type SseEvent } from '../../../shared/realtime';
 import { server } from '../../../shared/test-utils/server';
 import type { NodeRow } from '../model';
 import { NodeAccessSection } from '../components/NodeAccessSection';
-import { nodeAccessQueryOptions } from '../queries';
+import { nodeAccessQueryOptions, nodeQueryKeys } from '../queries';
 import { useNodeRealtime } from '../realtime';
 
 type NodeAccessView = components['schemas']['NodeAccessView'];
@@ -17,6 +17,7 @@ type NodeAccessPath = components['schemas']['NodeAccessPath'];
 type NodeAccessCandidate = components['schemas']['NodeAccessCandidate'];
 type NodeAccessHealth = NodeAccessCandidate['health'];
 type Problem = components['schemas']['Problem'];
+type Operation = components['schemas']['Operation'];
 
 const CHECKED = '2026-12-18T05:00:00.000Z';
 const LANDING = 'nk_landing';
@@ -71,6 +72,7 @@ function makeNode(overrides: Partial<NodeRow> = {}): NodeRow {
       cooldown_until: null,
     },
     profile: null,
+    access: null,
     ...overrides,
   };
 }
@@ -226,6 +228,29 @@ function viewFixture(overrides: Partial<NodeAccessView> = {}): NodeAccessView {
     gain_percent: 85.7,
     candidates: candidatesFixture(),
     measured_at: CHECKED,
+    stale: false,
+    waiting_reason: null,
+    waiting_detail: '',
+    last_attempt_at: null,
+    queued_count: 0,
+    untested_count: 0,
+    transit_best_ms: null,
+    transit_measured: 0,
+    ...overrides,
+  };
+}
+
+function operationFixture(overrides: Partial<Operation> = {}): Operation {
+  return {
+    id: 'op-access-measure-1',
+    kind: 'node.access_measure',
+    state: 'running',
+    progress: { done: 0, total: 1 },
+    result: null,
+    error: null,
+    created_at: CHECKED,
+    started_at: CHECKED,
+    finished_at: null,
     ...overrides,
   };
 }
@@ -715,6 +740,76 @@ describe('NodeAccessSection', () => {
   });
 });
 
+describe('NodeAccessSection freshness and waiting details', () => {
+  it('shows stale invalidation, waiting reason/detail, queue counts and informational transit best without an old gain', async () => {
+    installAccess(
+      viewFixture({
+        stale: true,
+        waiting_reason: 'capacity',
+        waiting_detail: '受管链数量达到上限，等待下一轮名额',
+        last_attempt_at: '2026-12-18T04:30:00.000Z',
+        queued_count: 3,
+        untested_count: 2,
+        transit_best_ms: 35,
+        transit_measured: 2,
+        gain_ms: 120,
+        gain_percent: 60,
+      }),
+    );
+    renderSection();
+
+    expect(await screen.findByTestId('node-access-stale')).toHaveTextContent(
+      '上次测量结果已失效',
+    );
+    const waiting = screen.getByTestId('node-access-waiting');
+    expect(waiting).toHaveTextContent('受管链容量不足');
+    expect(waiting).toHaveTextContent('capacity');
+    expect(waiting).toHaveTextContent('受管链数量达到上限，等待下一轮名额');
+    expect(screen.getByTestId('node-access-queued-count')).toHaveTextContent('3');
+    expect(screen.getByTestId('node-access-untested-count')).toHaveTextContent('2');
+    expect(screen.getByTestId('node-access-last-attempt')).toHaveTextContent(
+      formatTimestamp('2026-12-18T04:30:00.000Z'),
+    );
+    expect(screen.getByTestId('node-access-transit-best')).toHaveTextContent(
+      '35 ms（已测 2 条中转候选）',
+    );
+    expect(screen.getByTestId('node-access-transit-best').parentElement).toHaveTextContent(
+      '仅信息展示，不构成收益或准入',
+    );
+    // The stale gain is not presented as a current saving.
+    expect(screen.getByTestId('node-access-gain')).toHaveTextContent(
+      '上次结果已失效，重测后重新计算',
+    );
+    expect(screen.getByTestId('node-access-gain')).not.toHaveTextContent('节省');
+  });
+
+  it('shows a transit best sample for information only and never as a gain when unmeasured', async () => {
+    installAccess(
+      viewFixture({
+        state: 'unmeasured',
+        reason_code: 'direct_unmeasured',
+        current: null,
+        direct: null,
+        gain_ms: null,
+        gain_percent: null,
+        candidates: [],
+        measured_at: null,
+        transit_best_ms: 25,
+        transit_measured: 1,
+      }),
+    );
+    renderSection();
+
+    expect(
+      await screen.findByTestId('node-access-transit-best'),
+    ).toHaveTextContent('25 ms（已测 1 条中转候选）');
+    expect(screen.getByTestId('node-access-gain')).toHaveTextContent('暂无可比数据');
+    expect(screen.getByTestId('node-access-gain')).not.toHaveTextContent('节省');
+    expect(screen.getByTestId('node-access-gain')).not.toHaveTextContent('25 ms');
+    expect(screen.getByTestId('node-access-measured-at')).toHaveTextContent('未测');
+  });
+});
+
 describe('NodeAccessSection reason_code labels', () => {
   const reasonCases: Array<[NodeAccessView['reason_code'], string]> = [
     ['transit_faster', '中转快于直连，已切换到中转路径'],
@@ -731,12 +826,183 @@ describe('NodeAccessSection reason_code labels', () => {
     ['cap_exceeded', '受管自动优化链数量已达上限，暂保持直连'],
     ['budget_exhausted', '中转出站预算不足，暂保持直连'],
     ['disabled', '节点已停用，不参与自动路径优化'],
+    ['direct_within_limit', '直连已满足所有匹配端口的延迟上限，无需探索中转'],
+    ['queued', '已进入后台探索队列，等待测量名额'],
+    ['backoff', '中转探索处于无收益退避期，暂时保持当前路径'],
+    ['no_source', '节点没有可用来源或配置无效，不参与自动路径探索'],
   ];
 
   it.each(reasonCases)('maps %s to a Chinese explanation', async (code, label) => {
     installAccess(viewFixture({ reason_code: code }));
     renderSection();
     expect(await screen.findByTestId('node-access-reason')).toHaveTextContent(label);
+  });
+});
+
+describe('NodeAccessSection measure action', () => {
+  it('submits a measure operation, polls it and refreshes access, status/list and candidate views', async () => {
+    let accessCalls = 0;
+    let statusCalls = 0;
+    let listCalls = 0;
+    let chainCandidateCalls = 0;
+    let portCandidateCalls = 0;
+    let postedKey: string | null = null;
+    let idempotencyHeader: string | null = null;
+    server.use(
+      mockHttp.get('/api/v1/nodes/{key}/access', ({ params, response }) => {
+        accessCalls += 1;
+        if (params.key !== LANDING) return response(404).json(notFoundProblem);
+        return response(200).json(
+          accessCalls === 1
+            ? viewFixture({
+                state: 'unmeasured',
+                reason_code: 'direct_unmeasured',
+                detail: '尚未测量路径',
+                candidates: [],
+                current: null,
+                direct: null,
+                gain_ms: null,
+                gain_percent: null,
+                measured_at: null,
+              })
+            : viewFixture(),
+        );
+      }),
+      mockHttp.post(
+        '/api/v1/nodes/{key}/access/measure',
+        ({ request, params, response }) => {
+          postedKey = params.key;
+          idempotencyHeader = request.headers.get('Idempotency-Key');
+          return response(202).json(
+            operationFixture({
+              id: 'op-access-measure-1',
+              state: 'running',
+            }),
+            { headers: { Location: '/api/v1/operations/op-access-measure-1' } },
+          );
+        },
+      ),
+      mockHttp.get('/api/v1/operations/{id}', ({ params, response }) => {
+        if (params.id !== 'op-access-measure-1') {
+          return response(404).json(notFoundProblem);
+        }
+        return response(200).json(
+          operationFixture({
+            id: 'op-access-measure-1',
+            state: 'succeeded',
+            progress: { done: 1, total: 1 },
+            result: {
+              node_key: LANDING,
+              created: true,
+              managed: true,
+              probed: true,
+              waiting_reason: null,
+            },
+            finished_at: CHECKED,
+          }),
+        );
+      }),
+    );
+    function MeasureDependentsProbe() {
+      useQuery({
+        queryKey: nodeQueryKeys.list,
+        queryFn: async () => {
+          listCalls += 1;
+          return null;
+        },
+      });
+      useQuery({
+        queryKey: nodeQueryKeys.status,
+        queryFn: async () => {
+          statusCalls += 1;
+          return null;
+        },
+      });
+      useQuery({
+        queryKey: ['nodes', 'chain-candidates', 9],
+        queryFn: async () => {
+          chainCandidateCalls += 1;
+          return null;
+        },
+      });
+      useQuery({
+        queryKey: ['ports', 'entry-candidates', 'specify', 1],
+        queryFn: async () => {
+          portCandidateCalls += 1;
+          return null;
+        },
+      });
+      return null;
+    }
+
+    const user = userEvent.setup();
+    render(
+      <QueryClientProvider client={makeClient()}>
+        <NodeAccessSection node={makeNode()} />
+        <MeasureDependentsProbe />
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByTestId('node-access-state')).toHaveTextContent('未测');
+    await waitFor(() => {
+      expect(listCalls).toBe(1);
+      expect(statusCalls).toBe(1);
+      expect(chainCandidateCalls).toBe(1);
+      expect(portCandidateCalls).toBe(1);
+    });
+
+    await user.click(screen.getByRole('button', { name: '立即测路径' }));
+    await waitFor(() => expect(postedKey).toBe(LANDING));
+    expect(idempotencyHeader).toBeTruthy();
+
+    expect(await screen.findByTestId('node-access-state')).toHaveTextContent(
+      '已优化',
+    );
+    expect(screen.getByTestId('node-access-measure-notice')).toHaveTextContent(
+      '测路径已完成，已刷新当前路径测量。',
+    );
+    await waitFor(() => {
+      expect(accessCalls).toBe(2);
+      expect(statusCalls).toBe(2);
+      expect(listCalls).toBe(2);
+      expect(chainCandidateCalls).toBe(2);
+      expect(portCandidateCalls).toBe(2);
+    });
+  });
+
+  it('reports a failed measure operation without refreshing the access view', async () => {
+    let accessCalls = 0;
+    server.use(
+      mockHttp.get('/api/v1/nodes/{key}/access', ({ response }) => {
+        accessCalls += 1;
+        return response(200).json(viewFixture());
+      }),
+      mockHttp.post('/api/v1/nodes/{key}/access/measure', ({ response }) =>
+        response(202).json(
+          operationFixture({ id: 'op-access-measure-fail', state: 'running' }),
+        ),
+      ),
+      mockHttp.get('/api/v1/operations/{id}', ({ response }) =>
+        response(200).json(
+          operationFixture({
+            id: 'op-access-measure-fail',
+            state: 'failed',
+            error: { code: 'internal', detail: 'measurement backend rejected' },
+            finished_at: CHECKED,
+          }),
+        ),
+      ),
+    );
+    const user = userEvent.setup();
+    renderSection();
+    expect(await screen.findByTestId('node-access-state')).toHaveTextContent('已优化');
+
+    await user.click(screen.getByRole('button', { name: '立即测路径' }));
+    await waitFor(() =>
+      expect(screen.getByTestId('node-access-measure-notice')).toHaveTextContent(
+        '测路径失败：measurement backend rejected',
+      ),
+    );
+    expect(accessCalls).toBe(1);
   });
 });
 
@@ -809,6 +1075,49 @@ describe('node access realtime invalidation', () => {
     await waitFor(() => {
       expect(gets[LANDING]).toBe(4);
       expect(gets[OTHER]).toBe(4);
+    });
+  });
+
+  it('refreshes the measured landing on node.access_measured and all access views on engine.rebuilt', async () => {
+    const gets: Record<string, number> = { [LANDING]: 0, [OTHER]: 0 };
+    server.use(
+      mockHttp.get('/api/v1/nodes/{key}/access', ({ params, response }) => {
+        gets[params.key] = (gets[params.key] ?? 0) + 1;
+        return response(200).json(viewFixture({ node_key: params.key }));
+      }),
+    );
+    const send = captureStreamEvents();
+    render(
+      <QueryClientProvider client={makeClient()}>
+        <AccessHarness keys={[LANDING, OTHER]} />
+      </QueryClientProvider>,
+    );
+    await waitFor(() => {
+      expect(gets[LANDING]).toBe(1);
+      expect(gets[OTHER]).toBe(1);
+    });
+
+    send(
+      sseEvent('node.access_measured', {
+        chain_id: 9,
+        node_key: OTHER,
+        managed: true,
+        candidates_updated_at: CHECKED,
+      }),
+    );
+    await waitFor(() => expect(gets[OTHER]).toBe(2));
+    expect(gets[LANDING]).toBe(1);
+
+    send(
+      sseEvent('engine.rebuilt', {
+        hash: 'hash-2',
+        generation: 2,
+        outbounds: 4,
+      }),
+    );
+    await waitFor(() => {
+      expect(gets[LANDING]).toBe(2);
+      expect(gets[OTHER]).toBe(3);
     });
   });
 

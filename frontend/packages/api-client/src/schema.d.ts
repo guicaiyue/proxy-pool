@@ -519,6 +519,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/nodes/{key}/access/measure": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                key: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Raise one landing's automatic path discovery priority and measure now
+         * @description Explicit manual "measure now" action. Raises this landing's priority in the same background discovery queue (clearing a no-benefit backoff), runs one reconcile pass and, when a managed chain is available, runs the existing single-chain probe once. It changes no account, port or chain configuration and never runs inside a dial request. Returns 202 with an operation; the operation result carries node_key, created, managed, probed, waiting_reason and the refreshed NodeAccessView. If no capacity is available the landing keeps its boosted queue position and waiting_reason explains the capacity/budget wait.
+         */
+        post: operations["measureNodeAccess"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/nodes/{key}/reachability": {
         parameters: {
             query?: never;
@@ -1272,6 +1294,11 @@ export interface components {
              * @description Effective path latency a new connection would use (the managed path's sample when one is selected, else the direct route); null when unknown or stale.
              */
             latency_ms: number | null;
+            /**
+             * @description Effective path type behind latency_ms: direct, transit (a managed transit prefix to the fixed landing), or unknown when no path state is known. Never inferred from the latency value.
+             * @enum {string}
+             */
+            path_type: "direct" | "transit" | "unknown";
             health_state: components["schemas"]["HealthState"];
             /** Format: date-time */
             checked_at: string | null;
@@ -1343,6 +1370,12 @@ export interface components {
             known_exit_count: number;
             /** @description Number of candidates whose exit IP is still unknown. */
             unknown_exit_count: number;
+            /** @description Nodes that satisfy the durable filter axes (protocol, country, IP family, sources, tags, quality tiers), have a present source, a known usable effective path and (when checked) an active outbound. Excludes the latency gate and required-service evidence, so eligible_count = admitted + to_explore_count + over_limit_count + service-pending nodes with a fresh in-limit path. */
+            eligible_count: number;
+            /** @description Subset of eligible_count whose effective path has no fresh latency sample yet (including paths waiting for background discovery). */
+            to_explore_count: number;
+            /** @description Subset of eligible_count with a fresh effective latency above max_latency_ms (still waiting for a faster measured path). */
+            over_limit_count: number;
             /** @description Account impact preview for a custom-port specify entry when failover is enabled; null for other entries or when failover is disabled. */
             failover_preview?: components["schemas"]["EntryFailoverPreview"] | null;
         };
@@ -1581,10 +1614,10 @@ export interface components {
              */
             state: "optimized" | "direct" | "unmeasured" | "unavailable" | "disabled";
             /**
-             * @description Why the view is in its state: transit_faster / direct_unavailable (optimized through transit), direct_faster / direct_unmeasured / transit_unmeasured / within_tolerance_or_dwell (direct or transit kept), pending_engine (engine build or candidate outbound tags not ready), not_demanded (no managed chain and no demand), no_candidates, cap_exceeded / budget_exhausted (managed-chain cap or shared outbound budget), landing_unavailable / no_usable_path (unavailable), disabled.
+             * @description Why the view is in its state: transit_faster / direct_unavailable (optimized through transit), direct_faster / direct_unmeasured / transit_unmeasured / within_tolerance_or_dwell (direct or transit kept), pending_engine (engine build or candidate outbound tags not ready), direct_within_limit (fresh direct baseline already meets every matching port's latency limit, so no exploration wait is needed), queued (eligible and queued for a discovery slot), backoff (no-benefit exploration backoff), no_source (no present source or invalid config, excluded from discovery), not_demanded (legacy reason, no longer emitted for eligible nodes), no_candidates, cap_exceeded / budget_exhausted (managed-chain cap or shared outbound budget), landing_unavailable / no_usable_path (unavailable), disabled.
              * @enum {string}
              */
-            reason_code: "transit_faster" | "direct_faster" | "direct_unmeasured" | "transit_unmeasured" | "within_tolerance_or_dwell" | "direct_unavailable" | "landing_unavailable" | "no_usable_path" | "pending_engine" | "not_demanded" | "no_candidates" | "cap_exceeded" | "budget_exhausted" | "disabled";
+            reason_code: "transit_faster" | "direct_faster" | "direct_unmeasured" | "transit_unmeasured" | "within_tolerance_or_dwell" | "direct_unavailable" | "landing_unavailable" | "no_usable_path" | "pending_engine" | "not_demanded" | "no_candidates" | "cap_exceeded" | "budget_exhausted" | "disabled" | "direct_within_limit" | "queued" | "backoff" | "no_source";
             /** @description Human-readable Chinese explanation of the state and reason. */
             detail?: string;
             /** @description True when the landing is demanded by an enabled specify account node target or recently used by ordinary entry traffic. */
@@ -1612,6 +1645,31 @@ export interface components {
              * @description When the current path was last measured.
              */
             measured_at?: string | null;
+            /** @description True when at least one current/direct/transit candidate sample is aged past the chain validity window (or already marked stale), so the last displayed result is no longer valid evidence. */
+            stale: boolean;
+            /**
+             * @description Why the landing is waiting instead of settled: capacity / budget (the managed-chain cap or shared outbound budget has no rotatable slot), backoff (no-benefit dwell finished), measurement (waiting for candidate probes or a stale/direct sample refresh), dwell (faster transit exists but selection keeps the current path), pending_engine (engine build/tags not ready), no_source (excluded from discovery), queued (queued for the next rotation). Null/omitted when the current result is settled.
+             * @enum {string|null}
+             */
+            waiting_reason?: "capacity" | "budget" | "backoff" | "measurement" | "dwell" | "pending_engine" | "no_source" | "queued" | null;
+            /** @description Human-readable Chinese explanation of waiting_reason. */
+            waiting_detail?: string;
+            /**
+             * Format: date-time
+             * @description When this landing last entered a managed discovery batch (or the chain candidates were last refreshed when no attempt is recorded).
+             */
+            last_attempt_at?: string | null;
+            /** @description Eligible landings currently without a kept managed chain and not in backoff (the global rotation queue size, including this landing when waiting). */
+            queued_count: number;
+            /** @description Active candidates of this landing's managed chain that have no sample yet (or 0 when no chain exists). */
+            untested_count: number;
+            /**
+             * Format: int64
+             * @description Fastest fresh transit candidate sample in milliseconds, shown for information only. It never grants admission or gain without a fresh effective-path selection.
+             */
+            transit_best_ms?: number | null;
+            /** @description Number of transit candidates with a fresh sample. */
+            transit_measured: number;
         };
         NodeAccessPath: {
             path_key: string;
@@ -1931,6 +1989,30 @@ export interface components {
             node_key: string;
             health: components["schemas"]["Health"];
             profile: components["schemas"]["NodeProfile"] | null;
+            access?: components["schemas"]["NodeAccessSummary"] | null;
+        };
+        NodeAccessSummary: {
+            /**
+             * @description Effective path type a new connection would use: direct, transit (a managed transit prefix to the fixed landing), or unknown when no effective path state is published yet.
+             * @enum {string}
+             */
+            path_type: "direct" | "transit" | "unknown";
+            /**
+             * Format: int64
+             * @description Effective-path latency when a fresh sample exists; null when unknown or stale. health.latency_ms remains the direct baseline.
+             */
+            effective_latency_ms?: number | null;
+            /** @description True when effective_latency_ms is a fresh usable sample. */
+            latency_fresh: boolean;
+            /** @description True when the effective path is known and usable for a new connection. */
+            usable: boolean;
+            /** @description True when the effective path is a managed node-access path. */
+            managed: boolean;
+            /**
+             * Format: date-time
+             * @description When the effective path sample was last measured.
+             */
+            checked_at?: string | null;
         };
         NodeStatusView: {
             revision: string;
@@ -3150,6 +3232,26 @@ export interface operations {
                     "application/json": components["schemas"]["NodeAccessView"];
                 };
             };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    measureNodeAccess: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Deduplicates long-running operations for 24h. */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            202: components["responses"]["AcceptedOperation"];
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
             500: components["responses"]["InternalError"];

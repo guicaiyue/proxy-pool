@@ -100,6 +100,14 @@ export const nodeAccessFixture: components['schemas']['NodeAccessView'] = {
   gain_percent: null,
   candidates: [],
   measured_at: null,
+  stale: false,
+  waiting_reason: null,
+  waiting_detail: '',
+  last_attempt_at: null,
+  queued_count: 0,
+  untested_count: 0,
+  transit_best_ms: null,
+  transit_measured: 0,
 };
 
 export const entryCandidateServiceFixture: components['schemas']['EntryCandidateService'] =
@@ -120,6 +128,7 @@ export const entryCandidateFixture: components['schemas']['EntryCandidate'] = {
   ip_family: 'v4',
   quality_tier: 1,
   latency_ms: 120,
+  path_type: 'direct',
   health_state: 'healthy',
   checked_at: '2026-12-21T00:00:00Z',
   exit_ip: '203.0.113.10',
@@ -192,8 +201,24 @@ export const entryCandidatesFixture: components['schemas']['EntryCandidates'] = 
   candidate_count: 0,
   known_exit_count: 0,
   unknown_exit_count: 0,
+  eligible_count: 0,
+  to_explore_count: 0,
+  over_limit_count: 0,
   failover_preview: null,
 };
+
+export const nodeAccessMeasureOperationFixture: components['schemas']['Operation'] =
+  {
+    id: 'op-node-access-measure',
+    kind: 'node.access_measure',
+    state: 'queued',
+    progress: { done: 0, total: 1 },
+    result: null,
+    error: null,
+    created_at: '2026-12-21T00:00:00Z',
+    started_at: null,
+    finished_at: null,
+  };
 
 export const fixtures = {
   session: sessionFixture,
@@ -202,6 +227,7 @@ export const fixtures = {
   chainCandidate: chainCandidateFixture,
   chainCandidateList: chainCandidateListFixture,
   nodeAccess: nodeAccessFixture,
+  nodeAccessMeasureOperation: nodeAccessMeasureOperationFixture,
   entryCandidate: entryCandidateFixture,
   entryCandidateService: entryCandidateServiceFixture,
   entryCandidates: entryCandidatesFixture,

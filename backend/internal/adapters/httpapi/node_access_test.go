@@ -67,6 +67,21 @@ func TestNodeAccessEndpointAndManagedChainAPI(t *testing.T) {
 	if gain < 239.9 || gain > 240.1 {
 		t.Fatalf("gain_ms = %v, want 240", gain)
 	}
+	// Discovery observability fields: a settled fresh transit path has no
+	// waiting reason and reports its best fresh transit measurement.
+	if view["stale"] != false || view["waiting_reason"] != nil || (view["waiting_detail"] != nil && view["waiting_detail"] != "") {
+		t.Fatalf("access waiting fields = stale %v waiting_reason %v waiting_detail %v, want false/nil/empty",
+			view["stale"], view["waiting_reason"], view["waiting_detail"])
+	}
+	if view["queued_count"] != float64(0) || view["untested_count"] != float64(0) {
+		t.Fatalf("access counts = queued %v untested %v, want 0/0", view["queued_count"], view["untested_count"])
+	}
+	if best := mustNumber(t, view["transit_best_ms"], "transit_best_ms"); best != 40 {
+		t.Fatalf("transit_best_ms = %v, want 40", best)
+	}
+	if measured := mustNumber(t, view["transit_measured"], "transit_measured"); measured != 1 {
+		t.Fatalf("transit_measured = %v, want 1", measured)
+	}
 	candidates, _ := view["candidates"].([]any)
 	if len(candidates) != 2 {
 		t.Fatalf("access candidates = %d, want 2", len(candidates))
@@ -168,6 +183,84 @@ func TestNodeAccessEndpointAndManagedChainAPI(t *testing.T) {
 	}, nil)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("POST entry referencing explicit chain = %d %s", resp.StatusCode, body)
+	}
+}
+
+// TestNodeAccessMeasureEndpoint covers POST /api/v1/nodes/{key}/access/measure:
+// unknown nodes are 404, a valid call runs an idempotent operation returning
+// the measure outcome plus the refreshed access view, and a node without a
+// managed chain reports its waiting reason instead of probing anything.
+func TestNodeAccessMeasureEndpoint(t *testing.T) {
+	env := newNodeChainEnv(t)
+	seedHealthyNode(env.store, "nk_l", "US")
+	seedHealthyNode(env.store, "nk_a", "JP")
+	now := env.clock.Now()
+	env.store.mu.Lock()
+	env.store.chains[1] = &fakeChain{chain: domain.Chain{
+		ID: 1, Name: "node-access:nk_l", Enabled: true, Mode: domain.ChainModeNode,
+		LandingNodeKey: "nk_l", MinHops: 1, MaxHops: 2, CandidateLimit: 4, Managed: true,
+	}, rev: 1}
+	env.store.candidates[1] = []domain.ChainCandidate{
+		{ID: 1, ChainID: 1, Slot: 0, Hops: []domain.NodeKey{"nk_l"}, PathKey: "nk_l", Active: true},
+		{ID: 2, ChainID: 1, Slot: 1, Hops: []domain.NodeKey{"nk_a", "nk_l"}, PathKey: "nk_a>nk_l", Active: true},
+	}
+	env.store.candidateHealth[1] = domain.PathHealthIndex{
+		"nk_l":      measuredHealth(280, now),
+		"nk_a>nk_l": measuredHealth(40, now),
+	}
+	env.store.mu.Unlock()
+
+	resp, body := env.do(http.MethodPost, "/api/v1/nodes/nk_missing/access/measure", nil,
+		map[string]string{"Idempotency-Key": "measure-missing"})
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("POST measure unknown node = %d %s, want 404", resp.StatusCode, body)
+	}
+
+	resp, body = env.do(http.MethodPost, "/api/v1/nodes/nk_l/access/measure", nil,
+		map[string]string{"Idempotency-Key": "measure-nk-l"})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST measure nk_l = %d %s, want 202", resp.StatusCode, body)
+	}
+	loc := resp.Header.Get("Location")
+	if loc == "" {
+		t.Fatalf("POST measure nk_l missing Location: %s", body)
+	}
+	op := pollNodeChainOperation(t, env, loc)
+	if op["kind"] != "node.access_measure" {
+		t.Fatalf("measure operation kind = %v, want node.access_measure", op["kind"])
+	}
+	if op["state"] != "succeeded" {
+		t.Fatalf("measure operation state = %v, want succeeded: %v", op["state"], op)
+	}
+	result := mustMap(t, op["result"], "measure result")
+	if result["node_key"] != "nk_l" || result["created"] != false || result["managed"] != true {
+		t.Fatalf("measure result = %v, want existing managed chain for nk_l", result)
+	}
+	view := mustMap(t, result["view"], "measure view")
+	if view["node_key"] != "nk_l" || view["managed"] != true || view["state"] != "optimized" {
+		t.Fatalf("measure view = %v, want managed optimized nk_l", view)
+	}
+	if chainID := mustNumber(t, view["chain_id"], "view.chain_id"); chainID != 1 {
+		t.Fatalf("measure view chain_id = %v, want 1", chainID)
+	}
+
+	// nk_a has no managed chain and no source: the operation still succeeds and
+	// reports the waiting reason instead of pretending a path was measured.
+	resp, body = env.do(http.MethodPost, "/api/v1/nodes/nk_a/access/measure", nil,
+		map[string]string{"Idempotency-Key": "measure-nk-a"})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST measure nk_a = %d %s, want 202", resp.StatusCode, body)
+	}
+	op = pollNodeChainOperation(t, env, resp.Header.Get("Location"))
+	if op["state"] != "succeeded" {
+		t.Fatalf("measure nk_a state = %v, want succeeded: %v", op["state"], op)
+	}
+	result = mustMap(t, op["result"], "measure nk_a result")
+	if result["managed"] != false || result["created"] != false || result["probed"] != false {
+		t.Fatalf("measure nk_a result = %v, want no chain and no probe", result)
+	}
+	if result["waiting_reason"] != "no_source" {
+		t.Fatalf("measure nk_a waiting_reason = %v, want no_source", result["waiting_reason"])
 	}
 }
 

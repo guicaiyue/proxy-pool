@@ -9,6 +9,7 @@ import {
 import { Tooltip } from '@proxy-pool/ui';
 import { Badge } from './ui';
 import { NodeInfoFields } from './nodeInfo';
+import { PathTypeBadge } from './PathTypeBadge';
 import {
   TIER_LABELS,
   latencyTone,
@@ -304,6 +305,12 @@ export function NodePicker({
                   ? '未测速'
                   : `${selectedLatency} ms`}
               </Badge>
+              {selectedCandidate ? (
+                <PathTypeBadge
+                  pathType={selectedCandidate.path_type}
+                  testId="picker-selected-path-type"
+                />
+              ) : null}
               <Badge tone={qualityTone(selectedQualityTier)}>
                 {selectedQualityLabel}
               </Badge>
@@ -416,6 +423,12 @@ export function NodePicker({
                           <Badge tone={latencyTone(latency)}>
                             {latency == null ? '未测速' : `${latency} ms`}
                           </Badge>
+                          {candidate ? (
+                            <PathTypeBadge
+                              pathType={candidate.path_type}
+                              testId={`picker-path-type-${node.key}`}
+                            />
+                          ) : null}
                           <Badge tone={qualityTone(qualityTier)}>
                             {qualityLabel}
                           </Badge>
@@ -463,6 +476,7 @@ function NodeTooltipContent({
                   ? '未测速'
                   : `${candidate.latency_ms} ms`}
               </Badge>
+              <PathTypeBadge pathType={candidate.path_type} />
               <Badge tone={qualityTone(candidate.quality_tier)}>
                 {pickerQualityLabel(undefined, candidate)}
               </Badge>

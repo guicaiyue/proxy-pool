@@ -52,7 +52,7 @@ const SORT_LABELS: Record<SortField, string> = {
   protocol: '协议',
   country: '国家 / 城市',
   health: '健康',
-  latency: '延迟',
+  latency: '生效延迟',
   purity: '纯度',
   tier: '质量层级',
   last_seen: '最后发现',
@@ -569,7 +569,7 @@ export function NodesPage() {
             <span className="text-xs">
               当前排序：{SORT_LABELS[sort.field]}
               {sort.dir === 'asc' ? '升序' : '降序'}
-              {sort.field === 'latency' ? '（最快在前，未测速 / 不可用置后）' : ''}
+              {sort.field === 'latency' ? '（生效延迟最快在前，未测 / 不可用置后）' : ''}
             </span>
             <div className="flex flex-wrap items-center gap-2">
               <label className="flex items-center gap-1 text-xs">

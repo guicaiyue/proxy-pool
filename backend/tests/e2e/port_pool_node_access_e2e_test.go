@@ -156,13 +156,17 @@ func TestPortPoolNodeAccessPathMeasurementKeepsBindingAndRoute(t *testing.T) {
 		t.Fatalf("initial account target = %q, want %s", got, keyL)
 	}
 
-	// NodeAccess creates the managed chain for L (pinned by alice's binding).
+	// Background discovery covers every eligible landing (L, M and transit A);
+	// L is pinned by alice's binding and must have a managed chain.
 	sync1, err := stack.app.NodeAccess.Reconcile(ctx)
 	if err != nil {
 		t.Fatalf("NodeAccess.Reconcile: %v", err)
 	}
-	if !sameNodeKeySet(sync1.Created, keyL) {
-		t.Fatalf("NodeAccess.Reconcile created = %v, want only %s", sync1.Created, keyL)
+	if sync1.Eligible != 3 {
+		t.Fatalf("NodeAccess.Reconcile eligible = %d, want all 3 enabled source-backed landings", sync1.Eligible)
+	}
+	if nodeAccessChainByLanding(t, nodeAccessListChains(t, e, true), keyL) == nil {
+		t.Fatalf("NodeAccess.Reconcile created = %v, want managed chain for %s", sync1.Created, keyL)
 	}
 	e.waitEngineReady("")
 

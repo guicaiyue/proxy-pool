@@ -306,6 +306,14 @@ function installBaseHandlers(overrides?: {
         demand: false,
         managed: false,
         candidates: [],
+        stale: false,
+        waiting_reason: null,
+        waiting_detail: '',
+        last_attempt_at: null,
+        queued_count: 0,
+        untested_count: 0,
+        transit_best_ms: null,
+        transit_measured: 0,
       });
     }),
   );
@@ -470,7 +478,7 @@ describe('NodesPage', () => {
         .slice(1)
         .map((row) => row.getAttribute('data-node-key'));
     const latencyHeader = () =>
-      screen.getByRole('button', { name: '按延迟排序' }).closest('th');
+      screen.getByRole('button', { name: '按生效延迟排序' }).closest('th');
 
     expect(rowKeys()).toEqual([
       'nk_tokyo',
@@ -479,10 +487,10 @@ describe('NodesPage', () => {
       'nk_london',
     ]);
     expect(latencyHeader()).toHaveAttribute('aria-sort', 'ascending');
-    expect(screen.getByText(/当前排序：延迟升序/)).toBeInTheDocument();
+    expect(screen.getByText(/当前排序：生效延迟升序/)).toBeInTheDocument();
 
     // Descending still keeps null / unavailable rows at the end.
-    await user.click(screen.getByRole('button', { name: '按延迟排序' }));
+    await user.click(screen.getByRole('button', { name: '按生效延迟排序' }));
     expect(latencyHeader()).toHaveAttribute('aria-sort', 'descending');
     expect(rowKeys()).toEqual([
       'nk_singapore',
@@ -499,7 +507,7 @@ describe('NodesPage', () => {
       'nk_singapore',
       'nk_tokyo',
     ]);
-    await user.click(screen.getByRole('button', { name: '按延迟排序' }));
+    await user.click(screen.getByRole('button', { name: '按生效延迟排序' }));
     expect(latencyHeader()).toHaveAttribute('aria-sort', 'ascending');
     expect(rowKeys()).toEqual([
       'nk_tokyo',
@@ -518,6 +526,108 @@ describe('NodesPage', () => {
       'nk_frankfurt',
       'nk_london',
     ]);
+  });
+
+  it('shows effective latency, path type and the separate direct baseline, sorting by effective latency', async () => {
+    const effectiveStatus: NodeStatusView = {
+      revision: 'status-rev-effective',
+      items: [
+        {
+          ...tokyoItem,
+          access: {
+            path_type: 'transit',
+            effective_latency_ms: 40,
+            latency_fresh: true,
+            usable: true,
+            managed: true,
+            checked_at: CHECKED,
+          },
+        },
+        {
+          ...frankfurtItem,
+          health: makeHealth({ state: 'healthy', latency_ms: 50 }),
+          access: {
+            path_type: 'direct',
+            effective_latency_ms: 500,
+            latency_fresh: true,
+            usable: true,
+            managed: false,
+            checked_at: CHECKED,
+          },
+        },
+        {
+          ...singaporeItem,
+          health: makeHealth({ state: 'healthy', latency_ms: 100 }),
+          access: {
+            path_type: 'direct',
+            effective_latency_ms: null,
+            latency_fresh: false,
+            usable: false,
+            managed: false,
+            checked_at: null,
+          },
+        },
+        {
+          ...londonItem,
+          access: {
+            path_type: 'unknown',
+            effective_latency_ms: null,
+            latency_fresh: false,
+            usable: false,
+            managed: false,
+            checked_at: null,
+          },
+        },
+      ],
+    };
+    installBaseHandlers({ status: () => effectiveStatus });
+    renderPage();
+
+    await screen.findByText('Tokyo 01');
+    const table = screen.getByRole('table', { name: '节点列表' });
+    const rowKeys = within(table)
+      .getAllByRole('row')
+      .slice(1)
+      .map((row) => row.getAttribute('data-node-key'));
+    // 40 (transit) < 500 (direct) < missing; missing ties break by name
+    // (London before Singapore). Neither baseline (120 / 50 / 100) is used.
+    expect(rowKeys).toEqual([
+      'nk_tokyo',
+      'nk_frankfurt',
+      'nk_london',
+      'nk_singapore',
+    ]);
+
+    const row = (key: string) =>
+      table.querySelector(`tr[data-node-key="${key}"]`) as HTMLElement;
+
+    expect(within(row('nk_tokyo')).getByTestId('node-effective-latency')).toHaveTextContent(
+      '40 ms',
+    );
+    const tokyoPath = row('nk_tokyo').querySelector('[data-path-type]');
+    expect(tokyoPath).toHaveAttribute('data-path-type', 'transit');
+    expect(tokyoPath).toHaveTextContent('中转');
+    expect(within(row('nk_tokyo')).getByTestId('node-direct-baseline')).toHaveTextContent(
+      '直连基线 120 ms',
+    );
+
+    expect(
+      within(row('nk_frankfurt')).getByTestId('node-effective-latency'),
+    ).toHaveTextContent('500 ms');
+    const frankfurtPath = row('nk_frankfurt').querySelector('[data-path-type]');
+    expect(frankfurtPath).toHaveAttribute('data-path-type', 'direct');
+    expect(frankfurtPath).toHaveTextContent('直连');
+    expect(
+      within(row('nk_frankfurt')).getByTestId('node-direct-baseline'),
+    ).toHaveTextContent('直连基线 50 ms');
+
+    // No fresh effective sample: 未测, never the direct baseline.
+    expect(
+      within(row('nk_singapore')).getByTestId('node-effective-latency'),
+    ).toHaveTextContent('未测');
+    expect(
+      within(row('nk_singapore')).getByTestId('node-direct-baseline'),
+    ).toHaveTextContent('直连基线 100 ms');
   });
 
   it('applies latency sort across pages and resets to the first page when sorting changes', async () => {
@@ -573,7 +683,7 @@ describe('NodesPage', () => {
     expect(screen.getByText(/第 2 \/ 2 页/)).toBeInTheDocument();
 
     // Toggling sort resets to page 1 and keeps the new order.
-    await user.click(screen.getByRole('button', { name: '按延迟排序' }));
+    await user.click(screen.getByRole('button', { name: '按生效延迟排序' }));
     expect(rowKeys()[0]).toBe('nk_24');
     expect(rowKeys()).toHaveLength(25);
     expect(screen.getByText(/第 1 \/ 2 页/)).toBeInTheDocument();

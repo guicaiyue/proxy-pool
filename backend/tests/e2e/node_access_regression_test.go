@@ -168,8 +168,6 @@ func TestNodeAccessColdStartExplorationTransitSuccess(t *testing.T) {
 				_, pass = nodeAccessReveal(t, e, entryID, int64(mustNumber(t, acc["id"], "account")))
 			}
 			nodeAccessWaitEntryRunning(t, e, entryID)
-			baseEngine := e.waitEngineReady("")
-			baseHash := mustString(t, baseEngine["hash"], "engine.hash")
 			for i := 0; i < 3; i++ {
 				e.probeNode(keyLanding, fmt.Sprintf("cold-project-probe-landing-%d", i))
 			}
@@ -177,9 +175,10 @@ func TestNodeAccessColdStartExplorationTransitSuccess(t *testing.T) {
 				t.Fatalf("landing state after direct probes = %s, want down", state)
 			}
 
-			// Cold traffic: each dial is refused while exploration demand is
-			// recorded; Reconcile then creates the managed chain for the only
-			// filter-matching landing.
+			// Cold traffic: each dial is refused while the background discovery
+			// covers both eligible landings (the filter-matched landing and the
+			// transit node as its own landing); Reconcile creates the managed
+			// chains without requiring traffic.
 			managed := false
 			for i := 0; i < 3 && !managed; i++ {
 				c, route, dialErr := stack.mgr.DialWithRoute(ctx, entryID, "alice", "tcp", "127.0.0.1", uint16(targetPort))
@@ -196,8 +195,8 @@ func TestNodeAccessColdStartExplorationTransitSuccess(t *testing.T) {
 				t.Logf("cold round=%d dial=%v demanded=%d created=%v managed=%d", i, dialErr, sync.Demanded, sync.Created, sync.Managed)
 				if sync.Managed > 0 {
 					managed = true
-					if len(sync.Created) != 1 || sync.Created[0] != domain.NodeKey(keyLanding) {
-						t.Fatalf("cold reconcile created=%v, want landing %s", sync.Created, keyLanding)
+					if len(sync.Created) != 0 && !sameNodeKeySet(sync.Created, keyLanding, keyTransit) {
+						t.Fatalf("cold reconcile created=%v, want both eligible landings or none", sync.Created)
 					}
 				}
 				clock.Advance(time.Minute)
@@ -205,7 +204,11 @@ func TestNodeAccessColdStartExplorationTransitSuccess(t *testing.T) {
 			if !managed {
 				t.Fatal("cold traffic never created the managed chain")
 			}
-			e.waitEngineReady(baseHash)
+			coldChains := nodeAccessListChains(t, e, true)
+			if nodeAccessChainByLanding(t, coldChains, keyLanding) == nil || nodeAccessChainByLanding(t, coldChains, keyTransit) == nil {
+				t.Fatalf("cold discovery chains = %v, want both landing %s and transit %s", coldChains, keyLanding, keyTransit)
+			}
+			e.waitEngineReady("")
 
 			// Automatic T2 probing recovers the down landing through A→landing.
 			t2Tick := domain.NodeChainTierTick(domain.NodeTierT2)

@@ -3,6 +3,8 @@ import { formatTimestamp } from '../../../shared/format/format';
 import type { NodeRow } from '../model';
 import {
   countryFlag,
+  directLatency,
+  effectiveLatency,
   formatCoordinates,
   normalizeQualityTier,
   purityLabel,
@@ -14,6 +16,7 @@ import {
   HealthBadge,
   LatencyText,
   NetworkTypeBadge,
+  PathTypeBadge,
   QualityTierBadge,
 } from './StatusBadges';
 
@@ -36,7 +39,7 @@ const SORTABLE: { field: SortField; label: string; className?: string }[] = [
   { field: 'protocol', label: '协议' },
   { field: 'country', label: '国家 / 城市', className: 'min-w-[110px]' },
   { field: 'health', label: '健康' },
-  { field: 'latency', label: '延迟' },
+  { field: 'latency', label: '生效延迟' },
   { field: 'purity', label: '纯度', className: 'min-w-[100px]' },
   { field: 'tier', label: '质量层级', className: 'min-w-[120px]' },
   { field: 'last_seen', label: '最后发现', className: 'min-w-[130px]' },
@@ -98,6 +101,41 @@ function LocationCell({ node }: { node: NodeRow }) {
           {city}
         </div>
       ) : null}
+    </div>
+  );
+}
+
+/**
+ * Default latency display: the effective path latency from /node-status plus
+ * its path type, with the direct health baseline kept visible as a separate
+ * secondary line. An effective path with no fresh sample reads 未测 — the
+ * direct baseline is never substituted for it. Payloads without an access
+ * summary keep the legacy direct-only rendering.
+ */
+function LatencyCell({ node }: { node: NodeRow }) {
+  const access = node.access;
+  if (!access) {
+    return <LatencyText latencyMs={node.health.latency_ms} />;
+  }
+  const effective = effectiveLatency(node);
+  const direct = directLatency(node);
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center gap-1 whitespace-nowrap">
+        <span
+          data-testid="node-effective-latency"
+          className="font-mono text-xs"
+        >
+          {effective == null ? '未测' : `${effective} ms`}
+        </span>
+        <PathTypeBadge pathType={access.path_type} />
+      </div>
+      <div
+        data-testid="node-direct-baseline"
+        className="whitespace-nowrap text-[11px] text-text-muted"
+      >
+        直连基线 {direct == null ? '未测' : `${direct} ms`}
+      </div>
     </div>
   );
 }
@@ -287,7 +325,7 @@ export function NodesTable({
                   </div>
                 </td>
                 <td className="px-2 py-2 align-top">
-                  <LatencyText latencyMs={node.health.latency_ms} />
+                  <LatencyCell node={node} />
                 </td>
                 <td className="px-2 py-2 align-top">
                   {node.profile ? (

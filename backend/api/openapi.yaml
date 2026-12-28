@@ -762,6 +762,37 @@ paths:
           $ref: '#/components/responses/NotFound'
         '500':
           $ref: '#/components/responses/InternalError'
+  /api/v1/nodes/{key}/access/measure:
+    parameters:
+      - name: key
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      operationId: measureNodeAccess
+      summary: Raise one landing's automatic path discovery priority and measure now
+      description: >
+        Explicit manual "measure now" action. Raises this landing's priority in
+        the same background discovery queue (clearing a no-benefit backoff),
+        runs one reconcile pass and, when a managed chain is available, runs
+        the existing single-chain probe once. It changes no account, port or
+        chain configuration and never runs inside a dial request. Returns 202
+        with an operation; the operation result carries node_key, created,
+        managed, probed, waiting_reason and the refreshed NodeAccessView. If
+        no capacity is available the landing keeps its boosted queue position
+        and waiting_reason explains the capacity/budget wait.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202':
+          $ref: '#/components/responses/AcceptedOperation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
   /api/v1/nodes/{key}/reachability:
     parameters:
       - name: key
@@ -2463,7 +2494,7 @@ components:
           description: Unique category name, 1..64 characters.
     EntryCandidate:
       type: object
-      required: [node_key, name, protocol, country, ip_family, latency_ms, health_state, checked_at]
+      required: [node_key, name, protocol, country, ip_family, latency_ms, path_type, health_state, checked_at]
       properties:
         node_key:
           type: string
@@ -2494,6 +2525,13 @@ components:
             Effective path latency a new connection would use (the managed
             path's sample when one is selected, else the direct route); null
             when unknown or stale.
+        path_type:
+          type: string
+          enum: [direct, transit, unknown]
+          description: >-
+            Effective path type behind latency_ms: direct, transit (a managed
+            transit prefix to the fixed landing), or unknown when no path
+            state is known. Never inferred from the latency value.
         health_state:
           $ref: '#/components/schemas/HealthState'
         checked_at:
@@ -2563,7 +2601,7 @@ components:
             or absent.
     EntryCandidates:
       type: object
-      required: [entry_id, mode, items, missing_outbound, engine_checked, view_source, quality_state, quality_source, quality_updated_at, generated_at, candidate_count, known_exit_count, unknown_exit_count]
+      required: [entry_id, mode, items, missing_outbound, engine_checked, view_source, quality_state, quality_source, quality_updated_at, generated_at, candidate_count, known_exit_count, unknown_exit_count, eligible_count, to_explore_count, over_limit_count]
       properties:
         entry_id:
           type: integer
@@ -2622,6 +2660,25 @@ components:
         unknown_exit_count:
           type: integer
           description: Number of candidates whose exit IP is still unknown.
+        eligible_count:
+          type: integer
+          description: >-
+            Nodes that satisfy the durable filter axes (protocol, country, IP
+            family, sources, tags, quality tiers), have a present source, a
+            known usable effective path and (when checked) an active outbound.
+            Excludes the latency gate and required-service evidence, so
+            eligible_count = admitted + to_explore_count + over_limit_count +
+            service-pending nodes with a fresh in-limit path.
+        to_explore_count:
+          type: integer
+          description: >-
+            Subset of eligible_count whose effective path has no fresh latency
+            sample yet (including paths waiting for background discovery).
+        over_limit_count:
+          type: integer
+          description: >-
+            Subset of eligible_count with a fresh effective latency above
+            max_latency_ms (still waiting for a faster measured path).
         failover_preview:
           allOf:
             - $ref: '#/components/schemas/EntryFailoverPreview'
@@ -3113,7 +3170,7 @@ components:
           type: string
     NodeAccessView:
       type: object
-      required: [node_key, state, reason_code, demand, candidates]
+      required: [node_key, state, reason_code, demand, candidates, stale, queued_count, untested_count, transit_measured]
       properties:
         node_key:
           type: string
@@ -3143,12 +3200,21 @@ components:
             - cap_exceeded
             - budget_exhausted
             - disabled
+            - direct_within_limit
+            - queued
+            - backoff
+            - no_source
           description: >
             Why the view is in its state: transit_faster / direct_unavailable
             (optimized through transit), direct_faster / direct_unmeasured /
             transit_unmeasured / within_tolerance_or_dwell (direct or transit
             kept), pending_engine (engine build or candidate outbound tags not
-            ready), not_demanded (no managed chain and no demand),
+            ready), direct_within_limit (fresh direct baseline already meets
+            every matching port's latency limit, so no exploration wait is
+            needed), queued (eligible and queued for a discovery slot),
+            backoff (no-benefit exploration backoff), no_source (no present
+            source or invalid config, excluded from discovery), not_demanded
+            (legacy reason, no longer emitted for eligible nodes),
             no_candidates, cap_exceeded / budget_exhausted (managed-chain cap
             or shared outbound budget), landing_unavailable / no_usable_path
             (unavailable), disabled.
@@ -3207,6 +3273,57 @@ components:
           format: date-time
           nullable: true
           description: When the current path was last measured.
+        stale:
+          type: boolean
+          description: >
+            True when at least one current/direct/transit candidate sample is
+            aged past the chain validity window (or already marked stale), so
+            the last displayed result is no longer valid evidence.
+        waiting_reason:
+          type: string
+          nullable: true
+          enum: [capacity, budget, backoff, measurement, dwell, pending_engine, no_source, queued]
+          description: >
+            Why the landing is waiting instead of settled: capacity / budget
+            (the managed-chain cap or shared outbound budget has no rotatable
+            slot), backoff (no-benefit dwell finished), measurement (waiting
+            for candidate probes or a stale/direct sample refresh), dwell
+            (faster transit exists but selection keeps the current path),
+            pending_engine (engine build/tags not ready), no_source (excluded
+            from discovery), queued (queued for the next rotation). Null/omitted
+            when the current result is settled.
+        waiting_detail:
+          type: string
+          description: Human-readable Chinese explanation of waiting_reason.
+        last_attempt_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: >
+            When this landing last entered a managed discovery batch (or the
+            chain candidates were last refreshed when no attempt is recorded).
+        queued_count:
+          type: integer
+          description: >
+            Eligible landings currently without a kept managed chain and not in
+            backoff (the global rotation queue size, including this landing
+            when waiting).
+        untested_count:
+          type: integer
+          description: >
+            Active candidates of this landing's managed chain that have no
+            sample yet (or 0 when no chain exists).
+        transit_best_ms:
+          type: integer
+          format: int64
+          nullable: true
+          description: >
+            Fastest fresh transit candidate sample in milliseconds, shown for
+            information only. It never grants admission or gain without a
+            fresh effective-path selection.
+        transit_measured:
+          type: integer
+          description: Number of transit candidates with a fresh sample.
     NodeAccessPath:
       type: object
       required: [path_key, hops, prefix, direct]
@@ -3962,6 +4079,42 @@ components:
           allOf:
             - $ref: '#/components/schemas/NodeProfile'
           nullable: true
+        access:
+          allOf:
+            - $ref: '#/components/schemas/NodeAccessSummary'
+          nullable: true
+    NodeAccessSummary:
+      type: object
+      required: [path_type, latency_fresh, usable, managed]
+      properties:
+        path_type:
+          type: string
+          enum: [direct, transit, unknown]
+          description: >
+            Effective path type a new connection would use: direct, transit (a
+            managed transit prefix to the fixed landing), or unknown when no
+            effective path state is published yet.
+        effective_latency_ms:
+          type: integer
+          format: int64
+          nullable: true
+          description: >
+            Effective-path latency when a fresh sample exists; null when
+            unknown or stale. health.latency_ms remains the direct baseline.
+        latency_fresh:
+          type: boolean
+          description: True when effective_latency_ms is a fresh usable sample.
+        usable:
+          type: boolean
+          description: True when the effective path is known and usable for a new connection.
+        managed:
+          type: boolean
+          description: True when the effective path is a managed node-access path.
+        checked_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: When the effective path sample was last measured.
     NodeStatusView:
       type: object
       required: [revision, items]

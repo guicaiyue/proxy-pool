@@ -165,7 +165,19 @@ test.describe('真实后端页面闭环', () => {
       await page.goto('/nodes');
       await expect(page.getByRole('heading', { name: '节点', exact: true })).toBeVisible();
       await expect(page.getByText('e2e-ss', { exact: true }).first()).toBeVisible();
-      await expect(page.getByText('未测速').first()).toBeVisible();
+      const ssRow = page
+        .getByRole('table', { name: '节点列表' })
+        .getByRole('row')
+        .filter({ hasText: 'e2e-ss' })
+        .first();
+      // The row must report its own current measurement state and the direct
+      // baseline separately; neither may be borrowed from the other.
+      await expect(ssRow.getByTestId('node-effective-latency')).toHaveText(
+        '未测',
+      );
+      await expect(ssRow.getByTestId('node-direct-baseline')).toHaveText(
+        /^直连基线\s+未测$/,
+      );
 
       await page.goto('/ports');
       await expect(page.getByRole('heading', { name: '端口条目', exact: true })).toBeVisible();

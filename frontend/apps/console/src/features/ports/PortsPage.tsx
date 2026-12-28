@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Button, Badge, ErrorBanner, type BadgeTone } from './ui';
 import {
@@ -157,8 +157,155 @@ export function PortsPage() {
       ? null
       : entries.find((entry) => entry.id === candidatesEntryId) ?? null;
 
+  const accountsEntryIdRef = useRef<number | null>(null);
   useEffect(() => {
-    return streamManager.addEventListener((event) => {
+    accountsEntryIdRef.current = accountsEntryId;
+  }, [accountsEntryId]);
+  const candidatesEntryIdRef = useRef<number | null>(null);
+  useEffect(() => {
+    candidatesEntryIdRef.current = candidatesEntryId;
+  }, [candidatesEntryId]);
+
+  useEffect(() => {
+    let disposed = false;
+    let flushScheduled = false;
+    const pendingEventEntries = new Set<number>();
+    const running = new Set<string>();
+    const dirty = new Set<string>();
+
+    const queryKeyId = (queryKey: readonly unknown[]): string =>
+      JSON.stringify(queryKey);
+
+    // Mark one exact query stale without fetching it. An inactive cache is
+    // never fetched from here: only a mounted view may refresh itself.
+    const markStale = (queryKey: readonly unknown[]): void => {
+      void queryClient.invalidateQueries({
+        queryKey,
+        exact: true,
+        refetchType: 'none',
+      });
+    };
+
+    // Cancel an old read before marking an inactive cache stale. Its response
+    // predates the live event, so letting it settle would clear the stale
+    // marker (and could overwrite newer data when the view reopens).
+    const markInactiveStale = (queryKey: readonly unknown[]): void => {
+      void queryClient.cancelQueries({ queryKey, exact: true });
+      markStale(queryKey);
+    };
+
+    // The single active refresh path: one coalesced loop per exact query key.
+    // Events arriving while a read is in flight only mark the key dirty, so
+    // the loop performs at most one follow-up read after the current one
+    // settles. A first read with no cached data cannot be cancelled by
+    // invalidateQueries: wait for its response, then ask once more so the
+    // pre-event answer cannot win.
+    const refreshTarget = (key: string, queryKey: readonly unknown[]): void => {
+      if (running.has(key)) {
+        dirty.add(key);
+        return;
+      }
+      running.add(key);
+      void (async () => {
+        try {
+          let coldHandled = false;
+          for (;;) {
+            if (disposed) return;
+            dirty.delete(key);
+            const query = queryClient
+              .getQueryCache()
+              .find({ queryKey, exact: true });
+            if (!query?.isActive()) {
+              // The view that asked for the refresh is gone; only mark stale.
+              markInactiveStale(queryKey);
+              break;
+            }
+            const cold = coldHandled
+              ? undefined
+              : query.state.fetchStatus === 'fetching' &&
+                  query.state.data === undefined &&
+                  query.promise
+                ? query
+                : undefined;
+            if (cold?.promise) {
+              coldHandled = true;
+              await cold.promise.catch(() => undefined);
+              continue;
+            }
+            await queryClient.invalidateQueries({ queryKey, exact: true });
+            if (!dirty.has(key)) break;
+          }
+        } finally {
+          running.delete(key);
+        }
+      })();
+    };
+
+    const refreshIfActive = (queryKey: readonly unknown[]): void => {
+      const query = queryClient
+        .getQueryCache()
+        .find({ queryKey, exact: true });
+      if (query?.isActive()) {
+        refreshTarget(queryKeyId(queryKey), queryKey);
+      } else {
+        markInactiveStale(queryKey);
+      }
+    };
+
+    const cachedEntryIDs = (root: readonly unknown[]): Set<number> => {
+      const out = new Set<number>();
+      for (const query of queryClient.getQueryCache().findAll({ queryKey: root })) {
+        const id = query.queryKey[2];
+        if (typeof id === 'number') out.add(id);
+      }
+      return out;
+    };
+
+    const flushLiveViews = (eventEntryIDs: readonly number[]): void => {
+      if (disposed) return;
+      // Refresh each open cached view by its exact per-entry key. An inactive
+      // cache is only marked stale: reopening it then reads the fresh answer.
+      // This prevents an unrelated old in-flight port from delaying the open
+      // one and prevents an inactive account list from keeping stale failover
+      // evidence until gc.
+      const activeAccounts = accountsEntryIdRef.current;
+      const activeCandidates = candidatesEntryIdRef.current;
+      const candidateIDs = cachedEntryIDs(PORT_QUERY_KEYS.candidatesRoot);
+      const accountIDs = cachedEntryIDs(PORT_QUERY_KEYS.accountsRoot);
+      if (activeAccounts != null) {
+        accountIDs.add(activeAccounts);
+        // The accounts drawer also mounts this entry's candidate list.
+        candidateIDs.add(activeAccounts);
+      }
+      if (activeCandidates != null) candidateIDs.add(activeCandidates);
+      for (const entryID of eventEntryIDs) {
+        accountIDs.add(entryID);
+        candidateIDs.add(entryID);
+      }
+      for (const entryID of candidateIDs) {
+        refreshIfActive(PORT_QUERY_KEYS.candidates(entryID));
+      }
+      for (const entryID of accountIDs) {
+        refreshIfActive(PORT_QUERY_KEYS.accounts(entryID));
+      }
+    };
+
+    const scheduleLiveRefresh = (eventEntryID?: number): void => {
+      if (disposed) return;
+      if (eventEntryID != null) pendingEventEntries.add(eventEntryID);
+      if (flushScheduled) return;
+      flushScheduled = true;
+      // Coalesce a synchronous burst (for example one event per managed chain
+      // in a sweep) into one read per visible query.
+      void Promise.resolve().then(() => {
+        flushScheduled = false;
+        const entryIDs = [...pendingEventEntries];
+        pendingEventEntries.clear();
+        flushLiveViews(entryIDs);
+      });
+    };
+
+    const unsubscribe = streamManager.addEventListener((event) => {
       if (
         event.event === 'entry.listener_changed' ||
         event.event === 'engine.rebuilt'
@@ -167,18 +314,49 @@ export function PortsPage() {
           queryKey: PORT_QUERY_KEYS.entries,
         });
       }
-      // A candidate list is a live snapshot: a finished probe sweep or a new
-      // engine generation changes it, so an open candidate drawer re-asks.
+      // A candidate list and the failover evidence of an open account drawer
+      // are live snapshots: a finished probe sweep, a new engine generation
+      // or a measured path changes them, so mounted views re-ask while
+      // inactive caches are only marked stale. The account list endpoint
+      // already returns every account's server-computed failover view in one
+      // request; never fetch each account separately.
       if (
         event.event === 'probe.sweep_finished' ||
         event.event === 'engine.rebuilt' ||
-        event.event === 'entry.listener_changed'
+        event.event === 'node.access_measured' ||
+        event.event === 'entry.listener_changed' ||
+        event.event === 'account.failover_switched'
       ) {
-        void queryClient.invalidateQueries({
-          queryKey: PORT_QUERY_KEYS.candidatesRoot,
-        });
+        let entryID: number | undefined;
+        if (typeof event.data === 'string') {
+          try {
+            const payload = JSON.parse(event.data) as {
+              data?: { entry_id?: unknown };
+              entry_id?: unknown;
+            };
+            const data = payload.data ?? payload;
+            if (typeof data.entry_id === 'number') {
+              entryID = data.entry_id;
+            }
+          } catch {
+            entryID = undefined;
+          }
+        }
+        scheduleLiveRefresh(entryID);
       }
     });
+    return () => {
+      disposed = true;
+      unsubscribe();
+      // Any refresh loop still waiting on a cold/in-flight read belongs to
+      // the page that is unmounting. Cancel that old read and mark the exact
+      // cache stale before the next page mounts, otherwise the pre-event
+      // response can settle after navigation and clear the stale marker (or
+      // be reused for the five-second cache window).
+      for (const key of running) {
+        markInactiveStale(JSON.parse(key) as readonly unknown[]);
+      }
+    };
   }, [queryClient]);
 
   function refreshEntries(): void {

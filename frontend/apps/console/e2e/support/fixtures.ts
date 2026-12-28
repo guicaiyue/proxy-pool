@@ -178,6 +178,14 @@ export function nodeStatusView(): Schemas['NodeStatusView'] {
         node_key: NODE_KEYS.healthy,
         health: healthyHealth(88),
         profile: profileFixture(),
+        access: {
+          path_type: 'transit',
+          effective_latency_ms: 40,
+          latency_fresh: true,
+          usable: true,
+          managed: true,
+          checked_at: FIXTURE_TIME,
+        },
       },
       {
         node_key: NODE_KEYS.t3,
@@ -189,6 +197,14 @@ export function nodeStatusView(): Schemas['NodeStatusView'] {
           last_error: 'dial timeout',
         }),
         profile: null,
+        access: {
+          path_type: 'unknown',
+          effective_latency_ms: null,
+          latency_fresh: false,
+          usable: false,
+          managed: false,
+          checked_at: null,
+        },
       },
     ],
   };
@@ -829,6 +845,14 @@ export function nodeAccessFixture(
     gain_percent: null,
     candidates: [],
     measured_at: null,
+    stale: false,
+    waiting_reason: null,
+    waiting_detail: '',
+    last_attempt_at: null,
+    queued_count: 0,
+    untested_count: 0,
+    transit_best_ms: null,
+    transit_measured: 0,
     ...overrides,
   };
 }

@@ -130,3 +130,49 @@ export async function refreshReachability(client: QueryClient, key: string) {
   await client.cancelQueries(filter);
   await client.invalidateQueries(filter);
 }
+
+/**
+ * Refresh the access view(s) after a realtime event or an explicit measure.
+ * Cancelling first aborts an in-flight GET and reverts its partial state, so
+ * the old response cannot land after the event and stick in the cache until
+ * the next event; the following invalidate then starts a fresh read for active
+ * (open) queries.
+ */
+export function refreshNodeAccessView(
+  client: QueryClient,
+  nodeKey?: string,
+): Promise<void> {
+  const queryKey = nodeKey ? nodeQueryKeys.access(nodeKey) : nodeQueryKeys.accessAll;
+  const exact = Boolean(nodeKey);
+  return client
+    .cancelQueries({ queryKey, exact })
+    .then(() => client.invalidateQueries({ queryKey, exact }))
+    .then(() => undefined);
+}
+
+/**
+ * After "measure now" finishes: re-read the access view for this landing,
+ * node status/list (effective latency may have changed) and every candidate
+ * view (node landing chains, chain candidates, port entry candidates).
+ */
+export async function refreshAfterNodeAccessMeasure(
+  client: QueryClient,
+  nodeKey: string,
+): Promise<void> {
+  await Promise.all([
+    refreshNodeAccessView(client, nodeKey),
+    client.invalidateQueries({ queryKey: nodeQueryKeys.status }),
+    client.invalidateQueries({ queryKey: nodeQueryKeys.list }),
+    client.invalidateQueries({
+      predicate: (query) =>
+        query.queryKey[0] === 'nodes' &&
+        (query.queryKey[1] === 'landing-chains' ||
+          query.queryKey[1] === 'chain-candidates'),
+    }),
+    client.invalidateQueries({
+      predicate: (query) =>
+        query.queryKey[0] === 'ports' &&
+        query.queryKey[1] === 'entry-candidates',
+    }),
+  ]);
+}
