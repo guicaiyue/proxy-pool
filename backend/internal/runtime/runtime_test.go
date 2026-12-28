@@ -3,6 +3,8 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"sort"
 	"sync"
 	"testing"
@@ -761,7 +763,9 @@ func TestDrainWaitsForConnectionThenCloses(t *testing.T) {
 	}
 }
 
-func TestDrainTimeoutForceCloses(t *testing.T) {
+// A retired generation closes connections that stay idle for the full drain
+// timeout. This is the safety valve: an idle tunnel cannot pin an old engine.
+func TestDrainTimeoutClosesIdleConnection(t *testing.T) {
 	b := newFakeBuilder()
 	m := newTestManager(t, b, Options{DrainTimeout: 40 * time.Millisecond})
 	m.SetPolicy(basePolicy())
@@ -778,18 +782,195 @@ func TestDrainTimeoutForceCloses(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !waitFor(t, 2*time.Second, func() bool { return oldEng.closed.Load() }) {
-		t.Fatal("old engine not force closed after drain timeout")
+		t.Fatal("old engine not closed after the idle connection timed out")
 	}
 	if !oldHandle.Stats().Closed {
-		t.Fatal("old handle not closed after drain timeout")
+		t.Fatal("old handle not closed after the idle connection timed out")
 	}
-	// The tracked connection was force closed by the drain timeout.
 	if _, err := conn.Write([]byte("x")); err == nil {
 		// net.Pipe write to a closed conn returns io.ErrClosedPipe
-		t.Fatal("tracked connection survived drain timeout")
+		t.Fatal("idle tracked connection survived the drain timeout")
 	}
 	if oldEng.closeCnt.Load() != 1 {
 		t.Fatalf("close count = %d", oldEng.closeCnt.Load())
+	}
+}
+
+// A connection that is still transferring data must survive any number of
+// engine rebuilds: the drain timeout reclaims idle connections, not streams.
+// This is the production regression (long LLM streams cut at rebuild + drain
+// timeout) in miniature.
+func TestDrainKeepsActiveConnectionAcrossRebuilds(t *testing.T) {
+	b := newFakeBuilder()
+	m := newTestManager(t, b, Options{DrainTimeout: 40 * time.Millisecond})
+	m.SetPolicy(basePolicy())
+	if _, err := m.Apply(context.Background(), testSpec("nk_a", "nk_b", "nk_c")); err != nil {
+		t.Fatal(err)
+	}
+	oldHandle := m.ActiveHandle()
+	oldEng := b.lastEngine()
+	conn, err := m.Dial(context.Background(), 1, "", "tcp", "x.example", 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldEng.mu.Lock()
+	peer := oldEng.peers[len(oldEng.peers)-1]
+	oldEng.mu.Unlock()
+	// Drain the peer side so writes to the tracked connection keep moving data.
+	peerDone := make(chan struct{})
+	go func() {
+		defer close(peerDone)
+		buf := make([]byte, 8)
+		for {
+			if _, err := peer.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+	stopStream := make(chan struct{})
+	streamErr := make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-stopStream:
+				streamErr <- nil
+				return
+			default:
+			}
+			// net.Pipe is synchronous: a successful write proves data moved and
+			// the tracked connection recorded activity.
+			if _, err := conn.Write([]byte("ping")); err != nil {
+				streamErr <- err
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	// Rebuild several times while the stream keeps transferring data. Every
+	// generation retires and its drain timeout expires while the stream on the
+	// first generation is still active.
+	for i := 0; i < 4; i++ {
+		spec := testSpec("nk_a", "nk_b", "nk_c", domain.NodeKey(fmt.Sprintf("nk_x%d", i)))
+		if _, err := m.Apply(context.Background(), spec); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	time.Sleep(120 * time.Millisecond)
+	if oldEng.closed.Load() {
+		t.Fatal("old engine closed while its connection was still transferring data")
+	}
+	if oldHandle.Stats().Closed {
+		t.Fatal("old handle closed while its connection was still transferring data")
+	}
+	select {
+	case err := <-streamErr:
+		t.Fatalf("active stream ended early: %v", err)
+	default:
+	}
+	// The stream stops: the connection goes idle and the drain timeout reclaims
+	// it, closing the retired generation.
+	close(stopStream)
+	if err := <-streamErr; err != nil {
+		t.Fatalf("active stream failed: %v", err)
+	}
+	if !waitFor(t, 2*time.Second, func() bool { return oldEng.closed.Load() }) {
+		t.Fatal("old engine not closed after its connection went idle")
+	}
+	_ = peer.Close()
+	<-peerDone
+}
+
+// A dial that acquired a generation before it was replaced can still finish
+// afterwards. Its connection is covered by the drain check and survives while
+// active; when it is the only thing keeping the generation alive, the drain
+// timeout aborts it so a stuck dial cannot pin the retired engine forever.
+func TestDrainAbortsInFlightDialAfterTimeout(t *testing.T) {
+	b := newFakeBuilder()
+	m := newTestManager(t, b, Options{DrainTimeout: 40 * time.Millisecond})
+	m.SetPolicy(basePolicy())
+	if _, err := m.Apply(context.Background(), testSpec("nk_a", "nk_b", "nk_c")); err != nil {
+		t.Fatal(err)
+	}
+	h := m.ActiveHandle()
+	eng := b.lastEngine()
+	if !h.Acquire() {
+		t.Fatal("acquire active handle failed")
+	}
+	if _, err := m.Apply(context.Background(), testSpec("nk_a", "nk_b", "nk_c", "nk_d")); err != nil {
+		t.Fatal(err)
+	}
+	if !waitFor(t, 2*time.Second, func() bool { return eng.closed.Load() }) {
+		t.Fatal("engine not force closed after drain timeout with only an in-flight dial")
+	}
+	if !h.Stats().Closed {
+		t.Fatal("handle not closed after the in-flight dial drain timeout")
+	}
+	h.Release()
+}
+
+// An idle connection and a stuck in-flight dial on the same retired generation
+// are both reclaimed: the idle connection goes at the drain timeout, and the
+// remaining dial-only generation is force-closed on the next drain check.
+func TestDrainReclaimsIdleConnectionWithInFlightDial(t *testing.T) {
+	b := newFakeBuilder()
+	m := newTestManager(t, b, Options{DrainTimeout: 40 * time.Millisecond})
+	m.SetPolicy(basePolicy())
+	if _, err := m.Apply(context.Background(), testSpec("nk_a", "nk_b", "nk_c")); err != nil {
+		t.Fatal(err)
+	}
+	h := m.ActiveHandle()
+	eng := b.lastEngine()
+	conn, err := m.Dial(context.Background(), 1, "", "tcp", "x.example", 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !h.Acquire() {
+		t.Fatal("acquire active handle failed")
+	}
+	if _, err := m.Apply(context.Background(), testSpec("nk_a", "nk_b", "nk_c", "nk_d")); err != nil {
+		t.Fatal(err)
+	}
+	if !waitFor(t, 2*time.Second, func() bool { return eng.closed.Load() }) {
+		t.Fatal("engine not closed while an idle connection and an in-flight dial kept it alive")
+	}
+	if !h.Stats().Closed {
+		t.Fatal("handle not closed after idle connection and in-flight dial drain")
+	}
+	if _, err := conn.Write([]byte("x")); err == nil {
+		t.Fatal("idle connection survived the drain timeout")
+	}
+	h.Release()
+}
+
+// A connection tracked after retirement (a dial that completed just after the
+// swap) is covered by the drain timer even when the timer was armed before the
+// connection existed.
+func TestDrainCoversConnectionTrackedAfterRetire(t *testing.T) {
+	b := newFakeBuilder()
+	m := newTestManager(t, b, Options{DrainTimeout: 40 * time.Millisecond})
+	m.SetPolicy(basePolicy())
+	if _, err := m.Apply(context.Background(), testSpec("nk_a", "nk_b", "nk_c")); err != nil {
+		t.Fatal(err)
+	}
+	h := m.ActiveHandle()
+	eng := b.lastEngine()
+	if !h.Acquire() {
+		t.Fatal("acquire active handle failed")
+	}
+	if _, err := m.Apply(context.Background(), testSpec("nk_a", "nk_b", "nk_c", "nk_d")); err != nil {
+		t.Fatal(err)
+	}
+	// The in-flight dial finishes after retirement: tracking the connection
+	// consumes the reference acquired above.
+	c1, c2 := net.Pipe()
+	defer func() { _ = c2.Close() }()
+	conn := h.Track(c1)
+	if !waitFor(t, 2*time.Second, func() bool { return eng.closed.Load() }) {
+		t.Fatal("engine not closed after the post-retire connection went idle")
+	}
+	if _, err := conn.Write([]byte("x")); err == nil {
+		t.Fatal("post-retire idle connection survived the drain timeout")
 	}
 }
 
@@ -968,6 +1149,38 @@ func TestCloseForceClosesActive(t *testing.T) {
 	// Idempotent close.
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Close must also force-close connections on retired generations that are
+// still draining: a graceful drain waits for active streams, but process
+// shutdown does not.
+func TestCloseForceClosesRetiredConnections(t *testing.T) {
+	b := newFakeBuilder()
+	m := newTestManager(t, b, Options{DrainTimeout: time.Minute})
+	m.SetPolicy(basePolicy())
+	if _, err := m.Apply(context.Background(), testSpec("nk_a", "nk_b", "nk_c")); err != nil {
+		t.Fatal(err)
+	}
+	oldEng := b.lastEngine()
+	conn, err := m.Dial(context.Background(), 1, "", "tcp", "x.example", 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Apply(context.Background(), testSpec("nk_a", "nk_b", "nk_c", "nk_d")); err != nil {
+		t.Fatal(err)
+	}
+	if oldEng.closed.Load() {
+		t.Fatal("retired engine closed while its connection was still open")
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !oldEng.closed.Load() {
+		t.Fatal("retired engine not closed by Manager.Close")
+	}
+	if _, err := conn.Write([]byte("x")); err == nil {
+		t.Fatal("retired connection survived Manager.Close")
 	}
 }
 

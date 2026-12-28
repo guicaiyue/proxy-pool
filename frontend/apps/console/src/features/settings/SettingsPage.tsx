@@ -235,11 +235,12 @@ const FIELDS: FieldDef[] = [
   },
   {
     key: 'engine_drain_timeout_s',
-    label: '引擎排空超时（秒）',
+    label: '引擎排空空闲超时（秒）',
     kind: 'number',
     group: '引擎',
     integer: true,
     min: 0,
+    hint: '旧引擎代退休后，连续无读写（空闲）满该时间的连接会被回收；仍在传输数据的连接不会被切断。',
   },
   {
     key: 'default_source_user_agent',

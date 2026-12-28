@@ -3,6 +3,7 @@ package runtime
 import (
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
@@ -12,14 +13,21 @@ import (
 // tracking. The Manager owns one reference while the handle is active; every
 // dial acquires a reference and hands it to the tracked connection, which
 // releases it on Close. When the handle is retired (replaced by a new
-// generation) it drains until refs and tracked connections reach zero, or the
-// drain timeout fires and tracked connections are force-closed before the
-// engine is closed.
+// generation) it drains until refs and tracked connections reach zero.
 //
 // Why draining is mandatory: sing-box's default dialer registers every
 // connection (including connections made through Outbound().DialContext) with
 // the Box ConnectionManager, and Box.Close closes all of them. Closing the box
 // while old connections are still in use would cut them off immediately.
+//
+// Retirement never cuts a connection that is still transferring data. The
+// drain timeout only reclaims connections that have been idle (no successful
+// read or write) for the full timeout, so a long-lived stream survives any
+// number of engine rebuilds while an idle tunnel cannot pin a retired
+// generation forever. A retired generation whose only remaining references are
+// in-flight dials (no tracked connection yet) is force-closed once the timeout
+// expires, so a stuck dial cannot pin it either. Manager.Close still
+// force-closes the active generation and its connections.
 type EngineHandle struct {
 	spec         domain.EngineSpec
 	hash         string
@@ -101,6 +109,7 @@ func (h *EngineHandle) track(conn net.Conn, onClose func()) net.Conn {
 		return nil
 	}
 	tc := &trackedConn{Conn: conn, handle: h, onClose: onClose}
+	tc.lastActivity.Store(h.now().UnixNano())
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -110,6 +119,11 @@ func (h *EngineHandle) track(conn net.Conn, onClose func()) net.Conn {
 		return tc
 	}
 	h.conns[tc] = struct{}{}
+	if h.replaced {
+		// A dial that acquired this generation before it was replaced can
+		// still finish afterwards; make sure the drain check covers it.
+		h.ensureDrainTimerLocked()
+	}
 	h.mu.Unlock()
 	return tc
 }
@@ -146,8 +160,20 @@ func (h *EngineHandle) stopTimerLocked() {
 	}
 }
 
+// ensureDrainTimerLocked arms the drain check for a retired handle when it is
+// not already armed. The check runs one drain timeout later and re-arms itself
+// for the remaining connections, so one timer is always enough.
+func (h *EngineHandle) ensureDrainTimerLocked() {
+	if h.closed || !h.replaced || h.drainTimer != nil {
+		return
+	}
+	h.drainTimer = time.AfterFunc(h.drainTimeout, h.drainTick)
+}
+
 // retire marks the handle replaced and drops the Manager's reference. If
-// references or connections remain, a drain timer starts.
+// references or connections remain, the handle drains: active connections are
+// left to finish, and the drain check reclaims only connections that stay idle
+// for the full drain timeout.
 func (h *EngineHandle) retire() {
 	h.mu.Lock()
 	if h.replaced {
@@ -172,16 +198,71 @@ func (h *EngineHandle) retire() {
 		_ = h.forceClose()
 		return
 	}
-	if h.drainTimer == nil {
-		h.drainTimer = time.AfterFunc(h.drainTimeout, func() {
-			_ = h.forceClose()
-		})
-	}
+	h.ensureDrainTimerLocked()
 	h.mu.Unlock()
 }
 
+// drainTick is the drain timer callback for a retired generation. It closes
+// connections that have been idle for the full drain timeout and re-arms for
+// the earliest remaining idle deadline while active connections keep
+// transferring data. When no tracked connection exists but in-flight dial
+// references remain, it force-closes the generation so a stuck dial cannot pin
+// it forever.
+func (h *EngineHandle) drainTick() {
+	h.mu.Lock()
+	if h.closed || !h.replaced {
+		h.mu.Unlock()
+		return
+	}
+	h.drainTimer = nil
+	now := h.now()
+	idle := make([]*trackedConn, 0, len(h.conns))
+	var next time.Duration
+	for tc := range h.conns {
+		remaining := tc.lastActivityTime().Add(h.drainTimeout).Sub(now)
+		if remaining <= 0 {
+			idle = append(idle, tc)
+			continue
+		}
+		if next == 0 || remaining < next {
+			next = remaining
+		}
+	}
+	if len(h.conns) == 0 {
+		if h.refs > 0 {
+			// Only in-flight dials keep this generation alive. They have not
+			// carried data yet, so aborting them is safe and keeps a stuck
+			// dial from pinning the retired engine forever.
+			h.mu.Unlock()
+			_ = h.forceClose()
+			return
+		}
+		eng := h.maybeCloseLocked()
+		h.mu.Unlock()
+		if eng != nil {
+			_ = eng.Close()
+		}
+		return
+	}
+	// Re-arm before closing: closing the last connection can close the engine
+	// (maybeCloseLocked stops this timer). An active connection keeps the
+	// generation alive until its own idle deadline. When every tracked
+	// connection is idle but an in-flight dial reference remains, re-arm so
+	// the next tick sees the connection-less generation and aborts the dials.
+	if next > 0 {
+		h.drainTimer = time.AfterFunc(next, h.drainTick)
+	} else if h.refs > len(h.conns) {
+		h.drainTimer = time.AfterFunc(h.drainTimeout, h.drainTick)
+	}
+	h.mu.Unlock()
+	for _, tc := range idle {
+		_ = tc.Close()
+	}
+}
+
 // forceClose immediately closes every tracked connection and the engine. It is
-// idempotent. It is used on drain timeout and on Manager.Close.
+// idempotent. It is used on Manager.Close and when only in-flight dials keep a
+// retired generation alive past the drain timeout.
 func (h *EngineHandle) forceClose() error {
 	h.mu.Lock()
 	if h.closed {
@@ -229,14 +310,47 @@ func (h *EngineHandle) Stats() HandleStats {
 // reference when closed.
 type trackedConn struct {
 	net.Conn
-	handle   *EngineHandle
-	onClose  func()
-	once     sync.Once
-	closeErr error
+	handle       *EngineHandle
+	onClose      func()
+	lastActivity atomic.Int64
+	once         sync.Once
+	closeErr     error
+}
+
+// Read forwards to the underlying connection and records data activity so a
+// retired generation can tell a connection that is still transferring data
+// from one that has gone idle.
+func (c *trackedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.touch()
+	}
+	return n, err
+}
+
+// Write forwards to the underlying connection and records data activity.
+func (c *trackedConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.touch()
+	}
+	return n, err
+}
+
+// touch records the current time as the last data activity of the connection.
+func (c *trackedConn) touch() {
+	if c.handle != nil {
+		c.lastActivity.Store(c.handle.now().UnixNano())
+	}
+}
+
+// lastActivityTime returns the time of the last successful read or write.
+func (c *trackedConn) lastActivityTime() time.Time {
+	return time.Unix(0, c.lastActivity.Load())
 }
 
 // CloseWrite forwards TCP half-close to the underlying connection so relay
-// layers (e.g. the entry tunnel) can propagate EOF without closing both
+// layers (e.g., the entry tunnel) can propagate EOF without closing both
 // directions. Wrappers must not hide this method or tunnels hang on client EOF.
 func (c *trackedConn) CloseWrite() error {
 	return halfCloseAny(c.Conn)

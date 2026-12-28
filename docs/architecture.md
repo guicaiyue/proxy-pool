@@ -190,15 +190,17 @@ tools/archtest           依赖方向 + 直接调用断言
      总线日志。
 4. **Engine 生命周期**（由 B 的 `internal/runtime` 实现）：`atomic.Pointer`
    指向当前快照；每条连接 Acquire/Release；旧代被替换后进入 drain（默认 30s），
-   refs==0 且连接清空后 `Cancel()+Box.Close()`；超时强制关闭跟踪连接。构建失败
-   保留旧 Engine 并发出 `engine.build_failed`。listener 独立于 Engine 生命周期，
-   只在条目端口/启停变化时 `ListenerManager.Sync`。
+   refs==0 且连接清空后 `Cancel()+Box.Close()`；drain 定时器只回收连续无读写满
+   超时的空闲连接，仍在传输数据的连接可以跨任意次重建存活到自然结束；只剩在途
+   拨号引用时超时后强制关闭。进程 `Close` 仍强制关闭活动代与仍在 drain 的退休代。
+   构建失败保留旧 Engine 并发出 `engine.build_failed`。listener 独立于 Engine
+   生命周期，只在条目端口/启停变化时 `ListenerManager.Sync`。
    当 `EngineRuntime` 实现可选的 `app.RequestReconciler`（`runtime.Manager`
    已实现）时，`EngineService.Reconcile` 把目标 spec 交给其防抖/单飞 worker
    （`RequestReconcile`），由 worker 通过 `Options.OnEvent` 发布事件并在失败时
-   按退避自动重试，不再同步走 `Apply`。`engine_drain_timeout_s` 当前只在进程
-   启动时读取并传给 runtime，运行期修改保存后于下次启动生效（runtime 无热
-   更新 setter）。
+   按退避自动重试，不再同步走 `Apply`。`engine_drain_timeout_s` 是旧代空闲连接
+   的回收超时（不影响仍在传输的连接）；当前只在进程启动时读取并传给 runtime，
+   运行期修改保存后于下次启动生效（runtime 无热更新 setter）。
 5. **健康**：`domain.Health` 状态机 `unknown|healthy|degraded|down`，
    `down_after` 默认 3 次连续失败；`down` 冷却指数退避 30s→1h；被动拨号失败
    只降级为 `degraded`；一轮探测失败率 >80% 且样本 ≥5 时整轮不应用。

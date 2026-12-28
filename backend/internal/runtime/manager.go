@@ -70,6 +70,11 @@ type Manager struct {
 	buildMu  sync.Mutex
 	statusMu sync.Mutex
 	status   app.EngineStatus
+	// draining holds retired generations that may still have live connections
+	// or in-flight dials, so Close can force-close them together with the
+	// active generation. Entries are pruned when the handle has closed.
+	drainingMu sync.Mutex
+	draining   map[*EngineHandle]struct{}
 
 	// debounced single-flight reconcile
 	wantMu           sync.Mutex
@@ -99,6 +104,7 @@ func NewManager(builder EngineBuilder, opts Options) *Manager {
 		rotate:      make(map[int64]*atomic.Uint64),
 		nodeSel:     make(map[string]*nodeChainSelectionState),
 		exploreNext: make(map[int64]uint64),
+		draining:    make(map[*EngineHandle]struct{}),
 		wake:        make(chan struct{}, 1),
 		workerDone:  make(chan struct{}),
 	}
@@ -694,6 +700,7 @@ func (m *Manager) applyOnce(ctx context.Context, spec domain.EngineSpec, hash st
 	if old != nil {
 		prevHash = old.hash
 		old.retire()
+		m.trackDraining(old)
 	}
 	st := m.recordBuildReady(hash, len(spec.Outbounds))
 	ev := &EngineEvent{
@@ -911,8 +918,42 @@ func (m *Manager) clearReconcilePendingIfIdle() {
 	m.wantMu.Unlock()
 }
 
+// trackDraining remembers a retired generation that may still have live
+// connections or in-flight dials, so Close can force-close it together with
+// the active generation. Closed handles are pruned on every call, so the map
+// only retains generations that still hold a reference or a connection.
+func (m *Manager) trackDraining(h *EngineHandle) {
+	if h == nil {
+		return
+	}
+	m.drainingMu.Lock()
+	for cur := range m.draining {
+		if cur.IsClosed() {
+			delete(m.draining, cur)
+		}
+	}
+	m.draining[h] = struct{}{}
+	m.drainingMu.Unlock()
+}
+
+// forceCloseDraining force-closes every retired generation still tracked by
+// the Manager. It is used by Close.
+func (m *Manager) forceCloseDraining() {
+	m.drainingMu.Lock()
+	handles := make([]*EngineHandle, 0, len(m.draining))
+	for h := range m.draining {
+		handles = append(handles, h)
+	}
+	m.draining = make(map[*EngineHandle]struct{})
+	m.drainingMu.Unlock()
+	for _, h := range handles {
+		_ = h.forceClose()
+	}
+}
+
 // Close stops the reconcile worker, force-closes the active engine (and all
-// tracked connections) and releases its resources. It is idempotent.
+// tracked connections, including connections on retired generations that are
+// still draining) and releases its resources. It is idempotent.
 func (m *Manager) Close() error {
 	var closeErr error
 	m.closeOnce.Do(func() {
@@ -931,6 +972,7 @@ func (m *Manager) Close() error {
 		if h != nil {
 			closeErr = h.forceClose()
 		}
+		m.forceCloseDraining()
 		m.statusMu.Lock()
 		now = m.opts.Now()
 		m.status.State = EngineStateEmpty

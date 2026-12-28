@@ -268,7 +268,7 @@ docker compose start proxy-pool
 1. **停止接收并排空 HTTP**：`http.Server.Shutdown`（15s 上限），同时取消根 context 使长连接 SSE 立即返回；超时后强制关闭。
 2. **停止调度器**：不再触发来源刷新与探测扫一轮；等待已在执行的刷新/扫描（受同一 15s 上限约束）。
 3. **关闭全部入口 listener**：停止 accept、结束现有连接。
-4. **排空并关闭引擎**：旧代引擎按引用计数/超时 drain，关闭 sing-box Box。
+4. **排空并关闭引擎**：旧代引擎按引用计数 drain（空闲连接超时回收、活跃连接等待自然结束）；进程关停时强制关闭活动代与仍在 drain 的退休代，关闭 sing-box Box。
 5. **关闭 SQLite**：关闭读/写连接池（WAL 自动 checkpoint 合并回主库）。
 
 systemd 单元 `TimeoutStopSec=30s`、compose `stop_grace_period: 30s`，均大于内部 15s+15s 预算，正常不会被 SIGKILL。若在 60s 内未退出说明有异常阻塞（如来源抓取卡在超时内），可看日志中 `http shutdown`/`close app` 的 error。

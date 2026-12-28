@@ -133,14 +133,16 @@ sing-box DNS 选项与每个 `domain_resolver`；DoH/DoT 服务器主机名自�
 - 状态：`app.EngineStatus.State` 取值 `empty/ready/building/failed/draining`（复用 `app.EngineState*` 常量）。`Status()` 返回副本（`Since` 深拷贝）。
 - `Apply(ctx, spec)`：同步、与后台单飞共享 `buildMu`；若活动代 hash 相同且未关闭则 no-op；成功则 swap 新 `EngineHandle`、`retire` 旧代、`Generation++`、发 `engine.rebuilt` 事件；失败保留旧 Activity Engine、记录 `last_error`、状态 `failed`、返回 `engine_build_failed` 并发出 `engine.build_failed` 事件。
 - `RequestReconcile(spec)`：后台 worker 防抖（默认 **300ms**）合并请求，单飞构建；同 hash no-op；失败保留旧 Engine 并按 `retry_base`（1s）指数退避到 `retry_max`（30s）重试；新请求重置防抖与退避。非法 spec 记录失败事件且不进入重试循环。
-- `Close()`：置 closed + cancel，状态 `draining`，等 worker 退出，强制关闭活动 EngineHandle 与跟踪连接，状态回 `empty`；幂等。
+- `Close()`：置 closed + cancel，状态 `draining`，等 worker 退出，强制关闭活动 EngineHandle 与跟踪连接（同时强关仍在 drain 的退休代，`Manager.draining` 跟踪），状态回 `empty`；幂等。
 - 事件：`Options.OnEvent(EngineEvent)`，Type 为 `engine.rebuilt` / `engine.build_failed`，携带 `At/Hash/PrevHash/Outbounds/Error`（无凭据）。`app.EngineService` 自行发持久事件时可把 `OnEvent` 留空避免重复。
 
 ### 1.4 EngineHandle 引用计数与 drain
 
 - 初始 refs=1（Manager 持有）；每次拨号先 `Acquire`，连接包装为 `trackedConn`（map 跟踪）；`Close` 时 untrack + `Release`。
 - 被替换后 `retire()`：标记 `replaced`、释放 Manager 引用；`refs==0 && conns==0` 立即 `engine.Close()`（singbox Engine.Close 先 cancel context 再 `Box.Close`）；否则启动 drain 定时器（默认 **30s**，`Options.DrainTimeout` 可配）。
-- drain 超时：`forceClose()` 先关闭所有跟踪连接，再 `engine.Close()`；幂等。`Close()` 也走 `forceClose`。
+- drain 定时器只回收**空闲**连接：`trackedConn` 包装 `Read`/`Write` 记录最近一次成功数据传输的时间（原子时间戳）；退休代上连续无读写满 `drainTimeout` 的连接会被关闭，仍在传输数据的连接不会被切断，可以跨任意次引擎重建存活到自然结束。定时器按最早的空闲截止时间重装，直到该代没有连接/引用。
+- 在途拨号：`Acquire` 后尚未 `Track` 的拨号在退休后仍可完成；若退休代只剩在途拨号引用（没有 tracked 连接），`drainTimeout` 到点后 `forceClose()` 中止拨号并关闭引擎，避免卡死拨号永久占住旧代。
+- `forceClose()` 立即关闭所有跟踪连接并 `engine.Close()`；幂等。用于 `Manager.Close`（进程关停，同时强关仍在 drain 的退休代）与上面的在途拨号兜底；`EngineHandle.Close()` 等价。
 - 为什么必须 drain：见 0.2，`Box.Close` 会关闭所有直拨连接。
 - `trackedConn` 提供 `CloseWrite` 解包（见 0.2）。
 
@@ -177,7 +179,7 @@ sing-box DNS 选项与每个 `domain_resolver`；DoH/DoT 服务器主机名自�
 
 - `EntryAuth(entryID) (exists, hasAccounts)`：entry 存在且启用时返回；`hasAccounts` 表示该端口是否存在任何账号（含停用账号）。匿名访问始终允许；entry 层只在客户端提供凭据且 `hasAccounts` 时校验（SOCKS5 有账号时优先用户名密码方式，HTTP CONNECT 有 `Proxy-Authorization` 才校验）。
 - `AccountPassword(entryID, username)`：要求 entry 启用、账号在 Policy 中存在且启用；密码通过 `Options.Credentials` 回调**实时**读取（供 app/store 轮换后立即生效）。常量时间比较由 entry 侧完成（SHA-256 + `subtle.ConstantTimeCompare`）。
-- `Dial(ctx, entryID, username, network, host, port)`：先 `Acquire` 活动代（旧代连接保持到结束或 drain 超时），路由决策（`username` 为空表示匿名），调用 `Engine.DialContext(tag, network, Dest{host,port})`（FQDN 透传），成功则包装跟踪并计负载；失败释放引用。
+- `Dial(ctx, entryID, username, network, host, port)`：先 `Acquire` 活动代（旧代连接保持到自然结束，连续空闲满 drain 超时才回收），路由决策（`username` 为空表示匿名），调用 `Engine.DialContext(tag, network, Dest{host,port})`（FQDN 透传），成功则包装跟踪并计负载；失败释放引用。
 - 额外探测/直拨辅助：`DialChainCandidate(ctx, chainID, pathKey, tag, ...)`（校验当前引擎代该 tag 承载的 path 身份后才拨候选终端 tag，供 node 链候选探测；`probe.RuntimeDialers` 在 TagDialer 实现 `probe.CandidateDialer` 时使用，否则回退）、`DialTag`（任意 engine tag，原始/兼容拨号）、`DialNode`（不按健康/过滤拦截，供探测恢复）、`DialNodeAccess`（按该落地当前有效路径与身份校验拨号——有 managed 路径用其选中终端 tag，否则 `n:` 直连 tag；供可达性检查走有效路径，不写回 health/path health；每次拨号前按当前策略确认落地存在且未禁用，旧引擎代仍带标签也不出站）。`NodeTag` 导出。
 
 ## 2. singbox adapter（`internal/adapters/singbox`）
@@ -218,7 +220,7 @@ golangci-lint run ./internal/adapters/singbox/... ./internal/runtime/... ./inter
 覆盖要点：
 
 - singbox：FQDN 透传、链 detour 逐跳目标、`Engine.Close` 关闭直拨连接 + 关闭后拒拨、8 路并发 Build/Dial/Close（-race）、ValidateOutbound（有效/未知类型/字段类型错/空 tag/detour hop）、零 outbound 构建、重复 tag、取消上下文。
-- runtime：BuildSpec 节点/候选 outbound/过滤/校验跳过/确定性、版本进入 hash、Policy/Health 不重建且快照隔离、认证端口、rotate/random/least_conn、无指定节点账号的 HRW 最小迁移与恢复、指定节点不可用时不回退、自动换绑 gate/通知（含系统端口）、Dial 路由与负载计数、Apply 失败保留旧 Engine 与事件、同 hash no-op、hash 与 `domain.EngineHash` 一致、drain 等待/超时强制关闭/手动引用计数、RequestReconcile 防抖单飞失败重试、非法 spec、Close 强关、状态 building/ready/empty。
+- runtime：BuildSpec 节点/候选 outbound/过滤/校验跳过/确定性、版本进入 hash、Policy/Health 不重建且快照隔离、认证端口、rotate/random/least_conn、无指定节点账号的 HRW 最小迁移与恢复、指定节点不可用时不回退、自动换绑 gate/通知（含系统端口）、Dial 路由与负载计数、Apply 失败保留旧 Engine 与事件、同 hash no-op、hash 与 `domain.EngineHash` 一致、drain 等待/空闲超时回收/活跃连接跨重建存活/在途拨号超时中止/手动引用计数、RequestReconcile 防抖单飞失败重试、非法 spec、Close 强关、状态 building/ready/empty。
 - entry：真实 loopback SOCKS5/HTTP CONNECT 认证表（无账号/有账号 × 匿名/正确/未知/错密码）、错口令 407 / SOCKS auth fail 且不拨号、无账号忽略凭据、不支持命令 0x07、HTTP 405、域名透传、实时策略（改密码/切匿名无需重启）、listener diff 不重启（Since 不变）、改端口/禁用/删除释放端口、端口占用错误 + 退避恢复、多 entry 单点失败互不影响、Close 释放端口与连接、5s→60s 退避序列、缺省端口 443、拨号失败错误码。
 - 节点自动访问：候选 tag 与 BuildSpec/EngineHash、候选选择与容差滞回、PathHealth 更新不重建、node 链候选探测、单次 timeout 保留候选（`internal/domain/node_chain_test.go`、`internal/app/node_chain_test.go`、`internal/runtime/node_chain_test.go`、`internal/app/node_access_*_test.go` 等）。
 - 另在 /tmp 镜像做过一次全链路临时测试（未入库，避免跨包 import 破坏 archtest）：entry(真实 listener) → runtime.Manager（账号认证 + 节点路由）→ singbox Engine → 本地 SOCKS5 上游；验证认证 + FQDN、HTTP CONNECT + Basic 认证，通过。
@@ -249,4 +251,4 @@ golangci-lint run ./internal/adapters/singbox/... ./internal/runtime/... ./inter
 
 1. **BuildSpec 静默隔离**：无效节点/链在 `BuildSpec` 中跳过（不入 outbounds），没有回传 `skipped` 列表；如需在事件/日志中报告坏节点，需要扩展 `EngineInput`/返回或预过滤。
 2. **HTTP 入口范围**：entry 仅支持 HTTP CONNECT（+基本认证）；普通 HTTP 明文代理（absolute-form GET）有意不支持并返回 405。
-3. **Engine drain 超时**：`engine_drain_timeout_s` 在进程启动时读取，运行期修改保存后于下次启动生效（runtime 暂无热更新 setter）。
+3. **Engine drain 超时**：`engine_drain_timeout_s` 是旧代上空闲连接的回收超时（仍在传输的连接不会被切断）；在进程启动时读取，运行期修改保存后于下次启动生效（runtime 暂无热更新 setter）。
