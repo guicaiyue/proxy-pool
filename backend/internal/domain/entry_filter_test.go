@@ -161,7 +161,7 @@ func TestSelectCandidatesQualityIndex(t *testing.T) {
 }
 
 func TestEntryValidateRejectsContradictoryFilter(t *testing.T) {
-	base := Entry{Name: "x", ListenHost: "127.0.0.1", Port: 20000, Mode: EntryModeRandom, Strategy: StrategyRotate}
+	base := Entry{Name: "x", ListenHost: "127.0.0.1", Port: 20000, Strategy: StrategyRotate}
 	cases := []struct {
 		name   string
 		filter Filter

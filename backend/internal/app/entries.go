@@ -14,27 +14,23 @@ type EntryInput struct {
 	ListenHost string
 	Port       int
 	Enabled    bool
-	Mode       domain.EntryMode
 	Strategy   domain.Strategy
 	Filter     domain.Filter
 	// Failover is the optional per-entry auto-failover policy. Nil keeps
-	// failover disabled (existing specify entries stay strictly fixed).
+	// failover disabled (node-bound accounts stay strictly fixed).
 	Failover   *domain.EntryFailover
 	CategoryID *int64
-	ChainID    *int64
 	// SystemSlot is set only by the system-port seeder; API callers cannot
 	// claim a slot.
 	SystemSlot string
 }
 
-// EntryPatch partially updates an entry. Nil fields are unchanged. Switching
-// away from chain mode clears chain_id automatically.
+// EntryPatch partially updates an entry. Nil fields are unchanged.
 type EntryPatch struct {
 	Name       *string
 	ListenHost *string
 	Port       *int
 	Enabled    *bool
-	Mode       *domain.EntryMode
 	Strategy   *domain.Strategy
 	Filter     *domain.Filter
 	// Failover is only applied when FailoverSet is true, so an explicit null
@@ -45,7 +41,6 @@ type EntryPatch struct {
 	// null (uncategorize) is distinguishable from an omitted field.
 	CategoryID  *int64
 	CategorySet bool
-	ChainID     *int64
 }
 
 // EntryService implements entry CRUD and listener reconciliation.
@@ -61,9 +56,6 @@ type EntryService struct {
 	// bindProbe reports whether a TCP listener can bind host:port. Tests
 	// replace it; nil means the real probe.
 	bindProbe func(host string, port int) bool
-	// budget serializes chain-reference additions with chain writes and
-	// Reconcile; nil behaves as a single-process writer in unit tests.
-	budget *nodeChainBudgetGate
 }
 
 // List returns all entries.
@@ -110,7 +102,7 @@ func (s *EntryService) Create(ctx context.Context, in EntryInput) (domain.Entry,
 		host = "127.0.0.1"
 	}
 	strategy := in.Strategy
-	if in.Mode == domain.EntryModeRandom && strategy == "" {
+	if strategy == "" {
 		strategy = domain.StrategyRotate
 	}
 	e := domain.Entry{
@@ -118,12 +110,10 @@ func (s *EntryService) Create(ctx context.Context, in EntryInput) (domain.Entry,
 		ListenHost: host,
 		Port:       in.Port,
 		Enabled:    in.Enabled,
-		Mode:       in.Mode,
 		Strategy:   strategy,
 		Filter:     in.Filter.Normalize(),
 		SystemSlot: in.SystemSlot,
 		CategoryID: in.CategoryID,
-		ChainID:    in.ChainID,
 		Listener:   domain.ListenerStatus{State: domain.ListenerStopped},
 		CreatedAt:  now,
 		UpdatedAt:  now,
@@ -138,9 +128,6 @@ func (s *EntryService) Create(ctx context.Context, in EntryInput) (domain.Entry,
 	if err := e.Validate(); err != nil {
 		return domain.Entry{}, WrapInvalid("entry", err)
 	}
-	if err := s.validateEntryChain(ctx, e); err != nil {
-		return domain.Entry{}, err
-	}
 	if _, err := s.requireCategory(ctx, e.CategoryID); err != nil {
 		return domain.Entry{}, err
 	}
@@ -150,29 +137,6 @@ func (s *EntryService) Create(ctx context.Context, in EntryInput) (domain.Entry,
 	}
 	if err := checkPortConflict(entries, e); err != nil {
 		return domain.Entry{}, err
-	}
-	if id, ok := entryChainReference(e); ok {
-		unlockBudget := s.budget.lock()
-		if err := checkReferenceBudget(ctx, s.store, referenceExclusion{}, []int64{id}); err != nil {
-			unlockBudget()
-			return domain.Entry{}, err
-		}
-		created, err := s.store.CreateEntry(ctx, e)
-		unlockBudget()
-		if err != nil {
-			return domain.Entry{}, mapStoreErr(err)
-		}
-		if err := s.syncListeners(ctx); err != nil {
-			return created, err
-		}
-		if s.catalog != nil {
-			_ = s.catalog.Refresh(ctx)
-			s.catalog.wakeNodeAccess()
-		}
-		if s.failover != nil {
-			s.failover.MaybeReconcileAsync()
-		}
-		return created, nil
 	}
 	created, err := s.store.CreateEntry(ctx, e)
 	if err != nil {
@@ -218,35 +182,14 @@ func (s *EntryService) Update(ctx context.Context, id int64, expectRevision stri
 	if err != nil {
 		return domain.Entry{}, mapStoreErr(err)
 	}
-	// Determine the proposed reference change before committing so the
-	// serialized budget check covers the update transaction. A reference that
-	// relays an existing one (duplicate) costs nothing extra because the
-	// reference set counts each chain once.
-	proposed := cur
-	applyEntryPatch(&proposed, patch)
-	proposed.UpdatedAt = s.clock.Now()
-	_, hasNewRef := entryChainReference(proposed)
-	unlockBudget := s.budget.lock()
-	if hasNewRef {
-		if chainID, ok := entryChainReference(proposed); ok {
-			if err := checkReferenceBudget(ctx, s.store, referenceExclusion{entryID: id}, []int64{chainID}); err != nil {
-				unlockBudget()
-				return domain.Entry{}, err
-			}
-		}
-	}
 	updated, err := s.store.UpdateEntry(ctx, id, expectRevision, func(e *domain.Entry) error {
 		applyEntryPatch(e, patch)
 		e.UpdatedAt = s.clock.Now()
 		if err := e.Validate(); err != nil {
 			return WrapInvalid("entry", err)
 		}
-		if err := s.validateEntryChain(ctx, *e); err != nil {
-			return err
-		}
 		return checkPortConflict(entries, *e)
 	})
-	unlockBudget()
 	if err != nil {
 		return domain.Entry{}, mapStoreErr(err)
 	}
@@ -261,27 +204,6 @@ func (s *EntryService) Update(ctx context.Context, id int64, expectRevision stri
 		s.failover.MaybeReconcileAsync()
 	}
 	return updated, nil
-}
-
-// validateEntryChain rejects a chain reference to a managed node-access chain
-// (it is maintained automatically and must never be selected explicitly), and
-// reports a missing chain as a field validation error instead of a raw
-// foreign-key failure.
-func (s *EntryService) validateEntryChain(ctx context.Context, e domain.Entry) error {
-	if e.Mode != domain.EntryModeChain || e.ChainID == nil {
-		return nil
-	}
-	chain, err := s.store.GetChain(ctx, *e.ChainID)
-	if err != nil {
-		if errors.Is(err, domain.ErrNotFound) {
-			return ValidationErrorf("chain_id", "chain %d does not exist", *e.ChainID)
-		}
-		return mapStoreErr(err)
-	}
-	if chain.Managed {
-		return ConflictError("managed node-access chains cannot be referenced by an entry")
-	}
-	return nil
 }
 
 // Delete removes an entry and stops its listener.
@@ -330,15 +252,6 @@ func applyEntryPatch(e *domain.Entry, patch EntryPatch) {
 	if patch.Enabled != nil {
 		e.Enabled = *patch.Enabled
 	}
-	if patch.Mode != nil {
-		e.Mode = *patch.Mode
-		if e.Mode != domain.EntryModeChain {
-			e.ChainID = nil
-		}
-		if e.Mode == domain.EntryModeRandom && e.Strategy == "" {
-			e.Strategy = domain.StrategyRotate
-		}
-	}
 	if patch.Strategy != nil {
 		e.Strategy = *patch.Strategy
 	}
@@ -364,10 +277,6 @@ func applyEntryPatch(e *domain.Entry, patch EntryPatch) {
 			id := *patch.CategoryID
 			e.CategoryID = &id
 		}
-	}
-	if patch.ChainID != nil {
-		id := *patch.ChainID
-		e.ChainID = &id
 	}
 }
 

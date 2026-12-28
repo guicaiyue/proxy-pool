@@ -50,22 +50,7 @@ func (v outboundView) candidateReady(chainID int64, cand domain.ChainCandidate) 
 		return false
 	}
 	for i := range cand.Hops {
-		if !v.tagMatches(domain.AutoChainTag(chainID, cand.Slot, i), cand.PathKey) {
-			return false
-		}
-	}
-	return true
-}
-
-// fixedChainReady reports whether every hop of a fixed chain is present in the
-// active generation at the chain's current hop sequence.
-func (v outboundView) fixedChainReady(chain domain.Chain) bool {
-	if len(chain.Hops) == 0 {
-		return false
-	}
-	identity := domain.FixedChainPathIdentity(chain.ID, chain.Hops)
-	for i := range chain.Hops {
-		if !v.tagMatches(domain.ChainTag(chain.ID, i), identity) {
+		if !v.tagMatches(domain.ChainCandidateTag(chainID, cand.Slot, i), cand.PathKey) {
 			return false
 		}
 	}

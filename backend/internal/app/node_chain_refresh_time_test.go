@@ -40,14 +40,16 @@ func TestNodeChainSlowRefreshCadenceUsesLastRefreshTime(t *testing.T) {
 	}
 	tier := domain.NodeTierNormal
 	base.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: tier}
-	id := chain.ID
-	base.entries = []domain.Entry{{ID: 1, Name: "e", Mode: domain.EntryModeChain, ChainID: &id}}
+	for i := range base.chains {
+		base.chains[i].Managed = true
+	}
 	store := &nodeChainWriteFaultStore{memStore: base}
 	p := newNodeFakeProber()
 	a, err := New(Deps{Store: store, Clock: clock, Prober: p})
 	if err != nil {
 		t.Fatal(err)
 	}
+	pauseNodeAccessWake(a)
 	interval := domain.NodeChainTierInterval(tier)
 	tick := domain.NodeChainTierTick(tier)
 	slow := nodeChainSlowRefreshInterval(base.settings)
@@ -120,14 +122,16 @@ func TestNodeChainSlowRefreshFailureRetriesOnNextDueRound(t *testing.T) {
 	chain := createNodeProbeChain(t, base, clock, "retry", 2, 2, 8)
 	tier := domain.NodeTierNormal
 	base.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: tier}
-	id := chain.ID
-	base.entries = []domain.Entry{{ID: 1, Name: "e", Mode: domain.EntryModeChain, ChainID: &id}}
+	for i := range base.chains {
+		base.chains[i].Managed = true
+	}
 	store := &nodeChainWriteFaultStore{memStore: base}
 	p := newNodeFakeProber()
 	a, err := New(Deps{Store: store, Clock: clock, Prober: p, Engine: &fakeEngine{}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	pauseNodeAccessWake(a)
 	// Record the node catalog fingerprint for the current 3-node catalog so the
 	// successful retry probes the slow-refresh retry itself.
 	if err := a.Catalog.Refresh(ctx); err != nil {
@@ -233,12 +237,22 @@ func TestNodeChainRefreshTimestampDoesNotRebuildEngine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	created, err := a.Chains.Create(ctx, ChainInput{
-		Name: "node-revision", Enabled: true, Mode: domain.ChainModeNode, LandingNodeKey: "nk_l",
-		MinHops: 1, MaxHops: 2, CandidateLimit: 8,
+	landing := domain.NodeKey("nk_l")
+	created, err := store.CreateChainWithCandidates(ctx, domain.Chain{
+		Name: "node-access:nk_l", Enabled: true, Mode: domain.ChainModeNode, LandingNodeKey: landing,
+		MinHops: 1, MaxHops: 2, CandidateLimit: 8, Managed: true,
+	}, clk.now, func(c domain.Chain) []domain.ChainCandidate {
+		hops := []domain.NodeKey{"nk_a", landing}
+		return []domain.ChainCandidate{{
+			ChainID: c.ID, Slot: 0, Hops: hops,
+			PathKey: domain.NodeChainPathKey(c.ID, landing, hops), Active: true,
+		}}
 	})
 	if err != nil {
-		t.Fatalf("Create: %v", err)
+		t.Fatalf("CreateChainWithCandidates: %v", err)
+	}
+	if err := a.Catalog.Refresh(ctx); err != nil {
+		t.Fatalf("Catalog.Refresh: %v", err)
 	}
 	if engine.applyCalls != 1 {
 		t.Fatalf("Apply calls after create = %d, want 1", engine.applyCalls)
@@ -255,12 +269,15 @@ func TestNodeChainRefreshTimestampDoesNotRebuildEngine(t *testing.T) {
 		t.Fatalf("initial policy refresh time = %v, want %v", before.Chains[0].CandidatesUpdatedAt, clk.now)
 	}
 
-	// Only the refresh time moves: the active path_key set is unchanged, so the
-	// manual refresh reports changed=false and stamps the new clock time.
+	// Only the refresh time moves: the active path_key set is unchanged and a
+	// new clock time is stamped (the slow-refresh path).
 	clk.now = clk.now.Add(5 * time.Minute)
-	changed, err := a.Chains.RefreshCandidates(ctx, created.ID)
-	if err != nil || changed {
-		t.Fatalf("timestamp-only refresh changed=%v err=%v, want false and nil", changed, err)
+	cands, err := store.ListChainCandidates(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("ListChainCandidates: %v", err)
+	}
+	if err := store.ReplaceNodeChainCandidates(ctx, created.ID, created.Revision, cands, &clk.now); err != nil {
+		t.Fatalf("ReplaceNodeChainCandidates: %v", err)
 	}
 	stamped, err := store.GetChain(ctx, created.ID)
 	if err != nil {

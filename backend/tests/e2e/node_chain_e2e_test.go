@@ -266,7 +266,7 @@ func newE2EStack(t *testing.T, clock app.Clock, wrap func(*probe.Prober) app.Pro
 	mgr := runtime.NewManager(singbox.NewBuilder(), runtime.Options{})
 	entryMgr := entry.NewManager(mgr, entryDial(mgr), entry.Options{})
 	baseProber := &probe.Prober{
-		Dialers: &probe.RuntimeDialers{Nodes: mgr, Chains: mgr, Tags: mgr},
+		Dialers: &probe.RuntimeDialers{Nodes: mgr, Tags: mgr},
 		Now:     clock.Now,
 	}
 	var prober app.Prober = baseProber
@@ -344,24 +344,6 @@ func (e *env) probeNode(key, idempotencyKey string) map[string]any {
 	return op
 }
 
-func (e *env) refreshChainCandidates(id int64, idempotencyKey string) map[string]any {
-	e.t.Helper()
-	resp, data := e.do(http.MethodPost, fmt.Sprintf("/api/v1/chains/%d/candidates/refresh", id), nil,
-		map[string]string{"Idempotency-Key": idempotencyKey})
-	if resp.StatusCode != http.StatusAccepted {
-		e.t.Fatalf("refresh chain %d candidates = %d: %s", id, resp.StatusCode, data)
-	}
-	loc := resp.Header.Get("Location")
-	if loc == "" {
-		e.t.Fatalf("refresh chain %d response missing Location: %s", id, data)
-	}
-	op := e.waitOperation(loc)
-	if op["kind"] != "chain.candidates_refresh" {
-		e.t.Fatalf("refresh chain %d operation kind = %v: %v", id, op["kind"], op)
-	}
-	return mustMap(e.t, op["result"], "candidates refresh result")
-}
-
 // waitOperationFinal waits for an operation to reach any terminal state
 // (succeeded, failed or canceled) without failing the test on a failed op.
 func (e *env) waitOperationFinal(loc string) map[string]any {
@@ -384,13 +366,32 @@ func (e *env) waitOperationFinal(loc string) map[string]any {
 	return nil
 }
 
+// listCandidates reads the managed chain's candidates from the node access
+// view for its landing node. The removed /chains/{id}/candidates API is gone;
+// node access is the remaining read surface, so chain_id is added back for
+// assertions that identify the owning chain.
 func (e *env) listCandidates(chainID int64) []map[string]any {
 	e.t.Helper()
-	res := e.doOK(http.MethodGet, fmt.Sprintf("/api/v1/chains/%d/candidates", chainID), nil, nil, http.StatusOK)
-	rawItems, _ := res["items"].([]any)
+	snap := e.doOK(http.MethodGet, "/api/v1/snapshot", nil, nil, http.StatusOK)
+	rawChains, _ := snap["chains"].([]any)
+	landing := ""
+	for _, raw := range rawChains {
+		c := mustMap(e.t, raw, "snapshot chain")
+		if int64(mustNumber(e.t, c["id"], "chain.id")) == chainID {
+			landing, _ = c["landing_node_key"].(string)
+			break
+		}
+	}
+	if landing == "" {
+		e.t.Fatalf("chain %d not found in snapshot chains", chainID)
+	}
+	view := e.doOK(http.MethodGet, fmt.Sprintf("/api/v1/nodes/%s/access", landing), nil, nil, http.StatusOK)
+	rawItems, _ := view["candidates"].([]any)
 	out := make([]map[string]any, 0, len(rawItems))
 	for _, raw := range rawItems {
-		out = append(out, mustMap(e.t, raw, "candidate"))
+		c := mustMap(e.t, raw, "candidate")
+		c["chain_id"] = float64(chainID)
+		out = append(out, c)
 	}
 	return out
 }
@@ -505,598 +506,6 @@ func tryHTTPConnectGet(t *testing.T, proxyAddr, targetHost string, targetPort in
 	return statusLine, string(data), err
 }
 
-// TestNodeChainVerticalSlice exercises mode=node chains over the real
-// store/source/probe/runtime/singbox/entry/httpapi adapters:
-//
-//   - A/B transit nodes, fixed landing E and an unrelated exit E2,
-//   - candidates are exactly P++[E] (no E2), stable slots on refresh,
-//   - real candidate probes through sing-box detours end at E only,
-//   - path probing never writes node health and never changes EngineHash,
-//   - entry traffic uses E (never E2), runtime route ends at E,
-//   - disabling E yields target_unavailable on probe and route with no
-//     fallback to E2/auto,
-//   - fixed-chain creation regression.
-func TestNodeChainVerticalSlice(t *testing.T) {
-	var targetHits atomic.Int64
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		targetHits.Add(1)
-		switch r.URL.Path {
-		case "/generate_204":
-			w.WriteHeader(http.StatusNoContent)
-		case "/ip":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"ip":"198.51.100.7","country":"US","city":"Test City","org":"Example Residential ISP","asn":"AS64500","proxy":false,"hosting":false,"mobile":false}`))
-		default:
-			_, _ = w.Write([]byte("echo-ok"))
-		}
-	}))
-	defer target.Close()
-	targetPort := target.Listener.Addr().(*net.TCPAddr).Port
-
-	upA := newInstrumentedSOCKSServer(t)
-	upB := newInstrumentedSOCKSServer(t)
-	upE := newInstrumentedSOCKSServer(t)
-	upE2 := newInstrumentedSOCKSServer(t)
-
-	fixture := "proxies:\n" +
-		proxyYAML("e2e-node-a", upA.addr) +
-		proxyYAML("e2e-node-b", upB.addr) +
-		proxyYAML("e2e-node-e", upE.addr) +
-		proxyYAML("e2e-node-e2", upE2.addr)
-	sub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/clash.yaml" {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "text/yaml")
-		_, _ = w.Write([]byte(fixture))
-	}))
-	defer sub.Close()
-
-	stack := newE2EStack(t, wallClock{}, nil)
-	e, mgr := stack.env, stack.mgr
-
-	// Point the latency probe at the local target.
-	settings := e.doOK(http.MethodGet, "/api/v1/settings", nil, nil, http.StatusOK)
-	settingsRev := mustString(t, settings["revision"], "settings.revision")
-	probeURL := target.URL + "/generate_204"
-	patched := e.doOK(http.MethodPatch, "/api/v1/settings", map[string]any{
-		"probe_latency_url": probeURL,
-		"probe_ip_url":      target.URL + "/ip",
-		"probe_timeout_ms":  3000,
-	}, map[string]string{"If-Match": `"` + settingsRev + `"`}, http.StatusOK)
-	if patched["probe_latency_url"] != probeURL {
-		t.Fatalf("patched probe_latency_url = %v, want %q", patched["probe_latency_url"], probeURL)
-	}
-
-	// Import the four nodes from one source.
-	src := e.doOK(http.MethodPost, "/api/v1/sources", map[string]any{
-		"name":     "e2e-node-fixture",
-		"url":      sub.URL + "/clash.yaml",
-		"enabled":  true,
-		"schedule": map[string]any{"interval_seconds": 3600},
-	}, nil, http.StatusCreated)
-	srcID := int64(mustNumber(t, src["id"], "source.id"))
-	resp, data := e.do(http.MethodPost, fmt.Sprintf("/api/v1/sources/%d/refresh", srcID), nil,
-		map[string]string{"Idempotency-Key": "e2e-node-refresh-source-1"})
-	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("source refresh = %d: %s", resp.StatusCode, data)
-	}
-	op := e.waitOperation(resp.Header.Get("Location"))
-	if op["kind"] != "source.refresh" {
-		t.Fatalf("source refresh operation kind = %v", op["kind"])
-	}
-
-	snap := e.doOK(http.MethodGet, "/api/v1/snapshot", nil, nil, http.StatusOK)
-	rawNodes, _ := snap["nodes"].([]any)
-	if len(rawNodes) != 4 {
-		t.Fatalf("snapshot nodes = %d, want 4: %v", len(rawNodes), snap["nodes"])
-	}
-	keys := map[string]string{}
-	for _, raw := range rawNodes {
-		n := mustMap(t, raw, "snapshot node")
-		keys[mustString(t, n["name"], "node.name")] = mustString(t, n["key"], "node.key")
-	}
-	keyA, keyB := keys["e2e-node-a"], keys["e2e-node-b"]
-	keyE, keyE2 := keys["e2e-node-e"], keys["e2e-node-e2"]
-	if keyA == "" || keyB == "" || keyE == "" || keyE2 == "" {
-		t.Fatalf("imported node keys = %v, want a/b/e/e2", keys)
-	}
-
-	// Tag transit nodes so the node-chain filter only admits A and B; E2 is
-	// another exit in the catalog and must never appear in candidates.
-	e.patchNode(keyA, map[string]any{"tags": []string{"transit"}})
-	e.patchNode(keyB, map[string]any{"tags": []string{"transit"}})
-	e.patchNode(keyE2, map[string]any{"tags": []string{"other"}})
-	baseEngine := e.waitEngineReady("")
-	baseHash := mustString(t, baseEngine["hash"], "engine.hash")
-
-	// Create the node chain with landing E. It is not referenced yet.
-	nodeChain := e.doOK(http.MethodPost, "/api/v1/chains", map[string]any{
-		"name":             "e2e-node-chain",
-		"mode":             "node",
-		"landing_node_key": keyE,
-		"filter": map[string]any{
-			"countries":  []string{},
-			"protocols":  []string{},
-			"source_ids": []int64{},
-			"tags":       []string{"transit"},
-		},
-		"min_hops":        1,
-		"max_hops":        2,
-		"candidate_limit": 4,
-	}, nil, http.StatusCreated)
-	if nodeChain["mode"] != "node" {
-		t.Fatalf("node chain mode = %v, want node: %v", nodeChain["mode"], nodeChain)
-	}
-	if nodeChain["landing_node_key"] != keyE {
-		t.Fatalf("node chain landing = %v, want %s", nodeChain["landing_node_key"], keyE)
-	}
-	if nodeChain["enabled"] != true {
-		t.Fatalf("node chain enabled = %v, want true", nodeChain["enabled"])
-	}
-	if nodeChain["min_hops"] != float64(1) || nodeChain["max_hops"] != float64(2) || nodeChain["candidate_limit"] != float64(4) {
-		t.Fatalf("node chain bounds = %v/%v/%v", nodeChain["min_hops"], nodeChain["max_hops"], nodeChain["candidate_limit"])
-	}
-	nodeChainID := int64(mustNumber(t, nodeChain["id"], "node chain id"))
-	if nodeChain["candidates_updated_at"] == nil {
-		t.Fatalf("node chain missing candidates_updated_at: %v", nodeChain)
-	}
-
-	slotsByPath := map[string]int64{}
-	hopsByPath := map[string][]string{}
-	pathKeys := map[string]bool{}
-	sawDirect := false
-	for _, c := range e.listCandidates(nodeChainID) {
-		if int64(mustNumber(t, c["chain_id"], "candidate.chain_id")) != nodeChainID {
-			t.Fatalf("candidate chain_id = %v, want %d", c["chain_id"], nodeChainID)
-		}
-		if active, _ := c["active"].(bool); !active {
-			t.Fatalf("candidate not active: %v", c)
-		}
-		slot := int64(mustNumber(t, c["slot"], "candidate.slot"))
-		pathKey := mustString(t, c["path_key"], "candidate.path_key")
-		if _, dup := slotsByPath[pathKey]; dup {
-			t.Fatalf("duplicate candidate path_key %s", pathKey)
-		}
-		slotsByPath[pathKey] = slot
-		pathKeys[pathKey] = true
-		hops := mustStringSlice(t, c["hops"], "candidate.hops")
-		if len(hops) < 1 || len(hops) > 2 {
-			t.Fatalf("candidate hops = %v, want 1..2", hops)
-		}
-		if hops[len(hops)-1] != keyE {
-			t.Fatalf("candidate hops = %v, last hop must be landing %s", hops, keyE)
-		}
-		seen := map[string]bool{}
-		for _, h := range hops {
-			if h == keyE2 {
-				t.Fatalf("candidate contains unrelated exit E2: %v", hops)
-			}
-			if h != keyA && h != keyB && h != keyE {
-				t.Fatalf("candidate contains unexpected node %q: %v", h, hops)
-			}
-			if seen[h] {
-				t.Fatalf("candidate has duplicate hop %q: %v", h, hops)
-			}
-			seen[h] = true
-		}
-		for _, h := range hops[:len(hops)-1] {
-			if h == keyE {
-				t.Fatalf("candidate prefix contains landing: %v", hops)
-			}
-		}
-		if len(hops) == 1 && hops[0] == keyE {
-			sawDirect = true
-		}
-		hopsByPath[pathKey] = hops
-	}
-	if len(slotsByPath) != 3 {
-		t.Fatalf("node-chain candidates = %d, want 3 (direct + A + B): %v", len(slotsByPath), hopsByPath)
-	}
-	if !sawDirect {
-		t.Fatalf("node-chain candidates missing direct [landing]: %v", hopsByPath)
-	}
-
-	// An unreferenced node chain must not enter BuildSpec/EngineHash.
-	unrefEngine := e.doOK(http.MethodGet, "/api/v1/engine", nil, nil, http.StatusOK)
-	if unrefEngine["state"] != "ready" || unrefEngine["hash"] != baseHash {
-		t.Fatalf("unreferenced node chain changed engine: before=%v after=%v", baseEngine, unrefEngine)
-	}
-
-	// Reference the chain through a chain-mode entry; this builds the
-	// candidate outbounds and starts the entry listener.
-	port := freePort(t)
-	entryResp := e.doOK(http.MethodPost, "/api/v1/entries", map[string]any{
-		"name":     "e2e-node-entry",
-		"port":     port,
-		"mode":     "chain",
-		"chain_id": nodeChainID,
-	}, nil, http.StatusCreated)
-	entryID := int64(mustNumber(t, entryResp["id"], "entry.id"))
-	chainEngine := e.waitEngineReady(baseHash)
-	if chainEngine["hash"] == baseHash {
-		t.Fatalf("engine hash did not change after referencing node chain")
-	}
-	deadline := time.Now().Add(10 * time.Second)
-	var entryState map[string]any
-	for time.Now().Before(deadline) {
-		entryState = e.doOK(http.MethodGet, fmt.Sprintf("/api/v1/entries/%d", entryID), nil, nil, http.StatusOK)
-		ls := mustMap(t, entryState["listener"], "entry.listener")
-		if ls["state"] == "running" {
-			break
-		}
-		if ls["state"] == "error" {
-			t.Fatalf("entry listener error: %v", ls)
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if entryState["listener"].(map[string]any)["state"] != "running" {
-		t.Fatalf("entry listener not running: %v", entryState["listener"])
-	}
-
-	// Refresh candidates: the active path_key set is unchanged so changed is
-	// false, slots stay stable and the engine is not rebuilt.
-	refresh := e.refreshChainCandidates(nodeChainID, "e2e-node-candidates-refresh-1")
-	if changed, _ := refresh["changed"].(bool); changed {
-		t.Fatalf("candidate refresh reported changed for identical candidate set: %v", refresh)
-	}
-	refreshCands, _ := refresh["candidates"].([]any)
-	if len(refreshCands) != 3 {
-		t.Fatalf("refresh candidates = %v, want 3", refresh["candidates"])
-	}
-	for _, raw := range refreshCands {
-		c := mustMap(t, raw, "refresh candidate")
-		pathKey := mustString(t, c["path_key"], "refresh candidate.path_key")
-		if slot := int64(mustNumber(t, c["slot"], "refresh candidate.slot")); slotsByPath[pathKey] != slot {
-			t.Fatalf("refresh changed slot for %s: %d -> %d", pathKey, slotsByPath[pathKey], slot)
-		}
-	}
-	if eng := e.doOK(http.MethodGet, "/api/v1/engine", nil, nil, http.StatusOK); eng["hash"] != chainEngine["hash"] {
-		t.Fatalf("candidate refresh with unchanged set changed engine: %v -> %v", chainEngine["hash"], eng["hash"])
-	}
-
-	chainBefore := e.doOK(http.MethodGet, fmt.Sprintf("/api/v1/chains/%d", nodeChainID), nil, nil, http.StatusOK)
-	candUpdatedBefore := mustString(t, chainBefore["candidates_updated_at"], "chain.candidates_updated_at")
-	healthBefore := map[string]string{}
-	for _, key := range []string{keyA, keyB, keyE, keyE2} {
-		healthBefore[key] = nodeHealthJSON(t, e, key)
-	}
-	hitsBefore := targetHits.Load()
-	aConnBefore := upA.connects.Load()
-	bConnBefore := upB.connects.Load()
-	eConnBefore := upE.connects.Load()
-	e2ConnBefore := upE2.connects.Load()
-
-	// Probe all node-chain candidates end to end through sing-box.
-	probeOp := e.probeChain(nodeChainID, "e2e-node-probe-1")
-	result := mustMap(t, probeOp["result"], "probe operation result")
-	if int64(mustNumber(t, result["chain_id"], "probe result chain_id")) != nodeChainID {
-		t.Fatalf("probe result chain_id = %v, want %d", result["chain_id"], nodeChainID)
-	}
-	resHealth := mustMap(t, result["health"], "probe result health")
-	if resHealth["state"] != "healthy" {
-		t.Fatalf("probe result health state = %v, want healthy: %v", resHealth["state"], resHealth)
-	}
-	if _, exists := result["reused"]; exists {
-		t.Fatalf("probe operation result must not expose reused: %v", result)
-	}
-	resCands, ok := result["candidates"].([]any)
-	if !ok || len(resCands) != 3 {
-		t.Fatalf("probe result candidates = %v, want 3", result["candidates"])
-	}
-	probedResultCandidates := 0
-	for _, raw := range resCands {
-		c := mustMap(t, raw, "probe result candidate")
-		hops := mustStringSlice(t, c["hops"], "probe result candidate.hops")
-		if len(hops) == 0 || hops[len(hops)-1] != keyE {
-			t.Fatalf("probe candidate hops = %v, last hop must be landing %s", hops, keyE)
-		}
-		for _, h := range hops {
-			if h == keyE2 {
-				t.Fatalf("probe candidate contains E2: %v", hops)
-			}
-		}
-		health := mustMap(t, c["health"], "probe candidate health")
-		if mustNumber(t, health["sample_count"], "probe candidate sample_count") > 0 {
-			probedResultCandidates++
-			if health["state"] != "healthy" {
-				t.Fatalf("probe candidate state = %v, want healthy: %v", health["state"], health)
-			}
-			if lastErr, _ := health["last_error"].(string); lastErr != "" {
-				t.Fatalf("healthy probe candidate has last_error %q", lastErr)
-			}
-		}
-	}
-	// Budget 2: exactly two of the three candidates are probed this round.
-	if probedResultCandidates != 2 {
-		t.Fatalf("probed result candidates = %d, want 2 (budget 2)", probedResultCandidates)
-	}
-
-	// Candidate health/slots after probing: budget 2 means exactly two
-	// candidates carry samples; the third was skipped by the round budget and
-	// keeps its slot/path unchanged.
-	postCands := e.listCandidates(nodeChainID)
-	if len(postCands) != 3 {
-		t.Fatalf("candidates after probe = %d, want 3", len(postCands))
-	}
-	probedPaths := map[string]bool{}
-	probedTransit := map[string]bool{}
-	unprobed := 0
-	for _, c := range postCands {
-		pathKey := mustString(t, c["path_key"], "candidate.path_key")
-		if slot := int64(mustNumber(t, c["slot"], "candidate.slot")); slotsByPath[pathKey] != slot {
-			t.Fatalf("probe changed slot for %s: %d -> %d", pathKey, slotsByPath[pathKey], slot)
-		}
-		health := mustMap(t, c["health"], "candidate.health")
-		if mustNumber(t, health["sample_count"], "candidate sample_count") <= 0 {
-			unprobed++
-			continue
-		}
-		probedPaths[pathKey] = true
-		hops := hopsByPath[pathKey]
-		for _, h := range hops[:len(hops)-1] {
-			probedTransit[h] = true
-		}
-		if health["state"] != "healthy" {
-			t.Fatalf("candidate %s state = %v, want healthy", pathKey, health["state"])
-		}
-		if lat, ok := health["ewma_ms"].(float64); !ok || lat <= 0 {
-			t.Fatalf("candidate %s ewma_ms = %v, want > 0", pathKey, health["ewma_ms"])
-		}
-	}
-	if len(probedPaths) != 2 || unprobed != 1 {
-		t.Fatalf("probed candidates = %d, unprobed = %d, want 2/1 (budget 2)", len(probedPaths), unprobed)
-	}
-
-	// GET chain hops must be one of the candidate paths and end at E.
-	chainAfter := e.doOK(http.MethodGet, fmt.Sprintf("/api/v1/chains/%d", nodeChainID), nil, nil, http.StatusOK)
-	if chainAfter["mode"] != "node" || chainAfter["landing_node_key"] != keyE {
-		t.Fatalf("chain after probe mode/landing = %v/%v", chainAfter["mode"], chainAfter["landing_node_key"])
-	}
-	selectedHops := mustStringSlice(t, chainAfter["hops"], "node chain hops")
-	if len(selectedHops) == 0 || selectedHops[len(selectedHops)-1] != keyE {
-		t.Fatalf("node chain hops = %v, want non-empty path ending at landing %s", selectedHops, keyE)
-	}
-	matched := false
-	for _, hops := range hopsByPath {
-		if sameStrings(selectedHops, hops) {
-			matched = true
-			break
-		}
-	}
-	if !matched {
-		t.Fatalf("node chain hops = %v not in candidate paths %v", selectedHops, hopsByPath)
-	}
-	if got := mustString(t, chainAfter["candidates_updated_at"], "chain.candidates_updated_at"); got != candUpdatedBefore {
-		t.Fatalf("probe changed candidates_updated_at: %s -> %s", candUpdatedBefore, got)
-	}
-	if h := mustMap(t, chainAfter["health"], "chain.health"); h["state"] != "healthy" {
-		t.Fatalf("chain health state = %v, want healthy", h["state"])
-	}
-
-	// Path probing must never write node health.
-	for _, key := range []string{keyA, keyB, keyE, keyE2} {
-		if got := nodeHealthJSON(t, e, key); got != healthBefore[key] {
-			t.Fatalf("node %s health changed by path probe: before=%s after=%s", key, healthBefore[key], got)
-		}
-	}
-	// Candidate health updates must not change EngineHash.
-	if eng := e.doOK(http.MethodGet, "/api/v1/engine", nil, nil, http.StatusOK); eng["hash"] != chainEngine["hash"] {
-		t.Fatalf("candidate probe changed engine hash: %v -> %v", chainEngine["hash"], eng["hash"])
-	}
-	// Probes really traversed sing-box: E carried the two probed candidates,
-	// only the probed candidates' transit prefix nodes were dialed, and E2
-	// carried nothing.
-	if after := targetHits.Load(); after < hitsBefore+2 {
-		t.Fatalf("latency target hits %d -> %d, want >= +2 candidate probes", hitsBefore, after)
-	}
-	if upE.connects.Load() < eConnBefore+2 {
-		t.Fatalf("landing E connects %d -> %d, want >= +2", eConnBefore, upE.connects.Load())
-	}
-	if probedTransit[keyA] != (upA.connects.Load() > aConnBefore) {
-		t.Fatalf("transit A dialed=%v but probed prefix contains A=%v", upA.connects.Load() > aConnBefore, probedTransit[keyA])
-	}
-	if probedTransit[keyB] != (upB.connects.Load() > bConnBefore) {
-		t.Fatalf("transit B dialed=%v but probed prefix contains B=%v", upB.connects.Load() > bConnBefore, probedTransit[keyB])
-	}
-	if upE2.connects.Load() != e2ConnBefore {
-		t.Fatalf("unrelated exit E2 was dialed during node-chain probing: %d -> %d", e2ConnBefore, upE2.connects.Load())
-	}
-
-	// chain.node_switched events must reference landing E and full paths
-	// ending at E.
-	switches := chainSwitchEvents(t, e, nodeChainID)
-	if len(switches) == 0 {
-		t.Fatalf("no chain.node_switched event recorded for node chain %d", nodeChainID)
-	}
-	sawInitial := false
-	for _, sw := range switches {
-		if sw["landing_node_key"] != keyE {
-			t.Fatalf("chain.node_switched landing = %v, want %s", sw["landing_node_key"], keyE)
-		}
-		if newHops := mustStringSlice(t, sw["new_hops"], "event.new_hops"); len(newHops) > 0 && newHops[len(newHops)-1] != keyE {
-			t.Fatalf("chain.node_switched new_hops = %v, want last hop %s", newHops, keyE)
-		}
-		for _, prefix := range mustStringSlice(t, sw["new_prefix"], "event.new_prefix") {
-			if prefix == keyE {
-				t.Fatalf("chain.node_switched new_prefix contains landing: %v", sw["new_prefix"])
-			}
-		}
-		if sw["reason"] == "initial" {
-			sawInitial = true
-		}
-	}
-	if !sawInitial {
-		t.Fatalf("chain.node_switched events missing initial selection: %v", switches)
-	}
-
-	// Node health changes (via a node probe) must not move slots or rebuild
-	// the engine, and a candidate refresh after the prior change reports no
-	// candidate-set change.
-	nodeProbeOp := e.probeNode(keyA, "e2e-node-a-probe-1")
-	if r := mustMap(t, nodeProbeOp["result"], "node probe result"); mustMap(t, r["health"], "node probe health")["state"] != "healthy" {
-		t.Fatalf("node A probe health = %v, want healthy", r["health"])
-	}
-	engineBeforeRefresh := e.doOK(http.MethodGet, "/api/v1/engine", nil, nil, http.StatusOK)
-	refresh2 := e.refreshChainCandidates(nodeChainID, "e2e-node-candidates-refresh-2")
-	if changed, _ := refresh2["changed"].(bool); changed {
-		t.Fatalf("candidate refresh after node health change reported changed: %v", refresh2)
-	}
-	for _, raw := range refresh2["candidates"].([]any) {
-		c := mustMap(t, raw, "refresh2 candidate")
-		pathKey := mustString(t, c["path_key"], "refresh2 path_key")
-		if slot := int64(mustNumber(t, c["slot"], "refresh2 slot")); slotsByPath[pathKey] != slot {
-			t.Fatalf("refresh after prior change moved slot for %s: %d -> %d", pathKey, slotsByPath[pathKey], slot)
-		}
-	}
-	if eng := e.doOK(http.MethodGet, "/api/v1/engine", nil, nil, http.StatusOK); eng["hash"] != engineBeforeRefresh["hash"] {
-		t.Fatalf("refresh after node health change rebuilt engine: %v -> %v", engineBeforeRefresh["hash"], eng["hash"])
-	}
-
-	// Runtime routing through the entry listener must use landing E, never E2.
-	proxyAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-	beforeHits := targetHits.Load()
-	beforeE := upE.connects.Load()
-	beforeE2 := upE2.connects.Load()
-	body := httpConnectGet(t, proxyAddr, "127.0.0.1", targetPort)
-	if !strings.Contains(body, "echo-ok") {
-		t.Fatalf("entry HTTP CONNECT did not reach echo target: %q", body)
-	}
-	if targetHits.Load() <= beforeHits {
-		t.Fatalf("entry traffic did not hit target")
-	}
-	if upE.connects.Load() <= beforeE {
-		t.Fatalf("entry traffic did not traverse landing E")
-	}
-	if upE2.connects.Load() != beforeE2 {
-		t.Fatalf("entry traffic dialed E2: %d -> %d", beforeE2, upE2.connects.Load())
-	}
-	decision, derr := mgr.Decide(entryID, "")
-	if derr != nil {
-		t.Fatalf("runtime Decide: %v", derr)
-	}
-	if decision.Node != domain.NodeKey(keyE) {
-		t.Fatalf("runtime decision node = %s, want landing %s", decision.Node, keyE)
-	}
-	if decision.PathKey == "" || decision.Tag == "" {
-		t.Fatalf("runtime decision missing path/tag: %+v", decision)
-	}
-	if !strings.HasPrefix(decision.Tag, fmt.Sprintf("ac:%d:", nodeChainID)) {
-		t.Fatalf("runtime decision tag = %q, want node-chain candidate tag", decision.Tag)
-	}
-	viewAfterTraffic := e.doOK(http.MethodGet, fmt.Sprintf("/api/v1/chains/%d", nodeChainID), nil, nil, http.StatusOK)
-	trafficHops := mustStringSlice(t, viewAfterTraffic["hops"], "chain hops after traffic")
-	if len(trafficHops) == 0 || trafficHops[len(trafficHops)-1] != keyE {
-		t.Fatalf("chain hops after traffic = %v, want last hop %s", trafficHops, keyE)
-	}
-
-	// Fixed-chain creation regression (auto/fixed probing is covered by
-	// TestAutoChainVerticalSlice).
-	fixedChain := e.doOK(http.MethodPost, "/api/v1/chains", map[string]any{
-		"name": "e2e-node-fixed-regression",
-		"mode": "fixed",
-		"hops": []string{keyA, keyB},
-	}, nil, http.StatusCreated)
-	if fixedChain["mode"] != "fixed" {
-		t.Fatalf("fixed chain mode = %v", fixedChain["mode"])
-	}
-	if got := mustStringSlice(t, fixedChain["hops"], "fixed hops"); !sameStrings(got, []string{keyA, keyB}) {
-		t.Fatalf("fixed chain hops = %v, want [%s %s]", got, keyA, keyB)
-	}
-	fixedID := int64(mustNumber(t, fixedChain["id"], "fixed chain id"))
-	if cands := e.listCandidates(fixedID); len(cands) != 0 {
-		t.Fatalf("fixed chain candidates = %v, want empty", cands)
-	}
-
-	// Disable the landing node: the chain must fail closed with
-	// target_unavailable, never fall back to E2 or another exit.
-	engineBeforeDisable := e.doOK(http.MethodGet, "/api/v1/engine", nil, nil, http.StatusOK)
-	disabled := e.patchNode(keyE, map[string]any{"disabled": true})
-	if disabled["disabled"] != true {
-		t.Fatalf("landing node not disabled: %v", disabled)
-	}
-	disabledEngine := e.waitEngineReady(mustString(t, engineBeforeDisable["hash"], "engine hash"))
-	if disabledEngine["hash"] == engineBeforeDisable["hash"] {
-		t.Fatalf("engine hash did not change after disabling landing node")
-	}
-
-	chainDisabled := e.doOK(http.MethodGet, fmt.Sprintf("/api/v1/chains/%d", nodeChainID), nil, nil, http.StatusOK)
-	if chainDisabled["mode"] != "node" || chainDisabled["landing_node_key"] != keyE {
-		t.Fatalf("chain mode/landing changed after disabling landing: %v/%v", chainDisabled["mode"], chainDisabled["landing_node_key"])
-	}
-	if rawHops, ok := chainDisabled["hops"].([]any); ok && len(rawHops) > 0 {
-		t.Fatalf("chain hops = %v, want empty while landing disabled", chainDisabled["hops"])
-	}
-	disabledCands := e.listCandidates(nodeChainID)
-	disabledSamples := map[string]float64{}
-	for _, c := range disabledCands {
-		pathKey := mustString(t, c["path_key"], "disabled candidate.path_key")
-		h := mustMap(t, c["health"], "disabled candidate.health")
-		disabledSamples[pathKey] = mustNumber(t, h["sample_count"], "disabled candidate sample_count")
-	}
-
-	resp, data = e.do(http.MethodPost, fmt.Sprintf("/api/v1/chains/%d/probe", nodeChainID), nil,
-		map[string]string{"Idempotency-Key": "e2e-node-probe-disabled-1"})
-	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("probe chain with disabled landing = %d: %s", resp.StatusCode, data)
-	}
-	failedOp := e.waitOperationFinal(resp.Header.Get("Location"))
-	if failedOp["state"] != "failed" {
-		t.Fatalf("probe chain with disabled landing state = %v, want failed: %v", failedOp["state"], failedOp)
-	}
-	opErr := mustMap(t, failedOp["error"], "probe error")
-	if opErr["code"] != app.CodeTargetUnavailable {
-		t.Fatalf("probe error code = %v, want %s: %v", opErr["code"], app.CodeTargetUnavailable, opErr)
-	}
-	if detail, _ := opErr["detail"].(string); !strings.Contains(strings.ToLower(detail), "landing") {
-		t.Fatalf("probe error detail = %q, want landing mentioned", detail)
-	}
-	// The skipped round must not write candidate failure samples.
-	for _, c := range e.listCandidates(nodeChainID) {
-		pathKey := mustString(t, c["path_key"], "candidate.path_key after failed probe")
-		h := mustMap(t, c["health"], "candidate.health after failed probe")
-		if got := mustNumber(t, h["sample_count"], "sample_count after failed probe"); got != disabledSamples[pathKey] {
-			t.Fatalf("disabled-landing probe changed sample_count for %s: %v -> %v", pathKey, disabledSamples[pathKey], got)
-		}
-	}
-
-	_, derr = mgr.Decide(entryID, "")
-	if derr == nil {
-		t.Fatalf("runtime Decide succeeded with disabled landing")
-	}
-	code, detail := app.CodeOf(derr)
-	if code != app.CodeTargetUnavailable {
-		t.Fatalf("runtime Decide error code = %q, want %s (detail=%q)", code, app.CodeTargetUnavailable, detail)
-	}
-	if !strings.Contains(strings.ToLower(detail), "landing") {
-		t.Fatalf("runtime Decide error detail = %q, want landing mentioned", detail)
-	}
-
-	beforeHits = targetHits.Load()
-	beforeE = upE.connects.Load()
-	beforeE2 = upE2.connects.Load()
-	statusLine, _, cerr := tryHTTPConnectGet(t, proxyAddr, "127.0.0.1", targetPort)
-	if cerr != nil {
-		t.Fatalf("entry CONNECT attempt with disabled landing: %v", cerr)
-	}
-	if strings.Contains(statusLine, " 200 ") {
-		t.Fatalf("entry CONNECT succeeded with disabled landing: %q", statusLine)
-	}
-	if !strings.Contains(statusLine, " 502 ") {
-		t.Fatalf("entry CONNECT status = %q, want 502 Bad Gateway", statusLine)
-	}
-	if targetHits.Load() != beforeHits {
-		t.Fatalf("traffic reached target with disabled landing: hits %d -> %d", beforeHits, targetHits.Load())
-	}
-	if upE.connects.Load() != beforeE {
-		t.Fatalf("disabled landing E was dialed: connects %d -> %d", beforeE, upE.connects.Load())
-	}
-	if upE2.connects.Load() != beforeE2 {
-		t.Fatalf("traffic fell back to E2 with disabled landing: connects %d -> %d", beforeE2, upE2.connects.Load())
-	}
-}
-
 // TestNodeTierScheduling exercises node quality tiers and tier-filtered node
 // chain probing over the real store/source/probe/runtime/httpapi adapters with
 // a controllable clock:
@@ -1108,7 +517,8 @@ func TestNodeChainVerticalSlice(t *testing.T) {
 //     down threshold demotes to T3, and a T3 recovery only returns to T2,
 //   - node.tier_changed events record every transition with metrics,
 //   - ProbeNodeChainsForTier probes only enabled referenced node chains whose
-//     landing tier matches, and T3 chains are skipped,
+//     landing tier matches; managed T3 landings keep the T2 cadence and the T3
+//     job itself is skipped,
 //   - the scheduler binds the tier prober and triggers tier-filtered work.
 func TestNodeTierScheduling(t *testing.T) {
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1248,59 +658,35 @@ func TestNodeTierScheduling(t *testing.T) {
 		t.Fatalf("B tier events = %v, want one 2->3 health_down", bEvents)
 	}
 
-	// Create one node chain per landing node (H=T1, M=T2, B=T3) and reference
-	// each through a disabled chain-mode entry so outbounds are built without
-	// starting listeners.
-	createChain := func(name, landing string) int64 {
-		ch := e.doOK(http.MethodPost, "/api/v1/chains", map[string]any{
-			"name":             name,
-			"mode":             "node",
-			"landing_node_key": landing,
-			"filter": map[string]any{
-				"countries":  []string{},
-				"protocols":  []string{},
-				"source_ids": []int64{},
-				"tags":       []string{},
-			},
-			"min_hops":        1,
-			"max_hops":        2,
-			"candidate_limit": 2,
-		}, nil, http.StatusCreated)
-		return int64(mustNumber(t, ch["id"], "tier chain id"))
+	// The chains the engine builds and the tier prober schedules are the managed
+	// node-access chains NodeAccessService maintains (one per eligible landing).
+	// Explicit chains have no reference source in the new model, so they are
+	// neither built nor probed.
+	engineBeforeDiscovery := e.doOK(http.MethodGet, "/api/v1/engine", nil, nil, http.StatusOK)
+	beforeChains := len(nodeAccessListChains(t, e, true))
+	if _, err := stack.app.NodeAccess.Reconcile(context.Background()); err != nil {
+		t.Fatalf("NodeAccess.Reconcile: %v", err)
 	}
-	chainH := createChain("tier-chain-h", keyH)
-	chainM := createChain("tier-chain-m", keyM)
-	chainB := createChain("tier-chain-b", keyB)
-	engineBeforeEntries := e.doOK(http.MethodGet, "/api/v1/engine", nil, nil, http.StatusOK)
-	for _, cid := range []int64{chainH, chainM, chainB} {
-		e.doOK(http.MethodPost, "/api/v1/entries", map[string]any{
-			"name":     fmt.Sprintf("tier-entry-%d", cid),
-			"port":     freePort(t),
-			"mode":     "chain",
-			"chain_id": cid,
-			"enabled":  false,
-		}, nil, http.StatusCreated)
+	managedChains := nodeAccessListChains(t, e, true)
+	if len(managedChains) != 3 {
+		t.Fatalf("managed chains = %d, want 3 (H/M/B landings): %v", len(managedChains), managedChains)
 	}
-	// Referencing the node chains builds their candidate outbounds.
-	deadline := time.Now().Add(15 * time.Second)
-	engineNow := map[string]any{}
-	for time.Now().Before(deadline) {
-		engineNow = e.doOK(http.MethodGet, "/api/v1/engine", nil, nil, http.StatusOK)
-		if engineNow["state"] == "ready" && engineNow["hash"] != engineBeforeEntries["hash"] {
-			break
+	chainIDFor := func(landing string) int64 {
+		c := nodeAccessChainByLanding(t, managedChains, landing)
+		if c["managed"] != true {
+			t.Fatalf("chain for landing %s is not managed: %v", landing, c)
 		}
-		if engineNow["state"] == "failed" {
-			t.Fatalf("engine build failed after tier chains: %v", engineNow)
-		}
-		time.Sleep(25 * time.Millisecond)
+		return int64(mustNumber(t, c["id"], "managed chain id"))
 	}
-	if engineNow["state"] != "ready" || engineNow["hash"] == engineBeforeEntries["hash"] {
-		t.Fatalf("engine did not rebuild with tier chain candidates: before=%v after=%v", engineBeforeEntries, engineNow)
+	chainH, chainM, chainB := chainIDFor(keyH), chainIDFor(keyM), chainIDFor(keyB)
+	engineNow := e.waitEngineReady("")
+	if len(managedChains) > beforeChains && engineNow["hash"] == engineBeforeDiscovery["hash"] {
+		t.Fatalf("engine did not rebuild with managed node-access chains: before=%v after=%v", engineBeforeDiscovery, engineNow)
 	}
 	for _, cid := range []int64{chainH, chainM, chainB} {
 		cands := e.listCandidates(cid)
 		if len(cands) == 0 {
-			t.Fatalf("chain %d has no candidates", cid)
+			t.Fatalf("managed chain %d has no candidates", cid)
 		}
 	}
 	candidateSamples := func(chainID int64) float64 {
@@ -1345,22 +731,27 @@ func TestNodeTierScheduling(t *testing.T) {
 	if counting.chainCalls(chainM) == 0 {
 		t.Fatalf("T2 job did not probe T2 landing chain M")
 	}
-	if counting.chainCalls(chainH) != 0 || counting.chainCalls(chainB) != 0 {
-		t.Fatalf("T2 job probed non-T2 chains: H=%d B=%d", counting.chainCalls(chainH), counting.chainCalls(chainB))
+	if counting.chainCalls(chainH) != 0 {
+		t.Fatalf("T2 job probed T1 chain H: %d", counting.chainCalls(chainH))
 	}
-	if candidateSamples(chainM) <= 0 {
-		t.Fatalf("T2 chain M candidate health not updated")
+	// Managed T3 landings run at the T2 cadence, so the T2 job probes B too.
+	if counting.chainCalls(chainB) == 0 {
+		t.Fatalf("T2 job did not probe the managed T3 landing chain B")
+	}
+	if candidateSamples(chainM) <= 0 || candidateSamples(chainB) <= 0 {
+		t.Fatalf("T2 job candidate health not updated: M=%v B=%v", candidateSamples(chainM), candidateSamples(chainB))
 	}
 
 	counting.reset()
+	bSamplesBeforeT3 := candidateSamples(chainB)
 	if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT3); err != nil {
 		t.Fatalf("ProbeNodeChainsForTier(T3): %v", err)
 	}
 	if counting.chainCalls(chainH) != 0 || counting.chainCalls(chainM) != 0 || counting.chainCalls(chainB) != 0 {
 		t.Fatalf("T3 job probed chains: H=%d M=%d B=%d", counting.chainCalls(chainH), counting.chainCalls(chainM), counting.chainCalls(chainB))
 	}
-	if candidateSamples(chainB) != 0 {
-		t.Fatalf("T3 chain B received candidate samples: %v", candidateSamples(chainB))
+	if got := candidateSamples(chainB); got != bSamplesBeforeT3 {
+		t.Fatalf("T3 job changed chain B samples: %v -> %v", bSamplesBeforeT3, got)
 	}
 
 	// Scheduler binds the tier prober and triggers tier-filtered work without
@@ -1402,7 +793,7 @@ func TestNodeTierScheduling(t *testing.T) {
 	if !sch.Trigger("node_chain_tier1", 0) {
 		t.Fatalf("scheduler trigger node_chain_tier1 rejected")
 	}
-	deadline = time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) && counting.chainCalls(chainH) == 0 {
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -1466,7 +857,7 @@ func TestNodeTierScheduling(t *testing.T) {
 	// their own deterministic slots while still skipping the T3 chain. Walk
 	// the 10s ticks until both T2 slots have been visited.
 	counting.reset()
-	for i := 0; i < 60 && (counting.chainCalls(chainH) == 0 || counting.chainCalls(chainM) == 0); i++ {
+	for i := 0; i < 90 && (counting.chainCalls(chainH) == 0 || counting.chainCalls(chainM) == 0 || counting.chainCalls(chainB) == 0); i++ {
 		clock.Advance(t2Tick)
 		if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT2); err != nil {
 			t.Fatalf("ProbeNodeChainsForTier(T2) after recovery: %v", err)
@@ -1475,8 +866,9 @@ func TestNodeTierScheduling(t *testing.T) {
 	if counting.chainCalls(chainH) == 0 || counting.chainCalls(chainM) == 0 {
 		t.Fatalf("T2 job after H recovery did not probe H and M: H=%d M=%d", counting.chainCalls(chainH), counting.chainCalls(chainM))
 	}
-	if counting.chainCalls(chainB) != 0 {
-		t.Fatalf("T2 job after H recovery probed T3 chain B")
+	// B is a managed chain for a T3 landing, so it keeps the T2 cadence.
+	if counting.chainCalls(chainB) == 0 {
+		t.Fatalf("T2 job after H recovery did not probe managed T3 chain B")
 	}
 }
 
@@ -1637,74 +1029,72 @@ func TestNodeChainTierDueSelectiveAndEvents(t *testing.T) {
 	for _, key := range []string{keyT1, keyT2, keyT3} {
 		e.patchNode(key, map[string]any{"tags": []string{"transit"}})
 	}
-	baseEngine := e.waitEngineReady("")
+	e.waitEngineReady("")
 
-	createChain := func(name, landing string) int64 {
-		ch := e.doOK(http.MethodPost, "/api/v1/chains", map[string]any{
-			"name":             name,
-			"mode":             "node",
-			"landing_node_key": landing,
-			"filter": map[string]any{
-				"countries":  []string{},
-				"protocols":  []string{},
-				"source_ids": []int64{},
-				"tags":       []string{"transit"},
-			},
-			"min_hops":        1,
-			"max_hops":        2,
-			"candidate_limit": 4,
-		}, nil, http.StatusCreated)
-		return int64(mustNumber(t, ch["id"], "chain id"))
-	}
 	t2Interval, t2Tick := domain.NodeChainTierInterval(domain.NodeTierT2), domain.NodeChainTierTick(domain.NodeTierT2)
-	chainA := createChain("sel-chain-a", keyL1)
-	var chainB int64
-	for i := 0; i < 40; i++ {
-		id := createChain(fmt.Sprintf("sel-chain-b-%d", i), keyL2)
-		if domain.NodeChainProbeSlot(id, t2Interval, t2Tick) != domain.NodeChainProbeSlot(chainA, t2Interval, t2Tick) {
-			chainB = id
+	// The chains the engine builds and the tier prober schedules are the managed
+	// node-access chains NodeAccessService maintains (one per eligible landing).
+	// Explicit chains have no reference source in the new model, so they are
+	// neither built nor probed.
+	ctx := context.Background()
+	engineBeforeDiscovery := e.doOK(http.MethodGet, "/api/v1/engine", nil, nil, http.StatusOK)
+	beforeChains := len(nodeAccessListChains(t, e, true))
+	if _, err := stack.app.NodeAccess.Reconcile(ctx); err != nil {
+		t.Fatalf("NodeAccess.Reconcile: %v", err)
+	}
+	managedChains := nodeAccessListChains(t, e, true)
+	if len(managedChains) != 5 {
+		t.Fatalf("managed chains = %d, want 5 (all eligible landings): %v", len(managedChains), managedChains)
+	}
+	byLanding := map[string]int64{}
+	for _, c := range managedChains {
+		if c["managed"] != true {
+			t.Fatalf("chain in managed list is not managed: %v", c)
+		}
+		byLanding[mustString(t, c["landing_node_key"], "chain.landing_node_key")] = int64(mustNumber(t, c["id"], "managed chain id"))
+	}
+	chainA := byLanding[keyL1]
+	if chainA == 0 {
+		t.Fatalf("no managed chain for landing %s: %v", keyL1, managedChains)
+	}
+	chainB, landingB := int64(0), ""
+	for _, key := range []string{keyL2, keyT1, keyT2, keyT3} {
+		id := byLanding[key]
+		if id != 0 && domain.NodeChainProbeSlot(id, t2Interval, t2Tick) != domain.NodeChainProbeSlot(chainA, t2Interval, t2Tick) {
+			chainB, landingB = id, key
 			break
 		}
 	}
 	if chainB == 0 {
-		t.Fatal("could not create a second chain with a different T2 slot")
+		t.Fatalf("no managed chain with a different T2 slot than chain A: %v", byLanding)
+	}
+	// A managed chain is force-due on its first probe (CheckedAt nil), which
+	// would bypass the deterministic slot assertions below. Give every managed
+	// chain a baseline check time so due-ness is driven by the slot only.
+	baseline := clock.Now()
+	for _, id := range byLanding {
+		if err := stack.store.SetChainHealth(ctx, id, domain.Health{State: domain.HealthUnknown, CheckedAt: &baseline}); err != nil {
+			t.Fatalf("set managed chain %d baseline health: %v", id, err)
+		}
 	}
 	candsA := e.listCandidates(chainA)
 	candsB := e.listCandidates(chainB)
 	if len(candsA) != 4 || len(candsB) != 4 {
-		t.Fatalf("candidates = %d/%d, want 4/4 (candidate_limit 4)", len(candsA), len(candsB))
+		t.Fatalf("candidates = %d/%d, want 4/4 (managed candidate_limit 4)", len(candsA), len(candsB))
 	}
 	pathsA := map[string]int64{}
 	for _, c := range candsA {
 		pathsA[mustString(t, c["path_key"], "path_key")] = int64(mustNumber(t, c["slot"], "slot"))
 	}
-	for _, cid := range []int64{chainA, chainB} {
-		e.doOK(http.MethodPost, "/api/v1/entries", map[string]any{
-			"name":     fmt.Sprintf("sel-entry-%d", cid),
-			"port":     freePort(t),
-			"mode":     "chain",
-			"chain_id": cid,
-			"enabled":  false,
-		}, nil, http.StatusCreated)
-	}
-	deadline := time.Now().Add(15 * time.Second)
-	engineNow := map[string]any{}
-	for time.Now().Before(deadline) {
-		engineNow = e.doOK(http.MethodGet, "/api/v1/engine", nil, nil, http.StatusOK)
-		if engineNow["state"] == "ready" && engineNow["hash"] != baseEngine["hash"] {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if engineNow["state"] != "ready" {
-		t.Fatalf("engine not ready: %v", engineNow)
+	engineNow := e.waitEngineReady("")
+	if len(managedChains) > beforeChains && engineNow["hash"] == engineBeforeDiscovery["hash"] {
+		t.Fatalf("engine did not rebuild with managed node-access chains: before=%v after=%v", engineBeforeDiscovery, engineNow)
 	}
 	engineHash := mustString(t, engineNow["hash"], "engine.hash")
 
-	ctx := context.Background()
 	// Due round for chain A only: budget 2 probes out of 4 candidates.
 	counting.reset()
-	e2eAdvanceToNodeChainDue(clock, chainA, t2Interval, t2Tick, time.Time{})
+	e2eAdvanceToNodeChainDue(clock, chainA, t2Interval, t2Tick, baseline)
 	if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT2); err != nil {
 		t.Fatalf("tier round 1: %v", err)
 	}
@@ -1778,8 +1168,8 @@ func TestNodeChainTierDueSelectiveAndEvents(t *testing.T) {
 		t.Fatalf("chain B switch events after probe rounds = %d, want %d", got, eventsB)
 	}
 	for _, sw := range chainSwitchEvents(t, e, chainB) {
-		if hops := mustStringSlice(t, sw["new_hops"], "new_hops"); len(hops) > 0 && hops[len(hops)-1] != keyL2 {
-			t.Fatalf("chain B switch event new_hops = %v, want landing %s", hops, keyL2)
+		if hops := mustStringSlice(t, sw["new_hops"], "new_hops"); len(hops) > 0 && hops[len(hops)-1] != landingB {
+			t.Fatalf("chain B switch event new_hops = %v, want landing %s", hops, landingB)
 		}
 	}
 
@@ -1829,7 +1219,7 @@ func TestNodeChainTierDueSelectiveAndEvents(t *testing.T) {
 	started, release := counting.startGate(chainB)
 	manualDone := make(chan error, 1)
 	go func() {
-		_, err := stack.app.Probes.ProbeChain(ctx, chainB)
+		_, err := stack.app.Probes.ProbeNodeChain(ctx, chainB)
 		manualDone <- err
 	}()
 	select {

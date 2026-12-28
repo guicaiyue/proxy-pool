@@ -10,18 +10,13 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
-// NodeDialer and ChainDialer decouple the probe adapter from internal/runtime
-// (adapters must not import each other). internal/runtime.Manager already
-// implements both methods, so wiring is:
+// NodeDialer decouples the probe adapter from internal/runtime (adapters must
+// not import each other). internal/runtime.Manager implements it, so wiring
+// is:
 //
-//	prober := &probe.Prober{Dialers: &probe.RuntimeDialers{Nodes: mgr, Chains: mgr, Tags: mgr}}
+//	prober := &probe.Prober{Dialers: &probe.RuntimeDialers{Nodes: mgr, Tags: mgr}}
 type NodeDialer interface {
 	DialNode(ctx context.Context, key domain.NodeKey, network, host string, port uint16) (net.Conn, error)
-}
-
-// ChainDialer dials a chain's terminal outbound.
-type ChainDialer interface {
-	DialChain(ctx context.Context, chainID int64, network, host string, port uint16) (net.Conn, error)
 }
 
 // TagDialer dials one specific engine outbound tag. It is used to probe an
@@ -49,12 +44,11 @@ type NodeAccessDialer interface {
 }
 
 // RuntimeDialers implements DialerProvider using the runtime manager's
-// DialNode/DialChain/DialTag methods. Access is optional: when it is nil the
-// runtime's tag dialer is used when it implements NodeAccessDialer (the
-// runtime Manager does), so existing wiring keeps working.
+// DialNode/DialTag methods. Access is optional: when it is nil the runtime's
+// tag dialer is used when it implements NodeAccessDialer (the runtime Manager
+// does), so existing wiring keeps working.
 type RuntimeDialers struct {
 	Nodes  NodeDialer
-	Chains ChainDialer
 	Tags   TagDialer
 	Access NodeAccessDialer
 }
@@ -62,8 +56,8 @@ type RuntimeDialers struct {
 var _ DialerProvider = (*RuntimeDialers)(nil)
 
 // DialerFor returns a DialFunc that parses host:port and dials via the target
-// node or chain. Entry targets are handled by Prober itself and are rejected
-// here.
+// node or chain candidate. Entry targets are handled by Prober itself and are
+// rejected here.
 func (r *RuntimeDialers) DialerFor(ctx context.Context, target app.ProbeTarget) (DialFunc, error) {
 	switch target.Kind {
 	case app.ProbeTargetNode:
@@ -77,18 +71,6 @@ func (r *RuntimeDialers) DialerFor(ctx context.Context, target app.ProbeTarget) 
 				return nil, err
 			}
 			return r.Nodes.DialNode(ctx, key, network, host, port)
-		}, nil
-	case app.ProbeTargetChain:
-		if r == nil || r.Chains == nil {
-			return nil, fmt.Errorf("probe: chain dialer is not configured")
-		}
-		id := target.ChainID
-		return func(ctx context.Context, network, address string) (net.Conn, error) {
-			host, port, err := splitHostPort(address)
-			if err != nil {
-				return nil, err
-			}
-			return r.Chains.DialChain(ctx, id, network, host, port)
 		}, nil
 	case app.ProbeTargetNodeAccess:
 		access := r.Access

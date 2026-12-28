@@ -1,7 +1,6 @@
 package runtime
 
 import (
-	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -119,148 +118,6 @@ type nodeChainEvalResult struct {
 	changed            bool
 }
 
-// evalNodeChain computes the current node-chain selection using the shared
-// selection rule and state. When report is true it also returns the transition
-// relative to the last reported selection (for chain.node_switched).
-func (m *Manager) evalNodeChain(p *domain.PolicySnapshot, health domain.HealthIndex, tags outboundView, chain domain.Chain, now time.Time, report bool) nodeChainEvalResult {
-	var res nodeChainEvalResult
-	landingOK := nodeChainLandingUsable(p.Nodes, health, tags, chain.LandingNodeKey)
-	res.landingUnavailable = !landingOK
-
-	var eligible []domain.ChainCandidate
-	if landingOK {
-		eligible = nodeChainEligibleCandidates(chain, tags)
-	}
-	pathHealth := m.nodeChainPathHealth(eligible)
-	tolerance := m.AutoChainTolerance()
-	ttl := m.nodeChainSampleTTL(chain)
-
-	m.nodeSelMu.Lock()
-	defer m.nodeSelMu.Unlock()
-
-	st := m.nodeChainStateLocked(chain.ID, chain.LandingNodeKey)
-
-	var (
-		chosen domain.ChainCandidate
-		ok     bool
-	)
-	if landingOK && len(eligible) > 0 {
-		current := domain.NodeChainSelection{}
-		if st.available {
-			current = domain.NodeChainSelection{PathKey: st.pathKey, Since: st.since}
-		}
-		chosen, ok = domain.SelectNodeChainCandidate(eligible, pathHealth, p.Nodes, health, chain.LandingNodeKey, current, now, tolerance, ttl)
-		// The pure selector enforces dwell+tolerance for a still-usable current
-		// path. An additional cooldown floor throttles back-to-back proactive
-		// switches after a forced (unavailable) switch.
-		if ok && st.available && chosen.PathKey != st.pathKey && !st.lastSwitch.IsZero() &&
-			now.Sub(st.lastSwitch) < domain.NodeChainSwitchCooldown &&
-			nodeChainPathUsable(st.pathKey, eligible, pathHealth, p.Nodes, health) {
-			if cur, found := findNodeChainCandidate(eligible, st.pathKey); found {
-				chosen = cur
-				if h, has := pathHealth[cur.PathKey]; has {
-					chosen.Health = h
-				}
-			}
-		}
-	}
-
-	if ok {
-		newState := nodeChainHealthState(pathHealth, chosen.PathKey)
-		if st.available && st.pathKey == chosen.PathKey {
-			// Same path: only the health-label view changes; no switch.
-			st.state = newState
-		} else {
-			st.pathKey = chosen.PathKey
-			st.slot = chosen.Slot
-			st.hops = append([]domain.NodeKey(nil), chosen.Hops...)
-			st.since = now
-			st.lastSwitch = now
-			st.state = newState
-			st.available = true
-		}
-		res.chosen = chosen
-		res.found = true
-	} else {
-		if st.available || st.pathKey != "" {
-			st.pathKey = ""
-			st.slot = 0
-			st.hops = nil
-			st.available = false
-			st.state = nodeChainStateUnavailable
-		}
-	}
-
-	if report {
-		res.transition, res.changed = nodeChainTransitionLocked(st, chain, eligible, pathHealth, p.Nodes, health, tolerance)
-	}
-	return res
-}
-
-// nodeChainTransitionLocked compares the current selection with the last
-// reported one and, when the selected path or availability changed, builds the
-// chain.node_switched transition and advances the reported snapshot.
-func nodeChainTransitionLocked(st *nodeChainSelectionState, chain domain.Chain, eligible []domain.ChainCandidate, pathHealth domain.PathHealthIndex, routes []domain.NodeRoute, health domain.HealthIndex, tolerance int) (app.NodeChainSelectionTransition, bool) {
-	if st.reported.pathKey == st.pathKey {
-		// No selection change; keep the reported health label fresh so a later
-		// switch reports the state that was actually in effect.
-		st.reported.state = st.state
-		return app.NodeChainSelectionTransition{}, false
-	}
-	old := st.reported
-	newState := st.state
-	if newState == "" {
-		newState = nodeChainStateUnavailable
-	}
-
-	var reason string
-	switch {
-	case st.pathKey == "":
-		reason = NodeChainReasonCurrentUnavailable
-	case old.pathKey == "" && !old.hadSelection:
-		reason = NodeChainReasonInitial
-	case old.pathKey == "":
-		reason = NodeChainReasonRecovered
-	case nodeChainPathUsable(old.pathKey, eligible, pathHealth, routes, health):
-		reason = NodeChainReasonFaster
-	default:
-		reason = NodeChainReasonCurrentUnavailable
-	}
-
-	tr := app.NodeChainSelectionTransition{
-		ChainID:        chain.ID,
-		LandingNodeKey: chain.LandingNodeKey,
-		OldPathKey:     old.pathKey,
-		NewPathKey:     st.pathKey,
-		OldHops:        append([]domain.NodeKey(nil), old.hops...),
-		NewHops:        append([]domain.NodeKey(nil), st.hops...),
-		OldSlot:        old.slot,
-		NewSlot:        st.slot,
-		OldState:       old.state,
-		NewState:       newState,
-		Reason:         reason,
-		ToleranceMS:    tolerance,
-	}
-	if tr.OldState == "" {
-		tr.OldState = nodeChainStateUnavailable
-	}
-	if tr.NewHops == nil {
-		tr.NewHops = []domain.NodeKey{}
-	}
-	if tr.OldHops == nil {
-		tr.OldHops = []domain.NodeKey{}
-	}
-
-	st.reported = nodeChainReportedSelection{
-		pathKey:      st.pathKey,
-		slot:         st.slot,
-		hops:         append([]domain.NodeKey(nil), st.hops...),
-		state:        newState,
-		hadSelection: old.hadSelection || st.pathKey != "",
-	}
-	return tr, true
-}
-
 // dropNodeChainSelection forgets a node chain's selection state. If the chain
 // had a reported selection, it returns a transition to the unavailable state.
 func (m *Manager) dropNodeChainSelection(chainID int64, landing domain.NodeKey) (app.NodeChainSelectionTransition, bool) {
@@ -358,12 +215,7 @@ func (m *Manager) EvaluateNodeChainSelection(chainID int64) (app.NodeChainSelect
 	}
 	tags := newOutboundView(m.active.Load())
 	now := m.opts.Now()
-	var res nodeChainEvalResult
-	if chain.Managed {
-		res = m.evalNodeAccess(p, health, tags, chain, now, true)
-	} else {
-		res = m.evalNodeChain(p, health, tags, chain, now, true)
-	}
+	res := m.evalNodeAccess(p, health, tags, chain, now, true)
 	if !res.changed {
 		return app.NodeChainSelectionTransition{}, false
 	}
@@ -394,48 +246,8 @@ func (m *Manager) recomputeNodeChainSelections() {
 		if chain.Mode != domain.ChainModeNode || !chain.Enabled {
 			continue
 		}
-		if chain.Managed {
-			_ = m.evalNodeAccess(p, health, tags, chain, now, false)
-			continue
-		}
-		_ = m.evalNodeChain(p, health, tags, chain, now, false)
+		_ = m.evalNodeAccess(p, health, tags, chain, now, false)
 	}
-}
-
-// resolveNodeChain selects a transit prefix for a node chain while keeping the
-// landing node fixed. It never falls back to another landing or to a
-// fixed/auto chain: an unusable landing is target_unavailable and no usable
-// candidate/tag is chain_unavailable.
-func (m *Manager) resolveNodeChain(p *domain.PolicySnapshot, health domain.HealthIndex, tags outboundView, chain domain.Chain) (RouteDecision, error) {
-	if !chain.Enabled || chain.Mode != domain.ChainModeNode {
-		return RouteDecision{}, codedError(app.CodeChainUnavailable, "chain unavailable", ErrChainUnavailable)
-	}
-	now := m.opts.Now()
-	res := m.evalNodeChain(p, health, tags, chain, now, false)
-	if res.landingUnavailable {
-		return RouteDecision{}, codedError(app.CodeTargetUnavailable, fmt.Sprintf("landing node %q unavailable", chain.LandingNodeKey), ErrTargetUnavailable)
-	}
-	if !res.found {
-		return RouteDecision{}, codedError(app.CodeChainUnavailable, "node chain has no usable candidate", ErrChainUnavailable)
-	}
-	chosen := res.chosen
-	return RouteDecision{
-		Tag:           domain.AutoChainTerminalTag(chain.ID, chosen.Slot, len(chosen.Hops)),
-		Node:          chain.LandingNodeKey,
-		ChainID:       chain.ID,
-		CandidateSlot: chosen.Slot,
-		PathKey:       chosen.PathKey,
-	}, nil
-}
-
-func nodeChainLandingUsable(routes []domain.NodeRoute, health domain.HealthIndex, tags outboundView, landing domain.NodeKey) bool {
-	if strings.TrimSpace(string(landing)) == "" {
-		return false
-	}
-	if !nodeRouteUsable(routes, health, landing) {
-		return false
-	}
-	return tags.hasTag(NodeTag(landing))
 }
 
 func nodeChainEligibleCandidates(chain domain.Chain, tags outboundView) []domain.ChainCandidate {
@@ -455,19 +267,6 @@ func nodeChainEligibleCandidates(chain domain.Chain, tags outboundView) []domain
 	return out
 }
 
-func (m *Manager) nodeChainPathHealth(eligible []domain.ChainCandidate) domain.PathHealthIndex {
-	pathHealth := m.PathHealth()
-	for _, cand := range eligible {
-		if _, ok := pathHealth[cand.PathKey]; ok {
-			continue
-		}
-		if cand.Health.State != "" || cand.Health.SampleCount > 0 || cand.Health.EWMAms > 0 || cand.Health.LatencyMS != nil {
-			pathHealth[cand.PathKey] = cand.Health
-		}
-	}
-	return pathHealth
-}
-
 func findNodeChainCandidate(candidates []domain.ChainCandidate, pathKey string) (domain.ChainCandidate, bool) {
 	if pathKey == "" {
 		return domain.ChainCandidate{}, false
@@ -485,22 +284,4 @@ func nodeChainHealthState(pathHealth domain.PathHealthIndex, pathKey string) str
 		return string(h.State)
 	}
 	return string(domain.HealthUnknown)
-}
-
-// nodeChainPathUsable mirrors the candidate usability gate of
-// domain.SelectNodeChainCandidate for an already-tagged eligible candidate.
-func nodeChainPathUsable(pathKey string, eligible []domain.ChainCandidate, pathHealth domain.PathHealthIndex, routes []domain.NodeRoute, health domain.HealthIndex) bool {
-	cand, ok := findNodeChainCandidate(eligible, pathKey)
-	if !ok {
-		return false
-	}
-	if h, has := pathHealth[pathKey]; has && h.State == domain.HealthDown {
-		return false
-	}
-	for _, key := range cand.Hops {
-		if !nodeRouteUsable(routes, health, key) {
-			return false
-		}
-	}
-	return true
 }

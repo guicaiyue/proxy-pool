@@ -46,11 +46,11 @@ func failoverSpecifyPolicy(target domain.NodeKey, failover *domain.EntryFailover
 	return domain.PolicySnapshot{
 		Nodes: nodes,
 		Entries: []domain.Entry{{
-			ID: 5, Enabled: true, Mode: domain.EntryModeSpecify, Failover: failover,
+			ID: 5, Enabled: true, Failover: failover,
 		}},
 		Accounts: []domain.Account{{
 			ID: 1, EntryID: 5, Username: "alice", Enabled: true,
-			Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: target},
+			Target: &domain.AccountTarget{NodeKey: target},
 		}},
 	}
 }
@@ -64,7 +64,7 @@ func TestEffectivePathsDirectUsableAndFreshLatency(t *testing.T) {
 	base := time.Unix(1_700_000_000, 0).UTC()
 	clock := &nodeChainClock{now: base}
 	p := domain.PolicySnapshot{
-		Entries: []domain.Entry{{ID: 1, Enabled: true, Mode: domain.EntryModeRandom, Strategy: domain.StrategyRotate}},
+		Entries: []domain.Entry{{ID: 1, Enabled: true, Strategy: domain.StrategyRotate}},
 		Nodes: []domain.NodeRoute{
 			{Key: "nk_a", Protocol: "socks"},
 			{Key: "nk_b", Protocol: "socks"},
@@ -152,7 +152,7 @@ func TestEffectivePathsDirectDownUsesManagedCandidate(t *testing.T) {
 	l := domain.NodeKey("nk_l")
 	via := nodeChainCandidate(41, 0, l, "nk_a", l)
 	direct := nodeChainCandidate(41, 1, l, l)
-	p := nodeAccessPolicy(41, l, []domain.ChainCandidate{via, direct}, 0, nil, false)
+	p := nodeAccessPolicy(41, l, []domain.ChainCandidate{via, direct}, 0, nil)
 	m, _, _ := setupNodeAccessRuntime(t, p, Options{Now: clock.Now})
 
 	m.SetHealth(domain.HealthIndex{l: {State: domain.HealthDown}})
@@ -231,9 +231,14 @@ func TestServiceIndexFiltersRandomAndStickyCandidates(t *testing.T) {
 			{Key: "nk_stale", Protocol: "socks", ExitIP: "203.0.113.3", ExitCountry: "jp"},
 		},
 		Entries: []domain.Entry{
-			{ID: 1, Enabled: true, Mode: domain.EntryModeRandom, Strategy: domain.StrategyRotate, Filter: domain.Filter{RequiredServices: []string{"anthropic"}}},
-			{ID: 2, Enabled: true, Mode: domain.EntryModeSticky, Filter: domain.Filter{RequiredServices: []string{"anthropic"}}},
-			{ID: 3, Enabled: true, Mode: domain.EntryModeRandom, Strategy: domain.StrategyRotate},
+			{ID: 1, Enabled: true, Strategy: domain.StrategyRotate, Filter: domain.Filter{RequiredServices: []string{"anthropic"}}},
+			{ID: 2, Enabled: true, Filter: domain.Filter{RequiredServices: []string{"anthropic"}}},
+			{ID: 3, Enabled: true, Strategy: domain.StrategyRotate},
+		},
+		Accounts: []domain.Account{
+			// A sticky entry is an account without a target node now; anonymous
+			// traffic on any entry uses the port strategy instead.
+			{ID: 1, EntryID: 2, Username: "bob", Enabled: true},
 		},
 	}
 	nodes := []domain.NodeConfig{
@@ -353,27 +358,25 @@ func TestSpecifyFailoverGateBlocksBeforeDialing(t *testing.T) {
 	}
 }
 
-// TestSpecifyWithoutFailoverIgnoresGate pins the strict-fixed paths: a specify
-// entry without a failover policy, a system specify entry, and a chain target
-// on a failover-enabled entry all ignore published gates, never consult the
-// notifier, and dial their committed target.
+// TestSpecifyWithoutFailoverIgnoresGate pins the strict-fixed paths: an entry
+// without a failover policy and a system entry with a node-bound account both
+// ignore published gates, never consult the notifier, and dial their committed
+// target. Failover applies to every entry that publishes a failover policy, and
+// chain targets no longer exist, so the former "failover entry with a chain
+// target ignores the gate" case cannot be expressed under the new model.
 func TestSpecifyWithoutFailoverIgnoresGate(t *testing.T) {
-	chainID := int64(9)
 	p := domain.PolicySnapshot{
 		Nodes: []domain.NodeRoute{
 			{Key: "nk_a", Protocol: "socks"},
 			{Key: "nk_b", Protocol: "socks"},
 		},
-		Chains: []domain.Chain{{ID: chainID, Enabled: true, Hops: []domain.NodeKey{"nk_a", "nk_b"}}},
 		Entries: []domain.Entry{
-			{ID: 6, Enabled: true, Mode: domain.EntryModeSpecify},
-			{ID: 7, Enabled: true, Mode: domain.EntryModeSpecify, Failover: &domain.EntryFailover{}},
-			{ID: 8, Enabled: true, Mode: domain.EntryModeSpecify, SystemSlot: domain.SystemSlotLowLatency},
+			{ID: 6, Enabled: true},
+			{ID: 8, Enabled: true, SystemSlot: domain.SystemSlotLowLatency},
 		},
 		Accounts: []domain.Account{
-			{ID: 1, EntryID: 6, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_a"}},
-			{ID: 2, EntryID: 7, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindChain, ChainID: &chainID}},
-			{ID: 3, EntryID: 8, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_a"}},
+			{ID: 1, EntryID: 6, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_a"}},
+			{ID: 2, EntryID: 8, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_a"}},
 		},
 	}
 	m, _ := setupNodeChainRuntime(t, p, failoverNodeConfigs(), Options{})
@@ -388,7 +391,6 @@ func TestSpecifyWithoutFailoverIgnoresGate(t *testing.T) {
 	})
 	m.SetAccountGates(map[domain.AccountGateKey]domain.AccountGate{
 		{EntryID: 6, Username: "alice"}: {Status: domain.AccountGateDeny, Detail: "denied"},
-		{EntryID: 7, Username: "alice"}: {Status: domain.AccountGateDeny, Detail: "denied"},
 		{EntryID: 8, Username: "alice"}: {Status: domain.AccountGateDeny, Detail: "denied"},
 	})
 
@@ -399,7 +401,6 @@ func TestSpecifyWithoutFailoverIgnoresGate(t *testing.T) {
 		wantKey domain.NodeKey
 	}{
 		{"non-failover specify", 6, NodeTag("nk_a"), "nk_a"},
-		{"failover specify chain target", 7, "c:9:1", "nk_b"},
 		{"system specify", 8, NodeTag("nk_a"), "nk_a"},
 	} {
 		conn, route, err := m.DialWithRoute(context.Background(), tc.entryID, "alice", "tcp", "example.test", 443)
@@ -412,7 +413,7 @@ func TestSpecifyWithoutFailoverIgnoresGate(t *testing.T) {
 		}
 	}
 	if notified != 0 {
-		t.Fatalf("notifier called %d times for non-failover/chain/system targets", notified)
+		t.Fatalf("notifier called %d times for non-failover/system targets", notified)
 	}
 }
 
@@ -643,7 +644,7 @@ func TestObservationGenerationBumpsOnNodeAccessSelectionChange(t *testing.T) {
 	l := domain.NodeKey("nk_l")
 	via := nodeChainCandidate(41, 0, l, "nk_a", l)
 	direct := nodeChainCandidate(41, 1, l, l)
-	p := nodeAccessPolicy(41, l, []domain.ChainCandidate{via, direct}, 0, nil, false)
+	p := nodeAccessPolicy(41, l, []domain.ChainCandidate{via, direct}, 0, nil)
 	m, _, _ := setupNodeAccessRuntime(t, p, Options{Now: clock.Now})
 	m.SetHealth(domain.HealthIndex{l: {State: domain.HealthDown}})
 	m.SetPathHealth(domain.PathHealthIndex{

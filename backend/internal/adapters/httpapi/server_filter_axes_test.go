@@ -14,7 +14,6 @@ func TestEntryFilterAxesRoundTrip(t *testing.T) {
 	resp, body := env.do(http.MethodPost, "/api/v1/entries", map[string]any{
 		"name":   "US v4",
 		"port":   21010,
-		"mode":   "random",
 		"filter": map[string]any{"countries": []string{"us"}, "exclude_countries": []string{"hk"}, "ip_families": []string{"v4"}, "max_latency_ms": 500, "quality_tiers": []int{1}},
 	}, nil)
 	if resp.StatusCode != http.StatusCreated {

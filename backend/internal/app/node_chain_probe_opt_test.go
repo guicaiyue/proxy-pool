@@ -78,6 +78,7 @@ func TestProbeNodeChainDegradedLandingStillProbed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pauseNodeAccessWake(a)
 	chain := createNodeProbeChain(t, store, clock, "degraded-landing", 1, 2, 4)
 	cands, err := store.ListChainCandidates(ctx, chain.ID)
 	if err != nil || len(cands) != 4 {
@@ -111,8 +112,11 @@ func TestProbeNodeChainDegradedLandingStillProbed(t *testing.T) {
 
 	// The tier job also probes a chain whose landing is degraded once due.
 	store.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierNormal}
-	id := chain.ID
-	store.entries = []domain.Entry{{ID: 1, Name: "e", Mode: domain.EntryModeChain, ChainID: &id}}
+	for i := range store.chains {
+		if store.chains[i].ID == chain.ID {
+			store.chains[i].Managed = true
+		}
+	}
 	resetProberCalls(prober)
 	advanceFixedClockToNodeChainDue(clock, chain.ID, domain.NodeChainTierInterval(domain.NodeTierNormal), domain.NodeChainTierTick(domain.NodeTierNormal), manualStart)
 	if err := a.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierNormal); err != nil {
@@ -135,6 +139,7 @@ func TestProbeNodeChainSkipsDownDisabledOrMissingTransitHops(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pauseNodeAccessWake(a)
 	chain := createNodeProbeChain(t, store, clock, "skip-transit", 2, 2, 8)
 	cands, err := store.ListChainCandidates(ctx, chain.ID)
 	if err != nil || len(cands) != 3 {
@@ -143,7 +148,7 @@ func TestProbeNodeChainSkipsDownDisabledOrMissingTransitHops(t *testing.T) {
 	skippedPath := ""
 	expectedTags := map[string]bool{}
 	for _, c := range cands {
-		tag := domain.AutoChainTerminalTag(chain.ID, c.Slot, len(c.Hops))
+		tag := domain.ChainCandidateTerminalTag(chain.ID, c.Slot, len(c.Hops))
 		if c.Hops[0] == "nk_a" {
 			skippedPath = c.PathKey
 			continue
@@ -285,10 +290,10 @@ func TestProbeNodeChainsForTierLoadsSnapshotOnceAndBatchesHealth(t *testing.T) {
 	createNodeProbeChainWithID(t, base, clock, ids[1], "snap-2", 1, 2, 4)
 	createNodeProbeChainWithID(t, base, clock, ids[2], "snap-3", 1, 2, 4)
 	base.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierNormal}
-	base.entries = []domain.Entry{
-		{ID: 1, Name: "e1", Mode: domain.EntryModeChain, ChainID: &ids[0]},
-		{ID: 2, Name: "e2", Mode: domain.EntryModeChain, ChainID: &ids[1]},
-		{ID: 3, Name: "e3", Mode: domain.EntryModeChain, ChainID: &ids[2]},
+	// Only managed node-access chains are implicitly referenced now that
+	// entries no longer point at chains.
+	for i := range base.chains {
+		base.chains[i].Managed = true
 	}
 	store := &countingNodeProbeStore{memStore: base}
 	prober := newNodeFakeProber()
@@ -296,6 +301,7 @@ func TestProbeNodeChainsForTierLoadsSnapshotOnceAndBatchesHealth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pauseNodeAccessWake(a)
 	advanceFixedClockToNodeChainDue(clock, ids[0], interval, tick, time.Time{})
 	if err := a.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierNormal); err != nil {
 		t.Fatalf("ProbeNodeChainsForTier: %v", err)
@@ -316,11 +322,11 @@ func TestProbeNodeChainsForTierLoadsSnapshotOnceAndBatchesHealth(t *testing.T) {
 	if got := store.listQuality.Load(); got != 1 {
 		t.Fatalf("ListNodeQualityStates calls = %d, want 1 per round", got)
 	}
-	if got := store.listEntries.Load(); got != 1 {
-		t.Fatalf("ListEntries calls = %d, want 1 per round", got)
+	if got := store.listEntries.Load(); got != 0 {
+		t.Fatalf("ListEntries calls = %d, want 0 (chain references no longer read entries)", got)
 	}
-	if got := store.listAccounts.Load(); got != 3 {
-		t.Fatalf("ListAccounts calls = %d, want 3 (one per entry)", got)
+	if got := store.listAccounts.Load(); got != 0 {
+		t.Fatalf("ListAccounts calls = %d, want 0 (chain references no longer read accounts)", got)
 	}
 	if got := store.singleWrites.Load(); got != 0 {
 		t.Fatalf("single candidate health writes = %d, want 0 (batch only)", got)
@@ -359,14 +365,18 @@ func TestProbeNodeChainsForTierSlowRefreshUsesSnapshot(t *testing.T) {
 		Country: "JP", SourceIDs: []int64{1}, Tags: []string{"edge"},
 	})
 	base.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierNormal}
-	id := chain.ID
-	base.entries = []domain.Entry{{ID: 1, Name: "e", Mode: domain.EntryModeChain, ChainID: &id}}
+	for i := range base.chains {
+		if base.chains[i].ID == chain.ID {
+			base.chains[i].Managed = true
+		}
+	}
 	store := &countingNodeProbeStore{memStore: base}
 	prober := newNodeFakeProber()
 	a, err := New(Deps{Clock: clock, Store: store, Prober: prober})
 	if err != nil {
 		t.Fatal(err)
 	}
+	pauseNodeAccessWake(a)
 	advanceFixedClockToNodeChainDue(clock, chain.ID, domain.NodeChainTierInterval(domain.NodeTierNormal), domain.NodeChainTierTick(domain.NodeTierNormal), time.Time{})
 	if err := a.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierNormal); err != nil {
 		t.Fatalf("ProbeNodeChainsForTier: %v", err)
@@ -407,10 +417,11 @@ func TestProbeNodeChainsForTierSlowRefreshMultipleChainsReuseSnapshot(t *testing
 	tick := domain.NodeChainTierTick(domain.NodeTierNormal)
 	ids := nodeChainIDsSameSlot(t, interval, tick, 3)
 	chains := make([]domain.Chain, 0, len(ids))
-	entries := make([]domain.Entry, 0, len(ids))
 	for i, id := range ids {
 		chains = append(chains, createNodeProbeChainWithID(t, base, clock, id, fmt.Sprintf("slow-snap-%d", i), 2, 2, 8))
-		entries = append(entries, domain.Entry{ID: int64(i + 1), Name: fmt.Sprintf("e%d", i), Mode: domain.EntryModeChain, ChainID: &ids[i]})
+	}
+	for i := range base.chains {
+		base.chains[i].Managed = true
 	}
 	// A new transit node makes every expired chain's slow refresh change its
 	// candidate set.
@@ -419,7 +430,6 @@ func TestProbeNodeChainsForTierSlowRefreshMultipleChainsReuseSnapshot(t *testing
 		Country: "JP", SourceIDs: []int64{1}, Tags: []string{"edge"},
 	})
 	base.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierNormal}
-	base.entries = entries
 	for _, ch := range chains {
 		if err := base.setChainCandidatesUpdatedAt(ctx, ch.ID, clock.now.Add(-2*time.Hour)); err != nil {
 			t.Fatal(err)
@@ -431,6 +441,7 @@ func TestProbeNodeChainsForTierSlowRefreshMultipleChainsReuseSnapshot(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
+	pauseNodeAccessWake(a)
 	advanceFixedClockToNodeChainDue(clock, ids[0], interval, tick, time.Time{})
 	if err := a.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierNormal); err != nil {
 		t.Fatalf("ProbeNodeChainsForTier: %v", err)
@@ -493,6 +504,7 @@ func TestProbeNodeChainBatchGuardDiscardAndError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pauseNodeAccessWake(a)
 
 	// A concurrent candidate/chain change makes the guarded batch discard the
 	// writes; the round is not treated as a failure.
@@ -588,6 +600,7 @@ func TestProbeNodeChainPushesOnlyPerChainPathHealth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pauseNodeAccessWake(a)
 	if _, err := a.Probes.ProbeNodeChain(ctx, chain.ID); err != nil {
 		t.Fatalf("ProbeNodeChain: %v", err)
 	}
@@ -661,13 +674,17 @@ func TestProbeNodeChainsForTierLogsRoundSummary(t *testing.T) {
 	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
 	chain := createNodeProbeChain(t, store, clock, "summary", 1, 2, 4)
 	store.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierNormal}
-	id := chain.ID
-	store.entries = []domain.Entry{{ID: 1, Name: "e", Mode: domain.EntryModeChain, ChainID: &id}}
+	for i := range store.chains {
+		if store.chains[i].ID == chain.ID {
+			store.chains[i].Managed = true
+		}
+	}
 	prober := newNodeFakeProber()
 	a, err := New(Deps{Clock: clock, Store: store, Prober: prober})
 	if err != nil {
 		t.Fatal(err)
 	}
+	pauseNodeAccessWake(a)
 	interval := domain.NodeChainTierInterval(domain.NodeTierNormal)
 	tick := domain.NodeChainTierTick(domain.NodeTierNormal)
 	advanceFixedClockToNodeChainDue(clock, chain.ID, interval, tick, time.Time{})
@@ -717,10 +734,16 @@ func TestProbeNodeChainsForTierLogsRoundSummary(t *testing.T) {
 		t.Fatalf("log refreshed_chains missing: %#v", attrs)
 	}
 
-	// Landing down: advance to the next due slot; the chain is counted as
-	// skipped (landing) and not probed.
+	// Landing disabled: advance to the next due slot; the chain is counted as
+	// skipped (landing) and not probed. A managed chain keeps exploring transit
+	// while its landing direct probe is down, so the landing gate is triggered
+	// by a disabled/missing landing config instead.
 	advanceFixedClockToNodeChainDue(clock, chain.ID, interval, tick, firstStart)
-	store.health["nk_l"] = domain.Health{State: domain.HealthDown}
+	for i := range store.configs {
+		if store.configs[i].Key == "nk_l" {
+			store.configs[i].Disabled = true
+		}
+	}
 	if err := a.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierNormal); err != nil {
 		t.Fatal(err)
 	}
@@ -744,8 +767,6 @@ func TestProbeNodeChainsForTierEmptyRoundSkipsSnapshotLoad(t *testing.T) {
 	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
 	chain := createNodeProbeChain(t, base, clock, "empty-round", 1, 2, 4)
 	base.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierNormal}
-	id := chain.ID
-	base.entries = []domain.Entry{{ID: 1, Name: "e", Mode: domain.EntryModeChain, ChainID: &id}}
 	store := &countingNodeProbeStore{memStore: base}
 	prober := newNodeFakeProber()
 	logger, debugLog := newDebugLogCapture()
@@ -753,6 +774,7 @@ func TestProbeNodeChainsForTierEmptyRoundSkipsSnapshotLoad(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pauseNodeAccessWake(a)
 	// Pick a clock time that is NOT the chain's T2 slot.
 	interval := domain.NodeChainTierInterval(domain.NodeTierNormal)
 	tick := domain.NodeChainTierTick(domain.NodeTierNormal)

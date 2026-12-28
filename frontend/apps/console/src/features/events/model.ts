@@ -20,7 +20,6 @@ export const KNOWN_EVENT_TYPES = [
   'node.profile_updated',
   'node.tier_changed',
   'entry.listener_changed',
-  'chain.auto_switched',
   'chain.node_switched',
   'operation.updated',
   'probe.sweep_finished',
@@ -106,7 +105,7 @@ export function eventTypeTone(type: string): BadgeTone {
     return 'danger';
   }
   if (type === 'engine.rebuilt' || type === 'operation.updated') return 'info';
-  if (type === 'chain.auto_switched' || type === 'chain.node_switched') return 'info';
+  if (type === 'chain.node_switched') return 'info';
   if (
     type === 'settings.changed' ||
     type === 'node.catalog_changed' ||

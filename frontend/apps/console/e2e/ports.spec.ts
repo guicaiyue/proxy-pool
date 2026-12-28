@@ -59,50 +59,12 @@ test.describe('端口页', () => {
     await expect(toggle).not.toBeChecked();
   });
 
-  test('从链路快捷创建端口：预填 mode=chain/chain_id 并按模式分组展示链路', async ({ page }) => {
-    await page.goto('/ports?mode=chain&chain_id=3&intent=landing');
-    const dialog = page.getByRole('dialog', { name: '新建条目' });
-    await expect(dialog).toBeVisible();
-    await expect(dialog.getByLabel('模式')).toHaveValue('chain');
-    const chainSelect = dialog.getByLabel('链路');
-    await expect(chainSelect).toHaveValue('3');
-    await expect(chainSelect.locator('optgroup[label="节点链路优化（落地固定）"]')).toHaveCount(1);
-    await expect(chainSelect.locator('optgroup[label="整路径自动（末跳可变）"]')).toHaveCount(1);
-    await expect(chainSelect.locator('optgroup[label="固定路径"]')).toHaveCount(1);
-    await expect(chainSelect.locator('option[value="3"]')).toContainText('落地固定：nk_healthy');
-    await expect(dialog).toContainText('已从链路快捷流程预填链路 #3');
-
-    await dialog.getByLabel('名称', { exact: true }).fill('固定落地端口');
-    await dialog.getByLabel('端口', { exact: true }).fill('19091');
-    await dialog.getByRole('button', { name: '保存', exact: true }).click();
-
-    await expect(page.getByText('条目「固定落地端口」已创建')).toBeVisible();
-    const table = page.getByRole('table', { name: '端口条目列表' });
-    const row = table.getByRole('row').filter({ hasText: '固定落地端口' });
-    await expect(row).toContainText('节点优化链路（#3）');
-    await expect(row).toContainText('节点链路优化');
-    await expect(row).toContainText('落地固定：nk_healthy');
-  });
-
-  test('整路径自动链快捷创建最快代理端口', async ({ page }) => {
-    await page.goto('/ports?mode=chain&chain_id=2&intent=fastest');
-    const dialog = page.getByRole('dialog', { name: '新建条目' });
-    await expect(dialog).toBeVisible();
-    await expect(dialog.getByLabel('模式')).toHaveValue('chain');
-    const chainSelect = dialog.getByLabel('链路');
-    await expect(chainSelect).toHaveValue('2');
-    await expect(chainSelect.locator('option[value="2"]')).toContainText('整路径自动');
-    await expect(dialog).toContainText('整路径自动 · 最快代理');
-    await dialog.getByRole('button', { name: '取消', exact: true }).click();
-  });
-
-  test('账号表单只挑节点：选项带地区、延迟、质量，没有链路入口', async ({ page, mockApi }) => {
+  test('账号表单节点可选：选项带地区、延迟、质量，没有链路入口', async ({ page, mockApi }) => {
     mockApi.entries.push({
       ...mockApi.entries[0],
       id: 2,
       name: '指定入口',
       port: 18082,
-      mode: 'specify',
       revision: 'e-specify',
     });
     await page.reload();
@@ -134,7 +96,6 @@ test.describe('端口页', () => {
       id: 2,
       name: '指定入口',
       port: 18082,
-      mode: 'specify',
       revision: 'e-specify',
     });
     // Four accounts: on a phone-sized drawer the last one sits below the fold,
@@ -145,7 +106,7 @@ test.describe('端口页', () => {
       entry_id: 2,
       username,
       enabled: true,
-      target: { kind: 'node', node_key: NODE_KEYS.healthy },
+      target: { node_key: NODE_KEYS.healthy },
       revision: `a${index + 1}`,
     }));
     await page.setViewportSize({ width: 390, height: 560 });
@@ -176,7 +137,7 @@ test.describe('端口页', () => {
     await expect(drawer.getByRole('listitem').last()).toContainText('节点-不可用');
   });
 
-  test('specify 端口显示合格落地池、出口占用、服务证据与自动换绑预览', async ({
+  test('端口显示节点池、出口占用、服务证据与自动换绑预览', async ({
     page,
     mockApi,
   }) => {
@@ -185,7 +146,6 @@ test.describe('端口页', () => {
       id: 2,
       name: '指定入口',
       port: 18082,
-      mode: 'specify',
       revision: 'e-specify',
       filter: {
         ...mockApi.entries[0].filter,
@@ -199,7 +159,7 @@ test.describe('端口页', () => {
         entry_id: 2,
         username: 'alice',
         enabled: true,
-        target: { kind: 'node', node_key: NODE_KEYS.healthy },
+        target: { node_key: NODE_KEYS.healthy },
         revision: 'a1',
       },
     ];
@@ -218,17 +178,15 @@ test.describe('端口页', () => {
     await expect(drawer).toContainText(
       '3 个候选节点 · 1 个已知独立出口 · 2 个出口待确认',
     );
-    const pool = drawer.getByRole('table', { name: '指定端口候选池' });
+    const pool = drawer.getByRole('table', { name: '候选节点池' });
     const healthyRow = pool
       .getByRole('row')
       .filter({ hasText: '节点-健康' });
-    await expect(healthyRow).toContainText('#1');
     await expect(healthyRow).toContainText('40 ms');
     await expect(healthyRow).toContainText('中转');
     await expect(healthyRow).toContainText('203.0.113.10');
     await expect(healthyRow).toContainText('1 个账号占用');
     await expect(healthyRow).toContainText('OpenAI 通过');
-    await expect(healthyRow).toContainText('合格');
     // The last two nodes have no measured exit yet.
     await expect(pool.getByRole('row').filter({ hasText: '节点-未测速' }))
       .toContainText('待确认');
@@ -246,7 +204,6 @@ test.describe('端口页', () => {
       id: 2,
       name: '指定入口',
       port: 18082,
-      mode: 'specify',
       revision: 'e-specify',
       failover: { rank_by: 'latency', minimize_reuse: true },
     });
@@ -256,7 +213,7 @@ test.describe('端口页', () => {
         entry_id: 2,
         username: 'alice',
         enabled: true,
-        target: { kind: 'node', node_key: NODE_KEYS.healthy },
+        target: { node_key: NODE_KEYS.healthy },
         revision: 'a1',
         failover: accountFailoverFixture({
           status: 'degraded',
@@ -308,6 +265,6 @@ test.describe('端口页', () => {
     await expect(drawer.getByRole('listitem').last()).toContainText('节点-健康');
     expect(
       mockApi.accounts.find((account) => account.username === 'bob')?.target,
-    ).toEqual({ kind: 'node', node_key: NODE_KEYS.healthy });
+    ).toEqual({ node_key: NODE_KEYS.healthy });
   });
 });

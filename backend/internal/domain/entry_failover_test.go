@@ -127,10 +127,9 @@ func TestNormalizeEntryFailoverDoesNotMutateInput(t *testing.T) {
 }
 
 func TestEntryValidateFailover(t *testing.T) {
-	specify := Entry{Name: "custom", ListenHost: "127.0.0.1", Port: 20000, Mode: EntryModeSpecify}
-	random := Entry{Name: "random", ListenHost: "127.0.0.1", Port: 20001, Mode: EntryModeRandom, Strategy: StrategyRotate}
-	sticky := Entry{Name: "sticky", ListenHost: "127.0.0.1", Port: 20002, Mode: EntryModeSticky}
-	chain := Entry{Name: "chain", ListenHost: "127.0.0.1", Port: 20003, Mode: EntryModeChain, ChainID: int64Ptr(1)}
+	rotate := Entry{Name: "rotate", ListenHost: "127.0.0.1", Port: 20000, Strategy: StrategyRotate}
+	random := Entry{Name: "random", ListenHost: "127.0.0.1", Port: 20001, Strategy: StrategyRandom}
+	leastConn := Entry{Name: "least-conn", ListenHost: "127.0.0.1", Port: 20002, Strategy: StrategyLeastConn}
 	failover := &EntryFailover{RankBy: FailoverRankQuality, MinimizeReuse: true, CountryOrder: []string{"jp"}}
 
 	withFailover := func(e Entry, f *EntryFailover) Entry {
@@ -147,16 +146,16 @@ func TestEntryValidateFailover(t *testing.T) {
 		entry   Entry
 		wantErr bool
 	}{
-		{name: "specify without failover", entry: specify},
-		{name: "specify with failover", entry: withFailover(specify, failover)},
-		{name: "random with failover", entry: withFailover(random, failover), wantErr: true},
-		{name: "sticky with failover", entry: withFailover(sticky, failover), wantErr: true},
-		{name: "chain with failover", entry: withFailover(chain, failover), wantErr: true},
-		{name: "system specify entry with failover", entry: withFailover(withSlot(specify, SystemSlotHongKong), failover), wantErr: true},
-		{name: "system specify entry without failover", entry: withSlot(specify, SystemSlotHongKong)},
+		{name: "rotate without failover", entry: rotate},
+		{name: "rotate with failover", entry: withFailover(rotate, failover)},
+		{name: "random with failover", entry: withFailover(random, failover)},
+		{name: "least_conn with failover", entry: withFailover(leastConn, failover)},
 		{name: "random without failover", entry: random},
-		{name: "specify failover with bad rank", entry: withFailover(specify, &EntryFailover{RankBy: "random"}), wantErr: true},
-		{name: "specify failover with empty rank defaults", entry: withFailover(specify, &EntryFailover{MinimizeReuse: true})},
+		{name: "system entry with failover", entry: withFailover(withSlot(rotate, SystemSlotHongKong), failover)},
+		{name: "system entry without failover", entry: withSlot(rotate, SystemSlotHongKong)},
+		{name: "missing strategy", entry: Entry{Name: "no-strategy", ListenHost: "127.0.0.1", Port: 20003}, wantErr: true},
+		{name: "failover with bad rank", entry: withFailover(rotate, &EntryFailover{RankBy: "random"}), wantErr: true},
+		{name: "failover with empty rank defaults", entry: withFailover(rotate, &EntryFailover{MinimizeReuse: true})},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -175,7 +174,7 @@ func TestEntryValidateFailover(t *testing.T) {
 }
 
 func TestEntryValidateRequiredServices(t *testing.T) {
-	base := Entry{Name: "svc", ListenHost: "127.0.0.1", Port: 20000, Mode: EntryModeRandom, Strategy: StrategyRotate}
+	base := Entry{Name: "svc", ListenHost: "127.0.0.1", Port: 20000, Strategy: StrategyRotate}
 	cases := []struct {
 		name     string
 		services []string
@@ -207,13 +206,13 @@ func TestEntryValidateRequiredServices(t *testing.T) {
 		})
 	}
 
-	// Service filtering is reusable by the existing specify and sticky modes.
+	// Service filtering is reusable by every entry strategy.
 	for _, entry := range []Entry{
-		{Name: "specify", ListenHost: "127.0.0.1", Port: 20001, Mode: EntryModeSpecify, Filter: Filter{RequiredServices: []string{"openai"}}},
-		{Name: "sticky", ListenHost: "127.0.0.1", Port: 20002, Mode: EntryModeSticky, Filter: Filter{RequiredServices: []string{"gemini"}}},
+		{Name: "random", ListenHost: "127.0.0.1", Port: 20001, Strategy: StrategyRandom, Filter: Filter{RequiredServices: []string{"openai"}}},
+		{Name: "least-conn", ListenHost: "127.0.0.1", Port: 20002, Strategy: StrategyLeastConn, Filter: Filter{RequiredServices: []string{"gemini"}}},
 	} {
 		if err := entry.Validate(); err != nil {
-			t.Errorf("%s entry with required services rejected: %v", entry.Mode, err)
+			t.Errorf("%s entry with required services rejected: %v", entry.Name, err)
 		}
 	}
 }

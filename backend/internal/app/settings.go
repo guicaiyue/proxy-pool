@@ -109,9 +109,6 @@ func (s *SettingsService) Patch(ctx context.Context, expectRevision string, patc
 	if s.scheduler != nil && updated.ProbeIntervalS > 0 {
 		_ = s.scheduler.EnsureProbe(time.Duration(updated.ProbeIntervalS) * time.Second)
 	}
-	if s.scheduler != nil {
-		_ = s.scheduler.EnsureAutoChainProbe(time.Duration(updated.AutoChainProbeIntervalS) * time.Second)
-	}
 	if s.catalog != nil {
 		_ = s.catalog.Refresh(ctx)
 	}

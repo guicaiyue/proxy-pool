@@ -42,11 +42,6 @@ QUICK_NAMES = [
     "pp-node",
     "pp-node-probe",
     "pp-node-profile",
-    "pp-chains",
-    "pp-chain",
-    "pp-chain-add",
-    "pp-chain-probe",
-    "pp-chain-candidates",
     "pp-ports",
     "pp-port",
     "pp-port-add",
@@ -149,10 +144,8 @@ def entry_payload(entry_id=1, name="p1", port=23001):
         "listen_host": "127.0.0.1",
         "port": port,
         "enabled": True,
-        "mode": "random",
         "strategy": "rotate",
         "filter": {"countries": [], "protocols": [], "source_ids": [], "tags": []},
-        "chain_id": None,
         "listener": {
             "state": "running",
             "error": "",
@@ -178,11 +171,10 @@ def category_payload(cat_id=1, name="低延迟", system=True, sort_order=0, revi
 
 
 def entry_candidates_payload(
-    entry_id=1, mode="random", engine_checked=True, items=None, missing=None
+    entry_id=1, engine_checked=True, items=None, missing=None
 ):
     return {
         "entry_id": entry_id,
-        "mode": mode,
         "engine_checked": engine_checked,
         "generated_at": "2024-01-01T00:00:00Z",
         "items": items if items is not None else [],
@@ -202,64 +194,60 @@ def candidate_row(key="nk_a", name="A", country="JP", latency=120, state="health
     }
 
 
-def chain_health_payload():
+def entry_payload(entry_id=1, name="p1", port=23001):
     return {
-        "state": "healthy",
-        "latency_ms": 42,
-        "checked_at": "2024-01-01T00:00:00Z",
-        "success_streak": 1,
-        "fail_streak": 0,
-        "last_error": "",
-        "stale": False,
-        "source": "probe",
-        "cooldown_until": None,
-    }
-
-
-def chain_payload(chain_id=1, name="c1", mode="fixed", hops=None):
-    if hops is None:
-        hops = ["nk_a", "nk_b"] if mode == "fixed" else []
-    return {
-        "id": chain_id,
+        "id": entry_id,
         "name": name,
+        "listen_host": "127.0.0.1",
+        "port": port,
         "enabled": True,
-        "hops": hops,
-        "mode": mode,
+        "strategy": "rotate",
         "filter": {"countries": [], "protocols": [], "source_ids": [], "tags": []},
-        "min_hops": 1,
-        "max_hops": 2,
-        "candidate_limit": 8,
-        "probe_url": "",
+        "listener": {
+            "state": "running",
+            "error": "",
+            "since": "2024-01-01T00:00:00Z",
+            "addr": "127.0.0.1:%d" % port,
+        },
         "revision": "1",
-        "health": chain_health_payload(),
+        "created_at": "2024-01-01T00:00:00Z",
+        "updated_at": "2024-01-01T00:00:00Z",
     }
 
 
-def chain_candidate_payload(chain_id=1, slot=0, hops=None, state="healthy"):
+def category_payload(cat_id=1, name="低延迟", system=True, sort_order=0, revision="1"):
     return {
-        "id": slot + 1,
-        "chain_id": chain_id,
-        "slot": slot,
-        "hops": hops if hops is not None else ["nk_a"],
-        "path_key": "path-%d" % slot,
-        "active": True,
-        "health": {
-            "state": state,
-            "latency_ms": 42 + slot,
-            "ewma_ms": 45.5 + slot,
-            "p95_ms": 60.0 + slot,
-            "jitter_ms": 3.0,
-            "success_count": 10,
-            "failure_count": 1,
-            "consecutive_failures": 0,
-            "sample_count": 11,
-            "last_error": "",
-            "checked_at": "2024-01-01T00:00:00Z",
-            "stale": False,
-            "source": "probe",
-            "cooldown_until": None,
-            "updated_at": "2024-01-01T00:00:00Z",
-        },
+        "id": cat_id,
+        "name": name,
+        "system": system,
+        "sort_order": sort_order,
+        "revision": revision,
+        "created_at": "2024-01-01T00:00:00Z",
+        "updated_at": "2024-01-01T00:00:00Z",
+    }
+
+
+def entry_candidates_payload(
+    entry_id=1, engine_checked=True, items=None, missing=None
+):
+    return {
+        "entry_id": entry_id,
+        "engine_checked": engine_checked,
+        "generated_at": "2024-01-01T00:00:00Z",
+        "items": items if items is not None else [],
+        "missing_outbound": missing if missing is not None else [],
+    }
+
+
+def candidate_row(key="nk_a", name="A", country="JP", latency=120, state="healthy"):
+    return {
+        "node_key": key,
+        "name": name,
+        "protocol": "vmess",
+        "country": country,
+        "latency_ms": latency,
+        "health_state": state,
+        "checked_at": "2024-01-01T00:00:00Z",
     }
 
 
@@ -1299,408 +1287,6 @@ class NodesTests(ServerTestCase):
 
 
 # ---------------------------------------------------------------------------
-# chains
-
-
-class ChainsTests(ServerTestCase):
-    def _handler(self, page_fn=None, candidate_page_fn=None, probe_state="succeeded"):
-        def handler(rec):
-            if not auth_ok(rec, self.token):
-                return 401, {}, problem(401, "unauthenticated", "Unauthorized", "bad token")
-            if rec["method"] == "GET" and rec["path"] == "/api/v1/chains":
-                if page_fn:
-                    return page_fn(rec)
-                return 200, {}, {
-                    "items": [chain_payload(1), chain_payload(2, "auto-1", "auto", [])],
-                    "next_cursor": None,
-                }
-            if rec["method"] == "GET" and rec["path"] == "/api/v1/chains/1":
-                return 200, {}, chain_payload(1)
-            if rec["method"] == "GET" and rec["path"] == "/api/v1/chains/2":
-                return 200, {}, chain_payload(2, "auto-1", "auto", [])
-            if rec["method"] == "POST" and rec["path"] == "/api/v1/chains":
-                body = json.loads(rec["body"].decode("utf-8"))
-                return 201, {}, chain_payload(
-                    7, body["name"], body.get("mode", "fixed"), body.get("hops", [])
-                )
-            if rec["method"] == "GET" and rec["path"] == "/api/v1/chains/1/candidates":
-                if candidate_page_fn:
-                    return candidate_page_fn(rec)
-                return 200, {}, {
-                    "items": [chain_candidate_payload(1, 0), chain_candidate_payload(1, 1)],
-                    "next_cursor": None,
-                }
-            if rec["method"] == "POST" and rec["path"] == "/api/v1/chains/1/probe":
-                return 202, {"Location": "/api/v1/operations/op_chain"}, operation_payload(
-                    op_id="op_chain", kind="chain.probe", state="queued"
-                )
-            if rec["method"] == "GET" and rec["path"] == "/api/v1/operations/op_chain":
-                return 200, {}, operation_payload(
-                    op_id="op_chain",
-                    kind="chain.probe",
-                    state=probe_state,
-                    done=1,
-                    total=1,
-                    result={
-                        "chain_id": 1,
-                        "health": chain_health_payload(),
-                        "candidates": [
-                            chain_candidate_payload(1, 0),
-                            chain_candidate_payload(1, 1, ["nk_a", "nk_b"], "degraded"),
-                        ],
-                    },
-                )
-            return 404, {}, problem(404, "not_found", "Not Found", "no route")
-
-        self.api.handler = handler
-
-    def test_chains_list_pagination_and_validation(self):
-        def page_fn(rec):
-            cursor = dict(rec["query"]).get("cursor")
-            if cursor is None or cursor == "c1":
-                return 200, {}, {
-                    "items": [chain_payload(1)],
-                    "next_cursor": "c2",
-                    "extra": True,
-                }
-            if cursor == "c2":
-                return 200, {}, {
-                    "items": [chain_payload(2, "auto-1", "auto", [])],
-                    "next_cursor": None,
-                }
-            return 200, {}, {"items": [], "next_cursor": None}
-
-        self._handler(page_fn=page_fn)
-        result = self.run_pp(
-            ["chains", "list", "--limit", "2", "--cursor", "c1", "--json"],
-            env_extra=self.api_env(),
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.api.requests[0]["query"], [("limit", "2"), ("cursor", "c1")])
-        self.assertEqual(
-            json.loads(result.stdout),
-            {"items": [chain_payload(1)], "next_cursor": "c2", "extra": True},
-        )
-        self.assert_no_token(result)
-
-        self.api.requests.clear()
-        result = self.run_pp(
-            ["chains", "list", "--limit", "1", "--all", "--json"],
-            env_extra=self.api_env(),
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        output = json.loads(result.stdout)
-        self.assertEqual(set(output.keys()), {"items", "next_cursor"})
-        self.assertIsNone(output["next_cursor"])
-        self.assertEqual([item["id"] for item in output["items"]], [1, 2])
-        self.assertEqual(len(self.api.requests), 2)
-        self.assertEqual(self.api.requests[0]["query"], [("limit", "1")])
-        self.assertEqual(self.api.requests[1]["query"], [("limit", "1"), ("cursor", "c2")])
-        self.assert_no_token(result)
-
-        result = self.run_pp(
-            ["chains", "list", "--country", "JP", "--json"],
-            env_extra=self.api_env(),
-        )
-        self.assertEqual(result.returncode, 2)
-        self.assertEqual(result.stdout, "")
-        for extra in (
-            ["--limit", "0"],
-            ["--limit", "201"],
-            ["--limit", "abc"],
-            ["--cursor", "c", "--all"],
-            ["--cursor", ""],
-        ):
-            result = self.run_pp(
-                ["chains", "list"] + extra + ["--json"], env_extra=self.api_env()
-            )
-            self.assertEqual(result.returncode, 2, (extra, result.stderr))
-            self.assertEqual(result.stdout, "")
-
-    def test_chains_get_human_validation_and_404(self):
-        self._handler()
-        result = self.run_pp(["chains", "get", "1", "--json"], env_extra=self.api_env())
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.api.requests[-1]["path"], "/api/v1/chains/1")
-        self.assertEqual(json.loads(result.stdout), chain_payload(1))
-        self.assert_no_token(result)
-
-        self.api.requests.clear()
-        result = self.run_pp(["chains", "get", "2", "--human"], env_extra=self.api_env())
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("mode: auto", result.stdout)
-        self.assertIn("hops: -", result.stdout)
-        self.assertIn("candidate_limit: 8", result.stdout)
-        self.assert_no_token(result)
-
-        self.api.requests.clear()
-        for bad in ("0", "-1", "abc", "1.5"):
-            result = self.run_pp(["chains", "get", bad, "--json"], env_extra=self.api_env())
-            self.assertEqual(result.returncode, 2, (bad, result.stderr))
-            self.assertEqual(result.stdout, "")
-        self.assertEqual(self.api.requests, [])
-
-        result = self.run_pp(["chains", "get", "99", "--json"], env_extra=self.api_env())
-        self.assertEqual(result.returncode, 5, result.stderr)
-        self.assertEqual(result.stdout, "")
-        err = self.stderr_json(result)["error"]
-        self.assertEqual(err["status"], 404)
-        self.assertEqual(err["code"], "not_found")
-        self.assert_no_token(result)
-
-    def test_chains_add_request_bodies_and_dry_run(self):
-        self._handler()
-
-        def add(extra):
-            self.api.requests.clear()
-            return self.run_pp(
-                ["chains", "add"] + extra + ["--json"], env_extra=self.api_env()
-            )
-
-        result = add(
-            [
-                "--name", "fixed-1",
-                "--mode", "fixed",
-                "--hops", "nk_a,nk_b",
-                "--enabled", "false",
-            ]
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(self.api.requests), 1)
-        rec = self.api.requests[0]
-        self.assertEqual(
-            json.loads(rec["body"]),
-            {
-                "name": "fixed-1",
-                "mode": "fixed",
-                "enabled": False,
-                "hops": ["nk_a", "nk_b"],
-            },
-        )
-        self.assertEqual(rec["headers"].get("content-type"), "application/json")
-        self.assertNotIn("idempotency-key", rec["headers"])
-        self.assert_no_token(result)
-
-        result = add(
-            [
-                "--name", "auto-1",
-                "--mode", "auto",
-                "--filter-countries", "JP",
-                "--filter-countries", "US",
-                "--filter-protocols", "vmess",
-                "--filter-protocols", "vless",
-                "--filter-source-ids", "1",
-                "--filter-source-ids", "2",
-                "--filter-tags", "edge",
-                "--filter-tags", "fast",
-                "--min-hops", "1",
-                "--max-hops", "3",
-                "--candidate-limit", "12",
-                "--probe-url", "https://probe.example/204",
-            ]
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        body = json.loads(self.api.requests[0]["body"])
-        self.assertEqual(
-            body,
-            {
-                "name": "auto-1",
-                "mode": "auto",
-                "filter": {
-                    "countries": ["JP", "US"],
-                    "protocols": ["vmess", "vless"],
-                    "source_ids": [1, 2],
-                    "tags": ["edge", "fast"],
-                },
-                "min_hops": 1,
-                "max_hops": 3,
-                "candidate_limit": 12,
-                "probe_url": "https://probe.example/204",
-            },
-        )
-
-        result = add(["--name", "auto-defaults", "--mode", "auto"])
-        self.assertEqual(result.returncode, 0, result.stderr)
-        body = json.loads(self.api.requests[0]["body"])
-        self.assertEqual(body, {"name": "auto-defaults", "mode": "auto"})
-
-        # --dry-run must validate and print the body without URL/token or requests.
-        self.api.requests.clear()
-        result = self.run_pp(
-            [
-                "chains", "add", "--name", "dry", "--mode", "auto",
-                "--filter-tags", "edge", "--max-hops", "4", "--dry-run", "--json",
-            ],
-            env_extra={"PROXY_POOL_CONFIG": os.path.join(self.tmp, "missing.env")},
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.api.requests, [])
-        out = json.loads(result.stdout)
-        self.assertEqual(out["method"], "POST")
-        self.assertEqual(out["path"], "/api/v1/chains")
-        self.assertEqual(
-            out["body"],
-            {
-                "name": "dry",
-                "mode": "auto",
-                "filter": {"countries": [], "protocols": [], "source_ids": [], "tags": ["edge"]},
-                "max_hops": 4,
-            },
-        )
-        self.assert_no_token(result)
-
-    def test_chains_add_validation_and_http_errors(self):
-        self._handler()
-        bad_cases = [
-            ["--name", "", "--mode", "fixed", "--hops", "nk_a"],
-            ["--name", "f", "--mode", "fixed"],
-            ["--name", "f", "--mode", "fixed", "--hops", "nk_a,nk_a"],
-            ["--name", "f", "--mode", "fixed", "--hops", "a,b,c,d,e"],
-            ["--name", "f", "--mode", "fixed", "--hops", "nk_a,"],
-            ["--name", "f", "--mode", "fixed", "--hops", "nk_a", "--max-hops", "2"],
-            ["--name", "a", "--mode", "auto", "--hops", "nk_a"],
-            ["--name", "a", "--mode", "auto", "--min-hops", "0"],
-            ["--name", "a", "--mode", "auto", "--min-hops", "3", "--max-hops", "2"],
-            ["--name", "a", "--mode", "auto", "--min-hops", "3"],
-            ["--name", "a", "--mode", "auto", "--candidate-limit", "1"],
-            ["--name", "a", "--mode", "auto", "--candidate-limit", "33"],
-            ["--name", "a", "--mode", "auto", "--probe-url", "ftp://example.com/x"],
-            ["--name", "a", "--mode", "auto", "--probe-url", "https://"],
-            ["--name", "a", "--mode", "auto", "--filter-countries", ""],
-            ["--name", "a", "--mode", "auto", "--filter-source-ids", "0"],
-            ["--name", "a", "--mode", "bogus"],
-        ]
-        for extra in bad_cases:
-            self.api.requests.clear()
-            result = self.run_pp(
-                ["chains", "add"] + extra + ["--json"], env_extra=self.api_env()
-            )
-            self.assertEqual(result.returncode, 2, (extra, result.stderr))
-            self.assertEqual(result.stdout, "")
-            self.assertEqual(self.api.requests, [], extra)
-
-        # Auth failure maps to exit 4 and never prints the token.
-        self._handler()
-        result = self.run_pp(
-            ["chains", "list", "--json"],
-            env_extra=self.api_env(token="wrong-token"),
-        )
-        self.assertEqual(result.returncode, 4, result.stderr)
-        self.assert_no_token(result)
-
-    def test_chains_probe_wait_and_result_summary(self):
-        self._handler()
-        self.api.requests.clear()
-        result = self.run_pp(
-            ["chains", "probe", "1", "--idempotency-key", "chain-probe-1", "--json"],
-            env_extra=self.api_env(),
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        rec = self.api.requests[-1]
-        self.assertEqual(rec["method"], "POST")
-        self.assertEqual(rec["path"], "/api/v1/chains/1/probe")
-        self.assertEqual(rec["headers"].get("idempotency-key"), "chain-probe-1")
-        self.assertEqual(json.loads(result.stdout)["kind"], "chain.probe")
-        self.assert_no_token(result)
-
-        self.api.requests.clear()
-        result = self.run_pp(
-            [
-                "chains", "probe", "1", "--wait", "--wait-timeout", "5",
-                "--poll-interval", "0.01", "--human",
-            ],
-            env_extra=self.api_env(),
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("result.chain_id: 1", result.stdout)
-        self.assertIn("result.health.state: healthy", result.stdout)
-        self.assertIn("result.candidates: 2", result.stdout)
-        self.assertEqual(
-            [r["path"] for r in self.api.requests],
-            ["/api/v1/chains/1/probe", "/api/v1/operations/op_chain"],
-        )
-        self.assert_no_token(result)
-
-        for bad in ("0", "-1", "abc"):
-            result = self.run_pp(
-                ["chains", "probe", bad, "--json"], env_extra=self.api_env()
-            )
-            self.assertEqual(result.returncode, 2, (bad, result.stderr))
-
-    def test_chains_probe_failure_exit_9(self):
-        self._handler(probe_state="failed")
-        result = self.run_pp(
-            [
-                "chains", "probe", "1", "--wait", "--wait-timeout", "5",
-                "--poll-interval", "0.01", "--json",
-            ],
-            env_extra=self.api_env(),
-        )
-        self.assertEqual(result.returncode, 9, result.stderr)
-        self.assertEqual(json.loads(result.stdout)["state"], "failed")
-        self.assert_no_token(result)
-
-    def test_chains_candidates_pagination_and_human(self):
-        def candidate_page_fn(rec):
-            cursor = dict(rec["query"]).get("cursor")
-            if cursor is None or cursor == "c1":
-                return 200, {}, {
-                    "items": [chain_candidate_payload(1, 0)],
-                    "next_cursor": "c2",
-                }
-            if cursor == "c2":
-                return 200, {}, {
-                    "items": [chain_candidate_payload(1, 1, ["nk_a", "nk_b"])],
-                    "next_cursor": None,
-                }
-            return 200, {}, {"items": [], "next_cursor": None}
-
-        self._handler(candidate_page_fn=candidate_page_fn)
-        result = self.run_pp(
-            ["chains", "candidates", "1", "--limit", "1", "--cursor", "c1", "--json"],
-            env_extra=self.api_env(),
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(
-            self.api.requests[-1]["path"], "/api/v1/chains/1/candidates"
-        )
-        self.assertEqual(
-            self.api.requests[-1]["query"], [("limit", "1"), ("cursor", "c1")]
-        )
-        self.assertEqual(json.loads(result.stdout)["next_cursor"], "c2")
-        self.assert_no_token(result)
-
-        self.api.requests.clear()
-        result = self.run_pp(
-            ["chains", "candidates", "1", "--limit", "1", "--all", "--json"],
-            env_extra=self.api_env(),
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        output = json.loads(result.stdout)
-        self.assertEqual([item["slot"] for item in output["items"]], [0, 1])
-        self.assertIsNone(output["next_cursor"])
-
-        result = self.run_pp(
-            ["chains", "candidates", "1", "--human"], env_extra=self.api_env()
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("SLOT", result.stdout)
-        self.assertIn("HOPS", result.stdout)
-        self.assertIn("nk_a", result.stdout)
-        self.assert_no_token(result)
-
-        result = self.run_pp(
-            ["chains", "candidates", "99", "--json"], env_extra=self.api_env()
-        )
-        self.assertEqual(result.returncode, 5, result.stderr)
-        self.assert_no_token(result)
-        result = self.run_pp(
-            ["chains", "candidates", "0", "--json"], env_extra=self.api_env()
-        )
-        self.assertEqual(result.returncode, 2)
-
-
-# ---------------------------------------------------------------------------
 # ports
 
 
@@ -1828,11 +1414,11 @@ class PortsTests(ServerTestCase):
             )
             return result
 
-        result = add(["--name", "n", "--port", "8080", "--mode", "random"])
+        result = add(["--name", "n", "--port", "8080"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(self.api.requests), 1)
         rec = self.api.requests[0]
-        self.assertEqual(json.loads(rec["body"]), {"name": "n", "port": 8080, "mode": "random"})
+        self.assertEqual(json.loads(rec["body"]), {"name": "n", "port": 8080})
         self.assertEqual(rec["headers"].get("content-type"), "application/json")
         self.assertNotIn("idempotency-key", rec["headers"])
         self.assertEqual(json.loads(result.stdout), entry_payload(7))
@@ -1842,11 +1428,9 @@ class PortsTests(ServerTestCase):
             [
                 "--name", "my-port",
                 "--port", "24000",
-                "--mode", "chain",
                 "--listen-host", "0.0.0.0",
                 "--enabled", "false",
                 "--strategy", "least_conn",
-                "--chain-id", "3",
                 "--country", "JP",
                 "--country", "US",
                 "--protocol", "vmess",
@@ -1866,7 +1450,6 @@ class PortsTests(ServerTestCase):
                 "listen_host": "0.0.0.0",
                 "port": 24000,
                 "enabled": False,
-                "mode": "chain",
                 "strategy": "least_conn",
                 "filter": {
                     "countries": ["JP", "US"],
@@ -1874,23 +1457,20 @@ class PortsTests(ServerTestCase):
                     "source_ids": [1, 2],
                     "tags": ["a", "b"],
                 },
-                "chain_id": 3,
             },
         )
         self.assertNotIn("warning", result.stderr)
 
-        result = add(["--name", "p", "--port", "24001", "--mode", "random", "--tag", "foo"])
+        result = add(["--name", "p", "--port", "24001", "--tag", "foo"])
         self.assertEqual(result.returncode, 0, result.stderr)
         body = json.loads(self.api.requests[0]["body"])
         self.assertEqual(
             body["filter"],
             {"countries": [], "protocols": [], "source_ids": [], "tags": ["foo"]},
         )
-        self.assertEqual(set(body.keys()), {"name", "port", "mode", "filter"})
+        self.assertEqual(set(body.keys()), {"name", "port", "filter"})
 
-        result = add(
-            ["--name", "p", "--port", "24002", "--mode", "random", "--enabled=false"]
-        )
+        result = add(["--name", "p", "--port", "24002", "--enabled=false"])
         self.assertEqual(result.returncode, 0, result.stderr)
         body = json.loads(self.api.requests[0]["body"])
         self.assertIs(body["enabled"], False)
@@ -1898,37 +1478,20 @@ class PortsTests(ServerTestCase):
         self.assertNotIn("listen_host", body)
         self.assertNotIn("strategy", body)
         self.assertNotIn("chain_id", body)
+        self.assertNotIn("mode", body)
 
-        result = add(
-            ["--name", "p", "--port", "24003", "--mode", "random", "--country", "JP,US"]
-        )
+        result = add(["--name", "p", "--port", "24003", "--country", "JP,US"])
         self.assertEqual(result.returncode, 0, result.stderr)
         body = json.loads(self.api.requests[0]["body"])
         self.assertEqual(body["filter"]["countries"], ["JP,US"])
-
-        # mode=chain without chain_id only warns; the server decides.
-        self.api.requests.clear()
-        result = self.run_pp(
-            [
-                "ports", "add", "--name", "c", "--port", "24004", "--mode", "chain",
-                "--json",
-            ],
-            env_extra=self.api_env(),
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("warning", result.stderr)
-        self.assertIn("chain-id", result.stderr)
-        self.assertEqual(len(self.api.requests), 1)
-        self.assertNotIn("chain_id", json.loads(self.api.requests[0]["body"]))
 
     def test_ports_add_dry_run(self):
         self._posts_handler()
         no_config = {"PROXY_POOL_CONFIG": os.path.join(self.tmp, "missing.env")}
         result = self.run_pp(
             [
-                "ports", "add", "--name", "dry", "--port", "24000", "--mode", "chain",
-                "--chain-id", "3", "--enabled", "false", "--tag", "foo", "--dry-run",
-                "--json",
+                "ports", "add", "--name", "dry", "--port", "24000",
+                "--enabled", "false", "--tag", "foo", "--dry-run", "--json",
             ],
             env_extra=no_config,
         )
@@ -1943,21 +1506,19 @@ class PortsTests(ServerTestCase):
                 "name": "dry",
                 "port": 24000,
                 "enabled": False,
-                "mode": "chain",
                 "filter": {
                     "countries": [],
                     "protocols": [],
                     "source_ids": [],
                     "tags": ["foo"],
                 },
-                "chain_id": 3,
             },
         )
         self.assert_no_token(result)
 
         result = self.run_pp(
             [
-                "ports", "add", "--name", "dry", "--port", "24000", "--mode", "random",
+                "ports", "add", "--name", "dry", "--port", "24000",
                 "--dry-run", "--human",
             ]
         )
@@ -1970,7 +1531,7 @@ class PortsTests(ServerTestCase):
         # Dry-run skips config/token/URL; env URL still must not be contacted.
         result = self.run_pp(
             [
-                "ports", "add", "--name", "dry", "--port", "24000", "--mode", "random",
+                "ports", "add", "--name", "dry", "--port", "24000",
                 "--dry-run", "--json",
             ],
             env_extra=self.api_env(),
@@ -1981,22 +1542,12 @@ class PortsTests(ServerTestCase):
         # Validation still applies.
         result = self.run_pp(
             [
-                "ports", "add", "--name", "dry", "--port", "70000", "--mode", "random",
+                "ports", "add", "--name", "dry", "--port", "70000",
                 "--dry-run", "--json",
             ]
         )
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stdout, "")
-
-        # mode=chain without chain_id warns but dry-run still succeeds.
-        result = self.run_pp(
-            [
-                "ports", "add", "--name", "dry", "--port", "24000", "--mode", "chain",
-                "--dry-run", "--json",
-            ]
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("warning", result.stderr)
 
     def test_ports_add_no_retry_on_500(self):
         self._posts_handler(
@@ -2007,7 +1558,7 @@ class PortsTests(ServerTestCase):
             )
         )
         result = self.run_pp(
-            ["ports", "add", "--name", "n", "--port", "8080", "--mode", "random", "--json"],
+            ["ports", "add", "--name", "n", "--port", "8080", "--json"],
             env_extra=self.api_env(),
         )
         self.assertEqual(result.returncode, 8, result.stderr)
@@ -2022,23 +1573,22 @@ class PortsTests(ServerTestCase):
     def test_ports_add_invalid_arguments(self):
         self._posts_handler()
         cases = [
-            ["--port", "80", "--mode", "random"],
-            ["--name", "n", "--mode", "random"],
-            ["--name", "n", "--port", "80"],
-            ["--name", "n", "--port", "0", "--mode", "random"],
-            ["--name", "n", "--port", "65536", "--mode", "random"],
-            ["--name", "n", "--port", "abc", "--mode", "random"],
-            ["--name", "n", "--port", "80", "--mode", "bogus"],
-            ["--name", "n", "--port", "80", "--mode", "random", "--strategy", "bogus"],
-            ["--name", "n", "--port", "80", "--mode", "random", "--enabled", "maybe"],
-            ["--name", "n", "--port", "80", "--mode", "random", "--chain-id", "0"],
-            ["--name", "n", "--port", "80", "--mode", "random", "--chain-id", "abc"],
-            ["--name", "", "--port", "80", "--mode", "random"],
-            ["--name", "n", "--port", "80", "--mode", "random", "--listen-host", ""],
-            ["--name", "n", "--port", "80", "--mode", "random", "--country", ""],
-            ["--name", "n", "--port", "80", "--mode", "random", "--tag", ""],
-            ["--name", "n", "--port", "80", "--mode", "random", "--protocol", ""],
-            ["--name", "n", "--port", "80", "--mode", "random", "--source-id", "0"],
+            ["--port", "80"],
+            ["--name", "n"],
+            ["--name", "n", "--port", "0"],
+            ["--name", "n", "--port", "65536"],
+            ["--name", "n", "--port", "abc"],
+            ["--name", "n", "--port", "80", "--strategy", "bogus"],
+            ["--name", "n", "--port", "80", "--enabled", "maybe"],
+            ["--name", "", "--port", "80"],
+            ["--name", "n", "--port", "80", "--listen-host", ""],
+            ["--name", "n", "--port", "80", "--country", ""],
+            ["--name", "n", "--port", "80", "--tag", ""],
+            ["--name", "n", "--port", "80", "--protocol", ""],
+            ["--name", "n", "--port", "80", "--source-id", "0"],
+            # Removed entry-mode flags must be rejected instead of silently ignored.
+            ["--name", "n", "--port", "80", "--mode", "random"],
+            ["--name", "n", "--port", "80", "--chain-id", "3"],
         ]
         for extra in cases:
             result = self.run_pp(
@@ -2306,10 +1856,8 @@ class PortsCandidatesTests(ServerTestCase):
         self.assertIn("nk_a", result.stdout)
         self.assertIn("nk_c", result.stdout)
 
-    def test_candidates_empty_specify_entry(self):
-        self._handler(
-            payload=entry_candidates_payload(mode="specify", engine_checked=False)
-        )
+    def test_candidates_empty_entry(self):
+        self._handler(payload=entry_candidates_payload(engine_checked=False))
         result = self.run_pp(
             ["ports", "candidates", "1", "--human"], env_extra=self.api_env()
         )
@@ -2345,8 +1893,6 @@ class PortsCandidatesTests(ServerTestCase):
                 "low-latency",
                 "--port",
                 "24002",
-                "--mode",
-                "random",
                 "--strategy",
                 "least_conn",
                 "--category-id",
@@ -2386,8 +1932,6 @@ class PortsCandidatesTests(ServerTestCase):
                     "x",
                     "--port",
                     "24002",
-                    "--mode",
-                    "random",
                     flag,
                     value,
                     "--dry-run",
@@ -2920,8 +2464,9 @@ class OutputTests(ServerTestCase):
         result = self.run_pp(["ports", "list", "--human"], env_extra=self.api_env())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
-        for header in ("ID", "NAME", "LISTEN_HOST", "PORT", "MODE", "STRATEGY", "ENABLED", "LISTENER"):
+        for header in ("ID", "NAME", "LISTEN_HOST", "PORT", "STRATEGY", "ENABLED", "LISTENER"):
             self.assertIn(header, result.stdout)
+        self.assertNotIn("MODE", result.stdout)
         self.assertIn("p1", result.stdout)
         self.assertIn("running", result.stdout)
 
@@ -2956,15 +2501,6 @@ class ShortcutTests(ServerTestCase):
                 return 200, {}, {"items": [entry_payload(1)], "next_cursor": None}
             if rec["method"] == "GET" and rec["path"] == "/api/v1/entries/1":
                 return 200, {}, entry_payload(1)
-            if rec["method"] == "GET" and rec["path"] == "/api/v1/chains":
-                return 200, {}, {"items": [chain_payload(1)], "next_cursor": None}
-            if rec["method"] == "GET" and rec["path"] == "/api/v1/chains/1":
-                return 200, {}, chain_payload(1)
-            if rec["method"] == "GET" and rec["path"] == "/api/v1/chains/1/candidates":
-                return 200, {}, {
-                    "items": [chain_candidate_payload(1, 0)],
-                    "next_cursor": None,
-                }
             if rec["method"] == "POST" and rec["path"] == "/api/v1/nodes/KEY/probe":
                 return 202, {"Location": "/api/v1/operations/op_np"}, operation_payload(
                     op_id="op_np", kind="node.probe", state="queued"
@@ -2972,10 +2508,6 @@ class ShortcutTests(ServerTestCase):
             if rec["method"] == "POST" and rec["path"] == "/api/v1/entries/1/probe":
                 return 202, {"Location": "/api/v1/operations/op_probe"}, operation_payload(
                     op_id="op_probe", kind="entry.probe", state="queued"
-                )
-            if rec["method"] == "POST" and rec["path"] == "/api/v1/chains/1/probe":
-                return 202, {"Location": "/api/v1/operations/op_chain"}, operation_payload(
-                    op_id="op_chain", kind="chain.probe", state="queued"
                 )
             if rec["method"] == "GET" and rec["path"] == "/api/v1/operations/op_1":
                 return 200, {}, operation_payload(
@@ -3012,7 +2544,7 @@ class ShortcutTests(ServerTestCase):
         self.assertEqual(self.api.requests[-1]["path"], "/api/v1/entries")
 
         self.api.requests.clear()
-        result = self.run_pp(["port", "add", "--name", "n", "--port", "23999", "--mode", "random", "--dry-run", "--json"], env_extra=env)
+        result = self.run_pp(["port", "add", "--name", "n", "--port", "23999", "--dry-run", "--json"], env_extra=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.api.requests, [])
         self.assertEqual(json.loads(result.stdout)["path"], "/api/v1/entries")
@@ -3022,37 +2554,13 @@ class ShortcutTests(ServerTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.api.requests[-1]["path"], "/api/v1/nodes/KEY")
 
-        self.api.requests.clear()
-        result = self.run_pp(["chain", "1", "--json"], env_extra=env)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.api.requests[-1]["path"], "/api/v1/chains/1")
-
-        self.api.requests.clear()
-        result = self.run_pp(
-            ["chain", "candidates", "1", "--json"], env_extra=env
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.api.requests[-1]["path"], "/api/v1/chains/1/candidates")
-
-        self.api.requests.clear()
-        result = self.run_pp(
-            [
-                "chain", "add", "--name", "auto", "--mode", "auto",
-                "--dry-run", "--json",
-            ],
-            env_extra=env,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.api.requests, [])
-        self.assertEqual(json.loads(result.stdout)["path"], "/api/v1/chains")
-
         result = self.run_pp(["port", "--help"], env_extra=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("ports", result.stdout)
 
-        result = self.run_pp(["chain", "--help"], env_extra=env)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("chains", result.stdout)
+        result = self.run_pp(["chain", "1", "--json"], env_extra=env)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_shortcuts_dispatch_and_global_flags(self):
         self._routes()
@@ -3064,13 +2572,9 @@ class ShortcutTests(ServerTestCase):
             ("pp-nodes", ["--country", "TR", "--limit", "2", "--json"], "/api/v1/nodes"),
             ("pp-node", ["KEY", "--json"], "/api/v1/nodes/KEY"),
             ("pp-node-profile", ["KEY", "--json"], "/api/v1/nodes/KEY/profile"),
-            ("pp-chains", ["--limit", "1", "--json"], "/api/v1/chains"),
-            ("pp-chain", ["1", "--json"], "/api/v1/chains/1"),
-            ("pp-chain-candidates", ["1", "--json"], "/api/v1/chains/1/candidates"),
             ("pp-ports", ["--limit", "1", "--json"], "/api/v1/entries"),
             ("pp-port", ["1", "--json"], "/api/v1/entries/1"),
             ("pp-node-probe", ["KEY", "--idempotency-key", "nk1", "--json"], "/api/v1/nodes/KEY/probe"),
-            ("pp-chain-probe", ["1", "--idempotency-key", "c1", "--json"], "/api/v1/chains/1/probe"),
             ("pp-port-probe", ["1", "--idempotency-key", "k1", "--json"], "/api/v1/entries/1/probe"),
             ("pp-operation", ["op_1", "--json"], "/api/v1/operations/op_1"),
         ]
@@ -3107,7 +2611,7 @@ class ShortcutTests(ServerTestCase):
         # Shortcut dry-run (pp-port-add) must not contact the server.
         self.api.requests.clear()
         result = self.run_pp(
-            ["--name", "n", "--port", "23999", "--mode", "random", "--dry-run", "--json"],
+            ["--name", "n", "--port", "23999", "--dry-run", "--json"],
             env_extra={},
             executable=links["pp-port-add"],
         )
@@ -3116,22 +2620,6 @@ class ShortcutTests(ServerTestCase):
         out = json.loads(result.stdout)
         self.assertEqual(out["method"], "POST")
         self.assertEqual(out["path"], "/api/v1/entries")
-
-        # Shortcut dry-run for auto chains must not contact the server.
-        self.api.requests.clear()
-        result = self.run_pp(
-            [
-                "--name", "auto", "--mode", "auto", "--filter-tags", "edge",
-                "--dry-run", "--json",
-            ],
-            env_extra={},
-            executable=links["pp-chain-add"],
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.api.requests, [])
-        out = json.loads(result.stdout)
-        self.assertEqual(out["method"], "POST")
-        self.assertEqual(out["path"], "/api/v1/chains")
 
         # Full pp name still works natively.
         self.api.requests.clear()

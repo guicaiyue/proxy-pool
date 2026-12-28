@@ -26,7 +26,6 @@ import {
   QualityTierBadge,
 } from './StatusBadges';
 import { NodeAccessSection } from './NodeAccessSection';
-import { NodeChainsSection } from './NodeChainsSection';
 import { NodeReachabilitySection } from './NodeReachabilitySection';
 
 interface NodeDetailDrawerProps {
@@ -399,7 +398,6 @@ function DrawerContent({ node, onClose }: { node: NodeRow; onClose: () => void }
             <ProfileSection nodeKey={node.key} />
           </section>
           <NodeReachabilitySection key={`reachability-${node.key}`} node={node} />
-          <NodeChainsSection key={`chains-${node.key}`} node={node} />
           <DnsOverrideSection key={`dns-${node.key}`} node={node} />
         </div>
       </aside>

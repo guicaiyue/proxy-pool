@@ -16,7 +16,7 @@ func TestNodeAccessSpecifyUsesCurrentAdmissionEvidence(t *testing.T) {
 	ctx := context.Background()
 	t.Run("late_service_pass", func(t *testing.T) {
 		st, rt, a, clock := mixedPriorityDiscoveryFixture(t, 65, 65)
-		st.entries[0].Mode = domain.EntryModeSpecify
+		st.entries[0].Failover = &domain.EntryFailover{}
 		s := &followupHookStore{memStore: st}
 		a.NodeAccess.store = s
 		st.entries[0].Filter.RequiredServices = []string{"anthropic"}
@@ -86,7 +86,7 @@ func TestNodeAccessSpecifyUsesCurrentAdmissionEvidence(t *testing.T) {
 
 	t.Run("quality_promoted", func(t *testing.T) {
 		st, rt, a, clock := mixedPriorityDiscoveryFixture(t, 65, 65)
-		st.entries[0].Mode = domain.EntryModeSpecify
+		st.entries[0].Failover = &domain.EntryFailover{}
 		s := &followupHookStore{memStore: st}
 		a.NodeAccess.store = s
 		configureDiscoveryJPNodes(st, rt)
@@ -146,7 +146,7 @@ func TestNodeAccessSpecifyUsesCurrentAdmissionEvidence(t *testing.T) {
 
 	t.Run("country_changed", func(t *testing.T) {
 		st, rt, a, clock := mixedPriorityDiscoveryFixture(t, 65, 65)
-		st.entries[0].Mode = domain.EntryModeSpecify
+		st.entries[0].Failover = &domain.EntryFailover{}
 		s := &followupHookStore{memStore: st}
 		a.NodeAccess.store = s
 		configureDiscoveryJPNodes(st, rt)
@@ -217,13 +217,13 @@ func TestNodeAccessSpecifyUsesCurrentAdmissionEvidence(t *testing.T) {
 func TestNodeAccessEmptyPoolRetryYieldsToBackground(t *testing.T) {
 	ctx := context.Background()
 	st, rt, a, clock := mixedPriorityDiscoveryFixture(t, 66, 66)
-	st.entries = append(st.entries, domain.Entry{ID: 2, Name: "SG", Mode: domain.EntryModeSpecify, Enabled: true, Filter: domain.Filter{Countries: []string{"SG"}, MaxLatencyMS: int64Ptr(400)}})
+	st.entries = append(st.entries, domain.Entry{ID: 2, Name: "SG", Enabled: true, Failover: &domain.EntryFailover{}, Filter: domain.Filter{Countries: []string{"SG"}, MaxLatencyMS: int64Ptr(400)}})
 	st.entries[1].Filter.MaxLatencyMS = int64Ptr(400)
-	st.entries = append(st.entries, domain.Entry{ID: 4, Name: "pinned", Mode: domain.EntryModeSpecify, Enabled: true})
+	st.entries = append(st.entries, domain.Entry{ID: 4, Name: "pinned", Enabled: true, Failover: &domain.EntryFailover{}})
 	for i := 0; i < 63; i++ {
 		k := st.configs[i].Key
 		st.configs[i].Country = "US"
-		st.accounts[4] = append(st.accounts[4], domain.Account{ID: int64(i + 1), EntryID: 4, Enabled: true, Username: string(k), Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: k}})
+		st.accounts[4] = append(st.accounts[4], domain.Account{ID: int64(i + 1), EntryID: 4, Enabled: true, Username: string(k), Target: &domain.AccountTarget{NodeKey: k}})
 	}
 	appendDiscoverySystemPorts(st, 100)
 	target := st.configs[65].Key

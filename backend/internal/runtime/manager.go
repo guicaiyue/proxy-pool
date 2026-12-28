@@ -47,8 +47,6 @@ type Manager struct {
 	autoTolerance atomic.Int64
 	sampleTTL     atomic.Int64
 	healthTTL     atomic.Int64
-	autoSelMu     sync.Mutex
-	autoSel       map[string]string
 	nodeSelMu     sync.Mutex
 	nodeSel       map[string]*nodeChainSelectionState
 	demandMu      sync.Mutex
@@ -99,7 +97,6 @@ func NewManager(builder EngineBuilder, opts Options) *Manager {
 		ctx:         ctx,
 		cancel:      cancel,
 		rotate:      make(map[int64]*atomic.Uint64),
-		autoSel:     make(map[string]string),
 		nodeSel:     make(map[string]*nodeChainSelectionState),
 		exploreNext: make(map[int64]uint64),
 		wake:        make(chan struct{}, 1),
@@ -399,16 +396,6 @@ func (m *Manager) SetCandidateSampleTTL(d time.Duration) {
 	}
 }
 
-// candidateSampleTTL returns the current freshness window for candidate
-// samples (falling back to the default when unset).
-func (m *Manager) candidateSampleTTL() time.Duration {
-	d := time.Duration(m.sampleTTL.Load())
-	if d <= 0 {
-		return DefaultCandidateSampleTTL
-	}
-	return d
-}
-
 // SetAutoChainTolerance publishes the hysteresis used by auto-chain selection.
 func (m *Manager) SetAutoChainTolerance(toleranceMS int) {
 	if toleranceMS < 0 {
@@ -453,10 +440,6 @@ func clonePolicySnapshot(in domain.PolicySnapshot) domain.PolicySnapshot {
 	for i, e := range in.Entries {
 		cp := e
 		cp.Filter = cloneFilter(e.Filter)
-		if e.ChainID != nil {
-			v := *e.ChainID
-			cp.ChainID = &v
-		}
 		if e.Failover != nil {
 			f := *e.Failover
 			f.CountryOrder = append([]string(nil), e.Failover.CountryOrder...)
@@ -469,10 +452,6 @@ func clonePolicySnapshot(in domain.PolicySnapshot) domain.PolicySnapshot {
 		cp := a
 		if a.Target != nil {
 			t := *a.Target
-			if a.Target.ChainID != nil {
-				v := *a.Target.ChainID
-				t.ChainID = &v
-			}
 			cp.Target = &t
 		}
 		out.Accounts[i] = cp
@@ -527,10 +506,11 @@ func cloneFilter(f domain.Filter) domain.Filter {
 // Entry authentication ports (implement entry.PolicyView)
 // ---------------------------------------------------------------------------
 
-// EntryRequiresAuth reports whether the entry exists and is enabled, and
-// whether its mode requires username/password authentication: sticky and
-// specify require credentials; random and chain accept anonymous clients.
-func (m *Manager) EntryRequiresAuth(entryID int64) (exists bool, required bool) {
+// EntryAuth reports whether the entry exists and is enabled, and whether it
+// has any account at all. Anonymous access is always allowed; hasAccounts only
+// tells the listener whether supplied credentials should be verified and
+// whether SOCKS5 should prefer the username/password method.
+func (m *Manager) EntryAuth(entryID int64) (exists bool, hasAccounts bool) {
 	p := m.policy.Load()
 	if p == nil {
 		return false, false
@@ -539,11 +519,12 @@ func (m *Manager) EntryRequiresAuth(entryID int64) (exists bool, required bool) 
 	if !ok || !e.Enabled {
 		return false, false
 	}
-	return true, entryRequiresAuth(e.Mode)
-}
-
-func entryRequiresAuth(mode domain.EntryMode) bool {
-	return mode == domain.EntryModeSticky || mode == domain.EntryModeSpecify
+	for _, a := range p.Accounts {
+		if a.EntryID == entryID {
+			return true, true
+		}
+	}
+	return true, false
 }
 
 // AccountPassword returns the expected password for an enabled account of an
@@ -1151,52 +1132,6 @@ func (m *Manager) DialNode(ctx context.Context, key domain.NodeKey, network, hos
 	return h.track(conn, func() { m.addLoad(key, -1) }), nil
 }
 
-// DialChain dials a chain's terminal outbound directly (intended for probing
-// a chain as a whole). It requires the chain to exist, be enabled, have valid
-// hops and all hop outbounds present; it does not gate on health.
-func (m *Manager) DialChain(ctx context.Context, chainID int64, network, host string, port uint16) (net.Conn, error) {
-	if m.closed.Load() {
-		return nil, codedError(app.CodeInternal, "runtime closed", ErrClosed)
-	}
-	if network == "" {
-		network = "tcp"
-	}
-	p := m.policy.Load()
-	if p == nil {
-		return nil, codedError(app.CodeChainUnavailable, "policy not loaded", ErrChainUnavailable)
-	}
-	h, err := m.acquireActive()
-	if err != nil {
-		return nil, err
-	}
-	if h == nil {
-		return nil, codedError(app.CodeChainUnavailable, "engine not ready", ErrChainUnavailable)
-	}
-	chain, ok := p.ChainByID(chainID)
-	if !ok || !chain.Enabled {
-		h.Release()
-		return nil, codedError(app.CodeChainUnavailable, "chain unavailable", ErrChainUnavailable)
-	}
-	if err := domain.ValidateChainHops(chain.Hops); err != nil {
-		h.Release()
-		return nil, codedError(app.CodeChainUnavailable, err.Error(), ErrChainUnavailable)
-	}
-	tags := newOutboundView(h)
-	if !tags.fixedChainReady(chain) {
-		h.Release()
-		return nil, codedError(app.CodeChainUnavailable, "chain outbound not built", ErrChainUnavailable)
-	}
-	tag := domain.ChainTerminalTag(chainID, len(chain.Hops))
-	last := chain.Hops[len(chain.Hops)-1]
-	conn, err := h.engine.DialContext(ctx, tag, network, Dest{Host: host, Port: port})
-	if err != nil {
-		h.Release()
-		return nil, err
-	}
-	m.addLoad(last, 1)
-	return h.track(conn, func() { m.addLoad(last, -1) }), nil
-}
-
 // ActiveHandle returns the current active engine generation, or nil.
 func (m *Manager) ActiveHandle() *EngineHandle { return m.active.Load() }
 
@@ -1287,8 +1222,9 @@ func (m *Manager) decideWithRetry(h *EngineHandle, entryID int64, username strin
 		m.recordExplorationDemand(entryID, p, health, quality, services, effectivePaths(), entry.Filter, tags, now)
 	}
 
-	switch entry.Mode {
-	case domain.EntryModeRandom:
+	// Anonymous traffic (no credentials, or an entry without accounts) picks
+	// by the port's strategy.
+	strategyRoute := func() (RouteDecision, error) {
 		cands := candidates()
 		if len(cands) == 0 {
 			exploreOnEmpty()
@@ -1320,11 +1256,13 @@ func (m *Manager) decideWithRetry(h *EngineHandle, entryID int64, username strin
 			return RouteDecision{}, err
 		}
 		d.EntryID = entryID
-		d.Mode = entry.Mode
 		m.recordOrdinaryLandingDemand(p, d)
 		return d, nil
+	}
 
-	case domain.EntryModeSticky:
+	// An account without a target node selects by rendezvous hash of
+	// (entry id, username), so it moves only when the node pool changes.
+	stickyRoute := func() (RouteDecision, error) {
 		cands := candidates()
 		if len(cands) == 0 {
 			exploreOnEmpty()
@@ -1339,110 +1277,84 @@ func (m *Manager) decideWithRetry(h *EngineHandle, entryID int64, username strin
 			return RouteDecision{}, err
 		}
 		d.EntryID = entryID
-		d.Mode = entry.Mode
 		m.recordOrdinaryLandingDemand(p, d)
 		return d, nil
+	}
 
-	case domain.EntryModeSpecify:
-		account, ok := domain.ResolveAccount(p.Accounts, entryID, username)
-		if !ok || account.Target == nil {
-			return RouteDecision{}, codedError(app.CodeTargetUnavailable, "account target unavailable", ErrTargetUnavailable)
+	if username == "" {
+		return strategyRoute()
+	}
+	account, ok := domain.ResolveAccount(p.Accounts, entryID, username)
+	if !ok {
+		// An entry without any account ignores supplied credentials entirely
+		// (anonymous access); an entry with accounts rejects unknown/disabled
+		// users.
+		if !entryHasAccounts(p, entryID) {
+			return strategyRoute()
 		}
+		return RouteDecision{}, codedError(app.CodeTargetUnavailable, "account unavailable", ErrTargetUnavailable)
+	}
+	if account.Target == nil {
+		return stickyRoute()
+	}
+	{
 		target := account.Target
-		switch target.Kind {
-		case domain.TargetKindNode:
-			// The landing node may be health-down on its direct probe while a
-			// measured path sample proves it reachable; resolveNodeAccess owns
-			// that decision and keeps the landing fixed.
-			//
-			// Auto-failover applies only to a custom specify port with a
-			// published failover policy: its committed target may be gated by
-			// the allocator (wait/deny) or unusable. System entries, entries
-			// without a failover policy and chain targets stay strictly fixed
-			// and ignore published gates.
-			failover := entry.Failover != nil && entry.SystemSlot == ""
-			var gate domain.AccountGate
-			gated := false
-			if failover {
-				if g, ok := m.accountGate(entryID, username); ok && g.Status != "" && g.Status != domain.AccountGateAllow {
-					gate = g
-					gated = true
-				}
+		// The landing node may be health-down on its direct probe while a
+		// measured path sample proves it reachable; resolveNodeAccess owns
+		// that decision and keeps the landing fixed.
+		//
+		// Auto-failover applies to any port with a published failover policy
+		// (including system ports): its committed target may be gated by the
+		// allocator (wait/deny) or unusable. Ports without a failover policy
+		// stay strictly fixed and ignore published gates.
+		failover := entry.Failover != nil
+		var gate domain.AccountGate
+		gated := false
+		if failover {
+			if g, ok := m.accountGate(entryID, username); ok && g.Status != "" && g.Status != domain.AccountGateAllow {
+				gate = g
+				gated = true
 			}
-			pathUsable := false
-			if !gated {
-				pathUsable = nodeRouteUsable(p.Nodes, health, target.NodeKey) || reach()[target.NodeKey]
-				if pathUsable && !tags.hasTag(NodeTag(target.NodeKey)) && !reach()[target.NodeKey] {
-					pathUsable = false
-				}
-			}
-			serviceBlocked := false
-			if len(entry.Filter.RequiredServices) > 0 {
-				route, ok := findNodeRoute(p.Nodes, target.NodeKey)
-				if !ok || !services.RequiredPassAt(target.NodeKey, route, entry.Filter.RequiredServices, now, domain.ReachabilityResultTTL) {
-					serviceBlocked = true
-				}
-			}
-			if gated || serviceBlocked || !pathUsable {
-				if failover && allowRetry && m.notifyAccountUnavailable(entryID, username) {
-					// The notifier ran the allocation pass and may have
-					// committed a new binding, refreshed health or flipped the
-					// gate to allow. Re-run the decision once against freshly
-					// loaded policy/health/gates; never loop and never call
-					// the notifier again.
-					return m.decideWithRetry(h, entryID, username, false)
-				}
-				if gated {
-					return RouteDecision{}, codedError(app.CodeTargetUnavailable, gateUnavailableDetail(gate), ErrTargetUnavailable)
-				}
-				if serviceBlocked {
-					return RouteDecision{}, codedError(app.CodeTargetUnavailable, "required service evidence is missing or stale", ErrTargetUnavailable)
-				}
-				return RouteDecision{}, codedError(app.CodeTargetUnavailable, "target node unavailable", ErrTargetUnavailable)
-			}
-			d, err := m.resolveNodeAccess(p, health, tags, target.NodeKey)
-			if err != nil {
-				return RouteDecision{}, err
-			}
-			d.EntryID = entryID
-			d.Mode = entry.Mode
-			m.recordOrdinaryLandingDemand(p, d)
-			return d, nil
-		case domain.TargetKindChain:
-			if target.ChainID == nil {
-				return RouteDecision{}, codedError(app.CodeTargetUnavailable, "target chain unavailable", ErrTargetUnavailable)
-			}
-			d, err := m.resolveChainTarget(p, health, tags, *target.ChainID, autoChainSelectionKey(entryID, username, true, *target.ChainID))
-			if err != nil {
-				return RouteDecision{}, err
-			}
-			d.EntryID = entryID
-			d.Mode = entry.Mode
-			return d, nil
-		default:
-			return RouteDecision{}, codedError(app.CodeTargetUnavailable, "unknown target kind", ErrTargetUnavailable)
 		}
-
-	case domain.EntryModeChain:
-		if entry.ChainID == nil || *entry.ChainID <= 0 {
-			return RouteDecision{}, codedError(app.CodeChainUnavailable, "entry has no chain", ErrChainUnavailable)
+		pathUsable := false
+		if !gated {
+			pathUsable = nodeRouteUsable(p.Nodes, health, target.NodeKey) || reach()[target.NodeKey]
+			if pathUsable && !tags.hasTag(NodeTag(target.NodeKey)) && !reach()[target.NodeKey] {
+				pathUsable = false
+			}
 		}
-		d, err := m.resolveChainTarget(p, health, tags, *entry.ChainID, autoChainSelectionKey(entryID, username, false, *entry.ChainID))
+		serviceBlocked := false
+		if len(entry.Filter.RequiredServices) > 0 {
+			route, ok := findNodeRoute(p.Nodes, target.NodeKey)
+			if !ok || !services.RequiredPassAt(target.NodeKey, route, entry.Filter.RequiredServices, now, domain.ReachabilityResultTTL) {
+				serviceBlocked = true
+			}
+		}
+		if gated || serviceBlocked || !pathUsable {
+			if failover && allowRetry && m.notifyAccountUnavailable(entryID, username) {
+				// The notifier ran the allocation pass and may have committed a
+				// new binding, refreshed health or flipped the gate to allow.
+				// Re-run the decision once against freshly loaded
+				// policy/health/gates; never loop and never call the notifier
+				// again.
+				return m.decideWithRetry(h, entryID, username, false)
+			}
+			if gated {
+				return RouteDecision{}, codedError(app.CodeTargetUnavailable, gateUnavailableDetail(gate), ErrTargetUnavailable)
+			}
+			if serviceBlocked {
+				return RouteDecision{}, codedError(app.CodeTargetUnavailable, "required service evidence is missing or stale", ErrTargetUnavailable)
+			}
+			return RouteDecision{}, codedError(app.CodeTargetUnavailable, "target node unavailable", ErrTargetUnavailable)
+		}
+		d, err := m.resolveNodeAccess(p, health, tags, target.NodeKey)
 		if err != nil {
 			return RouteDecision{}, err
 		}
 		d.EntryID = entryID
-		d.Mode = entry.Mode
+		m.recordOrdinaryLandingDemand(p, d)
 		return d, nil
 	}
-	return RouteDecision{}, domain.ErrInvalid
-}
-
-func autoChainSelectionKey(entryID int64, username string, specify bool, chainID int64) string {
-	if specify {
-		return fmt.Sprintf("s:%d:%s:%d", entryID, username, chainID)
-	}
-	return fmt.Sprintf("e:%d:%d", entryID, chainID)
 }
 
 // notifyAccountUnavailable invokes the registered failover notifier
@@ -1455,6 +1367,18 @@ func (m *Manager) notifyAccountUnavailable(entryID int64, username string) bool 
 		return false
 	}
 	return fn(entryID, username)
+}
+
+func entryHasAccounts(p *domain.PolicySnapshot, entryID int64) bool {
+	if p == nil {
+		return false
+	}
+	for _, a := range p.Accounts {
+		if a.EntryID == entryID {
+			return true
+		}
+	}
+	return false
 }
 
 // gateUnavailableDetail is the target-unavailable detail of a gated account:
@@ -1470,92 +1394,6 @@ func gateUnavailableDetail(gate domain.AccountGate) string {
 		return "account target " + s
 	}
 	return "target node unavailable"
-}
-
-func (m *Manager) resolveChainTarget(p *domain.PolicySnapshot, health domain.HealthIndex, tags outboundView, chainID int64, selectionKey string) (RouteDecision, error) {
-	chain, ok := p.ChainByID(chainID)
-	if !ok {
-		return RouteDecision{}, codedError(app.CodeChainUnavailable, "chain unavailable", ErrChainUnavailable)
-	}
-	switch chain.Mode {
-	case domain.ChainModeAuto:
-		return m.resolveAutoChain(p, health, tags, chain, selectionKey)
-	case domain.ChainModeNode:
-		return m.resolveNodeChain(p, health, tags, chain)
-	}
-	return m.resolveChain(p, health, tags, chainID)
-}
-
-func (m *Manager) resolveAutoChain(p *domain.PolicySnapshot, health domain.HealthIndex, tags outboundView, chain domain.Chain, selectionKey string) (RouteDecision, error) {
-	if !chain.Enabled {
-		return RouteDecision{}, codedError(app.CodeChainUnavailable, "chain unavailable", ErrChainUnavailable)
-	}
-	if len(chain.Candidates) == 0 {
-		return RouteDecision{}, codedError(app.CodeChainUnavailable, "auto chain has no candidates", ErrChainUnavailable)
-	}
-	eligible := make([]domain.ChainCandidate, 0, len(chain.Candidates))
-	for _, cand := range chain.Candidates {
-		if !cand.Active || len(cand.Hops) == 0 {
-			continue
-		}
-		if tags.candidateReady(chain.ID, cand) {
-			eligible = append(eligible, cand)
-		}
-	}
-	if len(eligible) == 0 {
-		return RouteDecision{}, codedError(app.CodeChainUnavailable, "auto chain outbounds not built", ErrChainUnavailable)
-	}
-	current := m.currentAutoPath(selectionKey)
-	pathHealth := m.PathHealth()
-	for _, cand := range eligible {
-		if _, ok := pathHealth[cand.PathKey]; ok {
-			continue
-		}
-		if cand.Health.State != "" || cand.Health.SampleCount > 0 || cand.Health.EWMAms > 0 || cand.Health.LatencyMS != nil {
-			pathHealth[cand.PathKey] = cand.Health
-		}
-	}
-	chosen, ok := domain.PickAutoChainCandidateAt(eligible, pathHealth, p.Nodes, health, current, m.AutoChainTolerance(), m.opts.Now(), m.candidateSampleTTL())
-	if !ok {
-		m.clearAutoPath(selectionKey)
-		return RouteDecision{}, codedError(app.CodeChainUnavailable, "auto chain has no usable candidate", ErrChainUnavailable)
-	}
-	m.setAutoPath(selectionKey, chosen.PathKey)
-	last := chosen.Hops[len(chosen.Hops)-1]
-	return RouteDecision{
-		Tag:           domain.AutoChainTerminalTag(chain.ID, chosen.Slot, len(chosen.Hops)),
-		Node:          last,
-		ChainID:       chain.ID,
-		CandidateSlot: chosen.Slot,
-		PathKey:       chosen.PathKey,
-	}, nil
-}
-
-func (m *Manager) currentAutoPath(key string) string {
-	if key == "" {
-		return ""
-	}
-	m.autoSelMu.Lock()
-	defer m.autoSelMu.Unlock()
-	return m.autoSel[key]
-}
-
-func (m *Manager) setAutoPath(key, pathKey string) {
-	if key == "" {
-		return
-	}
-	m.autoSelMu.Lock()
-	m.autoSel[key] = pathKey
-	m.autoSelMu.Unlock()
-}
-
-func (m *Manager) clearAutoPath(key string) {
-	if key == "" {
-		return
-	}
-	m.autoSelMu.Lock()
-	delete(m.autoSel, key)
-	m.autoSelMu.Unlock()
 }
 
 func findNodeRoute(routes []domain.NodeRoute, key domain.NodeKey) (domain.NodeRoute, bool) {
@@ -1579,36 +1417,6 @@ func nodeRouteUsable(routes []domain.NodeRoute, health domain.HealthIndex, key d
 		}
 	}
 	return st.Usable()
-}
-
-// resolveChain validates a chain for routing: enabled, 1..4 distinct hops,
-// chain health not down, every hop node enabled and health usable, and every
-// hop outbound present in the active engine. It returns the terminal tag.
-func (m *Manager) resolveChain(p *domain.PolicySnapshot, health domain.HealthIndex, tags outboundView, chainID int64) (RouteDecision, error) {
-	chain, ok := p.ChainByID(chainID)
-	if !ok || !chain.Enabled {
-		return RouteDecision{}, codedError(app.CodeChainUnavailable, "chain unavailable", ErrChainUnavailable)
-	}
-	if err := domain.ValidateChainHops(chain.Hops); err != nil {
-		return RouteDecision{}, codedError(app.CodeChainUnavailable, err.Error(), ErrChainUnavailable)
-	}
-	if !chain.Health.State.Usable() {
-		return RouteDecision{}, codedError(app.CodeChainUnavailable, "chain health is down", ErrChainUnavailable)
-	}
-	for _, key := range chain.Hops {
-		if !nodeRouteUsable(p.Nodes, health, key) {
-			return RouteDecision{}, codedError(app.CodeChainUnavailable, "chain hop node unavailable", ErrChainUnavailable)
-		}
-	}
-	if !tags.fixedChainReady(chain) {
-		return RouteDecision{}, codedError(app.CodeChainUnavailable, "chain outbound not built", ErrChainUnavailable)
-	}
-	last := chain.Hops[len(chain.Hops)-1]
-	return RouteDecision{
-		Tag:     domain.ChainTerminalTag(chainID, len(chain.Hops)),
-		Node:    last,
-		ChainID: chainID,
-	}, nil
 }
 
 func (m *Manager) randomPick(cands []domain.NodeKey) (domain.NodeKey, bool) {

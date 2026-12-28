@@ -41,19 +41,6 @@ type EngineSpec struct {
 	CandidatePaths map[string]string `json:"candidate_paths,omitempty"`
 }
 
-// FixedChainPathIdentity returns the stable identity of one fixed chain's hop
-// sequence, stored in EngineSpec.CandidatePaths for its c:<chain>:<hop> tags.
-func FixedChainPathIdentity(chainID int64, hops []NodeKey) string {
-	var b strings.Builder
-	b.WriteString("fixed:")
-	b.WriteString(strconv.FormatInt(chainID, 10))
-	for _, h := range hops {
-		b.WriteByte('>')
-		b.WriteString(string(h))
-	}
-	return b.String()
-}
-
 // CanonicalizeEngineSpec returns a normalized copy: outbounds sorted by tag,
 // duplicate or empty tags rejected, and options maps emptied to nil so nil and
 // empty maps hash identically.

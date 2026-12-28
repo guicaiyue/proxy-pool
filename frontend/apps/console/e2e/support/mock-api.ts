@@ -3,13 +3,10 @@ import {
   ACCOUNT_SECRET,
   FIXTURE_TIME,
   accountsFixture,
-  chainCandidateFixture,
-  chainCandidatesFixture,
   chainsFixture,
   entriesFixture,
   engineFixture,
   health,
-  healthyHealth,
   MOCK_TOKEN,
   NODE_KEYS,
   nodeBases,
@@ -23,9 +20,7 @@ import {
   sourceRunsFixture,
   sourcesFixture,
   statusFixture,
-  unmeasuredCandidateHealth,
   zonesFixture,
-  type ChainCandidateRecord,
   type NodeQualityFields,
   type Schemas,
 } from './fixtures';
@@ -74,19 +69,6 @@ function isNumberArray(value: unknown): value is number[] {
     Array.isArray(value) &&
     value.every((item) => typeof item === 'number' && Number.isFinite(item))
   );
-}
-
-function isHttpUrl(value: string): boolean {
-  try {
-    const url = new URL(value);
-    return url.protocol === 'http:' || url.protocol === 'https:';
-  } catch {
-    return false;
-  }
-}
-
-function emptyFilter(): Schemas['Filter'] {
-  return { countries: [], protocols: [], source_ids: [], tags: [] };
 }
 
 function emptyEntryFilter(): Schemas['EntryFilter'] {
@@ -165,19 +147,6 @@ function parseEntryFailover(
   };
 }
 
-interface ChainFields {
-  name: string;
-  enabled: boolean;
-  mode: 'fixed' | 'auto' | 'node';
-  hops: string[];
-  landing_node_key: string;
-  filter: Schemas['Filter'];
-  min_hops: number;
-  max_hops: number;
-  candidate_limit: number;
-  probe_url: string;
-}
-
 /**
  * In-memory API fixture for the console E2E suite.
  *
@@ -196,7 +165,6 @@ export class MockApi {
 
   entries: Schemas['Entry'][] = entriesFixture();
   chains: Schemas['Chain'][] = chainsFixture();
-  chainCandidates: Map<number, ChainCandidateRecord[]> = chainCandidatesFixture();
   nodeQuality: Record<string, NodeQualityFields> = nodeQualityFixtures();
   nodeAccess: Record<string, Schemas['NodeAccessView']> = nodeAccessFixtures();
   zones: Schemas['Zone'][] = zonesFixture();
@@ -217,14 +185,9 @@ export class MockApi {
   private nodeRevision = 2;
   private accountSeq = 1;
   private settingsRevision = 1;
-  private chainSeq = Math.max(0, ...this.chains.map((chain) => chain.id));
-  private chainRevision = 2;
-  private chainCandidateSeq = 100;
 
   /** Test hook: make the next PATCH /settings return 412 (stale revision). */
   failNextSettingsPatch = false;
-  /** Test hook: make the next chain PATCH/DELETE return 412 (stale revision). */
-  failNextChainPatch = false;
   /** Number of POST .../reveal calls seen (assert single reveal in tests). */
   revealCount = 0;
 
@@ -342,11 +305,6 @@ export class MockApi {
       return;
     }
 
-    if (s0 === 'chains') {
-      await this.handleChains(route, method, url, body, s1, s2, s3);
-      return;
-    }
-
     if (s0 === 'zones' && get && s1 === undefined) {
       await this.respond(route, 200, { items: this.zones });
       return;
@@ -374,807 +332,6 @@ export class MockApi {
   // ------------------------------------------------------------------ nodes
 
   // ---------------------------------------------------------------- chains
-
-  private async handleChains(
-    route: Route,
-    method: string,
-    url: URL,
-    body: Record<string, unknown>,
-    s1: string | undefined,
-    s2: string | undefined,
-    s3: string | undefined,
-  ): Promise<void> {
-    if (s1 === undefined) {
-      if (method === 'GET') {
-        const mode = url.searchParams.get('mode');
-        const landing = url.searchParams.get('landing_node_key');
-        // Managed chains drive automatic path optimization; the default list
-        // only returns explicit chains, like the real contract.
-        const includeManaged = url.searchParams.get('include_managed') === 'true';
-        const items = this.chains.filter((chain) => {
-          if (!includeManaged && chain.managed === true) return false;
-          if (mode && (chain.mode ?? 'fixed') !== mode) return false;
-          if (landing && chain.landing_node_key !== landing) return false;
-          return true;
-        });
-        await this.respond(route, 200, { items, next_cursor: null });
-        return;
-      }
-      if (method === 'POST') {
-        await this.createChain(route, url, body);
-        return;
-      }
-      await this.problem(
-        route,
-        405,
-        'validation_failed',
-        'Method Not Allowed',
-        method,
-        url.pathname,
-      );
-      return;
-    }
-
-    const chainId = Number(s1);
-    const chain = Number.isFinite(chainId)
-      ? this.chains.find((item) => item.id === chainId)
-      : undefined;
-    if (!chain) {
-      await this.notFound(route, url, `chain ${s1}`);
-      return;
-    }
-
-    if (s2 === undefined) {
-      if (method === 'GET') {
-        await this.respond(route, 200, chain);
-        return;
-      }
-      if (method === 'PATCH') {
-        await this.patchChain(route, url, body, chain);
-        return;
-      }
-      if (method === 'DELETE') {
-        await this.deleteChain(route, url, chain);
-        return;
-      }
-      await this.problem(
-        route,
-        405,
-        'validation_failed',
-        'Method Not Allowed',
-        method,
-        url.pathname,
-      );
-      return;
-    }
-
-    if (s2 === 'candidates' && s3 === undefined && method === 'GET') {
-      await this.respond(route, 200, {
-        items: this.chainCandidates.get(chain.id) ?? [],
-        next_cursor: null,
-      });
-      return;
-    }
-
-    if (s2 === 'candidates' && s3 === 'refresh' && method === 'POST') {
-      const mode = chain.mode ?? 'fixed';
-      if (mode !== 'auto' && mode !== 'node') {
-        await this.problem(
-          route,
-          400,
-          'validation_failed',
-          '请求校验失败',
-          '该链路模式不支持刷新候选',
-          url.pathname,
-        );
-        return;
-      }
-      const operation = this.createOperation('chain.candidates_refresh', {
-        total: 1,
-        result: () => this.refreshChainCandidates(chain.id),
-      });
-      await this.respondAccepted(route, operation);
-      return;
-    }
-
-    if (s2 === 'probe' && s3 === undefined && method === 'POST') {
-      const mode = chain.mode ?? 'fixed';
-      const isCandidateChain = mode === 'auto' || mode === 'node';
-      const candidates = this.chainCandidates.get(chain.id) ?? [];
-      const operation = this.createOperation('chain.probe', {
-        total: isCandidateChain ? Math.max(1, candidates.length) : 1,
-        result: () => this.applyChainProbe(chain.id),
-      });
-      await this.respondAccepted(route, operation);
-      return;
-    }
-
-    await this.problem(
-      route,
-      404,
-      'not_found',
-      'Not Found',
-      `未模拟的接口：${method} ${url.pathname}`,
-      url.pathname,
-    );
-  }
-
-  private parseIntField(
-    value: unknown,
-    fallback: number,
-    path: string,
-    label: string,
-    min: number,
-    max: number,
-    errors: Schemas['FieldError'][],
-  ): number {
-    if (value === undefined) return fallback;
-    if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
-      errors.push({ path, message: `${label}必须是 ${min}–${max} 的整数` });
-      return fallback;
-    }
-    return value;
-  }
-
-  private parseChainFields(
-    body: Record<string, unknown>,
-    base: ChainFields,
-  ): { fields: ChainFields; errors: Schemas['FieldError'][] } {
-    const errors: Schemas['FieldError'][] = [];
-
-    let name = base.name;
-    if (body.name !== undefined) {
-      if (typeof body.name !== 'string' || !body.name.trim()) {
-        errors.push({ path: 'name', message: '链路名称不能为空' });
-      } else {
-        name = body.name.trim();
-      }
-    }
-
-    let enabled = base.enabled;
-    if (body.enabled !== undefined) {
-      if (typeof body.enabled === 'boolean') enabled = body.enabled;
-      else errors.push({ path: 'enabled', message: 'enabled 必须是布尔值' });
-    }
-
-    let mode = base.mode;
-    if (body.mode !== undefined) {
-      if (body.mode === 'fixed' || body.mode === 'auto' || body.mode === 'node') {
-        mode = body.mode;
-      } else {
-        errors.push({ path: 'mode', message: '模式只能是 fixed、auto 或 node' });
-      }
-    }
-
-    let hops = [...base.hops];
-    if (body.hops !== undefined) {
-      if (!isStringArray(body.hops)) {
-        errors.push({ path: 'hops', message: 'hops 必须是节点 key 数组' });
-      } else {
-        hops = body.hops.map((hop) => hop.trim()).filter(Boolean);
-      }
-    }
-
-    let landing = base.landing_node_key;
-    if (body.landing_node_key !== undefined) {
-      if (typeof body.landing_node_key !== 'string') {
-        errors.push({ path: 'landing_node_key', message: '落地节点必须是字符串' });
-      } else {
-        landing = body.landing_node_key.trim();
-      }
-    }
-
-    const filter: Schemas['Filter'] = {
-      countries: [...base.filter.countries],
-      protocols: [...base.filter.protocols],
-      source_ids: [...base.filter.source_ids],
-      tags: [...base.filter.tags],
-    };
-    if (body.filter !== undefined) {
-      if (typeof body.filter !== 'object' || body.filter === null || Array.isArray(body.filter)) {
-        errors.push({ path: 'filter', message: '过滤条件必须是对象' });
-      } else {
-        const raw = body.filter as Record<string, unknown>;
-        if (raw.countries !== undefined) {
-          if (isStringArray(raw.countries)) {
-            filter.countries = raw.countries.map((value) => value.trim()).filter(Boolean);
-          } else {
-            errors.push({ path: 'filter.countries', message: '国家必须是字符串数组' });
-          }
-        }
-        if (raw.protocols !== undefined) {
-          if (isStringArray(raw.protocols)) {
-            filter.protocols = raw.protocols.map((value) => value.trim()).filter(Boolean);
-          } else {
-            errors.push({ path: 'filter.protocols', message: '协议必须是字符串数组' });
-          }
-        }
-        if (raw.source_ids !== undefined) {
-          if (
-            isNumberArray(raw.source_ids) &&
-            raw.source_ids.every((id) => Number.isInteger(id) && id > 0)
-          ) {
-            filter.source_ids = [...raw.source_ids];
-          } else {
-            errors.push({ path: 'filter.source_ids', message: '来源 ID 必须是正整数数组' });
-          }
-        }
-        if (raw.tags !== undefined) {
-          if (isStringArray(raw.tags)) {
-            filter.tags = raw.tags.map((value) => value.trim()).filter(Boolean);
-          } else {
-            errors.push({ path: 'filter.tags', message: '标签必须是字符串数组' });
-          }
-        }
-      }
-    }
-
-    const minHops = this.parseIntField(
-      body.min_hops,
-      base.min_hops,
-      'min_hops',
-      '最少跳数',
-      1,
-      4,
-      errors,
-    );
-    const maxHops = this.parseIntField(
-      body.max_hops,
-      base.max_hops,
-      'max_hops',
-      '最多跳数',
-      1,
-      4,
-      errors,
-    );
-    const candidateLimit = this.parseIntField(
-      body.candidate_limit,
-      base.candidate_limit,
-      'candidate_limit',
-      '候选数上限',
-      2,
-      mode === 'node' ? 16 : 32,
-      errors,
-    );
-
-    let probeUrl = base.probe_url;
-    if (body.probe_url !== undefined) {
-      if (typeof body.probe_url !== 'string') {
-        errors.push({ path: 'probe_url', message: '探测 URL 必须是字符串' });
-      } else {
-        probeUrl = body.probe_url.trim();
-        if (probeUrl && !isHttpUrl(probeUrl)) {
-          errors.push({ path: 'probe_url', message: '探测 URL 必须是 http 或 https 地址' });
-        }
-      }
-    }
-
-    if (mode === 'fixed') {
-      if (hops.length < 1 || hops.length > 4) {
-        errors.push({ path: 'hops', message: '固定链路需要 1–4 个节点' });
-      } else if (new Set(hops).size !== hops.length) {
-        errors.push({ path: 'hops', message: '节点不能重复' });
-      }
-    } else if (mode === 'auto') {
-      if (hops.length > 4) {
-        errors.push({ path: 'hops', message: '链路最多 4 跳' });
-      } else if (new Set(hops).size !== hops.length) {
-        errors.push({ path: 'hops', message: '节点不能重复' });
-      }
-      if (minHops > maxHops) {
-        errors.push({ path: 'max_hops', message: '最多跳数不能小于最少跳数' });
-      }
-    } else {
-      if (!landing) {
-        errors.push({ path: 'landing_node_key', message: 'node 链必须选择落地节点' });
-      } else {
-        const landingNode = this.nodes.find((node) => node.key === landing);
-        if (!landingNode) {
-          errors.push({ path: 'landing_node_key', message: `落地节点不存在：${landing}` });
-        } else if (landingNode.disabled) {
-          errors.push({ path: 'landing_node_key', message: `落地节点已停用：${landing}` });
-        }
-      }
-      if (minHops > maxHops) {
-        errors.push({ path: 'max_hops', message: '最多跳数不能小于最少跳数' });
-      }
-    }
-
-    return {
-      fields: {
-        name,
-        enabled,
-        mode,
-        hops,
-        landing_node_key: mode === 'node' ? landing : '',
-        filter,
-        min_hops: minHops,
-        max_hops: maxHops,
-        candidate_limit: candidateLimit,
-        probe_url: probeUrl,
-      },
-      errors,
-    };
-  }
-
-  private async createChain(
-    route: Route,
-    url: URL,
-    body: Record<string, unknown>,
-  ): Promise<void> {
-    const base: ChainFields = {
-      name: '',
-      enabled: true,
-      mode: 'fixed',
-      hops: [],
-      landing_node_key: '',
-      filter: emptyFilter(),
-      min_hops: 1,
-      max_hops: 2,
-      candidate_limit: 8,
-      probe_url: '',
-    };
-    const { fields, errors } = this.parseChainFields(body, base);
-    if (errors.length > 0) {
-      await this.problem(
-        route,
-        400,
-        'validation_failed',
-        '请求校验失败',
-        '链路参数校验失败',
-        url.pathname,
-        { errors },
-      );
-      return;
-    }
-    if (this.chains.some((chain) => chain.name === fields.name)) {
-      await this.problem(
-        route,
-        409,
-        'conflict',
-        '冲突',
-        `链路名称已存在：${fields.name}`,
-        url.pathname,
-      );
-      return;
-    }
-    if (fields.mode === 'node' && fields.enabled) {
-      const used = this.nodeChainBudgetUsed() + fields.candidate_limit * fields.max_hops;
-      if (used > 4096) {
-        await this.problem(
-          route,
-          409,
-          'conflict',
-          '冲突',
-          `节点链候选预算超限：已用 ${used} / 4096（ΣK×h）`,
-          url.pathname,
-        );
-        return;
-      }
-    }
-
-    const chain: Schemas['Chain'] = {
-      id: ++this.chainSeq,
-      name: fields.name,
-      enabled: fields.enabled,
-      hops: fields.mode === 'fixed' ? fields.hops : [],
-      mode: fields.mode,
-      managed: false,
-      ...(fields.mode === 'node'
-        ? {
-            landing_node_key: fields.landing_node_key,
-            candidates_updated_at: FIXTURE_TIME,
-          }
-        : {}),
-      filter: fields.filter,
-      min_hops: fields.min_hops,
-      max_hops: fields.max_hops,
-      candidate_limit: fields.candidate_limit,
-      probe_url: fields.probe_url,
-      revision: `c${++this.chainRevision}`,
-      health: health({ source: 'active' }),
-    };
-    this.chains = [...this.chains, chain];
-    this.chainCandidates.set(
-      chain.id,
-      chain.mode === 'auto'
-        ? this.generateAutoCandidates(chain)
-        : chain.mode === 'node'
-          ? this.generateNodeCandidates(chain)
-          : [],
-    );
-    await this.respond(route, 201, chain);
-  }
-
-  private async patchChain(
-    route: Route,
-    url: URL,
-    body: Record<string, unknown>,
-    chain: Schemas['Chain'],
-  ): Promise<void> {
-    const ifMatch = revisionFromIfMatch(route.request().headers()['if-match']);
-    if (this.failNextChainPatch || ifMatch === null || ifMatch !== chain.revision) {
-      this.failNextChainPatch = false;
-      await this.preconditionFailed(route, url, chain.revision);
-      return;
-    }
-    if (body.landing_node_key !== undefined) {
-      await this.problem(
-        route,
-        409,
-        'conflict',
-        '冲突',
-        'landing_node_key is immutable; create a new chain instead',
-        url.pathname,
-      );
-      return;
-    }
-
-    const baseMode = chain.mode ?? 'fixed';
-    if (
-      typeof body.mode === 'string' &&
-      (baseMode === 'node') !== (body.mode === 'node')
-    ) {
-      await this.problem(
-        route,
-        409,
-        'conflict',
-        '冲突',
-        'mode change involving node chains is not allowed; create a new chain instead',
-        url.pathname,
-      );
-      return;
-    }
-    const base: ChainFields = {
-      name: chain.name,
-      enabled: chain.enabled,
-      mode: baseMode,
-      hops: [...chain.hops],
-      landing_node_key: chain.landing_node_key ?? '',
-      filter: chain.filter
-        ? {
-            countries: [...chain.filter.countries],
-            protocols: [...chain.filter.protocols],
-            source_ids: [...chain.filter.source_ids],
-            tags: [...chain.filter.tags],
-          }
-        : emptyFilter(),
-      min_hops: chain.min_hops ?? 1,
-      max_hops: chain.max_hops ?? 2,
-      candidate_limit: chain.candidate_limit ?? 8,
-      probe_url: chain.probe_url ?? '',
-    };
-    const { fields, errors } = this.parseChainFields(body, base);
-    if (errors.length > 0) {
-      await this.problem(
-        route,
-        400,
-        'validation_failed',
-        '请求校验失败',
-        '链路参数校验失败',
-        url.pathname,
-        { errors },
-      );
-      return;
-    }
-    if (this.chains.some((item) => item.id !== chain.id && item.name === fields.name)) {
-      await this.problem(
-        route,
-        409,
-        'conflict',
-        '冲突',
-        `链路名称已存在：${fields.name}`,
-        url.pathname,
-      );
-      return;
-    }
-
-    let hops = fields.hops;
-    if (fields.mode === 'auto' && baseMode === 'fixed' && body.hops === undefined) {
-      hops = [];
-    }
-    const updated: Schemas['Chain'] = {
-      ...chain,
-      name: fields.name,
-      enabled: fields.enabled,
-      mode: fields.mode,
-      hops,
-      ...(fields.mode === 'node'
-        ? { landing_node_key: chain.landing_node_key, candidates_updated_at: FIXTURE_TIME }
-        : {}),
-      filter: fields.filter,
-      min_hops: fields.min_hops,
-      max_hops: fields.max_hops,
-      candidate_limit: fields.candidate_limit,
-      probe_url: fields.probe_url,
-      revision: `c${++this.chainRevision}`,
-    };
-    this.chains = this.chains.map((item) => (item.id === chain.id ? updated : item));
-    if (fields.mode === 'auto' && baseMode !== 'auto') {
-      this.chainCandidates.set(updated.id, this.generateAutoCandidates(updated));
-    } else if (fields.mode === 'fixed' && baseMode === 'auto') {
-      this.chainCandidates.set(updated.id, []);
-    } else if (fields.mode === 'node') {
-      const valid = (this.chainCandidates.get(updated.id) ?? []).filter(
-        (candidate) =>
-          candidate.hops[candidate.hops.length - 1] === updated.landing_node_key,
-      );
-      this.chainCandidates.set(
-        updated.id,
-        valid.length > 0 ? valid : this.generateNodeCandidates(updated),
-      );
-    }
-    await this.respond(route, 200, updated);
-  }
-
-  private async deleteChain(
-    route: Route,
-    url: URL,
-    chain: Schemas['Chain'],
-  ): Promise<void> {
-    const ifMatch = revisionFromIfMatch(route.request().headers()['if-match']);
-    if (this.failNextChainPatch || ifMatch === null || ifMatch !== chain.revision) {
-      this.failNextChainPatch = false;
-      await this.preconditionFailed(route, url, chain.revision);
-      return;
-    }
-    this.chains = this.chains.filter((item) => item.id !== chain.id);
-    this.chainCandidates.delete(chain.id);
-    this.entries = this.entries.map((entry) =>
-      entry.chain_id === chain.id
-        ? {
-            ...entry,
-            chain_id: null,
-            revision: `e${++this.entryRevision}`,
-            updated_at: FIXTURE_TIME,
-          }
-        : entry,
-    );
-    this.accounts = this.accounts.map((account) =>
-      account.target?.kind === 'chain' && account.target.chain_id === chain.id
-        ? { ...account, target: null, revision: `${account.revision}-next` }
-        : account,
-    );
-    await route.fulfill({ status: 204, body: '' });
-  }
-
-  private generateAutoCandidates(chain: Schemas['Chain']): ChainCandidateRecord[] {
-    const filter = chain.filter ?? emptyFilter();
-    const enabledNodes = this.nodes.filter((node) => !node.disabled);
-    const matching = enabledNodes.filter((node) => {
-      if (filter.countries.length > 0 && !filter.countries.includes(node.country)) {
-        return false;
-      }
-      if (filter.protocols.length > 0 && !filter.protocols.includes(node.protocol)) {
-        return false;
-      }
-      if (
-        filter.tags.length > 0 &&
-        !node.tags.some((tag) => filter.tags.includes(tag))
-      ) {
-        return false;
-      }
-      if (
-        filter.source_ids.length > 0 &&
-        !node.sources.some((source) => filter.source_ids.includes(source.source_id))
-      ) {
-        return false;
-      }
-      return true;
-    });
-    const pool = matching.length > 0 ? matching : enabledNodes;
-    const keys = pool.map((node) => node.key);
-    const minHops = chain.min_hops ?? 1;
-    const maxHops = chain.max_hops ?? 2;
-    const limit = chain.candidate_limit ?? 8;
-    const paths: string[][] = [];
-    if (minHops <= 1 && maxHops >= 1) {
-      for (const key of keys) paths.push([key]);
-    }
-    if (minHops <= 2 && maxHops >= 2) {
-      for (const first of keys) {
-        for (const second of keys) {
-          if (first !== second) paths.push([first, second]);
-        }
-      }
-    }
-    return paths.slice(0, limit).map((hops, slot) =>
-      chainCandidateFixture({
-        id: ++this.chainCandidateSeq,
-        chain_id: chain.id,
-        slot,
-        hops,
-        path_key: hops.join('|'),
-        health: unmeasuredCandidateHealth(),
-      }),
-    );
-  }
-
-  private nodeChainBudgetUsed(): number {
-    return this.chains
-      .filter((chain) => chain.mode === 'node' && chain.enabled)
-      .reduce(
-        (sum, chain) =>
-          sum + (chain.candidate_limit ?? 8) * (chain.max_hops ?? 2),
-        0,
-      );
-  }
-
-  private generateNodeCandidates(chain: Schemas['Chain']): ChainCandidateRecord[] {
-    const landing = chain.landing_node_key ?? '';
-    if (!landing) return [];
-    const filter = chain.filter ?? emptyFilter();
-    const transitPool = this.nodes
-      .filter((node) => !node.disabled && node.key !== landing)
-      .filter((node) => {
-        if (filter.countries.length > 0 && !filter.countries.includes(node.country)) {
-          return false;
-        }
-        if (filter.protocols.length > 0 && !filter.protocols.includes(node.protocol)) {
-          return false;
-        }
-        if (
-          filter.tags.length > 0 &&
-          !node.tags.some((tag) => filter.tags.includes(tag))
-        ) {
-          return false;
-        }
-        if (
-          filter.source_ids.length > 0 &&
-          !node.sources.some((source) => filter.source_ids.includes(source.source_id))
-        ) {
-          return false;
-        }
-        return true;
-      });
-    const keys = transitPool.map((node) => node.key);
-    const minHops = chain.min_hops ?? 1;
-    const maxHops = chain.max_hops ?? 2;
-    const limit = chain.candidate_limit ?? 8;
-    const paths: string[][] = [];
-    if (minHops <= 1 && maxHops >= 1) {
-      paths.push([landing]);
-    }
-    if (maxHops >= 2) {
-      for (const first of keys) paths.push([first, landing]);
-    }
-    if (maxHops >= 3) {
-      for (const first of keys) {
-        for (const second of keys) {
-          if (first !== second) paths.push([first, second, landing]);
-        }
-      }
-    }
-    return paths.slice(0, limit).map((hops, slot) =>
-      chainCandidateFixture({
-        id: ++this.chainCandidateSeq,
-        chain_id: chain.id,
-        slot,
-        hops,
-        path_key: `node:${chain.id}:${landing}:${hops.join('>')}`,
-        health: unmeasuredCandidateHealth(),
-      }),
-    );
-  }
-
-  private refreshChainCandidates(chainId: number): Record<string, unknown> {
-    const chain = this.chains.find((item) => item.id === chainId);
-    if (!chain) return { chain_id: chainId, changed: false, candidates: [] };
-    const mode = chain.mode ?? 'fixed';
-    if (mode !== 'auto' && mode !== 'node') {
-      return { chain_id: chainId, changed: false, candidates: [] };
-    }
-    const previous = this.chainCandidates.get(chainId) ?? [];
-    const previousKeys = previous
-      .filter((candidate) => candidate.active)
-      .map((candidate) => candidate.path_key)
-      .sort()
-      .join(',');
-    const next =
-      mode === 'node'
-        ? this.generateNodeCandidates(chain)
-        : this.generateAutoCandidates(chain);
-    const nextKeys = next
-      .map((candidate) => candidate.path_key)
-      .sort()
-      .join(',');
-    const changed = previousKeys !== nextKeys;
-    this.chainCandidates.set(chainId, next);
-    if (mode === 'node') {
-      const updated: Schemas['Chain'] = {
-        ...chain,
-        candidates_updated_at: FIXTURE_TIME,
-      };
-      this.chains = this.chains.map((item) =>
-        item.id === chainId ? updated : item,
-      );
-    }
-    return { chain_id: chainId, changed, candidates: next };
-  }
-
-  private applyChainProbe(chainId: number): Record<string, unknown> {
-    const chain = this.chains.find((item) => item.id === chainId);
-    if (!chain) {
-      return { chain_id: chainId, health: health({ source: 'active' }) };
-    }
-    const mode = chain.mode ?? 'fixed';
-    if (mode === 'auto' || mode === 'node') {
-      const candidates = this.probeAutoCandidates(chainId);
-      const best = this.pickCandidate(candidates);
-      const nextHealth = best
-        ? healthyHealth(Math.round(best.health.latency_ms ?? best.health.ewma_ms))
-        : health({ state: 'unknown', source: 'active' });
-      const updated: Schemas['Chain'] = {
-        ...chain,
-        hops: best ? [...best.hops] : chain.hops,
-        health: nextHealth,
-      };
-      this.chains = this.chains.map((item) => (item.id === chainId ? updated : item));
-      return { chain_id: chainId, health: updated.health, candidates };
-    }
-    const nextHealth = healthyHealth(chain.health.latency_ms ?? 120);
-    const updated: Schemas['Chain'] = { ...chain, health: nextHealth };
-    this.chains = this.chains.map((item) => (item.id === chainId ? updated : item));
-    return { chain_id: chainId, health: updated.health };
-  }
-
-  private probeAutoCandidates(chainId: number): ChainCandidateRecord[] {
-    const existing = this.chainCandidates.get(chainId) ?? [];
-    const updated = existing.map((candidate) => {
-      if (!candidate.active) return candidate;
-      const measured = candidate.health.sample_count > 0;
-      const latency = measured
-        ? Math.max(
-            20,
-            Math.round(
-              (candidate.health.ewma_ms || candidate.health.p95_ms || 120) + 5,
-            ),
-          )
-        : 240 + candidate.slot * 25;
-      const samples = [
-        ...(candidate.health.recent_samples ?? []),
-        { at: FIXTURE_TIME, latency_ms: latency, ok: true },
-      ].slice(-8);
-      const nextHealth: ChainCandidateRecord['health'] = {
-        ...candidate.health,
-        state: 'healthy',
-        latency_ms: latency,
-        ewma_ms: latency,
-        p95_ms: Math.max(latency, Math.round(latency * 1.1)),
-        jitter_ms: measured ? candidate.health.jitter_ms : 0,
-        success_count: candidate.health.success_count + 1,
-        consecutive_failures: 0,
-        sample_count: candidate.health.sample_count + 1,
-        last_error: '',
-        checked_at: FIXTURE_TIME,
-        stale: false,
-        source: 'probe',
-        cooldown_until: null,
-        updated_at: FIXTURE_TIME,
-        recent_samples: samples,
-      };
-      return { ...candidate, health: nextHealth };
-    });
-    this.chainCandidates.set(chainId, updated);
-    return updated;
-  }
-
-  private pickCandidate(
-    candidates: ChainCandidateRecord[],
-  ): ChainCandidateRecord | undefined {
-    return [...candidates]
-      .filter((candidate) => candidate.active && candidate.health.state !== 'down')
-      .sort((a, b) => this.candidateScore(a) - this.candidateScore(b))[0];
-  }
-
-  private candidateScore(candidate: ChainCandidateRecord): number {
-    if (candidate.health.sample_count <= 0) return Number.POSITIVE_INFINITY;
-    return candidate.health.ewma_ms > 0
-      ? candidate.health.ewma_ms
-      : candidate.health.latency_ms ?? Number.POSITIVE_INFINITY;
-  }
-
-  // ------------------------------------------------------------------ nodes
 
   private async handleNodes(
     route: Route,
@@ -1365,15 +522,10 @@ export class MockApi {
           listen_host: typeof body.listen_host === 'string' ? body.listen_host : entry.listen_host,
           port: typeof body.port === 'number' ? body.port : entry.port,
           enabled: typeof body.enabled === 'boolean' ? body.enabled : entry.enabled,
-          mode: (typeof body.mode === 'string' ? body.mode : entry.mode) as Schemas['Entry']['mode'],
           strategy: (typeof body.strategy === 'string'
             ? body.strategy
             : entry.strategy) as Schemas['Entry']['strategy'],
           filter: body.filter !== undefined ? parseEntryFilter(body.filter, entry.filter) : entry.filter,
-          chain_id:
-            body.chain_id === null || typeof body.chain_id === 'number'
-              ? (body.chain_id as number | null)
-              : entry.chain_id,
           ...(failover !== undefined ? { failover } : {}),
           revision: `e${++this.entryRevision}`,
           updated_at: FIXTURE_TIME,
@@ -1421,7 +573,6 @@ export class MockApi {
 
   private createEntry(body: Record<string, unknown>): Schemas['Entry'] {
     const id = ++this.entrySeq;
-    const mode = (typeof body.mode === 'string' ? body.mode : 'random') as Schemas['Entry']['mode'];
     const failover = parseEntryFailover(body.failover);
     const entry: Schemas['Entry'] = {
       id,
@@ -1429,12 +580,10 @@ export class MockApi {
       listen_host: typeof body.listen_host === 'string' ? body.listen_host : '127.0.0.1',
       port: typeof body.port === 'number' ? body.port : 1080 + id,
       enabled: typeof body.enabled === 'boolean' ? body.enabled : true,
-      mode,
       strategy: (typeof body.strategy === 'string' ? body.strategy : 'rotate') as Schemas['Entry']['strategy'],
       filter: parseEntryFilter(body.filter, emptyEntryFilter()),
       system_slot: '',
       category_id: typeof body.category_id === 'number' ? body.category_id : null,
-      chain_id: typeof body.chain_id === 'number' ? body.chain_id : null,
       ...(failover !== undefined ? { failover } : {}),
       listener: { state: 'running', error: '', since: FIXTURE_TIME },
       revision: `e${++this.entryRevision}`,
@@ -1447,21 +596,22 @@ export class MockApi {
 
   /** Measured exit IP of the node an account is pinned to, or '' when unknown. */
   private accountExitIp(account: Schemas['Account']): string {
-    if (account.target?.kind !== 'node') return '';
-    const key = account.target.node_key ?? '';
+    const key = account.target?.node_key ?? '';
+    if (!key) return '';
     return (
       this.nodeStatus.items.find((item) => item.node_key === key)?.profile?.exit_ip ?? ''
     );
   }
 
   /**
-   * Server-computed failover view for a specify account. A test that sets
-   * `account.failover` explicitly keeps its own evidence; otherwise the view
-   * follows the entry's policy and the node fixtures.
+   * Server-computed failover view for a node-bound account on a port with
+   * failover enabled. A test that sets `account.failover` explicitly keeps its
+   * own evidence; otherwise the view follows the entry's policy and the node
+   * fixtures.
    */
   private accountView(account: Schemas['Account']): Schemas['Account'] {
     const entry = this.entries.find((item) => item.id === account.entry_id);
-    if (!entry || entry.mode !== 'specify') return account;
+    if (!entry || entry.failover == null || account.target == null) return account;
     if (account.failover !== undefined) return account;
     return { ...account, failover: this.accountFailover(account, entry) };
   }
@@ -1472,7 +622,7 @@ export class MockApi {
   ): Schemas['AccountFailover'] {
     const policy = entry.failover;
     const enabled = policy != null;
-    const targetKey = account.target?.kind === 'node' ? (account.target.node_key ?? '') : '';
+    const targetKey = account.target?.node_key ?? '';
     const status = this.nodeStatus.items.find((item) => item.node_key === targetKey);
     const exitIp = status?.profile?.exit_ip ?? '';
     const exitCountry = (
@@ -1520,18 +670,13 @@ export class MockApi {
   }
 
   /**
-   * Candidate view for one entry: filter ∧ enabled nodes (plus the specify
-   * landing pool evidence and account-impact preview). Chain entries have no
-   * node candidate list.
+   * Candidate view for one entry: every port returns its filtered node pool;
+   * a port with failover enabled also carries the account-impact preview.
    */
   private entryCandidates(entry: Schemas['Entry']): Schemas['EntryCandidates'] {
-    const isSpecify = entry.mode === 'specify';
-    const isFilterMode =
-      isSpecify || entry.mode === 'random' || entry.mode === 'sticky';
     const filter = entry.filter;
     const accounts = this.accounts.filter((account) => account.entry_id === entry.id);
-    const eligibleItems: Schemas['EntryCandidate'][] = isFilterMode
-      ? this.nodes
+    const eligibleItems: Schemas['EntryCandidate'][] = this.nodes
           .filter((node) => !node.disabled)
           .filter(
             (node) =>
@@ -1598,8 +743,7 @@ export class MockApi {
               services,
               source_missing: false,
             };
-          })
-      : [];
+          });
     const toExploreCount = eligibleItems.filter(
       (candidate) => candidate.latency_ms == null,
     ).length;
@@ -1611,8 +755,7 @@ export class MockApi {
               candidate.latency_ms != null &&
               candidate.latency_ms > (filter.max_latency_ms ?? 0),
           ).length;
-    const items: Schemas['EntryCandidate'][] = isFilterMode
-      ? eligibleItems
+    const items: Schemas['EntryCandidate'][] = eligibleItems
           .filter(
             (candidate) =>
               filter.max_latency_ms == null ||
@@ -1639,14 +782,12 @@ export class MockApi {
             (a, b) =>
               (a.latency_ms ?? Number.POSITIVE_INFINITY) -
               (b.latency_ms ?? Number.POSITIVE_INFINITY),
-          )
-      : [];
+          );
     const knownExits = new Set(
       items.map((item) => item.exit_ip).filter((ip): ip is string => Boolean(ip)),
     );
     return {
       entry_id: entry.id,
-      mode: entry.mode,
       items,
       missing_outbound: [],
       engine_checked: true,
@@ -1661,9 +802,10 @@ export class MockApi {
       eligible_count: eligibleItems.length,
       to_explore_count: toExploreCount,
       over_limit_count: overLimitCount,
-      failover_preview: isSpecify
-        ? this.entryFailoverPreview(entry, items, accounts)
-        : null,
+      failover_preview:
+        entry.failover != null
+          ? this.entryFailoverPreview(entry, items, accounts)
+          : null,
     };
   }
 
@@ -1675,8 +817,7 @@ export class MockApi {
     const policy = entry.failover;
     const enabled = policy != null;
     const rows: Schemas['EntryFailoverPreviewAccount'][] = accounts.map((account) => {
-      const currentKey =
-        account.target?.kind === 'node' ? (account.target.node_key ?? '') : '';
+      const currentKey = account.target?.node_key ?? '';
       const current = items.find((item) => item.node_key === currentKey);
       const replacement = items.find((item) => item.node_key !== currentKey);
       let status: Schemas['EntryFailoverPreviewAccount']['status'] = 'keep';
@@ -1769,7 +910,7 @@ export class MockApi {
           );
           return;
         }
-        target = { kind: 'node', node_key: chosen.node_key };
+        target = { node_key: chosen.node_key };
       }
       const account: Schemas['Account'] = {
         id: ++this.accountSeq,
@@ -1835,6 +976,7 @@ export class MockApi {
         body.target !== undefined
           ? (body.target as Schemas['Account']['target'])
           : account.target;
+      if (body.clear_target === true) target = null;
       if (body.auto_assign === true) {
         const chosen = this.entryCandidates(entry).items[0];
         if (!chosen) {
@@ -1848,14 +990,14 @@ export class MockApi {
           );
           return;
         }
-        target = { kind: 'node', node_key: chosen.node_key };
+        target = { node_key: chosen.node_key };
       }
       const updated: Schemas['Account'] = {
         ...account,
         username: typeof body.username === 'string' ? body.username : account.username,
         enabled: typeof body.enabled === 'boolean' ? body.enabled : account.enabled,
-        // specify 账号的全部意义就在 target：夹具不落这个字段，前端换节点后会
-        // 假装成功（列表仍是旧节点），测试就抓不到“改了没生效”。
+        // 账号的全部意义就在 target：夹具不落这个字段，前端换节点后会假装成功
+        // （列表仍是旧节点），测试就抓不到“改了没生效”。
         target,
         revision: `${account.revision}-next`,
       };

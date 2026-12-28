@@ -3,40 +3,35 @@ package domain
 import (
 	"fmt"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 )
 
 const MaxChainHops = 4
 
-// ChainMode selects how a chain's hops are determined.
+// ChainMode selects how a chain's hops are determined. Only the
+// system-maintained node-access chain mode remains.
 type ChainMode string
 
 const (
-	ChainModeFixed ChainMode = "fixed"
-	ChainModeAuto  ChainMode = "auto"
-	ChainModeNode  ChainMode = "node"
+	ChainModeNode ChainMode = "node"
 )
 
 // Valid reports whether m is a known chain mode.
 func (m ChainMode) Valid() bool {
-	switch m {
-	case ChainModeFixed, ChainModeAuto, ChainModeNode:
-		return true
-	}
-	return false
+	return m == ChainModeNode
 }
 
-// Chain is an ordered chain of 1..4 node hops.
+// Chain is an ordered chain of 1..4 node hops. Only system-maintained managed
+// node-access chains remain; they fix the landing node and optimize the
+// transit prefix.
 type Chain struct {
 	ID      int64  `json:"id"`
 	Name    string `json:"name"`
 	Enabled bool   `json:"enabled"`
-	// Hops is the explicit 1..4 hop list for fixed chains. For auto and node
-	// chains it is a read-only view of the currently selected candidate path
-	// (may be empty); caller input and stored/selected hops never limit
-	// candidate generation or the candidate_limit x max_hops budget.
+	// Hops is a read-only view of the currently selected candidate path (may
+	// be empty); it never limits candidate generation or the
+	// candidate_limit x max_hops budget.
 	Hops           []NodeKey `json:"hops"`
 	Revision       string    `json:"revision"`
 	Health         Health    `json:"health"`
@@ -47,49 +42,40 @@ type Chain struct {
 	CandidateLimit int       `json:"candidate_limit"`
 	ProbeURL       string    `json:"probe_url,omitempty"`
 	// LandingNodeKey is the fixed final hop of a node chain. It is immutable
-	// after creation and empty for fixed/auto chains.
+	// after creation.
 	LandingNodeKey NodeKey `json:"landing_node_key,omitempty"`
 	// Managed marks a chain the system maintains on demand for an ordinary
 	// landing node (transparent node-access optimization). Managed chains are
-	// hidden from the default chain list and cannot be created, patched or
-	// deleted through the chain API; they exist only for mode=node with a
-	// landing node.
+	// not user-manageable through the API; they exist only for managed
+	// node-access.
 	Managed bool `json:"managed"`
 	// CandidatesUpdatedAt is the last time the candidate set was refreshed.
-	// It is read-only through the API.
 	CandidatesUpdatedAt *time.Time `json:"candidates_updated_at,omitempty"`
 	// Candidates is an in-memory-only view filled by CatalogService; it is
 	// never serialized or persisted with the chain row.
 	Candidates []ChainCandidate `json:"-"`
 }
 
-// Normalize fills defaults and canonicalizes chain fields. Fixed chains keep
-// their configured hops; auto chains get the documented hop/candidate limits.
+// Normalize fills defaults and canonicalizes chain fields.
 func (c Chain) Normalize() Chain {
 	c.Mode = ChainMode(strings.ToLower(strings.TrimSpace(string(c.Mode))))
 	if c.Mode == "" {
-		c.Mode = ChainModeFixed
+		c.Mode = ChainModeNode
 	}
 	c.Filter = c.Filter.Normalize()
 	c.ProbeURL = strings.TrimSpace(c.ProbeURL)
-	if c.Mode == ChainModeNode {
-		c.LandingNodeKey = NodeKey(strings.TrimSpace(string(c.LandingNodeKey)))
-	} else {
-		c.LandingNodeKey = ""
-	}
+	c.LandingNodeKey = NodeKey(strings.TrimSpace(string(c.LandingNodeKey)))
 	if c.Hops == nil {
 		c.Hops = []NodeKey{}
 	}
-	if c.Mode == ChainModeAuto || c.Mode == ChainModeNode {
-		if c.MinHops == 0 {
-			c.MinHops = 1
-		}
-		if c.MaxHops == 0 {
-			c.MaxHops = 2
-		}
-		if c.CandidateLimit == 0 {
-			c.CandidateLimit = 8
-		}
+	if c.MinHops == 0 {
+		c.MinHops = 1
+	}
+	if c.MaxHops == 0 {
+		c.MaxHops = 2
+	}
+	if c.CandidateLimit == 0 {
+		c.CandidateLimit = 8
 	}
 	return c
 }
@@ -121,11 +107,6 @@ func validateChainFilter(f Filter) error {
 			return fmt.Errorf("%w: filter country must use ISO 3166 alpha-2 codes", ErrInvalid)
 		}
 	}
-	// The latency and quality gates are entry-only axes: an entry answers
-	// "which nodes may carry this account's traffic", while a chain builds its
-	// own candidate paths and never reads them. Rejecting them here keeps an
-	// accidental write from looking like a constraint the chain runtime would
-	// honor.
 	if f.MaxLatencyMS != nil {
 		return fmt.Errorf("%w: filter max_latency_ms only applies to entries", ErrInvalid)
 	}
@@ -152,59 +133,28 @@ func (c Chain) Validate() error {
 			return fmt.Errorf("%w: probe_url must be http or https, or empty", ErrInvalid)
 		}
 	}
-	switch c.Mode {
-	case ChainModeFixed:
-		if c.Managed {
-			return fmt.Errorf("%w: managed is only valid for node chains", ErrInvalid)
+	if strings.TrimSpace(string(c.LandingNodeKey)) == "" {
+		return fmt.Errorf("%w: landing_node_key is required for node chains", ErrInvalid)
+	}
+	// Node chains may have no selected hops before the first optimization.
+	// When hops are present they must end at the fixed landing node and never
+	// repeat it in the transit prefix.
+	if len(c.Hops) > 0 {
+		if err := ValidateNodeChainHops(c.Hops, c.LandingNodeKey); err != nil {
+			return err
 		}
-		return ValidateChainHops(c.Hops)
-	case ChainModeAuto:
-		if c.Managed {
-			return fmt.Errorf("%w: managed is only valid for node chains", ErrInvalid)
-		}
-		// Auto chains may have no selected hops before the first optimization.
-		// When hops are present they must still be valid 1..4 distinct nodes.
-		if len(c.Hops) > 0 {
-			if err := ValidateChainHops(c.Hops); err != nil {
-				return err
-			}
-		}
-		if c.MinHops < 1 {
-			return fmt.Errorf("%w: min_hops must be at least 1", ErrInvalid)
-		}
-		if c.MaxHops > MaxChainHops {
-			return fmt.Errorf("%w: max_hops must be at most %d", ErrInvalid, MaxChainHops)
-		}
-		if c.MinHops > c.MaxHops {
-			return fmt.Errorf("%w: min_hops must be <= max_hops", ErrInvalid)
-		}
-		if c.CandidateLimit < 2 || c.CandidateLimit > 32 {
-			return fmt.Errorf("%w: candidate_limit must be 2..32", ErrInvalid)
-		}
-	case ChainModeNode:
-		if strings.TrimSpace(string(c.LandingNodeKey)) == "" {
-			return fmt.Errorf("%w: landing_node_key is required for node chains", ErrInvalid)
-		}
-		// Node chains may have no selected hops before the first optimization.
-		// When hops are present they must end at the fixed landing node and
-		// never repeat it in the transit prefix.
-		if len(c.Hops) > 0 {
-			if err := ValidateNodeChainHops(c.Hops, c.LandingNodeKey); err != nil {
-				return err
-			}
-		}
-		if c.MinHops < 1 || c.MinHops > MaxChainHops {
-			return fmt.Errorf("%w: min_hops must be 1..%d", ErrInvalid, MaxChainHops)
-		}
-		if c.MaxHops < 1 || c.MaxHops > MaxChainHops {
-			return fmt.Errorf("%w: max_hops must be 1..%d", ErrInvalid, MaxChainHops)
-		}
-		if c.MinHops > c.MaxHops {
-			return fmt.Errorf("%w: min_hops must be <= max_hops", ErrInvalid)
-		}
-		if c.CandidateLimit < 2 || c.CandidateLimit > 16 {
-			return fmt.Errorf("%w: candidate_limit must be 2..16 for node chains", ErrInvalid)
-		}
+	}
+	if c.MinHops < 1 || c.MinHops > MaxChainHops {
+		return fmt.Errorf("%w: min_hops must be 1..%d", ErrInvalid, MaxChainHops)
+	}
+	if c.MaxHops < 1 || c.MaxHops > MaxChainHops {
+		return fmt.Errorf("%w: max_hops must be 1..%d", ErrInvalid, MaxChainHops)
+	}
+	if c.MinHops > c.MaxHops {
+		return fmt.Errorf("%w: min_hops must be <= max_hops", ErrInvalid)
+	}
+	if c.CandidateLimit < 2 || c.CandidateLimit > 16 {
+		return fmt.Errorf("%w: candidate_limit must be 2..16 for node chains", ErrInvalid)
 	}
 	return nil
 }
@@ -213,9 +163,9 @@ func (c Chain) Validate() error {
 // enabled node chain: candidate_limit x max_hops. Candidate generation can
 // produce up to max_hops outbounds for each of candidate_limit candidates, and
 // max_hops is the worst case for every node chain including existing records
-// whose stored/selected Hops is shorter. For auto/node chains Hops is a
-// read-only selected view and must not reduce this reservation. The caller
-// applies the enabled/referenced/managed predicates; a non-node chain costs 0.
+// whose stored/selected Hops is shorter. For node chains Hops is a read-only
+// selected view and must not reduce this reservation. The caller applies the
+// enabled predicate; a non-node chain costs 0.
 func NodeChainOutboundCost(c Chain) int {
 	if c.Mode != ChainModeNode {
 		return 0
@@ -229,17 +179,4 @@ func NodeChainOutboundCost(c Chain) int {
 		maxHops = 1
 	}
 	return limit * maxHops
-}
-
-// ChainTag returns the outbound tag for hop i (0-based) of a chain.
-func ChainTag(chainID int64, hop int) string {
-	return "c:" + strconv.FormatInt(chainID, 10) + ":" + strconv.Itoa(hop)
-}
-
-// ChainTerminalTag returns the outbound tag of the last hop.
-func ChainTerminalTag(chainID int64, hops int) string {
-	if hops <= 0 {
-		return ""
-	}
-	return ChainTag(chainID, hops-1)
 }

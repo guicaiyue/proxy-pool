@@ -18,19 +18,21 @@ func nodeAccessRoutes() []domain.NodeRoute {
 	}
 }
 
-// nodeAccessPolicy builds a policy with an ordinary specify/random/sticky
-// entry set, optionally a managed node-access chain and optionally a separate
-// explicit node chain on the same landing.
-func nodeAccessPolicy(managedID int64, landing domain.NodeKey, managedCandidates []domain.ChainCandidate, explicitID int64, explicitCandidates []domain.ChainCandidate, withChainEntry bool) domain.PolicySnapshot {
+// nodeAccessPolicy builds a policy with the three ordinary routing paths:
+// a node-bound account, an anonymous strategy entry, and an account without a
+// target (sticky hash), plus an optional managed node-access chain and an
+// optional separate explicit node chain on the same landing.
+func nodeAccessPolicy(managedID int64, landing domain.NodeKey, managedCandidates []domain.ChainCandidate, explicitID int64, explicitCandidates []domain.ChainCandidate) domain.PolicySnapshot {
 	p := domain.PolicySnapshot{
 		Nodes: nodeAccessRoutes(),
 		Entries: []domain.Entry{
-			{ID: 2, Enabled: true, Mode: domain.EntryModeSpecify},
-			{ID: 3, Enabled: true, Mode: domain.EntryModeRandom, Filter: domain.Filter{Countries: []string{"JP"}}},
-			{ID: 4, Enabled: true, Mode: domain.EntryModeSticky, Filter: domain.Filter{Countries: []string{"JP"}}},
+			{ID: 2, Enabled: true},
+			{ID: 3, Enabled: true, Strategy: domain.StrategyRotate, Filter: domain.Filter{Countries: []string{"JP"}}},
+			{ID: 4, Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}}},
 		},
 		Accounts: []domain.Account{
-			{ID: 1, EntryID: 2, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: landing}},
+			{ID: 1, EntryID: 2, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: landing}},
+			{ID: 2, EntryID: 4, Username: "bob", Enabled: true},
 		},
 	}
 	if managedID > 0 {
@@ -59,10 +61,6 @@ func nodeAccessPolicy(managedID int64, landing domain.NodeKey, managedCandidates
 			CandidateLimit: 4,
 			Candidates:     explicitCandidates,
 		})
-		if withChainEntry {
-			id := explicitID
-			p.Entries = append(p.Entries, domain.Entry{ID: 1, Enabled: true, Mode: domain.EntryModeChain, ChainID: &id})
-		}
 	}
 	return p
 }
@@ -77,122 +75,91 @@ func setupNodeAccessRuntime(t *testing.T, p domain.PolicySnapshot, opts Options)
 }
 
 // TestNodeAccessOrdinaryModesUseManagedPath is the project copy of the review
-// repro: with a faster transit candidate measured for the landing, specify,
-// random and sticky all dial the transit path while the landing stays fixed,
-// and the explicit chain on the same landing keeps its own referenced
-// semantics. The second half proves the managed candidate outbounds are built
-// with no explicit chain reference at all.
+// repro: with a faster transit candidate measured for the landing, a node-bound
+// account, an anonymous strategy entry and an account without a target (sticky
+// hash) all dial the transit path while the landing stays fixed. Managed
+// candidate outbounds are built even though no entry/account references the
+// chain; an unmanaged node chain row is not built.
 func TestNodeAccessOrdinaryModesUseManagedPath(t *testing.T) {
 	l := domain.NodeKey("nk_l")
 	managedVia := nodeChainCandidate(41, 0, l, "nk_a", l)
 	managedDirect := nodeChainCandidate(41, 1, l, l)
-	explicitVia := nodeChainCandidate(40, 0, l, "nk_a", l)
-	explicitDirect := nodeChainCandidate(40, 1, l, l)
 
-	for _, withExplicit := range []bool{true, false} {
-		p := nodeAccessPolicy(41, l, []domain.ChainCandidate{managedVia, managedDirect}, 40, []domain.ChainCandidate{explicitVia, explicitDirect}, withExplicit)
-		m, b, _ := setupNodeAccessRuntime(t, p, Options{})
-		m.SetAutoChainTolerance(50)
-		m.SetPathHealth(domain.PathHealthIndex{
-			managedVia.PathKey:     candidateHealth(40),
-			managedDirect.PathKey:  candidateHealth(280),
-			explicitVia.PathKey:    candidateHealth(40),
-			explicitDirect.PathKey: candidateHealth(280),
-		})
-		if withExplicit {
-			if !b.lastEngine().HasTag(domain.AutoChainTag(41, 0, 1)) {
-				t.Fatalf("managed candidate outbound not built (explicit reference=%t)", withExplicit)
-			}
-			if !b.lastEngine().HasTag(domain.AutoChainTag(40, 0, 1)) {
-				t.Fatalf("explicit referenced chain outbound not built")
-			}
-		} else {
-			if !b.lastEngine().HasTag(domain.AutoChainTag(41, 0, 1)) {
-				t.Fatalf("managed candidate outbound not built without any explicit chain reference")
-			}
-			if b.lastEngine().HasTag(domain.AutoChainTag(40, 0, 1)) {
-				t.Fatalf("unreferenced explicit node chain must not be built")
-			}
+	p := nodeAccessPolicy(41, l, []domain.ChainCandidate{managedVia, managedDirect}, 40, []domain.ChainCandidate{nodeChainCandidate(40, 0, l, "nk_a", l), nodeChainCandidate(40, 1, l, l)})
+	pathHealth := domain.PathHealthIndex{
+		managedVia.PathKey:    candidateHealth(40),
+		managedDirect.PathKey: candidateHealth(280),
+	}
+	m, b, _ := setupNodeAccessRuntime(t, p, Options{})
+	m.SetAutoChainTolerance(50)
+	m.SetPathHealth(pathHealth)
+	if !b.lastEngine().HasTag(domain.ChainCandidateTag(41, 0, 1)) {
+		t.Fatalf("managed candidate outbound not built without any explicit chain reference")
+	}
+	if b.lastEngine().HasTag(domain.ChainCandidateTag(40, 0, 1)) {
+		t.Fatalf("unreferenced explicit node chain must not be built")
+	}
+
+	checkOrdinary := func(name string, entryID int64, username string) {
+		t.Helper()
+		conn, route, err := m.DialWithRoute(context.Background(), entryID, username, "tcp", "example.test", 443)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
 		}
-
-		checkOrdinary := func(mode domain.EntryMode, entryID int64, username string) {
-			t.Helper()
-			conn, route, err := m.DialWithRoute(context.Background(), entryID, username, "tcp", "example.test", 443)
-			if err != nil {
-				t.Fatalf("%s: %v", mode, err)
-			}
-			_ = conn.Close()
-			calls := b.lastEngine().callsCopy()
-			dialed := calls[len(calls)-1].Tag
-			if route.NodeKey != l {
-				t.Fatalf("%s landing = %s, want %s", mode, route.NodeKey, l)
-			}
-			if route.PathKey != managedVia.PathKey {
-				t.Fatalf("%s path = %s, want managed via %s (dialed %s)", mode, route.PathKey, managedVia.PathKey, dialed)
-			}
-			if dialed != domain.AutoChainTerminalTag(41, 0, 2) {
-				t.Fatalf("%s dialed tag = %s, want managed via outbound", mode, dialed)
-			}
-			if !route.Managed || route.ChainID != 41 {
-				t.Fatalf("%s route = %+v, want managed chain 41", mode, route)
-			}
-			if len(route.Hops) != 2 || route.Hops[0] != "nk_a" || route.Hops[1] != l {
-				t.Fatalf("%s hops = %v, want [nk_a nk_l]", mode, route.Hops)
-			}
+		_ = conn.Close()
+		calls := b.lastEngine().callsCopy()
+		dialed := calls[len(calls)-1].Tag
+		if route.NodeKey != l {
+			t.Fatalf("%s landing = %s, want %s", name, route.NodeKey, l)
 		}
-		checkOrdinary(domain.EntryModeSpecify, 2, "alice")
-		checkOrdinary(domain.EntryModeRandom, 3, "")
-		checkOrdinary(domain.EntryModeSticky, 4, "bob")
-
-		if withExplicit {
-			conn, route, err := m.DialWithRoute(context.Background(), 1, "", "tcp", "example.test", 443)
-			if err != nil {
-				t.Fatalf("explicit chain: %v", err)
-			}
-			_ = conn.Close()
-			if route.ChainID != 40 || route.PathKey != explicitVia.PathKey {
-				t.Fatalf("explicit chain route = %+v, want chain 40 via path", route)
-			}
-			if route.Managed {
-				t.Fatalf("explicit chain route must not be marked managed: %+v", route)
-			}
-			calls := b.lastEngine().callsCopy()
-			if got := calls[len(calls)-1].Tag; got != domain.AutoChainTerminalTag(40, 0, 2) {
-				t.Fatalf("explicit chain dialed %s", got)
-			}
+		if route.PathKey != managedVia.PathKey {
+			t.Fatalf("%s path = %s, want managed via %s (dialed %s)", name, route.PathKey, managedVia.PathKey, dialed)
+		}
+		if dialed != domain.ChainCandidateTerminalTag(41, 0, 2) {
+			t.Fatalf("%s dialed tag = %s, want managed via outbound", name, dialed)
+		}
+		if !route.Managed || route.ChainID != 41 {
+			t.Fatalf("%s route = %+v, want managed chain 41", name, route)
+		}
+		if len(route.Hops) != 2 || route.Hops[0] != "nk_a" || route.Hops[1] != l {
+			t.Fatalf("%s hops = %v, want [nk_a nk_l]", name, route.Hops)
 		}
 	}
+	checkOrdinary("node-target account", 2, "alice")
+	checkOrdinary("anonymous strategy", 3, "")
+	checkOrdinary("account without target (sticky)", 4, "bob")
+
 }
 
 // TestNodeAccessDirectFallbackWithoutManagedChain keeps the ordinary routing
 // behavior when no managed chain exists: direct node outbound, landing fixed.
 func TestNodeAccessDirectFallbackWithoutManagedChain(t *testing.T) {
 	l := domain.NodeKey("nk_l")
-	p := nodeAccessPolicy(0, l, nil, 0, nil, false)
+	p := nodeAccessPolicy(0, l, nil, 0, nil)
 	m, b, _ := setupNodeAccessRuntime(t, p, Options{})
 	for _, tc := range []struct {
-		mode     domain.EntryMode
+		name     string
 		entryID  int64
 		username string
 	}{
-		{domain.EntryModeSpecify, 2, "alice"},
-		{domain.EntryModeRandom, 3, ""},
-		{domain.EntryModeSticky, 4, "bob"},
+		{"node-target account", 2, "alice"},
+		{"anonymous strategy", 3, ""},
+		{"account without target (sticky)", 4, "bob"},
 	} {
 		conn, route, err := m.DialWithRoute(context.Background(), tc.entryID, tc.username, "tcp", "example.test", 443)
 		if err != nil {
-			t.Fatalf("%s: %v", tc.mode, err)
+			t.Fatalf("%s: %v", tc.name, err)
 		}
 		_ = conn.Close()
 		calls := b.lastEngine().callsCopy()
 		if got := calls[len(calls)-1].Tag; got != NodeTag(l) {
-			t.Fatalf("%s direct fallback dialed %s, want %s", tc.mode, got, NodeTag(l))
+			t.Fatalf("%s direct fallback dialed %s, want %s", tc.name, got, NodeTag(l))
 		}
 		if route.NodeKey != l || route.Managed || route.PathKey != "" {
-			t.Fatalf("%s route = %+v, want plain direct landing", tc.mode, route)
+			t.Fatalf("%s route = %+v, want plain direct landing", tc.name, route)
 		}
 		if len(route.Hops) != 1 || route.Hops[0] != l {
-			t.Fatalf("%s hops = %v, want [nk_l]", tc.mode, route.Hops)
+			t.Fatalf("%s hops = %v, want [nk_l]", tc.name, route.Hops)
 		}
 	}
 }
@@ -205,7 +172,7 @@ func TestNodeAccessTransitRecoveryWhenDirectProbeFails(t *testing.T) {
 	l := domain.NodeKey("nk_l")
 	via := nodeChainCandidate(41, 0, l, "nk_a", l)
 	direct := nodeChainCandidate(41, 1, l, l)
-	p := nodeAccessPolicy(41, l, []domain.ChainCandidate{via, direct}, 0, nil, false)
+	p := nodeAccessPolicy(41, l, []domain.ChainCandidate{via, direct}, 0, nil)
 
 	m, b, _ := setupNodeAccessRuntime(t, p, Options{})
 	m.SetAutoChainTolerance(50)
@@ -214,25 +181,25 @@ func TestNodeAccessTransitRecoveryWhenDirectProbeFails(t *testing.T) {
 	m.SetPathHealth(domain.PathHealthIndex{via.PathKey: candidateHealth(40), direct.PathKey: {State: domain.HealthDown, FailureCount: 3, ConsecutiveFailures: 3}})
 
 	for _, tc := range []struct {
-		mode     domain.EntryMode
+		name     string
 		entryID  int64
 		username string
 	}{
-		{domain.EntryModeSpecify, 2, "alice"},
-		{domain.EntryModeRandom, 3, ""},
-		{domain.EntryModeSticky, 4, "bob"},
+		{"node-target account", 2, "alice"},
+		{"anonymous strategy", 3, ""},
+		{"account without target (sticky)", 4, "bob"},
 	} {
 		conn, route, err := m.DialWithRoute(context.Background(), tc.entryID, tc.username, "tcp", "example.test", 443)
 		if err != nil {
-			t.Fatalf("%s recovery: %v", tc.mode, err)
+			t.Fatalf("%s recovery: %v", tc.name, err)
 		}
 		_ = conn.Close()
 		if route.NodeKey != l || route.PathKey != via.PathKey {
-			t.Fatalf("%s recovery route = %+v, want transit to landing %s", tc.mode, route, l)
+			t.Fatalf("%s recovery route = %+v, want transit to landing %s", tc.name, route, l)
 		}
 		calls := b.lastEngine().callsCopy()
-		if got := calls[len(calls)-1].Tag; got != domain.AutoChainTerminalTag(41, 0, 2) {
-			t.Fatalf("%s recovery dialed %s, want %s", tc.mode, got, domain.AutoChainTerminalTag(41, 0, 2))
+		if got := calls[len(calls)-1].Tag; got != domain.ChainCandidateTerminalTag(41, 0, 2) {
+			t.Fatalf("%s recovery dialed %s, want %s", tc.name, got, domain.ChainCandidateTerminalTag(41, 0, 2))
 		}
 	}
 
@@ -260,7 +227,7 @@ func TestNodeAccessDwellAndTolerance(t *testing.T) {
 	l := domain.NodeKey("nk_l")
 	via := nodeChainCandidate(41, 0, l, "nk_a", l)
 	direct := nodeChainCandidate(41, 1, l, l)
-	p := nodeAccessPolicy(41, l, []domain.ChainCandidate{via, direct}, 0, nil, false)
+	p := nodeAccessPolicy(41, l, []domain.ChainCandidate{via, direct}, 0, nil)
 
 	now := time.Unix(1000, 0).UTC()
 	m, b, _ := setupNodeAccessRuntime(t, p, Options{Now: func() time.Time { return now }})
@@ -313,7 +280,7 @@ func TestNodeAccessDwellAndTolerance(t *testing.T) {
 		t.Fatalf("path = %s after dwell+tolerance, want transit", route.PathKey)
 	}
 	calls := b.lastEngine().callsCopy()
-	if got := calls[len(calls)-1].Tag; got != domain.AutoChainTerminalTag(41, 0, 2) {
+	if got := calls[len(calls)-1].Tag; got != domain.ChainCandidateTerminalTag(41, 0, 2) {
 		t.Fatalf("dialed %s, want transit terminal", got)
 	}
 }
@@ -325,7 +292,7 @@ func TestNodeAccessPendingBuildFallsBackDirect(t *testing.T) {
 	l := domain.NodeKey("nk_l")
 	via := nodeChainCandidate(41, 0, l, "nk_a", l)
 	direct := nodeChainCandidate(41, 1, l, l)
-	p := nodeAccessPolicy(41, l, []domain.ChainCandidate{via, direct}, 0, nil, false)
+	p := nodeAccessPolicy(41, l, []domain.ChainCandidate{via, direct}, 0, nil)
 
 	b := newFakeBuilder()
 	m := newTestManager(t, b, Options{})
@@ -355,29 +322,18 @@ func TestNodeAccessPendingBuildFallsBackDirect(t *testing.T) {
 }
 
 // TestNodeAccessLandingDemandAndRuntimeView verifies that ordinary decisions
-// record landing demand while chain entries do not, and that the runtime view
-// exposes the selected path and candidate tag readiness.
+// record landing demand and that the runtime view exposes the selected path
+// and candidate tag readiness.
 func TestNodeAccessLandingDemandAndRuntimeView(t *testing.T) {
 	l := domain.NodeKey("nk_l")
 	via := nodeChainCandidate(41, 0, l, "nk_a", l)
 	direct := nodeChainCandidate(41, 1, l, l)
-	explicitVia := nodeChainCandidate(40, 0, l, "nk_a", l)
-	p := nodeAccessPolicy(41, l, []domain.ChainCandidate{via, direct}, 40, []domain.ChainCandidate{explicitVia}, true)
+	p := nodeAccessPolicy(41, l, []domain.ChainCandidate{via, direct}, 0, nil)
 
 	now := time.Unix(5000, 0).UTC()
 	m, _, _ := setupNodeAccessRuntime(t, p, Options{Now: func() time.Time { return now }})
 	m.SetAutoChainTolerance(50)
 	m.SetPathHealth(domain.PathHealthIndex{via.PathKey: candidateHealth(40), direct.PathKey: candidateHealth(280)})
-
-	// The explicit chain entry must not create landing demand.
-	conn, _, err := m.DialWithRoute(context.Background(), 1, "", "tcp", "example.test", 443)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = conn.Close()
-	if got := m.LandingDemand(); len(got) != 0 {
-		t.Fatalf("explicit chain entry created demand: %+v", got)
-	}
 
 	// A random decision records the landing and selects the managed path.
 	conn, route, err := m.DialWithRoute(context.Background(), 3, "", "tcp", "example.test", 443)
@@ -417,7 +373,7 @@ func TestNodeAccessDialNodeAccessUsesEffectivePath(t *testing.T) {
 	l := domain.NodeKey("nk_l")
 	via := nodeChainCandidate(41, 0, l, "nk_a", l)
 	direct := nodeChainCandidate(41, 1, l, l)
-	p := nodeAccessPolicy(41, l, []domain.ChainCandidate{via, direct}, 0, nil, false)
+	p := nodeAccessPolicy(41, l, []domain.ChainCandidate{via, direct}, 0, nil)
 
 	m, b, _ := setupNodeAccessRuntime(t, p, Options{})
 	m.SetAutoChainTolerance(50)
@@ -428,12 +384,12 @@ func TestNodeAccessDialNodeAccessUsesEffectivePath(t *testing.T) {
 	}
 	_ = conn.Close()
 	calls := b.lastEngine().callsCopy()
-	if got := calls[len(calls)-1].Tag; got != domain.AutoChainTerminalTag(41, 0, 2) {
+	if got := calls[len(calls)-1].Tag; got != domain.ChainCandidateTerminalTag(41, 0, 2) {
 		t.Fatalf("DialNodeAccess dialed %s, want managed transit terminal", got)
 	}
 
 	// No managed chain: direct node outbound.
-	pDirect := nodeAccessPolicy(0, l, nil, 0, nil, false)
+	pDirect := nodeAccessPolicy(0, l, nil, 0, nil)
 	m2, b2, _ := setupNodeAccessRuntime(t, pDirect, Options{})
 	conn, err = m2.DialNodeAccess(context.Background(), l, "tcp", "example.test", 443)
 	if err != nil {
@@ -455,7 +411,7 @@ func TestNodeAccessTransitRemovedFallsBackToDirect(t *testing.T) {
 	l := domain.NodeKey("nk_l")
 	via := nodeChainCandidate(41, 0, l, "nk_a", l)
 	direct := nodeChainCandidate(41, 1, l, l)
-	withBoth := nodeAccessPolicy(41, l, []domain.ChainCandidate{via, direct}, 0, nil, false)
+	withBoth := nodeAccessPolicy(41, l, []domain.ChainCandidate{via, direct}, 0, nil)
 
 	m, _, eng := setupNodeAccessRuntime(t, withBoth, Options{})
 	m.SetAutoChainTolerance(50)
@@ -470,7 +426,7 @@ func TestNodeAccessTransitRemovedFallsBackToDirect(t *testing.T) {
 	}
 
 	// A refresh leaves only the direct candidate (same chain, same path).
-	onlyDirect := nodeAccessPolicy(41, l, []domain.ChainCandidate{direct}, 0, nil, false)
+	onlyDirect := nodeAccessPolicy(41, l, []domain.ChainCandidate{direct}, 0, nil)
 	m.SetPolicy(onlyDirect)
 	conn, route, err = m.DialWithRoute(context.Background(), 3, "", "tcp", "example.test", 443)
 	if err != nil {
@@ -481,7 +437,7 @@ func TestNodeAccessTransitRemovedFallsBackToDirect(t *testing.T) {
 		t.Fatalf("after transit removal route = %+v, want managed direct to %s", route, l)
 	}
 	calls := eng.callsCopy()
-	if got := calls[len(calls)-1].Tag; got != domain.AutoChainTerminalTag(41, direct.Slot, 1) {
+	if got := calls[len(calls)-1].Tag; got != domain.ChainCandidateTerminalTag(41, direct.Slot, 1) {
 		t.Fatalf("after transit removal dialed %s, want direct candidate terminal", got)
 	}
 

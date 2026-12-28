@@ -13,7 +13,7 @@ func qualityGatePolicy() domain.PolicySnapshot {
 	limit := domain.SystemCategoryHighQualityMS
 	return domain.PolicySnapshot{
 		Entries: []domain.Entry{{
-			ID: 1, Enabled: true, Mode: domain.EntryModeRandom, Strategy: domain.StrategyLeastConn,
+			ID: 1, Enabled: true, Strategy: domain.StrategyLeastConn,
 			Filter: domain.Filter{
 				MaxLatencyMS: &limit,
 				QualityTiers: []domain.NodeTier{domain.NodeTierHigh},

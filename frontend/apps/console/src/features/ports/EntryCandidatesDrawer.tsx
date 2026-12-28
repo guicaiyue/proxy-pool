@@ -111,83 +111,10 @@ function CandidateRow({
       <td className="px-3 py-2 text-xs text-text-muted">
         {row.exit_ip ? (
           <div className="font-mono text-text">{row.exit_ip}</div>
-        ) : null}
-        <div>{row.ip_family || '未测'}</div>
-      </td>
-      <td className="px-3 py-2">
-        <CandidateQuality row={row} qualityState={qualityState} />
-      </td>
-      <td className="px-3 py-2 text-xs text-text-muted">{row.protocol}</td>
-      <td className="px-3 py-2">
-        <Badge tone={HEALTH_TONES[row.health_state] ?? 'neutral'}>
-          {HEALTH_LABELS[row.health_state] ?? row.health_state}
-        </Badge>
-      </td>
-      {showServices ? (
-        <td className="px-3 py-2">
-          <ServiceBadges services={row.services} />
-        </td>
-      ) : null}
-    </tr>
-  );
-}
-
-/**
- * One row of the custom specify landing pool. Order is the server's admission
- * and replacement order; every row is already admitted, so the rank column
- * also marks it 合格.
- */
-function SpecifyCandidateRow({
-  row,
-  index,
-  qualityState,
-}: {
-  row: EntryCandidate;
-  index: number;
-  qualityState: EntryCandidates['quality_state'];
-}) {
-  const exitCountry = (row.exit_country ?? '').toUpperCase();
-  const configuredCountry = (row.country ?? '').toUpperCase();
-  return (
-    <tr className="align-top">
-      <td className="px-3 py-2">
-        <div className="flex flex-col items-start gap-1">
-          <span className="font-mono text-xs text-text-muted">#{index + 1}</span>
-          <Badge tone="success">合格</Badge>
-        </div>
-      </td>
-      <td className="px-3 py-2">
-        <div className="flex flex-wrap items-center gap-1">
-          <Badge tone={latencyTone(row.latency_ms)}>
-            {row.latency_ms == null ? '延迟未知' : `${row.latency_ms} ms`}
-          </Badge>
-          <PathTypeBadge
-            pathType={row.path_type}
-            testId={`candidate-path-type-${row.node_key}`}
-          />
-        </div>
-      </td>
-      <td className="px-3 py-2">
-        <div className="flex flex-wrap items-center gap-1">
-          <span className="font-medium">{row.name || row.node_key}</span>
-          {row.source_missing ? (
-            <Badge tone="warning">来源缺失</Badge>
-          ) : null}
-        </div>
-        <div className="font-mono text-xs text-text-muted">{row.node_key}</div>
-      </td>
-      <td className="px-3 py-2 text-xs text-text-muted">
-        {configuredCountry || exitCountry || '—'}
-        {configuredCountry && exitCountry && configuredCountry !== exitCountry ? (
-          <div className="text-[11px]">实测出口 {exitCountry}</div>
-        ) : null}
-      </td>
-      <td className="px-3 py-2 text-xs">
-        {row.exit_ip ? (
-          <span className="font-mono text-text">{row.exit_ip}</span>
         ) : (
-          <span className="text-text-muted">待确认</span>
+          <div>待确认</div>
         )}
+        <div>{row.ip_family || '未测'}</div>
       </td>
       <td className="px-3 py-2">
         <CandidateQuality row={row} qualityState={qualityState} />
@@ -195,9 +122,12 @@ function SpecifyCandidateRow({
       <td className="px-3 py-2 text-xs text-text-muted">
         {row.occupancy != null ? `${row.occupancy} 个账号占用` : '—'}
       </td>
-      <td className="px-3 py-2">
-        <ServiceBadges services={row.services} />
-      </td>
+      {showServices ? (
+        <td className="px-3 py-2">
+          <ServiceBadges services={row.services} />
+        </td>
+      ) : null}
+      <td className="px-3 py-2 text-xs text-text-muted">{row.protocol}</td>
       <td className="px-3 py-2">
         <Badge tone={HEALTH_TONES[row.health_state] ?? 'neutral'}>
           {HEALTH_LABELS[row.health_state] ?? row.health_state}
@@ -210,7 +140,8 @@ function SpecifyCandidateRow({
 /**
  * Account impact of the entry's failover policy. A disabled policy still gets
  * a preview (enabled=false): it explains what enabling would change, while
- * making clear that every specify account stays strictly fixed until enabled.
+ * making clear that every node-bound account stays strictly fixed until
+ * enabled.
  */
 function FailoverPreviewBlock({
   preview,
@@ -242,7 +173,7 @@ function FailoverPreviewBlock({
         </p>
       ) : (
         <p className="text-xs text-text-muted">
-          当前未启用自动换绑：specify 账号仍严格固定，不会自动换绑；以下只是开启后的预计影响，不会改变任何账号的绑定。
+          当前未启用自动换绑：指定了节点的账号仍严格固定，不会自动换绑；以下只是开启后的预计影响，不会改变任何账号的绑定。
         </p>
       )}
       {preview.accounts.length > 0 ? (
@@ -280,7 +211,9 @@ function FailoverPreviewBlock({
           ))}
         </ul>
       ) : (
-        <p className="text-xs text-text-muted">该端口当前没有 specify 账号。</p>
+        <p className="text-xs text-text-muted">
+          该端口当前没有指定了节点的启用账号。
+        </p>
       )}
     </section>
   );
@@ -309,13 +242,10 @@ export function EntryCandidatesDrawer({
   const data = query.data;
   const items = data?.items ?? [];
   const missing = data?.missing_outbound ?? [];
-  const computedMode = data?.mode ?? entry.mode;
   const qualityState = data?.quality_state;
   const qualityUpdatedAt = data?.quality_updated_at ?? null;
   const viewSource = data?.view_source;
-  const showServices =
-    computedMode !== 'specify' &&
-    items.some((row) => (row.services ?? []).length > 0);
+  const showServices = items.some((row) => (row.services ?? []).length > 0);
   const failoverPreview = data?.failover_preview ?? null;
   const errorDetail = apiErrorDetail(query.error);
   // A 503 quality_unavailable means the server refused to compute candidates.
@@ -333,9 +263,7 @@ export function EntryCandidatesDrawer({
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className={`absolute inset-y-0 right-0 z-10 flex w-full flex-col border-l border-border bg-surface shadow-xl ${
-          computedMode === 'specify' ? 'max-w-2xl' : 'max-w-xl'
-        }`}
+        className="absolute inset-y-0 right-0 z-10 flex w-full max-w-2xl flex-col border-l border-border bg-surface shadow-xl"
       >
         <header className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
           <div className="min-w-0">
@@ -343,7 +271,7 @@ export function EntryCandidatesDrawer({
               候选节点 · {entry.name}
             </h2>
             <p className="mt-1 truncate font-mono text-xs text-text-muted">
-              {entry.listen_host}:{entry.port} · 模式 {computedMode}
+              {entry.listen_host}:{entry.port}
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-2">
@@ -362,7 +290,7 @@ export function EntryCandidatesDrawer({
 
         <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
           <p className="text-xs text-text-muted">
-            候选在服务端按请求现算（过滤 ∧ 健康 ∧ 引擎现有出站；specify 定制端口还按必需服务、延迟与质量门槛筛出合格落地池），不缓存、不定时刷新；这里显示的是本次计算的结果。
+            候选在服务端按请求现算（过滤 ∧ 健康 ∧ 引擎现有出站；所有端口都按必需服务、延迟与质量门槛筛出节点池），不缓存、不定时刷新；这里显示的是本次计算的结果。
           </p>
 
           {query.isPending ? (
@@ -460,7 +388,7 @@ export function EntryCandidatesDrawer({
                 </span>
               </div>
 
-              {!data.engine_checked && (computedMode === 'random' || computedMode === 'sticky') ? (
+              {!data.engine_checked ? (
                 <p className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning">
                   运行时的出站视图不可用：下面的列表只按过滤条件与健康状态计算，拨号时还可能被引擎拒掉。
                 </p>
@@ -475,139 +403,65 @@ export function EntryCandidatesDrawer({
                 </p>
               ) : null}
 
-              {computedMode === 'random' || computedMode === 'sticky' ? (
-                items.length === 0 ? (
-                  <p className="rounded-md border border-border bg-surface-muted px-3 py-2 text-sm text-text-muted">
-                    当前没有可用候选：可能节点都还没测过速、都超过延迟上限、被国家或 IP 版本条件排除，或全部落在上面那批「未进引擎」里。
-                  </p>
-                ) : (
-                  <div className="overflow-x-auto rounded-md border border-border">
-                    <table
-                      className="w-full border-collapse text-left text-sm"
-                      aria-label="当前候选节点"
-                    >
-                      <thead className="bg-surface-muted text-xs uppercase text-text-muted">
-                        <tr>
-                          <th scope="col" className="px-3 py-2 font-medium">
-                            延迟
-                          </th>
-                          <th scope="col" className="px-3 py-2 font-medium">
-                            节点
-                          </th>
-                          <th scope="col" className="px-3 py-2 font-medium">
-                            国家
-                          </th>
-                          <th scope="col" className="px-3 py-2 font-medium">
-                            出口 IP
-                          </th>
-                          <th scope="col" className="px-3 py-2 font-medium">
-                            质量
-                          </th>
-                          <th scope="col" className="px-3 py-2 font-medium">
-                            协议
-                          </th>
-                          <th scope="col" className="px-3 py-2 font-medium">
-                            健康
-                          </th>
-                          {showServices ? (
-                            <th scope="col" className="px-3 py-2 font-medium">
-                              服务检测
-                            </th>
-                          ) : null}
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-border">
-                        {items.map((row) => (
-                          <CandidateRow
-                            key={row.node_key}
-                            row={row}
-                            qualityState={qualityState ?? 'ok'}
-                            showServices={showServices}
-                          />
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )
-              ) : null}
-
-              {computedMode === 'specify' ? (
-                <>
-                  <p className="rounded-md border border-border bg-surface-muted px-3 py-2 text-sm text-text-muted">
-                    specify 模式：下面是按该端口过滤条件、必需服务、延迟与质量门槛筛出的合格落地池，也是自动换绑的候选来源；每个账号仍按自己的当前绑定拨号。
-                  </p>
-                  {items.length === 0 ? (
-                    <p className="rounded-md border border-border bg-surface-muted px-3 py-2 text-sm text-text-muted">
-                      当前没有合格落地候选：可能节点都还没测出有效路径、超过延迟上限、必需服务未通过或证据过期、被国家 / 出口 IP 版本 / 质量条件排除，或全部落在上面那批「未进引擎」里。
-                    </p>
-                  ) : (
-                    <div className="overflow-x-auto rounded-md border border-border">
-                      <table
-                        className="w-full border-collapse text-left text-sm"
-                        aria-label="指定端口候选池"
-                      >
-                        <thead className="bg-surface-muted text-xs uppercase text-text-muted">
-                          <tr>
-                            <th scope="col" className="px-3 py-2 font-medium">
-                              排序
-                            </th>
-                            <th scope="col" className="px-3 py-2 font-medium">
-                              生效延迟
-                            </th>
-                            <th scope="col" className="px-3 py-2 font-medium">
-                              节点
-                            </th>
-                            <th scope="col" className="px-3 py-2 font-medium">
-                              国家
-                            </th>
-                            <th scope="col" className="px-3 py-2 font-medium">
-                              出口 IP
-                            </th>
-                            <th scope="col" className="px-3 py-2 font-medium">
-                              质量
-                            </th>
-                            <th scope="col" className="px-3 py-2 font-medium">
-                              占用
-                            </th>
-                            <th scope="col" className="px-3 py-2 font-medium">
-                              服务检测
-                            </th>
-                            <th scope="col" className="px-3 py-2 font-medium">
-                              状态
-                            </th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-border">
-                          {items.map((row, index) => (
-                            <SpecifyCandidateRow
-                              key={row.node_key}
-                              row={row}
-                              index={index}
-                              qualityState={qualityState ?? 'ok'}
-                            />
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                  {failoverPreview ? (
-                    <FailoverPreviewBlock preview={failoverPreview} />
-                  ) : (
-                    <p className="rounded-md border border-border bg-surface-muted px-3 py-2 text-sm text-text-muted">
-                      {entry.failover
-                        ? '自动换绑已启用，但本次未返回账号影响预览。'
-                        : '该端口未启用自动换绑：specify 账号严格固定。开启自动换绑后，这里会显示开启后的预计影响。'}
-                    </p>
-                  )}
-                </>
-              ) : null}
-
-              {computedMode === 'chain' ? (
+              {items.length === 0 ? (
                 <p className="rounded-md border border-border bg-surface-muted px-3 py-2 text-sm text-text-muted">
-                  chain 模式由链路
-                  {entry.chain_id != null ? ` #${entry.chain_id} ` : ' '}
-                  决定出口；节点候选请看链路的候选列表（链路页）。
+                  当前没有可用候选：可能节点都还没测出有效路径、超过延迟上限、必需服务未通过或证据过期、被国家 / 出口 IP 版本 / 质量条件排除，或全部落在上面那批「未进引擎」里。
                 </p>
+              ) : (
+                <div className="overflow-x-auto rounded-md border border-border">
+                  <table
+                    className="w-full border-collapse text-left text-sm"
+                    aria-label="候选节点池"
+                  >
+                    <thead className="bg-surface-muted text-xs uppercase text-text-muted">
+                      <tr>
+                        <th scope="col" className="px-3 py-2 font-medium">
+                          延迟
+                        </th>
+                        <th scope="col" className="px-3 py-2 font-medium">
+                          节点
+                        </th>
+                        <th scope="col" className="px-3 py-2 font-medium">
+                          国家
+                        </th>
+                        <th scope="col" className="px-3 py-2 font-medium">
+                          出口 IP
+                        </th>
+                        <th scope="col" className="px-3 py-2 font-medium">
+                          质量
+                        </th>
+                        <th scope="col" className="px-3 py-2 font-medium">
+                          占用
+                        </th>
+                        {showServices ? (
+                          <th scope="col" className="px-3 py-2 font-medium">
+                            服务检测
+                          </th>
+                        ) : null}
+                        <th scope="col" className="px-3 py-2 font-medium">
+                          协议
+                        </th>
+                        <th scope="col" className="px-3 py-2 font-medium">
+                          健康
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border">
+                      {items.map((row) => (
+                        <CandidateRow
+                          key={row.node_key}
+                          row={row}
+                          qualityState={qualityState ?? 'ok'}
+                          showServices={showServices}
+                        />
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {failoverPreview ? (
+                <FailoverPreviewBlock preview={failoverPreview} />
               ) : null}
             </>
           ) : null}

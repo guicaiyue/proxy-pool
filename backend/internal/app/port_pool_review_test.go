@@ -42,24 +42,37 @@ func TestPortPoolServiceCountryNormalization(t *testing.T) {
 	}
 }
 
-// TestPortPoolRetestAllCustomModes covers cold start, the pre-expiry refresh
-// window and real expiry for every custom port mode that can require services.
-func TestPortPoolRetestAllCustomModes(t *testing.T) {
-	for _, mode := range []domain.EntryMode{domain.EntryModeSpecify, domain.EntryModeRandom, domain.EntryModeSticky} {
-		t.Run(string(mode), func(t *testing.T) {
+// portPoolPortCases are the port shapes that can require service evidence now
+// that entry modes are gone: a failover-enabled port, a plain port, and the
+// permanent system ports (which participate in retests in the new model).
+var portPoolPortCases = []struct {
+	name  string
+	apply func(*domain.Entry)
+}{
+	{name: "failover", apply: func(*domain.Entry) {}},
+	{name: "no-failover", apply: func(e *domain.Entry) { e.Failover = nil }},
+	{name: "system-failover", apply: func(e *domain.Entry) { e.SystemSlot = domain.SystemSlotJapan }},
+	{
+		name: "system-no-failover",
+		apply: func(e *domain.Entry) {
+			e.SystemSlot = domain.SystemSlotJapan
+			e.Failover = nil
+		},
+	},
+}
+
+// TestPortPoolRetestAllPorts covers cold start, the pre-expiry refresh window
+// and real expiry for every port shape that can require services.
+func TestPortPoolRetestAllPorts(t *testing.T) {
+	for _, tc := range portPoolPortCases {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			entry := failoverEntryWithLimit(1500)
 			entry.Filter.RequiredServices = []string{"openai"}
 			entry.Filter.Countries = []string{"jp"}
 			fx := newFailoverFixture(t, entry, []domain.Account{failoverAccount(1, "u", "nk_a")}, nil)
 			e := &fx.store.entries[0]
-			e.Mode = mode
-			if mode != domain.EntryModeSpecify {
-				e.Failover = nil
-			}
-			if mode == domain.EntryModeRandom {
-				e.Strategy = domain.StrategyRotate
-			}
+			tc.apply(e)
 			if err := e.Validate(); err != nil {
 				t.Fatal(err)
 			}
@@ -132,23 +145,17 @@ func TestPortPoolRetestAllCustomModes(t *testing.T) {
 	}
 }
 
-// TestPortPoolRetestSkipsWithoutRequiredServices makes sure the broader mode
+// TestPortPoolRetestSkipsWithoutRequiredServices makes sure the broader port
 // coverage does not add background probes for ports that require no services.
 func TestPortPoolRetestSkipsWithoutRequiredServices(t *testing.T) {
-	for _, mode := range []domain.EntryMode{domain.EntryModeSpecify, domain.EntryModeRandom, domain.EntryModeSticky} {
-		t.Run(string(mode), func(t *testing.T) {
+	for _, tc := range portPoolPortCases {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			entry := failoverEntryWithLimit(1500)
 			entry.Filter.Countries = []string{"jp"}
 			fx := newFailoverFixture(t, entry, []domain.Account{failoverAccount(1, "u", "nk_a")}, nil)
 			e := &fx.store.entries[0]
-			e.Mode = mode
-			if mode != domain.EntryModeSpecify {
-				e.Failover = nil
-			}
-			if mode == domain.EntryModeRandom {
-				e.Strategy = domain.StrategyRotate
-			}
+			tc.apply(e)
 			if err := e.Validate(); err != nil {
 				t.Fatal(err)
 			}

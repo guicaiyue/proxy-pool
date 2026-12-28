@@ -840,11 +840,10 @@ describe('NodeAccessSection reason_code labels', () => {
 });
 
 describe('NodeAccessSection measure action', () => {
-  it('submits a measure operation, polls it and refreshes access, status/list and candidate views', async () => {
+  it('submits a measure operation, polls it and refreshes access, status/list and entry candidate views', async () => {
     let accessCalls = 0;
     let statusCalls = 0;
     let listCalls = 0;
-    let chainCandidateCalls = 0;
     let portCandidateCalls = 0;
     let postedKey: string | null = null;
     let idempotencyHeader: string | null = null;
@@ -919,13 +918,6 @@ describe('NodeAccessSection measure action', () => {
         },
       });
       useQuery({
-        queryKey: ['nodes', 'chain-candidates', 9],
-        queryFn: async () => {
-          chainCandidateCalls += 1;
-          return null;
-        },
-      });
-      useQuery({
         queryKey: ['ports', 'entry-candidates', 'specify', 1],
         queryFn: async () => {
           portCandidateCalls += 1;
@@ -946,7 +938,6 @@ describe('NodeAccessSection measure action', () => {
     await waitFor(() => {
       expect(listCalls).toBe(1);
       expect(statusCalls).toBe(1);
-      expect(chainCandidateCalls).toBe(1);
       expect(portCandidateCalls).toBe(1);
     });
 
@@ -964,7 +955,6 @@ describe('NodeAccessSection measure action', () => {
       expect(accessCalls).toBe(2);
       expect(statusCalls).toBe(2);
       expect(listCalls).toBe(2);
-      expect(chainCandidateCalls).toBe(2);
       expect(portCandidateCalls).toBe(2);
     });
   });

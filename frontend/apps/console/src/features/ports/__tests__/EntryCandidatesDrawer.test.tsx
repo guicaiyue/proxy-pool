@@ -27,12 +27,10 @@ function makeEntry(overrides: Partial<Entry> = {}): Entry {
     listen_host: '127.0.0.1',
     port: 20000,
     enabled: true,
-    mode: 'random',
     strategy: 'least_conn',
     filter: EMPTY_FILTER,
     system_slot: '',
     category_id: null,
-    chain_id: null,
     listener: { state: 'running', error: '', since: null },
     revision: 'rev-1',
     created_at: '2026-12-21T00:00:00Z',
@@ -47,7 +45,6 @@ function makeCandidates(
   const items = overrides.items ?? [];
   return {
     entry_id: 1,
-    mode: 'random',
     items,
     missing_outbound: [],
     engine_checked: true,
@@ -295,7 +292,9 @@ describe('EntryCandidatesDrawer', () => {
     // Tiers do not gate this entry, so the quality column is a plain dash.
     const row = screen.getByRole('row', { name: /Fast 01/ });
     expect(within(row).queryByText('未评')).not.toBeInTheDocument();
-    expect(within(row).getByText('—')).toBeInTheDocument();
+    // Quality not applicable and no bound account on the exit both render a
+    // plain dash.
+    expect(within(row).getAllByText('—')).toHaveLength(2);
   });
 
   it('shows an explicit quality_unavailable error instead of an empty candidate list', async () => {
@@ -331,15 +330,6 @@ describe('EntryCandidatesDrawer', () => {
     expect(screen.queryByText(/当前候选/)).not.toBeInTheDocument();
     expect(screen.queryByText(/当前没有可用候选/)).not.toBeInTheDocument();
     expect(screen.queryByRole('table')).not.toBeInTheDocument();
-  });
-
-  it('explains chain entries instead of listing filter matches', async () => {
-    serveCandidates(makeCandidates({ mode: 'chain' }));
-    await renderDrawer(makeEntry({ mode: 'chain', chain_id: 7 }));
-    expect(
-      await screen.findByText(/chain 模式由链路/),
-    ).toBeInTheDocument();
-    expect(screen.getByText(/#7/)).toBeInTheDocument();
   });
 
   it('shows exit, occupancy and service evidence in random candidates', async () => {
@@ -393,10 +383,9 @@ describe('EntryCandidatesDrawer', () => {
     expect(within(row).getByText('Gemini 出口变更')).toBeInTheDocument();
   });
 
-  it('shows the specify landing pool with exit, occupancy and service evidence', async () => {
+  it('shows the node pool with exit, occupancy and service evidence', async () => {
     serveCandidates(
       makeCandidates({
-        mode: 'specify',
         candidate_count: 2,
         known_exit_count: 1,
         unknown_exit_count: 1,
@@ -478,17 +467,15 @@ describe('EntryCandidatesDrawer', () => {
         },
       }),
     );
-    await renderDrawer(makeEntry({ mode: 'specify' }));
+    await renderDrawer(makeEntry());
 
     expect(
       await screen.findByText(
         '2 个候选节点 · 1 个已知独立出口 · 1 个出口待确认',
       ),
     ).toBeInTheDocument();
-    const table = screen.getByRole('table', { name: '指定端口候选池' });
+    const table = screen.getByRole('table', { name: '候选节点池' });
     const fastRow = within(table).getByRole('row', { name: /Fast 01/ });
-    expect(within(fastRow).getByText('#1')).toBeInTheDocument();
-    expect(within(fastRow).getByText('合格')).toBeInTheDocument();
     expect(within(fastRow).getByText('120 ms')).toBeInTheDocument();
     expect(within(fastRow).getByText('203.0.113.10')).toBeInTheDocument();
     expect(within(fastRow).getByText('2 个账号占用')).toBeInTheDocument();
@@ -497,7 +484,7 @@ describe('EntryCandidatesDrawer', () => {
     expect(within(fastRow).getByText('来源缺失')).toBeInTheDocument();
 
     const midRow = within(table).getByRole('row', { name: /Mid 01/ });
-    expect(within(midRow).getByText('延迟未知')).toBeInTheDocument();
+    expect(within(midRow).getByText('未测速')).toBeInTheDocument();
     expect(within(midRow).getByText('待确认')).toBeInTheDocument();
     expect(within(midRow).getByText('0 个账号占用')).toBeInTheDocument();
     expect(within(midRow).getByText('未检测')).toBeInTheDocument();
@@ -509,7 +496,7 @@ describe('EntryCandidatesDrawer', () => {
       ),
     ).toBeInTheDocument();
     expect(
-      screen.getByText(/当前未启用自动换绑：specify 账号仍严格固定/),
+      screen.getByText(/当前未启用自动换绑：指定了节点的账号仍严格固定/),
     ).toBeInTheDocument();
     expect(screen.getByText('alice')).toBeInTheDocument();
     expect(
@@ -523,7 +510,6 @@ describe('EntryCandidatesDrawer', () => {
   it('shows current statuses when failover is enabled', async () => {
     serveCandidates(
       makeCandidates({
-        mode: 'specify',
         candidate_count: 0,
         items: [],
         failover_preview: {
@@ -557,7 +543,7 @@ describe('EntryCandidatesDrawer', () => {
         },
       }),
     );
-    await renderDrawer(makeEntry({ mode: 'specify' }));
+    await renderDrawer(makeEntry());
 
     expect(
       await screen.findByText(
@@ -568,14 +554,13 @@ describe('EntryCandidatesDrawer', () => {
     expect(screen.getByText('超限等待替补')).toBeInTheDocument();
     expect(screen.getByText('保持')).toBeInTheDocument();
     expect(
-      screen.getByText(/当前没有合格落地候选/),
+      screen.getByText(/当前没有可用候选/),
     ).toBeInTheDocument();
   });
 
-  it('shows eligible/to-explore/over-limit counts and per-candidate path type for specify candidates', async () => {
+  it('shows eligible/to-explore/over-limit counts and per-candidate path type', async () => {
     serveCandidates(
       makeCandidates({
-        mode: 'specify',
         candidate_count: 2,
         known_exit_count: 1,
         unknown_exit_count: 1,
@@ -612,7 +597,7 @@ describe('EntryCandidatesDrawer', () => {
         ],
       }),
     );
-    await renderDrawer(makeEntry({ mode: 'specify' }));
+    await renderDrawer(makeEntry());
 
     expect(await screen.findByTestId('candidates-eligible-count')).toHaveTextContent(
       '合格基础 5 个',

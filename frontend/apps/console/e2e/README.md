@@ -43,9 +43,8 @@ export E2E_CHROME_PATH=/usr/bin/google-chrome-stable
 | --- | --- | --- |
 | `auth.spec.ts` | both | unauthenticated `/` → `/login`; invalid token → 401 problem; valid token → overview |
 | `overview.spec.ts` | mock | merged overview status/readiness/engine/counts + snapshot listener summary |
-| `nodes.spec.ts` | mock | node list, `unknown` shows 未测速, quality tier badges/filter/sort (T1/T2/T3 + 未评估 degradation), detail drawer + profile fetch + 链路优化 section (list/empty deep link/unavailable banner) |
-| `ports.spec.ts` | mock | create entry, account reveal (single fetch), enable/disable toggle, quick-create prefill from chain row, mode-grouped chain select + node landing label, specify account chain target grouping |
-| `chains.spec.ts` | mock | three mode tabs + `?mode=` deep links, create auto chain, create node chain (landing required/searchable/disabled, transit-only filter, hop/candidate limits, immutable landing on edit), candidate drawer (fixed landing highlight, unmeasured/stale/skipped, refresh endpoint, probe-all Operation, sparkline), edit If-Match + 412 conflict |
+| `nodes.spec.ts` | mock | node list, `unknown` shows 未测速, quality tier badges/filter/sort (T1/T2/T3 + 未评估 degradation), detail drawer + profile fetch + 自动路径优化 section (current path/direct/gain, unmeasured/unavailable reasons) |
+| `ports.spec.ts` | mock | create entry (strategy/filter/failover), account reveal (single fetch), enable/disable toggle, node-bound account form (no chain entry), candidate drawer (node pool, service evidence, failover preview), auto-assign |
 | `sources.spec.ts` | mock | refresh 202 → operation progress → done; suspect run hint + approve |
 | `settings.spec.ts` | mock | save with If-Match, 412 conflict, reload |
 | `real-backend.spec.ts` | real | `/readyz`, `/api/v1/status`, admin login → overview |
@@ -56,12 +55,10 @@ export E2E_CHROME_PATH=/usr/bin/google-chrome-stable
 `support/fixtures.ts` builds schema-typed fixtures from
 `@proxy-pool/api-client/schema`; `support/mock-api.ts` is a small stateful
 in-memory API (auth, nodes with quality tier fields, entries/accounts,
-fixed/auto/node chains with candidate refresh/probe, sources/runs, settings,
-operations). It validates the bearer token and `If-Match` revisions, filters
-chains by `mode`/`landing_node_key`, enforces node-chain landing immutability
-and candidate limits, and returns RFC 9457 `application/problem+json` for
-errors, so missing auth or stale revisions fail tests instead of passing
-silently.
+managed node-access chains in the snapshot, sources/runs, settings,
+operations). It validates the bearer token and `If-Match` revisions and
+returns RFC 9457 `application/problem+json` for errors, so missing auth or
+stale revisions fail tests instead of passing silently.
 
 Operations returned by `POST` as `202` move `queued → running → succeeded` on
 successive `GET /api/v1/operations/{id}` polls (1s apart in the UI), which is

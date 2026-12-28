@@ -28,7 +28,7 @@ func TestEntrySystemSlotIsPersistedUniqueAndAdopted(t *testing.T) {
 
 	base := domain.Entry{
 		Name: "hk", ListenHost: "127.0.0.1", Port: 20001, Enabled: true,
-		Mode: domain.EntryModeRandom, Strategy: domain.StrategyLeastConn,
+		Strategy:   domain.StrategyLeastConn,
 		CategoryID: &systemID, SystemSlot: domain.SystemSlotHongKong,
 		Listener: domain.ListenerStatus{State: domain.ListenerStopped},
 	}

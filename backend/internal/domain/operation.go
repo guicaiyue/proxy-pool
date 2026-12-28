@@ -70,7 +70,6 @@ const (
 	EventOperationUpdated    = "operation.updated"
 	EventProbeSweepFinished  = "probe.sweep_finished"
 	EventSettingsChanged     = "settings.changed"
-	EventChainAutoSwitched   = "chain.auto_switched"
 	EventChainNodeSwitched   = "chain.node_switched"
 	// EventNodeAccessMeasured is published after a managed node-access chain's
 	// probe round wrote candidate health, so candidate views and account

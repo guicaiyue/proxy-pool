@@ -759,17 +759,19 @@ func sortNodeKeys(keys []domain.NodeKey) {
 type nodeRefs struct {
 	entries  []int64
 	accounts []int64
-	chains   []int64
 }
 
 func (r nodeRefs) any() bool {
-	return len(r.entries) > 0 || len(r.accounts) > 0 || len(r.chains) > 0
+	return len(r.entries) > 0 || len(r.accounts) > 0
 }
 
 func (s *Store) nodeReferences(ctx context.Context, key domain.NodeKey) (nodeRefs, error) {
 	var refs nodeRefs
 	// Entries reference nodes only through filters (not hard per-node refs),
-	// so only accounts (specify targets) and chain hops are hard references.
+	// so only accounts (specify node targets) are hard references. Managed
+	// node-access chains never pin a node in the catalog: a node that a source
+	// stops providing can disappear and the managed chain is cleaned up or its
+	// candidates pruned on the next refresh.
 	rows, err := s.r.QueryContext(ctx, `SELECT id FROM accounts WHERE target_kind = 'node' AND target_node_key = ?`, string(key))
 	if err != nil {
 		return refs, mapDBErr(err)
@@ -781,43 +783,6 @@ func (s *Store) nodeReferences(ctx context.Context, key domain.NodeKey) (nodeRef
 			return refs, mapDBErr(err)
 		}
 		refs.accounts = append(refs.accounts, id)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return refs, mapDBErr(err)
-	}
-	_ = rows.Close()
-	// Managed node-access chains are maintained on demand for ordinary landing
-	// nodes; they never pin a node in the catalog. Only explicit chains protect
-	// their hops/landing from source-refresh deletion, so a node that a source
-	// stops providing can disappear and the managed chain is then cleaned up
-	// (missing landing) or its candidates are pruned on the next refresh.
-	rows, err = s.r.QueryContext(ctx, `SELECT id, hops, landing_node_key FROM chains WHERE managed = 0`)
-	if err != nil {
-		return refs, mapDBErr(err)
-	}
-	for rows.Next() {
-		var id int64
-		var hopsRaw, landingRaw string
-		if err := rows.Scan(&id, &hopsRaw, &landingRaw); err != nil {
-			_ = rows.Close()
-			return refs, mapDBErr(err)
-		}
-		var hops []domain.NodeKey
-		hit := domain.NodeKey(landingRaw) == key
-		if !hit && strings.TrimSpace(hopsRaw) != "" {
-			if err := json.Unmarshal([]byte(hopsRaw), &hops); err == nil {
-				for _, h := range hops {
-					if h == key {
-						hit = true
-						break
-					}
-				}
-			}
-		}
-		if hit {
-			refs.chains = append(refs.chains, id)
-		}
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()

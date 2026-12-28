@@ -12,8 +12,8 @@ func TestChainModeNodeValid(t *testing.T) {
 	if !ChainModeNode.Valid() || ChainModeNode != "node" {
 		t.Fatalf("ChainModeNode = %q valid=%v", ChainModeNode, ChainModeNode.Valid())
 	}
-	if !ChainModeFixed.Valid() || !ChainModeAuto.Valid() {
-		t.Fatal("fixed/auto modes must remain valid")
+	if ChainMode("fixed").Valid() || ChainMode("auto").Valid() {
+		t.Fatal("fixed/auto modes must no longer be valid")
 	}
 	if ChainMode("bogus").Valid() {
 		t.Fatal("bogus mode accepted")
@@ -28,19 +28,6 @@ func TestNodeChainNormalizeAndValidate(t *testing.T) {
 	if ch.LandingNodeKey != "nk_land" {
 		t.Fatalf("landing = %q, want trimmed", ch.LandingNodeKey)
 	}
-	// Fixed/auto ignore landing.
-	fixed := Chain{Name: "f", Hops: []NodeKey{"nk_a"}, LandingNodeKey: "nk_land"}.Normalize()
-	if fixed.LandingNodeKey != "" {
-		t.Fatalf("fixed landing = %q, want empty", fixed.LandingNodeKey)
-	}
-	if err := (Chain{Name: "f", Hops: []NodeKey{"nk_a"}}).Validate(); err != nil {
-		t.Fatalf("fixed validate: %v", err)
-	}
-	auto := Chain{Name: "a", Mode: ChainModeAuto, CandidateLimit: 32}
-	if err := auto.Validate(); err != nil {
-		t.Fatalf("auto validate with limit 32: %v", err)
-	}
-
 	cases := []struct {
 		name string
 		mut  func(*Chain)
@@ -148,7 +135,7 @@ func TestNodeTier(t *testing.T) {
 	}
 }
 
-func TestSelectNodeChainCandidateFixedLanding(t *testing.T) {
+func TestSelectNodeAccessCandidateFixedLanding(t *testing.T) {
 	routes := []NodeRoute{
 		{Key: "nk_land"},
 		{Key: "nk_a"},
@@ -174,7 +161,7 @@ func TestSelectNodeChainCandidateFixedLanding(t *testing.T) {
 		ph[c.PathKey] = c.Health
 	}
 	now := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
-	chosen, ok := SelectNodeChainCandidate(cands, ph, routes, health, "nk_land", NodeChainSelection{}, now, 50, 0)
+	chosen, ok := SelectNodeAccessCandidate(cands, ph, routes, health, "nk_land", NodeChainSelection{}, now, 50, 0)
 	if !ok || chosen.PathKey != "pa" {
 		t.Fatalf("chosen = %+v ok=%v, want pa", chosen, ok)
 	}
@@ -182,24 +169,25 @@ func TestSelectNodeChainCandidateFixedLanding(t *testing.T) {
 	// Current pa within dwell is kept even though pb is faster.
 	cands[1].Health.EWMAms = 10
 	ph["pb"] = cands[1].Health
-	chosen, ok = SelectNodeChainCandidate(cands, ph, routes, health, "nk_land", NodeChainSelection{PathKey: "pa", Since: now.Add(-30 * time.Second)}, now, 50, 0)
+	chosen, ok = SelectNodeAccessCandidate(cands, ph, routes, health, "nk_land", NodeChainSelection{PathKey: "pa", Since: now.Add(-30 * time.Second)}, now, 50, 0)
 	if !ok || chosen.PathKey != "pa" {
 		t.Fatalf("dwell chosen = %+v ok=%v, want pa", chosen, ok)
 	}
 	// After dwell, with tolerance 50 and best 10 vs current 100, pb wins.
-	chosen, ok = SelectNodeChainCandidate(cands, ph, routes, health, "nk_land", NodeChainSelection{PathKey: "pa", Since: now.Add(-5 * time.Minute)}, now, 50, 0)
+	chosen, ok = SelectNodeAccessCandidate(cands, ph, routes, health, "nk_land", NodeChainSelection{PathKey: "pa", Since: now.Add(-5 * time.Minute)}, now, 50, 0)
 	if !ok || chosen.PathKey != "pb" {
 		t.Fatalf("post-dwell chosen = %+v ok=%v, want pb", chosen, ok)
 	}
-	// Landing down makes the chain unavailable even with healthy candidates.
+	// Landing down without a fresh end-to-end sample makes the chain
+	// unavailable even with healthy candidates.
 	health["nk_land"] = Health{State: HealthDown}
-	if _, ok := SelectNodeChainCandidate(cands, ph, routes, health, "nk_land", NodeChainSelection{}, now, 50, 0); ok {
-		t.Fatal("landing down should have no selection")
+	if _, ok := SelectNodeAccessCandidate(cands, ph, routes, health, "nk_land", NodeChainSelection{}, now, 50, 0); ok {
+		t.Fatal("landing down without fresh sample should have no selection")
 	}
 	// Landing disabled makes the chain unavailable.
 	health["nk_land"] = Health{State: HealthHealthy}
 	routes[0].Disabled = true
-	if _, ok := SelectNodeChainCandidate(cands, ph, routes, health, "nk_land", NodeChainSelection{}, now, 50, 0); ok {
+	if _, ok := SelectNodeAccessCandidate(cands, ph, routes, health, "nk_land", NodeChainSelection{}, now, 50, 0); ok {
 		t.Fatal("landing disabled should have no selection")
 	}
 }

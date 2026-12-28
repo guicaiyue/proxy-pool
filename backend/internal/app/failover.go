@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -311,7 +312,7 @@ func (s *FailoverService) buildPoolSnapshot(ctx context.Context, entry domain.En
 		snap.byKey[cfg.Key] = obs
 	}
 	for _, acc := range accounts {
-		if !acc.Enabled || acc.Target == nil || acc.Target.Kind != domain.TargetKindNode || acc.Target.NodeKey == "" {
+		if !acc.Enabled || acc.Target == nil || acc.Target.NodeKey == "" {
 			continue
 		}
 		group := s.exitGroupOf(snap, acc.Target.NodeKey)
@@ -368,7 +369,7 @@ func snapshotOptions(entry domain.Entry, others map[string]int) domain.PoolOptio
 // binding removed (when it is enabled and currently node-bound).
 func othersForAccount(snap poolSnapshot, acc domain.Account) map[string]int {
 	occ := cloneOccupancy(snap.occupancy)
-	if acc.Enabled && acc.Target != nil && acc.Target.Kind == domain.TargetKindNode && acc.Target.NodeKey != "" {
+	if acc.Enabled && acc.Target != nil && acc.Target.NodeKey != "" {
 		group, _ := domain.ExitGroup(snap.byKey[acc.Target.NodeKey].Route.ExitIP, acc.Target.NodeKey)
 		if occ[group] > 0 {
 			occ[group]--
@@ -381,14 +382,14 @@ func othersForAccount(snap poolSnapshot, acc domain.Account) map[string]int {
 // occupancy map (which must already exclude this account).
 func evaluateAccount(snap poolSnapshot, acc domain.Account, others map[string]int) domain.PoolEvaluation {
 	key := domain.NodeKey("")
-	if acc.Target != nil && acc.Target.Kind == domain.TargetKindNode {
+	if acc.Target != nil {
 		key = acc.Target.NodeKey
 	}
 	return domain.EvaluateBinding(key, snap.observations, snapshotOptions(snap.entry, others))
 }
 
 func applySimulatedSwitch(occ map[string]int, snap poolSnapshot, acc domain.Account, cand domain.PoolCandidate) {
-	if acc.Target != nil && acc.Target.Kind == domain.TargetKindNode {
+	if acc.Target != nil {
 		oldKey := acc.Target.NodeKey
 		oldGroup := ""
 		if obs, ok := snap.byKey[oldKey]; ok {
@@ -488,7 +489,7 @@ func (s *FailoverService) previewAccounts(snap poolSnapshot) *EntryFailoverPrevi
 	accounts := append([]domain.Account(nil), snap.accounts...)
 	sort.Slice(accounts, func(i, j int) bool { return accounts[i].ID < accounts[j].ID })
 	for _, acc := range accounts {
-		if !acc.Enabled || acc.Target == nil || acc.Target.Kind != domain.TargetKindNode {
+		if !acc.Enabled || acc.Target == nil {
 			continue
 		}
 		others := cloneOccupancy(occ)
@@ -528,15 +529,15 @@ func (s *FailoverService) previewAccounts(snap poolSnapshot) *EntryFailoverPrevi
 	return prev
 }
 
-// DecorateAccounts attaches the server-computed failover view to accounts of a
-// specify port. Non-specify entries and system ports leave Failover nil.
+// DecorateAccounts attaches the server-computed failover view to node-bound
+// accounts of any port. Accounts without a target leave Failover nil.
 func (s *FailoverService) DecorateAccounts(ctx context.Context, entry domain.Entry, accounts []domain.Account) {
-	if s == nil || entry.Mode != domain.EntryModeSpecify || entry.SystemSlot != "" {
+	if s == nil {
 		return
 	}
 	hasNode := false
 	for _, acc := range accounts {
-		if acc.Target != nil && acc.Target.Kind == domain.TargetKindNode {
+		if acc.Target != nil {
 			hasNode = true
 			break
 		}
@@ -564,7 +565,7 @@ func (s *FailoverService) DecorateAccounts(ctx context.Context, entry domain.Ent
 	now := s.clock.Now()
 	for i := range accounts {
 		acc := &accounts[i]
-		if acc.Target == nil || acc.Target.Kind != domain.TargetKindNode {
+		if acc.Target == nil {
 			continue
 		}
 		key := acc.Target.NodeKey
@@ -663,9 +664,6 @@ func (s *FailoverService) AutoPickTarget(ctx context.Context, entryID, excludeAc
 // creation/update. Callers must hold the entry allocation lock and pass the
 // entry/accounts read inside that lock.
 func (s *FailoverService) autoPickTarget(ctx context.Context, entry domain.Entry, accounts []domain.Account, excludeAccountID int64) (domain.NodeKey, error) {
-	if entry.Mode != domain.EntryModeSpecify || entry.SystemSlot != "" {
-		return "", ValidationErrorf("auto_assign", "auto_assign is only available for custom specify ports")
-	}
 	ranked, err := s.rankEntryCandidates(ctx, entry, accounts, excludeAccountID)
 	if err != nil {
 		return "", err
@@ -692,7 +690,7 @@ func (s *FailoverService) rankEntryCandidates(ctx context.Context, entry domain.
 	occ := cloneOccupancy(snap.occupancy)
 	if excludeAccountID > 0 {
 		for _, acc := range accounts {
-			if acc.ID == excludeAccountID && acc.Enabled && acc.Target != nil && acc.Target.Kind == domain.TargetKindNode {
+			if acc.ID == excludeAccountID && acc.Enabled && acc.Target != nil {
 				group := s.exitGroupOf(snap, acc.Target.NodeKey)
 				if occ[group] > 0 {
 					occ[group]--
@@ -712,11 +710,14 @@ func (s *FailoverService) rankEntryCandidates(ctx context.Context, entry domain.
 }
 
 // admitNodeTarget applies the port's candidate admission rules to a manually
-// selected node. Occupancy is not an admission condition: users may still bind
+// selected node. Without a failover policy the rule is exactly the one behind
+// the candidate list, so a listed node can be saved; a node without a source is
+// listed (anonymous traffic may still use it) but cannot be newly bound. With a
+// policy the binding must also pass the allocator's admission. Occupancy is not an admission condition: users may still bind
 // several accounts to the same exit; it only affects ranking.
 func (s *FailoverService) admitNodeTarget(ctx context.Context, entry domain.Entry, accounts []domain.Account, key domain.NodeKey) error {
-	if entry.Mode != domain.EntryModeSpecify || entry.SystemSlot != "" {
-		return nil
+	if entry.Failover == nil {
+		return s.admitListedTarget(ctx, entry, key)
 	}
 	ranked, err := s.rankEntryCandidates(ctx, entry, accounts, 0)
 	if err != nil {
@@ -724,6 +725,24 @@ func (s *FailoverService) admitNodeTarget(ctx context.Context, entry domain.Entr
 	}
 	for _, cand := range ranked {
 		if cand.Obs.Key == key {
+			return nil
+		}
+	}
+	return ValidationErrorf("target", "target node %q is not admitted by this port's candidate pool", key)
+}
+
+func (s *FailoverService) admitListedTarget(ctx context.Context, entry domain.Entry, key domain.NodeKey) error {
+	configs, err := s.store.ListNodeConfigs(ctx)
+	if err != nil {
+		return mapStoreErr(err)
+	}
+	view, err := readCandidateView(ctx, s.clock, s.store, s.engine, s.catalogQualityRead(), configs)
+	if err != nil {
+		return err
+	}
+	listed := domain.SelectEntryCandidates(view.routes, view.health, view.quality, view.services, view.effective, entry.Filter, s.clock.Now())
+	for _, route := range view.routes {
+		if route.Key == key && len(route.SourceIDs) > 0 && slices.Contains(listed, key) {
 			return nil
 		}
 	}
@@ -820,7 +839,7 @@ func (s *FailoverService) MaybeReconcileAsync() {
 }
 
 func failoverEntryEligible(entry domain.Entry) bool {
-	return entry.Enabled && entry.Mode == domain.EntryModeSpecify && entry.SystemSlot == "" && entry.Failover != nil && entry.ChainID == nil
+	return entry.Enabled && entry.Failover != nil
 }
 
 // ReconcileEntry runs the allocation pass for one entry. It is used by tests
@@ -885,7 +904,7 @@ func (s *FailoverService) reconcileEntry(ctx context.Context, entryID int64, try
 		}
 		var switches []pendingSwitch
 		for _, acc := range sorted {
-			if acc.Target == nil || acc.Target.Kind != domain.TargetKindNode {
+			if acc.Target == nil {
 				continue
 			}
 			if !acc.Enabled {
@@ -1101,7 +1120,7 @@ func (s *FailoverService) accountTarget(ctx context.Context, entryID int64, user
 	}
 	for _, acc := range accounts {
 		if acc.Username == username {
-			if acc.Target != nil && acc.Target.Kind == domain.TargetKindNode {
+			if acc.Target != nil {
 				return acc.Target.NodeKey, nil
 			}
 			return "", nil
@@ -1288,16 +1307,13 @@ func (s *FailoverService) RetestOnce(ctx context.Context) error {
 		return err
 	}
 	for _, entry := range entries {
-		if !entry.Enabled || entry.SystemSlot != "" {
+		if !entry.Enabled {
 			continue
 		}
-		// Service evidence is required by every custom port mode; failover
-		// latency evidence only exists for specify ports with a failover policy.
-		if entry.Mode != domain.EntryModeSpecify && entry.Mode != domain.EntryModeRandom && entry.Mode != domain.EntryModeSticky {
-			continue
-		}
+		// Service evidence is required by every port; failover latency
+		// evidence only exists for ports with a failover policy.
 		hasServices := len(entry.Filter.RequiredServices) > 0
-		needLatency := entry.Mode == domain.EntryModeSpecify && entry.Failover != nil && entry.Filter.MaxLatencyMS != nil
+		needLatency := entry.Failover != nil && entry.Filter.MaxLatencyMS != nil
 		if !hasServices && !needLatency {
 			continue
 		}
@@ -1310,7 +1326,7 @@ func (s *FailoverService) RetestOnce(ctx context.Context) error {
 		// Bound nodes: highest priority. Retest missing/stale services and
 		// unknown/stale effective latency.
 		for _, acc := range accounts {
-			if !acc.Enabled || acc.Target == nil || acc.Target.Kind != domain.TargetKindNode {
+			if !acc.Enabled || acc.Target == nil {
 				continue
 			}
 			obs, ok := snap.byKey[acc.Target.NodeKey]
@@ -1497,14 +1513,9 @@ func accountsDigest(accounts []domain.Account) string {
 	for _, a := range sorted {
 		target := ""
 		if a.Target != nil {
-			if a.Target.NodeKey != "" {
-				target = string(a.Target.NodeKey)
-			}
-			if a.Target.ChainID != nil {
-				target = fmt.Sprintf("chain:%d", *a.Target.ChainID)
-			}
+			target = string(a.Target.NodeKey)
 		}
-		_, _ = fmt.Fprintf(h, "%d|%s|%s|%v|%s|%s\n", a.ID, a.Username, a.Revision, a.Enabled, a.Target.Kind, target)
+		_, _ = fmt.Fprintf(h, "%d|%s|%s|%v|%s\n", a.ID, a.Username, a.Revision, a.Enabled, target)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

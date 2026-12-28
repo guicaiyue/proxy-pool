@@ -6,40 +6,15 @@ import (
 	"unicode"
 )
 
-// TargetKind is the kind of node target a specify account points at.
-type TargetKind string
-
-const (
-	TargetKindNode  TargetKind = "node"
-	TargetKindChain TargetKind = "chain"
-)
-
-// AccountTarget is the explicit target of a specify-mode account.
+// AccountTarget is the optional landing-node binding of an account.
 type AccountTarget struct {
-	Kind    TargetKind `json:"kind"`
-	NodeKey NodeKey    `json:"node_key,omitempty"`
-	ChainID *int64     `json:"chain_id,omitempty"`
+	NodeKey NodeKey `json:"node_key"`
 }
 
-// Validate checks that exactly one target is set for its kind.
+// Validate checks that the target names a node.
 func (t AccountTarget) Validate() error {
-	switch t.Kind {
-	case TargetKindNode:
-		if strings.TrimSpace(string(t.NodeKey)) == "" {
-			return fmt.Errorf("%w: node target requires node_key", ErrInvalid)
-		}
-		if t.ChainID != nil {
-			return fmt.Errorf("%w: node target must not set chain_id", ErrInvalid)
-		}
-	case TargetKindChain:
-		if t.ChainID == nil || *t.ChainID <= 0 {
-			return fmt.Errorf("%w: chain target requires chain_id", ErrInvalid)
-		}
-		if t.NodeKey != "" {
-			return fmt.Errorf("%w: chain target must not set node_key", ErrInvalid)
-		}
-	default:
-		return fmt.Errorf("%w: unknown target kind %q", ErrInvalid, t.Kind)
+	if strings.TrimSpace(string(t.NodeKey)) == "" {
+		return fmt.Errorf("%w: node target requires node_key", ErrInvalid)
 	}
 	return nil
 }
@@ -51,19 +26,7 @@ func AccountTargetsEqual(a, b *AccountTarget) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}
-	if a.Kind != b.Kind {
-		return false
-	}
-	switch a.Kind {
-	case TargetKindNode:
-		return a.NodeKey == b.NodeKey
-	case TargetKindChain:
-		if a.ChainID == nil || b.ChainID == nil {
-			return a.ChainID == nil && b.ChainID == nil
-		}
-		return *a.ChainID == *b.ChainID
-	}
-	return false
+	return a.NodeKey == b.NodeKey
 }
 
 // Account is a credential bound to an entry. Passwords are never part of the
@@ -76,9 +39,10 @@ type Account struct {
 	Enabled  bool           `json:"enabled"`
 	Target   *AccountTarget `json:"target"`
 	Revision string         `json:"revision"`
-	// Failover is a server-computed view for specify node accounts (never
-	// persisted). It carries the current binding decision, effective path
-	// evidence, occupancy and the last automatic switch.
+	// Failover is a server-computed view for node-bound accounts of a
+	// failover-enabled entry (never persisted). It carries the current binding
+	// decision, effective path evidence, occupancy and the last automatic
+	// switch.
 	Failover *AccountFailoverView `json:"-"`
 }
 

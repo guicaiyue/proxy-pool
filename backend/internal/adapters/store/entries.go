@@ -15,22 +15,21 @@ import (
 
 // Entries -------------------------------------------------------------------
 
-const entryCols = `id, name, listen_host, port, enabled, mode, strategy, filter, system_slot, category_id, chain_id,
+const entryCols = `id, name, listen_host, port, enabled, strategy, filter, system_slot, category_id,
 	listener_state, listener_error, listener_since, created_at, updated_at, revision, failover`
 
 func scanEntry(sc interface{ Scan(...any) error }) (domain.Entry, int64, error) {
 	var e domain.Entry
 	var enabled int
-	var filterRaw, mode, strategy, systemSlot, listenerState, listenerError, created, updated, failoverRaw string
-	var categoryID, chainID sql.NullInt64
+	var filterRaw, strategy, systemSlot, listenerState, listenerError, created, updated, failoverRaw string
+	var categoryID sql.NullInt64
 	var listenerSince sql.NullString
 	var rev int64
-	if err := sc.Scan(&e.ID, &e.Name, &e.ListenHost, &e.Port, &enabled, &mode, &strategy, &filterRaw, &systemSlot, &categoryID, &chainID,
+	if err := sc.Scan(&e.ID, &e.Name, &e.ListenHost, &e.Port, &enabled, &strategy, &filterRaw, &systemSlot, &categoryID,
 		&listenerState, &listenerError, &listenerSince, &created, &updated, &rev, &failoverRaw); err != nil {
 		return domain.Entry{}, 0, err
 	}
 	e.Enabled = enabled == 1
-	e.Mode = domain.EntryMode(mode)
 	e.Strategy = domain.Strategy(strategy)
 	e.SystemSlot = systemSlot
 	if strings.TrimSpace(filterRaw) != "" {
@@ -49,10 +48,6 @@ func scanEntry(sc interface{ Scan(...any) error }) (domain.Entry, int64, error) 
 	if categoryID.Valid {
 		v := categoryID.Int64
 		e.CategoryID = &v
-	}
-	if chainID.Valid {
-		v := chainID.Int64
-		e.ChainID = &v
 	}
 	e.Listener = domain.ListenerStatus{
 		State: domain.ListenerState(listenerState),
@@ -140,9 +135,9 @@ func (s *Store) CreateEntry(ctx context.Context, entry domain.Entry) (domain.Ent
 	}
 	res, err := s.w.ExecContext(ctx, `INSERT INTO entries (name, listen_host, port, enabled, mode, strategy, filter, system_slot, category_id, chain_id,
 		listener_state, listener_error, listener_since, created_at, updated_at, revision, failover)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
-		entry.Name, entry.ListenHost, entry.Port, boolInt(entry.Enabled), string(entry.Mode), string(entry.Strategy),
-		string(filterRaw), entry.SystemSlot, entry.CategoryID, entry.ChainID, string(ls.State), ls.Error, since, fmtTime(created), fmtTime(updated), failoverRaw)
+		VALUES (?, ?, ?, ?, 'random', ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 1, ?)`,
+		entry.Name, entry.ListenHost, entry.Port, boolInt(entry.Enabled), string(entry.Strategy),
+		string(filterRaw), entry.SystemSlot, entry.CategoryID, string(ls.State), ls.Error, since, fmtTime(created), fmtTime(updated), failoverRaw)
 	if err != nil {
 		return domain.Entry{}, mapDBErr(err)
 	}
@@ -186,9 +181,9 @@ func (s *Store) UpdateEntry(ctx context.Context, id int64, expectRevision string
 		if err != nil {
 			return fmt.Errorf("%w: encode failover: %v", domain.ErrInvalid, err)
 		}
-		if _, err := tx.w.ExecContext(ctx, `UPDATE entries SET name=?, listen_host=?, port=?, enabled=?, mode=?, strategy=?, filter=?, category_id=?, chain_id=?, failover=?, updated_at=?, revision=? WHERE id=?`,
-			cur.Name, cur.ListenHost, cur.Port, boolInt(cur.Enabled), string(cur.Mode), string(cur.Strategy),
-			string(filterRaw), cur.CategoryID, cur.ChainID, failoverRaw, fmtTime(updated), rev+1, id); err != nil {
+		if _, err := tx.w.ExecContext(ctx, `UPDATE entries SET name=?, listen_host=?, port=?, enabled=?, mode='random', strategy=?, filter=?, category_id=?, chain_id=NULL, failover=?, updated_at=?, revision=? WHERE id=?`,
+			cur.Name, cur.ListenHost, cur.Port, boolInt(cur.Enabled), string(cur.Strategy),
+			string(filterRaw), cur.CategoryID, failoverRaw, fmtTime(updated), rev+1, id); err != nil {
 			return mapDBErr(err)
 		}
 		loaded, err := tx.GetEntry(ctx, id)
@@ -237,47 +232,32 @@ func (s *Store) SetEntryListenerStatus(ctx context.Context, entryID int64, statu
 
 // Accounts ------------------------------------------------------------------
 
-const accountCols = `id, entry_id, username, enabled, target_kind, target_node_key, target_chain_id, revision`
+const accountCols = `id, entry_id, username, enabled, target_kind, target_node_key, revision`
 
 func scanAccountRow(sc interface{ Scan(...any) error }) (domain.Account, int64, error) {
 	var a domain.Account
 	var enabled int
 	var kind, nodeKey string
-	var chainID sql.NullInt64
 	var rev int64
-	if err := sc.Scan(&a.ID, &a.EntryID, &a.Username, &enabled, &kind, &nodeKey, &chainID, &rev); err != nil {
+	if err := sc.Scan(&a.ID, &a.EntryID, &a.Username, &enabled, &kind, &nodeKey, &rev); err != nil {
 		return domain.Account{}, 0, err
 	}
 	a.Enabled = enabled == 1
-	switch domain.TargetKind(kind) {
-	case domain.TargetKindNode:
-		a.Target = &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: domain.NodeKey(nodeKey)}
-	case domain.TargetKindChain:
-		t := &domain.AccountTarget{Kind: domain.TargetKindChain}
-		if chainID.Valid {
-			v := chainID.Int64
-			t.ChainID = &v
-		}
-		a.Target = t
+	if kind == "node" && nodeKey != "" {
+		a.Target = &domain.AccountTarget{NodeKey: domain.NodeKey(nodeKey)}
 	}
 	a.Revision = revisionString(rev)
 	return a, rev, nil
 }
 
-func targetColumns(t *domain.AccountTarget) (kind, nodeKey string, chainID any) {
+func targetColumns(t *domain.AccountTarget) (kind, nodeKey string) {
 	if t == nil {
-		return "", "", nil
+		return "", ""
 	}
-	switch t.Kind {
-	case domain.TargetKindNode:
-		return string(t.Kind), string(t.NodeKey), nil
-	case domain.TargetKindChain:
-		if t.ChainID != nil {
-			return string(t.Kind), "", *t.ChainID
-		}
-		return string(t.Kind), "", nil
+	if t.NodeKey != "" {
+		return "node", string(t.NodeKey)
 	}
-	return "", "", nil
+	return "", ""
 }
 
 func (s *Store) accountRow(ctx context.Context, entryID, id int64) (domain.Account, int64, error) {
@@ -367,11 +347,11 @@ func nodeRouteForTarget(node domain.Node) domain.NodeRoute {
 
 // checkNodeTarget reads the node inside the caller's write transaction and
 // returns the first durable invariant the target violates: the node must
-// exist, be enabled, have at least one present source and, for a custom
-// specify port and the caller supplied the entry revision its snapshot was
-// validated against, still satisfy the entry's durable filter axes (sources,
-// effective country, protocol, IP family and tags). The zero problem with a
-// nil error means the target is usable.
+// exist, be enabled, have at least one present source and, when the caller
+// supplied the entry revision its snapshot was validated against, still
+// satisfy the entry's durable filter axes (sources, effective country,
+// protocol, IP family and tags). The zero problem with a nil error means the
+// target is usable.
 func (s *Store) checkNodeTarget(ctx context.Context, entry domain.Entry, key domain.NodeKey, checkAdmission bool) (nodeTargetProblem, error) {
 	node, err := s.GetNode(ctx, key)
 	if err != nil {
@@ -393,49 +373,27 @@ func (s *Store) checkNodeTarget(ctx context.Context, entry domain.Entry, key dom
 	if !hasPresent {
 		return nodeTargetNoPresent, nil
 	}
-	if checkAdmission && entry.Mode == domain.EntryModeSpecify && entry.SystemSlot == "" && !entry.Filter.MatchesRoute(nodeRouteForTarget(node)) {
+	if checkAdmission && !entry.Filter.MatchesRoute(nodeRouteForTarget(node)) {
 		return nodeTargetFiltered, nil
 	}
 	return "", nil
 }
 
 // validateAccountTarget enforces the durable target invariants for a new or
-// moved account target inside a write transaction: a node target must exist,
-// be enabled, have a present source and stay admitted by the port's durable
-// filter; a chain target must exist, be enabled and not be a managed
-// node-access chain. Every failure wraps
-// domain.ErrConflict, so the transaction rolls back and callers can retry or
-// report a conflict.
+// moved account target inside a write transaction: the node must exist, be
+// enabled, have a present source and stay admitted by the port's durable
+// filter. Every failure wraps domain.ErrConflict, so the transaction rolls
+// back and callers can retry or report a conflict.
 func (s *Store) validateAccountTarget(ctx context.Context, entry domain.Entry, target *domain.AccountTarget, checkAdmission bool) error {
 	if target == nil {
 		return nil
 	}
-	switch target.Kind {
-	case domain.TargetKindNode:
-		problem, err := s.checkNodeTarget(ctx, entry, target.NodeKey, checkAdmission)
-		if err != nil {
-			return err
-		}
-		if problem != "" {
-			return fmt.Errorf("%w: target node %q %s", domain.ErrConflict, target.NodeKey, problem)
-		}
-	case domain.TargetKindChain:
-		if target.ChainID == nil {
-			return fmt.Errorf("%w: chain target requires chain_id", domain.ErrConflict)
-		}
-		chain, err := s.GetChain(ctx, *target.ChainID)
-		if err != nil {
-			if errors.Is(err, domain.ErrNotFound) {
-				return fmt.Errorf("%w: target chain %d %s", domain.ErrConflict, *target.ChainID, nodeTargetMissing)
-			}
-			return err
-		}
-		if chain.Managed {
-			return fmt.Errorf("%w: managed node-access chains cannot be referenced by an account", domain.ErrConflict)
-		}
-		if !chain.Enabled {
-			return fmt.Errorf("%w: target chain %d %s", domain.ErrConflict, *target.ChainID, nodeTargetDisabled)
-		}
+	problem, err := s.checkNodeTarget(ctx, entry, target.NodeKey, checkAdmission)
+	if err != nil {
+		return err
+	}
+	if problem != "" {
+		return fmt.Errorf("%w: target node %q %s", domain.ErrConflict, target.NodeKey, problem)
 	}
 	return nil
 }
@@ -462,10 +420,6 @@ func cloneAccountTarget(t *domain.AccountTarget) *domain.AccountTarget {
 		return nil
 	}
 	c := *t
-	if t.ChainID != nil {
-		v := *t.ChainID
-		c.ChainID = &v
-	}
 	return &c
 }
 
@@ -496,11 +450,11 @@ func (s *Store) CreateAccount(ctx context.Context, account domain.Account, passw
 				return err
 			}
 		}
-		kind, nodeKey, chainID := targetColumns(account.Target)
+		kind, nodeKey := targetColumns(account.Target)
 		ts := fmtTime(nowUTC())
 		res, err := tx.w.ExecContext(ctx, `INSERT INTO accounts (entry_id, username, password, enabled, target_kind, target_node_key, target_chain_id, created_at, updated_at, revision)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-			account.EntryID, account.Username, password, boolInt(account.Enabled), kind, nodeKey, chainID, ts, ts)
+			account.EntryID, account.Username, password, boolInt(account.Enabled), kind, nodeKey, nil, ts, ts)
 		if err != nil {
 			return mapDBErr(err)
 		}
@@ -568,9 +522,9 @@ func (s *Store) UpdateAccount(ctx context.Context, entryID, id int64, expectRevi
 				return err
 			}
 		}
-		kind, nodeKey, chainID := targetColumns(cur.Target)
-		if _, err := tx.w.ExecContext(ctx, `UPDATE accounts SET username=?, enabled=?, target_kind=?, target_node_key=?, target_chain_id=?, updated_at=?, revision=? WHERE id=? AND entry_id=?`,
-			cur.Username, boolInt(cur.Enabled), kind, nodeKey, chainID, fmtTime(nowUTC()), rev+1, id, entryID); err != nil {
+		kind, nodeKey := targetColumns(cur.Target)
+		if _, err := tx.w.ExecContext(ctx, `UPDATE accounts SET username=?, enabled=?, target_kind=?, target_node_key=?, target_chain_id=NULL, updated_at=?, revision=? WHERE id=? AND entry_id=?`,
+			cur.Username, boolInt(cur.Enabled), kind, nodeKey, fmtTime(nowUTC()), rev+1, id, entryID); err != nil {
 			return mapDBErr(err)
 		}
 		loaded, err := tx.GetAccount(ctx, entryID, id)
@@ -749,97 +703,6 @@ func (s *Store) CreateChain(ctx context.Context, chain domain.Chain) (domain.Cha
 	return s.GetChain(ctx, id)
 }
 
-// UpdateChain applies mutate with If-Match semantics.
-func (s *Store) UpdateChain(ctx context.Context, id int64, expectRevision string, mutate func(*domain.Chain) error) (domain.Chain, error) {
-	var out domain.Chain
-	err := s.inTxOrSelf(ctx, func(tx *Store) error {
-		cur, rev, err := tx.chainRow(ctx, id)
-		if err != nil {
-			return err
-		}
-		if err := checkRevision(cur.Revision, expectRevision); err != nil {
-			return err
-		}
-		if err := mutate(&cur); err != nil {
-			return err
-		}
-		cur.ID = id
-		cur.Revision = revisionString(rev)
-		cur = cur.Normalize()
-		if err := cur.Validate(); err != nil {
-			return err
-		}
-		hopsRaw, err := jsonMarshal(cur.Hops)
-		if err != nil {
-			return fmt.Errorf("%w: encode chain hops: %v", domain.ErrInvalid, err)
-		}
-		filterRaw, err := jsonMarshal(cur.Filter)
-		if err != nil {
-			return fmt.Errorf("%w: encode chain filter: %v", domain.ErrInvalid, err)
-		}
-		if _, err := tx.w.ExecContext(ctx, `UPDATE chains SET name=?, enabled=?, hops=?, mode=?, filter=?, min_hops=?, max_hops=?, candidate_limit=?, probe_url=?,
-			landing_node_key=?, managed=?, candidates_updated_at=?, updated_at=?, revision=? WHERE id=?`,
-			cur.Name, boolInt(cur.Enabled), string(hopsRaw), string(cur.Mode), string(filterRaw),
-			cur.MinHops, cur.MaxHops, cur.CandidateLimit, cur.ProbeURL,
-			string(cur.LandingNodeKey), boolInt(cur.Managed), fmtTimePtr(cur.CandidatesUpdatedAt), fmtTime(nowUTC()), rev+1, id); err != nil {
-			return mapDBErr(err)
-		}
-		loaded, err := tx.GetChain(ctx, id)
-		if err != nil {
-			return err
-		}
-		out = loaded
-		return nil
-	})
-	return out, err
-}
-
-// UpdateChainWithCandidates applies an If-Match chain update and replaces its
-// active candidates in the same transaction. build receives the updated chain
-// and the candidates that were active before the update (read inside the
-// transaction); refreshedAt stamps candidates_updated_at when non-nil. Any
-// candidate-write failure rolls back the chain row, revision and refresh time
-// together, so a failed shrink cannot release budget while keeping old
-// candidates.
-func (s *Store) UpdateChainWithCandidates(ctx context.Context, id int64, expectRevision string, mutate func(*domain.Chain) error, refreshedAt *time.Time, build func(domain.Chain, []domain.ChainCandidate) []domain.ChainCandidate) (domain.Chain, error) {
-	if refreshedAt != nil && refreshedAt.IsZero() {
-		return domain.Chain{}, fmt.Errorf("%w: candidate refresh time must not be zero", domain.ErrInvalid)
-	}
-	var out domain.Chain
-	err := s.inTxOrSelf(ctx, func(tx *Store) error {
-		updated, err := tx.UpdateChain(ctx, id, expectRevision, mutate)
-		if err != nil {
-			return err
-		}
-		old, err := tx.ListChainCandidates(ctx, id)
-		if err != nil {
-			return err
-		}
-		candidates := []domain.ChainCandidate{}
-		if build != nil {
-			candidates = build(updated, old)
-		}
-		var stamp *time.Time
-		if refreshedAt != nil {
-			v := *refreshedAt
-			stamp = &v
-		}
-		if err := tx.ReplaceChainCandidates(ctx, id, candidates, stamp); err != nil {
-			return err
-		}
-		loaded, err := tx.GetChain(ctx, id)
-		if err != nil {
-			return err
-		}
-		out = loaded
-		return nil
-	})
-	if err != nil {
-		return domain.Chain{}, err
-	}
-	return out, nil
-}
-
 // CreateChainWithCandidates creates a chain and writes its initial candidates
 // together with the refresh time in one transaction. It is the atomic create
 // path for node chains (explicit and managed): a failed candidate write rolls
@@ -878,8 +741,9 @@ func (s *Store) CreateChainWithCandidates(ctx context.Context, chain domain.Chai
 	return created, nil
 }
 
-// DeleteChain removes a chain, clearing account targets and chain health.
-// Entries pointing at the chain have chain_id set to NULL by the FK.
+// DeleteChain removes a managed chain and its chain-health record. Candidate
+// rows and candidate health cascade on chain delete. Accounts target landing
+// nodes only, so deleting a chain never clears an account target.
 func (s *Store) DeleteChain(ctx context.Context, id int64, expectRevision string) error {
 	return s.inTxOrSelf(ctx, func(tx *Store) error {
 		cur, _, err := tx.chainRow(ctx, id)
@@ -888,10 +752,6 @@ func (s *Store) DeleteChain(ctx context.Context, id int64, expectRevision string
 		}
 		if err := checkRevision(cur.Revision, expectRevision); err != nil {
 			return err
-		}
-		if _, err := tx.w.ExecContext(ctx, `UPDATE accounts SET target_kind='', target_chain_id=NULL, updated_at=?, revision=revision+1
-			WHERE target_kind='chain' AND target_chain_id = ?`, fmtTime(nowUTC()), id); err != nil {
-			return mapDBErr(err)
 		}
 		if _, err := tx.w.ExecContext(ctx, `DELETE FROM target_health WHERE target_kind = 'chain' AND target_id = ?`, strconv.FormatInt(id, 10)); err != nil {
 			return mapDBErr(err)

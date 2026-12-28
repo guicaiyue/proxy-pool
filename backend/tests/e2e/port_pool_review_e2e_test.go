@@ -126,7 +126,7 @@ func TestPortPoolManualAdmissionAndLegacyBinding(t *testing.T) {
 
 		resp, body := e.do(http.MethodPost, fmt.Sprintf("/api/v1/entries/%d/accounts", id), map[string]any{
 			"username": "alice", "enabled": true,
-			"target": map[string]any{"kind": "node", "node_key": slow},
+			"target": map[string]any{"node_key": slow},
 		}, nil)
 		if resp.StatusCode != 400 && resp.StatusCode != 409 && resp.StatusCode != 422 {
 			t.Fatalf("out-of-pool create status = %d, want 4xx: %s", resp.StatusCode, body)
@@ -138,11 +138,11 @@ func TestPortPoolManualAdmissionAndLegacyBinding(t *testing.T) {
 
 		bob := e.doOK(http.MethodPost, fmt.Sprintf("/api/v1/entries/%d/accounts", id), map[string]any{
 			"username": "bob", "enabled": true,
-			"target": map[string]any{"kind": "node", "node_key": fast},
+			"target": map[string]any{"node_key": fast},
 		}, nil, http.StatusCreated)
 		bobID := int64(mustNumber(t, bob["id"], "bob.id"))
 		resp, body = e.do(http.MethodPatch, fmt.Sprintf("/api/v1/entries/%d/accounts/%d", id, bobID), map[string]any{
-			"target": map[string]any{"kind": "node", "node_key": slow},
+			"target": map[string]any{"node_key": slow},
 		}, nil)
 		if resp.StatusCode != 400 && resp.StatusCode != 409 && resp.StatusCode != 422 {
 			t.Fatalf("out-of-pool target change status = %d, want 4xx: %s", resp.StatusCode, body)
@@ -171,14 +171,14 @@ func TestPortPoolManualAdmissionAndLegacyBinding(t *testing.T) {
 		// the legacy-binding exception; the port still admits through the same
 		// candidate pool (max_latency_ms=300).
 		entry := e.doOK(http.MethodPost, "/api/v1/entries", map[string]any{
-			"name": "port-pool-legacy", "port": freePort(t), "mode": "specify",
+			"name": "port-pool-legacy", "port": freePort(t),
 			"filter": map[string]any{"max_latency_ms": 300},
 		}, nil, http.StatusCreated)
 		id := int64(mustNumber(t, entry["id"], "entry.id"))
 		nodeAccessWaitEntryRunning(t, e, id)
 		acc := e.doOK(http.MethodPost, fmt.Sprintf("/api/v1/entries/%d/accounts", id), map[string]any{
 			"username": "alice", "enabled": true,
-			"target": map[string]any{"kind": "node", "node_key": slow},
+			"target": map[string]any{"node_key": slow},
 		}, nil, http.StatusCreated)
 		accID := int64(mustNumber(t, acc["id"], "alice.id"))
 		if got := accountTargetNode(t, acc); got != slow {
@@ -189,7 +189,7 @@ func TestPortPoolManualAdmissionAndLegacyBinding(t *testing.T) {
 		setFailoverNodeLatency(t, stack, slow, "203.0.113.1", "jp", 450)
 		updated := e.doOK(http.MethodPatch, fmt.Sprintf("/api/v1/entries/%d/accounts/%d", id, accID), map[string]any{
 			"enabled": true,
-			"target":  map[string]any{"kind": "node", "node_key": slow},
+			"target":  map[string]any{"node_key": slow},
 		}, map[string]string{"If-Match": `"` + mustString(t, acc["revision"], "account.revision") + `"`}, http.StatusOK)
 		if got := accountTargetNode(t, updated); got != slow {
 			t.Fatalf("legacy target after edit = %q, want unchanged osaka", got)

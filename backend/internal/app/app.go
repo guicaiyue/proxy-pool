@@ -58,7 +58,6 @@ type App struct {
 	Entries       *EntryService
 	Categories    *CategoryService
 	Accounts      *AccountService
-	Chains        *ChainService
 	Zones         *ZoneService
 	Settings      *SettingsService
 	Sources       *SourceService
@@ -114,10 +113,9 @@ func New(deps Deps) (*App, error) {
 	a.Catalog.engineSvc = a.EngineService
 
 	a.Nodes = &NodeService{clock: a.clock, store: a.store, bus: a.bus, catalog: a.Catalog}
-	a.Entries = &EntryService{clock: a.clock, store: a.store, bus: a.bus, listeners: a.listeners, listenerDetails: a.listenerDetails, catalog: a.Catalog, engine: a.engine, bindProbe: defaultBindProbe, budget: budgetGate}
+	a.Entries = &EntryService{clock: a.clock, store: a.store, bus: a.bus, listeners: a.listeners, listenerDetails: a.listenerDetails, catalog: a.Catalog, engine: a.engine, bindProbe: defaultBindProbe}
 	a.Categories = &CategoryService{clock: a.clock, store: a.store}
-	a.Accounts = &AccountService{clock: a.clock, store: a.store, bus: a.bus, catalog: a.Catalog, budget: budgetGate}
-	a.Chains = &ChainService{clock: a.clock, store: a.store, bus: a.bus, catalog: a.Catalog, nodeFlights: nodeFlights, budget: budgetGate}
+	a.Accounts = &AccountService{clock: a.clock, store: a.store, bus: a.bus, catalog: a.Catalog}
 	a.Zones = &ZoneService{clock: a.clock, store: a.store, bus: a.bus, catalog: a.Catalog}
 	a.Settings = &SettingsService{clock: a.clock, store: a.store, bus: a.bus, scheduler: a.scheduler, catalog: a.Catalog}
 	a.Sources = &SourceService{clock: a.clock, store: a.store, bus: a.bus, fetcher: a.fetcher, converter: a.converter, blobs: a.blobs, flight: a.flight, scheduler: a.scheduler, catalog: a.Catalog}
@@ -255,7 +253,7 @@ func (a *App) ListenerStatuses() map[int64]domain.ListenerStatus {
 }
 
 // ResolveTarget reports whether an account target currently resolves to an
-// enabled node or chain. It is a pure read used for API validation.
+// enabled node. It is a pure read used for API validation.
 func (a *App) ResolveTarget(ctx context.Context, target *domain.AccountTarget) error {
 	if target == nil {
 		return nil
@@ -263,26 +261,12 @@ func (a *App) ResolveTarget(ctx context.Context, target *domain.AccountTarget) e
 	if err := target.Validate(); err != nil {
 		return WrapInvalid("target", err)
 	}
-	switch target.Kind {
-	case domain.TargetKindNode:
-		node, err := a.store.GetNode(ctx, target.NodeKey)
-		if err != nil {
-			return mapStoreErr(err)
-		}
-		if node.Disabled {
-			return &Error{Code: CodeTargetUnavailable, Detail: "target node is disabled"}
-		}
-	case domain.TargetKindChain:
-		chain, err := a.store.GetChain(ctx, *target.ChainID)
-		if err != nil {
-			return mapStoreErr(err)
-		}
-		if chain.Managed {
-			return ConflictError("managed node-access chains cannot be referenced by an account")
-		}
-		if !chain.Enabled {
-			return &Error{Code: CodeChainUnavailable, Detail: "target chain is disabled"}
-		}
+	node, err := a.store.GetNode(ctx, target.NodeKey)
+	if err != nil {
+		return mapStoreErr(err)
+	}
+	if node.Disabled {
+		return &Error{Code: CodeTargetUnavailable, Detail: "target node is disabled"}
 	}
 	return nil
 }

@@ -139,9 +139,8 @@ func entryCandidateCountsFromObservations(observations []domain.LandingObservati
 // the nodes a connection would draw from. Only when the runtime cannot be asked
 // does the view fall back to the persisted snapshot, and view_source says so.
 //
-// specify and chain entries do not draw from their filter (specify pins per
-// account target, chain follows the chain), so their item list is empty; the
-// panel shows the mode-specific explanation instead of a misleading list.
+// Every port returns its node pool. A port with failover enabled additionally
+// carries the account impact preview.
 func (s *EntryService) Candidates(ctx context.Context, id int64) (EntryCandidates, error) {
 	entry, err := s.store.GetEntry(ctx, id)
 	if err != nil {
@@ -149,7 +148,6 @@ func (s *EntryService) Candidates(ctx context.Context, id int64) (EntryCandidate
 	}
 	out := EntryCandidates{
 		EntryID:         entry.ID,
-		Mode:            entry.Mode,
 		Items:           []EntryCandidateRow{},
 		MissingOutbound: []domain.NodeKey{},
 		// The entry itself comes from the store, and a mode that ignores the
@@ -158,9 +156,6 @@ func (s *EntryService) Candidates(ctx context.Context, id int64) (EntryCandidate
 		QualityState:  domain.QualityStateNotApplicable,
 		QualitySource: domain.QualitySourceNone,
 		GeneratedAt:   s.clock.Now(),
-	}
-	if entry.Mode == domain.EntryModeChain {
-		return out, nil
 	}
 	configs, err := s.store.ListNodeConfigs(ctx)
 	if err != nil {
@@ -184,29 +179,6 @@ func (s *EntryService) Candidates(ctx context.Context, id int64) (EntryCandidate
 	out.QualityState = qualityStateFor(bounded, view.qualityState)
 	out.QualitySource = view.qualitySource
 	out.QualityUpdatedAt = view.qualityUpdatedAt
-
-	if entry.Mode == domain.EntryModeSpecify {
-		// A custom specify port previews its admitted landing pool and the
-		// impact its failover policy would have on accounts. Existing specify
-		// entries with failover disabled still show the pool, while their
-		// accounts stay strictly fixed.
-		if s.failover != nil {
-			pool, err := s.failover.previewEntry(ctx, entry, configs, view)
-			if err != nil {
-				return EntryCandidates{}, err
-			}
-			out.Items = pool.Items
-			out.MissingOutbound = pool.MissingOutbound
-			out.CandidateCount = pool.CandidateCount
-			out.KnownExitCount = pool.KnownExitCount
-			out.UnknownExitCount = pool.UnknownExitCount
-			out.EligibleCount = pool.EligibleCount
-			out.ToExploreCount = pool.ToExploreCount
-			out.OverLimitCount = pool.OverLimitCount
-			out.FailoverPreview = pool.FailoverPreview
-		}
-		return out, nil
-	}
 
 	now := s.clock.Now()
 	matched := domain.SelectEntryCandidates(view.routes, view.health, view.quality, view.services, view.effective, entry.Filter, now)
@@ -244,6 +216,8 @@ func (s *EntryService) Candidates(ctx context.Context, id int64) (EntryCandidate
 			ExitIP:      route.ExitIP,
 			ExitCountry: route.ExitCountry,
 			Services:    serviceRows(view.services, key, route, now),
+			// Routable but not bindable: the picker greys it out.
+			SourceMissing: len(route.SourceIDs) == 0,
 		}
 		if row.CheckedAt == nil {
 			row.CheckedAt = h.CheckedAt
@@ -302,6 +276,13 @@ func (s *EntryService) Candidates(ctx context.Context, id int64) (EntryCandidate
 		}
 	}
 	out.KnownExitCount = len(known)
+	if entry.Failover != nil && s.failover != nil {
+		pool, err := s.failover.previewEntry(ctx, entry, configs, view)
+		if err != nil {
+			return EntryCandidates{}, err
+		}
+		out.FailoverPreview = pool.FailoverPreview
+	}
 	return out, nil
 }
 

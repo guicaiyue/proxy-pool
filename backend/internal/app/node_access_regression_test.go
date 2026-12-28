@@ -116,8 +116,8 @@ func TestNodeAccessGainRequiresFreshSuccessfulSides(t *testing.T) {
 	store.health["nk_a"] = domain.Health{State: domain.HealthHealthy}
 	store.health["nk_b"] = domain.Health{State: domain.HealthHealthy}
 	store.health["nk_c"] = domain.Health{State: domain.HealthHealthy}
-	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Mode: domain.EntryModeSpecify}}
-	store.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_l"}}}
+	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Failover: &domain.EntryFailover{}}}
+	store.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}}}
 	clock := &fixedClock{now: time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)}
 	chain, cands := nodeAccessSeedManagedChain(t, store, "nk_l", clock.now)
 	directKey, transits := nodeAccessCandidateKeys(cands, "nk_l")
@@ -221,8 +221,8 @@ func TestNodeAccessViewRejectsAgedTransitPathWhenLandingDown(t *testing.T) {
 	store.configs = nodeTestConfigs()
 	store.health["nk_l"] = domain.Health{State: domain.HealthDown}
 	store.health["nk_a"] = domain.Health{State: domain.HealthHealthy}
-	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Mode: domain.EntryModeSpecify}}
-	store.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_l"}}}
+	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Failover: &domain.EntryFailover{}}}
+	store.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}}}
 	clock := &fixedClock{now: time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)}
 	chain, cands := nodeAccessSeedManagedChain(t, store, "nk_l", clock.now)
 	directKey, transits := nodeAccessCandidateKeys(cands, "nk_l")
@@ -274,7 +274,7 @@ func TestNodeAccessViewRejectsAgedTransitPathWhenLandingDown(t *testing.T) {
 // use a reserved internal key while API reads keep the product name, user
 // chains are never overwritten/deleted, and Reconcile reports the managed
 // chains that actually exist after pruning.
-func TestNodeAccessManagedNameIsolationAndActualCount(t *testing.T) {
+func TestNodeAccessManagedNameAndActualCount(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
@@ -284,18 +284,9 @@ func TestNodeAccessManagedNameIsolationAndActualCount(t *testing.T) {
 		}
 	}
 	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
-	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Mode: domain.EntryModeSpecify}}
-	store.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_l"}}}
+	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Failover: &domain.EntryFailover{}}}
+	store.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}}}
 	a := newTestApp(t, store, &fakeEngine{})
-
-	user, err := a.Chains.Create(ctx, ChainInput{Name: "node-access:nk_l", Enabled: true, Mode: domain.ChainModeFixed, Hops: []domain.NodeKey{"nk_a"}})
-	if err != nil {
-		t.Fatalf("create user chain with matching display name: %v", err)
-	}
-	// Reserved internal namespace is rejected for user-created chains.
-	if _, err := a.Chains.Create(ctx, ChainInput{Name: nodeAccessInternalName("nk_evil"), Enabled: true, Mode: domain.ChainModeFixed, Hops: []domain.NodeKey{"nk_a"}}); err == nil || !hasErrorCode(err, CodeValidationFailed) {
-		t.Fatalf("reserved internal name create err = %v, want validation error", err)
-	}
 
 	res, err := a.NodeAccess.Reconcile(ctx)
 	if err != nil {
@@ -311,27 +302,16 @@ func TestNodeAccessManagedNameIsolationAndActualCount(t *testing.T) {
 	if !view.Managed || view.ChainID == nil {
 		t.Fatalf("view managed=%v chain=%v, want managed chain", view.Managed, view.ChainID)
 	}
-	// The user chain is untouched and still visible; the managed row uses its
-	// own internal name but displays the product name.
-	afterUser, err := store.GetChain(ctx, user.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if afterUser.Managed || afterUser.Name != "node-access:nk_l" || afterUser.Mode != domain.ChainModeFixed || afterUser.ID != user.ID {
-		t.Fatalf("user chain changed: %+v", afterUser)
-	}
+	// Managed rows use a reserved internal name but display the product name.
 	managed, err := store.GetChain(ctx, *view.ChainID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !managed.Managed || managed.ID == user.ID {
-		t.Fatalf("managed row = %+v, want distinct managed chain", managed)
+	if !managed.Managed {
+		t.Fatalf("managed row = %+v, want managed chain", managed)
 	}
 	if managed.Name != nodeAccessInternalName("nk_l") || ChainDisplayName(managed) != "node-access:nk_l" {
 		t.Fatalf("managed name internal=%q display=%q", managed.Name, ChainDisplayName(managed))
-	}
-	if ChainDisplayName(user) != "node-access:nk_l" {
-		t.Fatalf("user display name = %q", ChainDisplayName(user))
 	}
 
 	// A second reconcile keeps the managed chain and counts it once.
@@ -344,7 +324,7 @@ func TestNodeAccessManagedNameIsolationAndActualCount(t *testing.T) {
 	}
 
 	// Disabling the landing prunes the managed chain; Managed counts actual
-	// rows after pruning (0), and the user's same-named chain is never touched.
+	// rows after pruning (0).
 	for i := range store.configs {
 		if store.configs[i].Key == "nk_l" {
 			store.configs[i].Disabled = true
@@ -360,243 +340,6 @@ func TestNodeAccessManagedNameIsolationAndActualCount(t *testing.T) {
 	if _, err := store.GetChain(ctx, *view.ChainID); err == nil {
 		t.Fatalf("managed chain was not pruned after landing disabled")
 	}
-	if after, err := store.GetChain(ctx, user.ID); err != nil || after.Name != "node-access:nk_l" {
-		t.Fatalf("user chain removed/altered during pruning: %+v err=%v", after, err)
-	}
-}
-
-// TestNodeChainReferenceWritesShareBudget: every write that adds an explicit
-// node-chain reference is checked under the shared budget gate, duplicates
-// count once, and a rejected write is not committed. The fixture keeps one
-// managed chain (cost 8) plus 63 referenced explicit chains (63*64) at
-// 4040/4096, so any new distinct reference exceeds the cap.
-func TestNodeChainReferenceWritesShareBudget(t *testing.T) {
-	ctx := context.Background()
-	store := newMemStore()
-	store.configs = nodeTestConfigs()
-	for i := range store.configs {
-		if store.configs[i].Key != "nk_l" {
-			store.configs[i].SourceIDs = nil
-		}
-	}
-	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
-	store.entries = []domain.Entry{{ID: 1, Name: "spec", Port: 1080, Enabled: true, Mode: domain.EntryModeSpecify}}
-	store.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_l"}}}
-	a := newTestApp(t, store, &fakeEngine{})
-	res, err := a.NodeAccess.Reconcile(ctx)
-	if err != nil || res.Managed != 1 {
-		t.Fatalf("seed reconcile = %+v err=%v, want one managed chain", res, err)
-	}
-
-	const perChainCost = 64
-	maxRefs := (NodeChainOutboundBudget - 8) / perChainCost // 63 explicit refs with managed
-	chains := make([]domain.Chain, 0, maxRefs+2)
-	for i := 0; i < maxRefs+2; i++ {
-		c, err := store.CreateChain(ctx, domain.Chain{
-			Name: fmt.Sprintf("explicit-%d", i), Enabled: true, Mode: domain.ChainModeNode,
-			LandingNodeKey: "nk_l", MinHops: 1, MaxHops: 4, CandidateLimit: 16,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		chains = append(chains, c)
-	}
-	for i := 0; i < maxRefs; i++ {
-		id := chains[i].ID
-		if _, err := a.Entries.Create(ctx, EntryInput{Name: fmt.Sprintf("port-%d", i), Port: 20000 + i, Mode: domain.EntryModeChain, Enabled: true, ChainID: &id}); err != nil {
-			t.Fatalf("reference %d within budget: %v", i, err)
-		}
-	}
-	// The next distinct reference exceeds the shared budget and is not
-	// committed.
-	beforeEntries := len(store.entries)
-	over := chains[maxRefs].ID
-	_, err = a.Entries.Create(ctx, EntryInput{Name: "over-budget", Port: 21000, Mode: domain.EntryModeChain, Enabled: true, ChainID: &over})
-	if err == nil || !hasErrorCode(err, CodeConflict) {
-		t.Fatalf("over-budget reference err = %v, want conflict", err)
-	}
-	if got := len(store.entries); got != beforeEntries {
-		t.Fatalf("rejected entry commit changed entries: %d -> %d", beforeEntries, got)
-	}
-	// A duplicate reference to an already referenced chain is free.
-	dupID := chains[0].ID
-	dupEntry, err := a.Entries.Create(ctx, EntryInput{Name: "duplicate-ref", Port: 21001, Mode: domain.EntryModeChain, Enabled: true, ChainID: &dupID})
-	if err != nil {
-		t.Fatalf("duplicate reference rejected: %v", err)
-	}
-	// Updating an entry so it adds a new distinct reference is also rejected;
-	// the duplicate keeps chain[0] referenced, so the old reference is not freed.
-	curDup, err := store.GetEntry(ctx, dupEntry.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.Entries.Update(ctx, dupEntry.ID, curDup.Revision, EntryPatch{ChainID: &over}); err == nil || !hasErrorCode(err, CodeConflict) {
-		t.Fatalf("over-budget entry update err = %v, want conflict", err)
-	}
-	afterDup, err := store.GetEntry(ctx, dupEntry.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if afterDup.ChainID == nil || *afterDup.ChainID != dupID {
-		t.Fatalf("rejected entry update was committed: %+v", afterDup)
-	}
-
-	// Account writes follow the same budget rule.
-	randomEntry, err := a.Entries.Create(ctx, EntryInput{Name: "random", Port: 21002, Mode: domain.EntryModeRandom, Enabled: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	targetFor := func(id int64) *domain.AccountTarget {
-		return &domain.AccountTarget{Kind: domain.TargetKindChain, ChainID: &id}
-	}
-	// Duplicate reference (chain[1] is already referenced) is free.
-	acc, err := a.Accounts.Create(ctx, randomEntry.ID, AccountInput{Username: "u1", Enabled: true, Target: targetFor(chains[1].ID)})
-	if err != nil {
-		t.Fatalf("duplicate account reference rejected: %v", err)
-	}
-	// New distinct reference exceeds the budget.
-	if _, err := a.Accounts.Create(ctx, randomEntry.ID, AccountInput{Username: "u2", Enabled: true, Target: targetFor(over)}); err == nil || !hasErrorCode(err, CodeConflict) {
-		t.Fatalf("over-budget account create err = %v, want conflict", err)
-	}
-	// Account update from a duplicate reference to a new distinct chain is
-	// rejected because chain[1] stays referenced by the entry entries.
-	if _, err := a.Accounts.Update(ctx, randomEntry.ID, acc.ID, acc.Revision, AccountPatch{Target: targetFor(over)}); err == nil || !hasErrorCode(err, CodeConflict) {
-		t.Fatalf("over-budget account update err = %v, want conflict", err)
-	}
-	afterAcc, err := a.Accounts.Get(ctx, randomEntry.ID, acc.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if afterAcc.Target == nil || afterAcc.Target.ChainID == nil || *afterAcc.Target.ChainID != chains[1].ID {
-		t.Fatalf("rejected account update was committed: %+v", afterAcc)
-	}
-
-	// Reconcile keeps the managed chain within the shared budget and reports
-	// the actual managed count.
-	res, err = a.NodeAccess.Reconcile(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.Managed != 1 || len(res.Removed) != 0 || len(res.OverBudget) != 0 {
-		t.Fatalf("reconcile at budget = %+v, want managed=1 kept within budget", res)
-	}
-}
-
-// TestNodeAccessReservedNameExistingUserChainAvoided models an older database
-// that already contains a user chain in the reserved managed namespace. That
-// record must remain disableable/editable without renaming, new user chains
-// still cannot enter the namespace, and Reconcile stably falls back to a
-// suffixed internal key without overwriting, deleting, or renaming the user
-// chain.
-func TestNodeAccessReservedNameExistingUserChainAvoided(t *testing.T) {
-	ctx := context.Background()
-	store := newMemStore()
-	store.configs = nodeTestConfigs()
-	// Only nk_l is an eligible landing in this fixture; the other nodes keep
-	// their roles as transit candidates but carry no source.
-	for i := range store.configs {
-		if store.configs[i].Key != "nk_l" {
-			store.configs[i].SourceIDs = nil
-		}
-	}
-	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
-	store.entries = []domain.Entry{{ID: 1, Name: "spec", Port: 1080, Enabled: true, Mode: domain.EntryModeSpecify}}
-	store.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_l"}}}
-	oldReserved := "__node_access__:nk_l"
-	user, err := store.CreateChain(ctx, domain.Chain{Name: oldReserved, Enabled: true, Mode: domain.ChainModeFixed, Hops: []domain.NodeKey{"nk_a"}})
-	if err != nil {
-		t.Fatalf("seed prior-version user chain: %v", err)
-	}
-	a := newTestApp(t, store, &fakeEngine{})
-	if _, err := a.Chains.Create(ctx, ChainInput{Name: oldReserved, Mode: domain.ChainModeFixed, Enabled: true, Hops: []domain.NodeKey{"nk_a"}}); err == nil || !hasErrorCode(err, CodeValidationFailed) {
-		t.Fatalf("new reserved user chain err = %v, want validation", err)
-	}
-	var managedID int64
-	for round := 0; round < 2; round++ {
-		res, err := a.NodeAccess.Reconcile(ctx)
-		if err != nil {
-			t.Fatalf("round %d reconcile: %v", round, err)
-		}
-		if res.Managed != 1 {
-			t.Fatalf("round %d managed = %d (created=%v failed=%v), want 1", round, res.Managed, res.Created, res.Failed)
-		}
-		afterUser, err := store.GetChain(ctx, user.ID)
-		if err != nil {
-			t.Fatalf("round %d user chain missing: %v", round, err)
-		}
-		if afterUser.Name != oldReserved || afterUser.Mode != domain.ChainModeFixed || afterUser.Managed {
-			t.Fatalf("round %d user chain changed: %+v", round, afterUser)
-		}
-		chains, err := store.ListChains(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var managed *domain.Chain
-		for i := range chains {
-			if chains[i].Managed && chains[i].LandingNodeKey == "nk_l" {
-				c := chains[i]
-				managed = &c
-			}
-		}
-		if managed == nil {
-			t.Fatalf("round %d managed chain missing: %+v", round, chains)
-		}
-		if managed.ID == user.ID {
-			t.Fatalf("round %d managed reused the user chain row", round)
-		}
-		if managed.Name != nodeAccessInternalName("nk_l")+"#2" {
-			t.Fatalf("round %d managed internal name = %q, want stable #2 fallback", round, managed.Name)
-		}
-		if ChainDisplayName(*managed) != "node-access:nk_l" {
-			t.Fatalf("round %d managed display name = %q", round, ChainDisplayName(*managed))
-		}
-		managedID = managed.ID
-	}
-	view, err := a.NodeAccess.View(ctx, "nk_l")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !view.Managed || view.ChainID == nil || *view.ChainID != managedID {
-		t.Fatalf("view managed=%v chain=%v, want managed id %d", view.Managed, view.ChainID, managedID)
-	}
-
-	// Existing reserved-name record can be disabled without renaming.
-	cur, err := store.GetChain(ctx, user.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	disabled := false
-	if _, err := a.Chains.Update(ctx, user.ID, cur.Revision, ChainPatch{Enabled: &disabled}); err != nil {
-		t.Fatalf("disable existing reserved-name record: %v", err)
-	}
-	// Renaming into the reserved namespace is still rejected; renaming out is
-	// allowed and does not disturb the managed chain's stable internal key.
-	otherReserved := "__node_access__:elsewhere"
-	if _, err := a.Chains.Update(ctx, user.ID, cur.Revision, ChainPatch{Name: &otherReserved}); err == nil || !hasErrorCode(err, CodeValidationFailed) {
-		t.Fatalf("rename existing record into reserved namespace err = %v, want validation", err)
-	}
-	normal := "renamed-user-chain"
-	renamed, err := a.Chains.Update(ctx, user.ID, cur.Revision, ChainPatch{Name: &normal})
-	if err != nil {
-		t.Fatalf("rename existing record out of reserved namespace: %v", err)
-	}
-	if renamed.Name != normal {
-		t.Fatalf("renamed chain name = %q, want %q", renamed.Name, normal)
-	}
-	res, err := a.NodeAccess.Reconcile(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.Managed != 1 {
-		t.Fatalf("managed after user rename = %d, want 1", res.Managed)
-	}
-	afterManaged, err := store.GetChain(ctx, managedID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if afterManaged.Name != nodeAccessInternalName("nk_l")+"#2" {
-		t.Fatalf("managed internal name drifted after user rename: %q", afterManaged.Name)
-	}
 }
 
 // TestNodeAccessViewSampleTTLFollowsLandingTier: the detail view uses the
@@ -610,8 +353,8 @@ func TestNodeAccessViewSampleTTLFollowsLandingTier(t *testing.T) {
 	store.configs = nodeTestConfigs()
 	store.health["nk_l"] = domain.Health{State: domain.HealthDown}
 	store.health["nk_a"] = domain.Health{State: domain.HealthHealthy}
-	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Mode: domain.EntryModeSpecify}}
-	store.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_l"}}}
+	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Failover: &domain.EntryFailover{}}}
+	store.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}}}
 	// newNodeProbeApp uses this fixed clock; seed and sample times follow it.
 	appNow := time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)
 	chain, cands := nodeAccessSeedManagedChain(t, store, "nk_l", appNow)
@@ -689,7 +432,7 @@ func TestNodeAccessProbeRecoveryFollowsTierSchedule(t *testing.T) {
 			if direct.PathKey == "" || transitCount == 0 {
 				t.Fatalf("candidate shape missing direct/transit: %+v", cands)
 			}
-			directTag := domain.AutoChainTerminalTag(chain.ID, direct.Slot, len(direct.Hops))
+			directTag := domain.ChainCandidateTerminalTag(chain.ID, direct.Slot, len(direct.Hops))
 			a, clock := newNodeProbeApp(t, store, prober, &fakeEngine{})
 			pauseNodeAccessWake(a)
 			if a.Probes == nil {
@@ -708,7 +451,7 @@ func TestNodeAccessProbeRecoveryFollowsTierSchedule(t *testing.T) {
 					prober.outcomes[directTag] = ProbeOutcome{OK: false, Error: "timeout", At: clock.now}
 					for _, c := range cands {
 						if len(c.Hops) > 1 {
-							prober.outcomes[domain.AutoChainTerminalTag(chain.ID, c.Slot, len(c.Hops))] = ProbeOutcome{OK: true, LatencyMS: 40, At: clock.now}
+							prober.outcomes[domain.ChainCandidateTerminalTag(chain.ID, c.Slot, len(c.Hops))] = ProbeOutcome{OK: true, LatencyMS: 40, At: clock.now}
 						}
 					}
 					if err := a.Probes.ProbeNodeChainsForTier(ctx, tc.sched); err != nil {
@@ -760,61 +503,6 @@ func TestNodeAccessProbeRecoveryFollowsTierSchedule(t *testing.T) {
 	}
 }
 
-// TestNodeAccessProbeSlotsExcludeUnreferencedChains: unreferenced explicit
-// chains have no probe time and sort ahead of real work; they must be filtered
-// out after the reference snapshot is loaded, before the per-tick cap is
-// applied, or a crowded slot starves the managed chain until its TTL expires.
-func TestNodeAccessProbeSlotsExcludeUnreferencedChains(t *testing.T) {
-	for _, idleCount := range []int{31, 32} {
-		t.Run(fmt.Sprint(idleCount), func(t *testing.T) {
-			ctx := context.Background()
-			store := newMemStore()
-			store.configs = nodeTestConfigs()
-			store.health["nk_l"] = domain.Health{State: domain.HealthDown}
-			store.health["nk_a"] = domain.Health{State: domain.HealthHealthy}
-			store.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierBad}
-			prober := newNodeFakeProber()
-			a, clock := newNodeProbeApp(t, store, prober, &fakeEngine{})
-			pauseNodeAccessWake(a)
-			tier := domain.NodeTierNormal
-			interval := domain.NodeChainTierInterval(tier)
-			tick := domain.NodeChainTierTick(tier)
-			ids := nodeChainIDsSameSlot(t, interval, tick, nodeChainMaxDuePerTick+1)
-			for i := 0; i < idleCount; i++ {
-				createNodeProbeChainWithID(t, store, clock, ids[i], fmt.Sprintf("idle-%d", i), 1, 2, 2)
-				store.chains[i].LandingNodeKey = "nk_b"
-				if _, err := replaceNodeChainCandidates(ctx, store, store.chains[i], clock.now); err != nil {
-					t.Fatal(err)
-				}
-			}
-			store.chainSeq = ids[nodeChainMaxDuePerTick] - 1
-			chain, cands := nodeAccessSeedManagedChain(t, store, "nk_l", nodeChainTestRefreshAt)
-			if chain.ID != ids[nodeChainMaxDuePerTick] {
-				t.Fatalf("unexpected managed id %d", chain.ID)
-			}
-			for _, c := range cands {
-				if len(c.Hops) == 1 {
-					prober.outcomes[domain.AutoChainTerminalTag(chain.ID, c.Slot, 1)] = ProbeOutcome{OK: false, Error: "timeout"}
-				}
-			}
-			advanceFixedClockToNodeChainDue(clock, chain.ID, interval, tick, time.Time{})
-			for i := 0; i <= 120; i++ {
-				if err := a.Probes.ProbeNodeChainsForTier(ctx, tier); err != nil {
-					t.Fatal(err)
-				}
-				view, err := a.NodeAccess.View(ctx, "nk_l")
-				if err != nil {
-					t.Fatal(err)
-				}
-				if i == 120 && view.State != NodeAccessStateOptimized {
-					t.Fatalf("continuous T2 tick with %d unreferenced same-slot chains starved managed transit: state=%s", idleCount, view.State)
-				}
-				clock.now = clock.now.Add(tick)
-			}
-		})
-	}
-}
-
 // TestNodeChainTierProbeCapPrioritizesOldestMeasured: when real referenced
 // demand in one tick exceeds nodeChainMaxDuePerTick, the oldest measured (or
 // never-measured) chains are processed first, so repeated ticks cannot starve
@@ -832,14 +520,18 @@ func TestNodeChainTierProbeCapPrioritizesOldestMeasured(t *testing.T) {
 	store.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierNormal}
 	for i, id := range ids {
 		createNodeProbeChainWithID(t, store, clock, id, fmt.Sprintf("due-%d", i), 1, 2, 2)
-		chainID := id
-		store.entries = append(store.entries, domain.Entry{ID: int64(i + 1), Name: fmt.Sprintf("e%d", i), Mode: domain.EntryModeChain, ChainID: &chainID})
+	}
+	// Only managed node-access chains are implicitly referenced now that
+	// entries no longer point at chains.
+	for i := range store.chains {
+		store.chains[i].Managed = true
 	}
 	prober := newNodeFakeProber()
 	a, err := New(Deps{Clock: clock, Store: &lockedMemStore{memStore: store}, Prober: prober})
 	if err != nil {
 		t.Fatal(err)
 	}
+	pauseFailoverWake(a)
 	advanceFixedClockToNodeChainDue(clock, ids[0], interval, tick, time.Time{})
 	oldTimes := make(map[int64]time.Time, len(ids))
 	for i, id := range ids {
@@ -885,170 +577,6 @@ func TestNodeChainTierProbeCapPrioritizesOldestMeasured(t *testing.T) {
 	}
 }
 
-// newLegacyOverBudgetStore seeds an old-database state directly through the
-// store: 66 enabled referenced node chains (66 x 64 = 4224 > 4096). The
-// budget gate is intentionally bypassed because the state predates it.
-func newLegacyOverBudgetStore(t *testing.T) (*memStore, []domain.Chain, []domain.Entry) {
-	t.Helper()
-	ctx := context.Background()
-	store := newMemStore()
-	store.configs = nodeTestConfigs()
-	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
-	chains := make([]domain.Chain, 0, 66)
-	entries := make([]domain.Entry, 0, 66)
-	for i := 0; i < 66; i++ {
-		c, err := store.CreateChain(ctx, domain.Chain{
-			Name: fmt.Sprintf("legacy-%d", i), Enabled: true, Mode: domain.ChainModeNode,
-			LandingNodeKey: "nk_l", MinHops: 1, MaxHops: 4, CandidateLimit: 16,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		id := c.ID
-		chains = append(chains, c)
-		entries = append(entries, domain.Entry{
-			ID: int64(i + 1), Name: fmt.Sprintf("legacy-entry-%d", i), ListenHost: "127.0.0.1",
-			Port: 21000 + i, Enabled: true, Mode: domain.EntryModeChain, ChainID: &id, Revision: "1",
-		})
-	}
-	store.entries = append(store.entries, entries...)
-	return store, chains, entries
-}
-
-func nodeChainBudgetStoreTotal(t *testing.T, store Store) int {
-	t.Helper()
-	ctx := context.Background()
-	chains, err := store.ListChains(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	full, _, err := referenceChainSets(ctx, store, referenceExclusion{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return nodeChainBudgetTotal(chains, full, nil, nil)
-}
-
-// TestNodeChainBudgetAllowsDisablingLegacyOverLimitChains: a database already
-// over the cap (legacy data) may disable a chain (net decrease), but any
-// increase remains rejected; once the total is back within the cap the normal
-// absolute limit applies again.
-func TestNodeChainBudgetAllowsDisablingLegacyOverLimitChains(t *testing.T) {
-	ctx := context.Background()
-	store, chains, _ := newLegacyOverBudgetStore(t)
-	a := newTestApp(t, store, &fakeEngine{})
-	if got := nodeChainBudgetStoreTotal(t, store); got != 4224 {
-		t.Fatalf("seed budget = %d, want 4224", got)
-	}
-	off := false
-	on := true
-	updated, err := a.Chains.Update(ctx, chains[0].ID, chains[0].Revision, ChainPatch{Enabled: &off})
-	if err != nil {
-		t.Fatalf("disable chain while over limit: %v", err)
-	}
-	if updated.Enabled {
-		t.Fatal("chain still enabled after disabling update")
-	}
-	if got := nodeChainBudgetStoreTotal(t, store); got != 4160 {
-		t.Fatalf("budget after one disable = %d, want 4160", got)
-	}
-	// Still over the cap (4160 > 4096): re-enabling would increase the total.
-	if _, err := a.Chains.Update(ctx, chains[0].ID, updated.Revision, ChainPatch{Enabled: &on}); err == nil {
-		t.Fatal("re-enabling while over limit was accepted")
-	} else if code, _ := CodeOf(err); code != CodeConflict {
-		t.Fatalf("re-enable over-limit code = %q, want conflict (err=%v)", code, err)
-	}
-	// A second disable decreases the total back to the cap.
-	if _, err := a.Chains.Update(ctx, chains[1].ID, chains[1].Revision, ChainPatch{Enabled: &off}); err != nil {
-		t.Fatalf("second disable while over limit: %v", err)
-	}
-	if got := nodeChainBudgetStoreTotal(t, store); got != 4096 {
-		t.Fatalf("budget after two disables = %d, want 4096", got)
-	}
-	// Back within the cap: normal absolute validation rejects re-enabling and
-	// creating another chain.
-	if _, err := a.Chains.Update(ctx, chains[0].ID, updated.Revision, ChainPatch{Enabled: &on}); err == nil {
-		t.Fatal("re-enabling at the budget cap was accepted")
-	} else if code, _ := CodeOf(err); code != CodeConflict {
-		t.Fatalf("re-enable at cap code = %q, want conflict (err=%v)", code, err)
-	}
-	if _, err := a.Chains.Create(ctx, ChainInput{
-		Name: "new-over", Mode: domain.ChainModeNode, Enabled: true, LandingNodeKey: "nk_l",
-		MinHops: 1, MaxHops: 4, CandidateLimit: 16,
-	}); err == nil {
-		t.Fatal("creating a chain at the budget cap was accepted")
-	} else if code, _ := CodeOf(err); code != CodeConflict {
-		t.Fatalf("create at cap code = %q, want conflict (err=%v)", code, err)
-	}
-	// Disabling another chain is still allowed inside the cap.
-	if _, err := a.Chains.Update(ctx, chains[2].ID, chains[2].Revision, ChainPatch{Enabled: &off}); err != nil {
-		t.Fatalf("disable at cap: %v", err)
-	}
-}
-
-// TestNodeChainBudgetAllowsNetDecreaseReferenceWritesOnLegacyOverLimit: the
-// same old/new-total rule governs entry and account reference writes. While a
-// legacy database is over the cap, a duplicate reference (no budget change)
-// and a move that drops an expensive reference are allowed; adding a new
-// distinct reference that increases the total is rejected.
-func TestNodeChainBudgetAllowsNetDecreaseReferenceWritesOnLegacyOverLimit(t *testing.T) {
-	ctx := context.Background()
-	store, chains, entries := newLegacyOverBudgetStore(t)
-	cheap, err := store.CreateChain(ctx, domain.Chain{
-		Name: "cheap", Enabled: true, Mode: domain.ChainModeNode,
-		LandingNodeKey: "nk_l", MinHops: 1, MaxHops: 4, CandidateLimit: 2,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cheapID := cheap.ID
-	cheapEntry := domain.Entry{
-		ID: 100, Name: "cheap-entry", ListenHost: "127.0.0.1", Port: 22000,
-		Enabled: true, Mode: domain.EntryModeChain, ChainID: &cheapID, Revision: "1",
-	}
-	store.entries = append(store.entries, cheapEntry)
-	a := newTestApp(t, store, &fakeEngine{})
-	if got := nodeChainBudgetStoreTotal(t, store); got != 4232 {
-		t.Fatalf("seed budget = %d, want 4232 (66 x 64 + 8)", got)
-	}
-
-	// Duplicate reference adds no budget: allowed even while over the cap.
-	dupID := chains[0].ID
-	if _, err := a.Entries.Create(ctx, EntryInput{
-		Name: "duplicate-ref", Port: 22001, Mode: domain.EntryModeChain, Enabled: true, ChainID: &dupID,
-	}); err != nil {
-		t.Fatalf("duplicate reference while over limit: %v", err)
-	}
-	if got := nodeChainBudgetStoreTotal(t, store); got != 4232 {
-		t.Fatalf("budget after duplicate reference = %d, want 4232", got)
-	}
-
-	// Move one expensive entry to the already-referenced cheap chain: the old
-	// expensive chain becomes unreferenced and the total drops by 64.
-	last := entries[65]
-	if _, err := a.Entries.Update(ctx, last.ID, last.Revision, EntryPatch{ChainID: &cheapID}); err != nil {
-		t.Fatalf("net-decrease entry update while over limit: %v", err)
-	}
-	totalAfterMove := nodeChainBudgetStoreTotal(t, store)
-	if totalAfterMove != 4168 {
-		t.Fatalf("budget after net-decrease move = %d, want 4168", totalAfterMove)
-	}
-
-	// The now-unreferenced expensive chain would add 64 again while the total
-	// is still over the cap: rejected, and the entry is not created.
-	freedID := chains[65].ID
-	if _, err := a.Entries.Create(ctx, EntryInput{
-		Name: "increase-ref", Port: 22002, Mode: domain.EntryModeChain, Enabled: true, ChainID: &freedID,
-	}); err == nil {
-		t.Fatal("increasing reference write while over limit was accepted")
-	} else if code, _ := CodeOf(err); code != CodeConflict {
-		t.Fatalf("increase reference code = %q, want conflict (err=%v)", code, err)
-	}
-	if got := nodeChainBudgetStoreTotal(t, store); got != totalAfterMove {
-		t.Fatalf("budget after rejected increase = %d, want %d", got, totalAfterMove)
-	}
-}
-
 // TestNodeChainTierProbeExcludesDisabledLandingBeforeCap: a disabled landing
 // must not let its still-referenced chains occupy per-tick slots. Those chains
 // are filtered (using the round snapshot and the same landing gate as the
@@ -1069,6 +597,7 @@ func TestNodeChainTierProbeExcludesDisabledLandingBeforeCap(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			pauseFailoverWake(a)
 			pauseNodeAccessWake(a)
 			tier := domain.NodeTierT2
 			interval := domain.NodeChainTierInterval(tier)
@@ -1077,19 +606,20 @@ func TestNodeChainTierProbeExcludesDisabledLandingBeforeCap(t *testing.T) {
 			for i := 0; i < n; i++ {
 				createNodeProbeChainWithID(t, store, clock, ids[i], fmt.Sprintf("idle-%d", i), 1, 2, 2)
 				store.chains[i].LandingNodeKey = "nk_b"
-				id := ids[i]
-				store.entries = append(store.entries, domain.Entry{ID: int64(i + 1), Enabled: true, Mode: domain.EntryModeChain, ChainID: &id})
+				// Only managed node-access chains are implicitly referenced now
+				// that entries no longer point at chains.
+				store.chains[i].Managed = true
 				if _, err := replaceNodeChainCandidates(ctx, store, store.chains[i], clock.now); err != nil {
 					t.Fatal(err)
 				}
 			}
-			store.entries = append(store.entries, domain.Entry{ID: 100, Enabled: true, Mode: domain.EntryModeSpecify})
-			store.accounts[100] = []domain.Account{{ID: 1, EntryID: 100, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_l"}}}
+			store.entries = append(store.entries, domain.Entry{ID: 100, Enabled: true, Failover: &domain.EntryFailover{}})
+			store.accounts[100] = []domain.Account{{ID: 1, EntryID: 100, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}}}
 			store.chainSeq = ids[32] - 1
 			chain, cands := nodeAccessSeedManagedChain(t, store, "nk_l", nodeChainTestRefreshAt)
 			for _, c := range cands {
 				if len(c.Hops) == 1 {
-					prober.outcomes[domain.AutoChainTerminalTag(chain.ID, c.Slot, 1)] = ProbeOutcome{OK: false, Error: "timeout"}
+					prober.outcomes[domain.ChainCandidateTerminalTag(chain.ID, c.Slot, 1)] = ProbeOutcome{OK: false, Error: "timeout"}
 				}
 			}
 			advanceFixedClockToNodeChainDue(clock, chain.ID, interval, tick, time.Time{})

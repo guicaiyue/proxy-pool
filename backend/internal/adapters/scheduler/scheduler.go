@@ -5,11 +5,8 @@
 // tick, selects every enabled source whose next_attempt_at is due, and calls
 // app.SourceService.Refresh with trigger "schedule". Probe sweeps run on their
 // own periodic gocron job created from settings.ProbeIntervalS via
-// EnsureProbe. Auto-chain probing has its own optional job created from
-// settings.AutoChainProbeIntervalS via EnsureAutoChainProbe; when that
-// interval is zero (default) the node sweep owns auto-chain probing. All
-// kinds of work are single-flight per target so a slow run never piles up
-// duplicate executions.
+// EnsureProbe. All kinds of work are single-flight per target so a slow run
+// never piles up duplicate executions.
 //
 // Node-chain candidate probing is scheduled by landing-node tier: Start
 // registers one periodic job per tier using the domain job ticks (T1 and T2
@@ -135,15 +132,12 @@ type Scheduler struct {
 	baseStop     context.CancelFunc
 	sources      SourceRefresher
 	sweeper      Sweeper
-	autoProber   app.AutoChainProber
 	tierProber   TierNodeChainProber
 	nodeAccess   NodeAccessReconciler
 	failover     FailoverReconciler
 	scanJob      uuid.UUID
 	probeJob     uuid.UUID
 	probeSet     bool
-	autoProbeJob uuid.UUID
-	autoProbeSet bool
 	tierJobs     map[domain.NodeTier]uuid.UUID
 	tierInterval map[domain.NodeTier]time.Duration
 	inflight     map[string]struct{}
@@ -195,15 +189,6 @@ func (s *Scheduler) Bind(sources SourceRefresher, sweeper Sweeper) {
 	s.mu.Lock()
 	s.sources = sources
 	s.sweeper = sweeper
-	s.mu.Unlock()
-}
-
-// BindAutoChainProber attaches the auto-chain probe service invoked by the
-// optional auto-chain probe job. It is separate from Bind so existing callers
-// keep their wiring unchanged.
-func (s *Scheduler) BindAutoChainProber(prober app.AutoChainProber) {
-	s.mu.Lock()
-	s.autoProber = prober
 	s.mu.Unlock()
 }
 
@@ -291,43 +276,6 @@ func (s *Scheduler) EnsureProbe(interval time.Duration) error {
 	}
 	s.probeJob = job.ID()
 	s.probeSet = true
-	return nil
-}
-
-// EnsureAutoChainProbe (re)registers the periodic auto-chain probe job. A
-// non-positive interval removes the schedule; zero is the default where the
-// node probe sweep owns auto-chain probing.
-func (s *Scheduler) EnsureAutoChainProbe(interval time.Duration) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return errors.New("scheduler: stopped")
-	}
-	if interval <= 0 {
-		if s.autoProbeSet {
-			_ = s.sched.RemoveJob(s.autoProbeJob)
-			s.autoProbeSet = false
-		}
-		return nil
-	}
-	if s.autoProbeSet {
-		if err := s.sched.RemoveJob(s.autoProbeJob); err != nil && !errors.Is(err, gocron.ErrJobNotFound) {
-			s.logger.Debug("scheduler: remove previous auto-chain probe job", "error", err)
-		}
-		s.autoProbeSet = false
-	}
-	job, err := s.sched.NewJob(
-		gocron.DurationJob(interval),
-		gocron.NewTask(func() { s.TriggerAutoChainProbe() }),
-		gocron.WithName("auto_chain.probe"),
-		gocron.WithTags("auto_chain"),
-		gocron.WithSingletonMode(gocron.LimitModeReschedule),
-	)
-	if err != nil {
-		return fmt.Errorf("scheduler: register auto-chain probe: %w", err)
-	}
-	s.autoProbeJob = job.ID()
-	s.autoProbeSet = true
 	return nil
 }
 
@@ -493,16 +441,6 @@ func (s *Scheduler) Start(ctx context.Context) error {
 				}
 			}
 		}
-		if settings.AutoChainProbeIntervalS > 0 {
-			s.mu.Lock()
-			set := s.autoProbeSet
-			s.mu.Unlock()
-			if !set {
-				if err := s.EnsureAutoChainProbe(time.Duration(settings.AutoChainProbeIntervalS) * time.Second); err != nil {
-					s.logger.Warn("scheduler: initial auto-chain probe schedule", "error", err)
-				}
-			}
-		}
 	} else {
 		s.logger.Warn("scheduler: load settings for schedules", "error", err)
 	}
@@ -584,18 +522,6 @@ func (s *Scheduler) TriggerProbe() bool {
 	return s.startProbe(ctx)
 }
 
-// TriggerAutoChainProbe starts a one-off auto-chain probe in the background.
-// It returns false when an auto-chain probe is already running.
-func (s *Scheduler) TriggerAutoChainProbe() bool {
-	s.mu.Lock()
-	ctx := s.baseCtx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	s.mu.Unlock()
-	return s.startAutoChainProbe(ctx)
-}
-
 // TriggerNodeChainTierProbe starts a one-off node-chain candidate probe for
 // the given landing-node tier in the background. It returns false when that
 // tier already has a probe in flight or the tier is invalid.
@@ -612,16 +538,14 @@ func (s *Scheduler) TriggerNodeChainTierProbe(tier domain.NodeTier) bool {
 	return s.startNodeChainTierProbe(ctx, tier)
 }
 
-// Trigger dispatches a one-off job by kind ("source", "probe",
-// "auto_chain_probe" or "node_chain_tier1|2|3").
+// Trigger dispatches a one-off job by kind ("source", "probe" or
+// "node_chain_tier1|2|3").
 func (s *Scheduler) Trigger(kind string, sourceID int64) bool {
 	switch kind {
 	case "source":
 		return s.TriggerSource(sourceID)
 	case "probe":
 		return s.TriggerProbe()
-	case "auto_chain_probe":
-		return s.TriggerAutoChainProbe()
 	case "node_chain_tier1":
 		return s.TriggerNodeChainTierProbe(domain.NodeTierT1)
 	case "node_chain_tier2":
@@ -739,35 +663,6 @@ func (s *Scheduler) startProbe(ctx context.Context) bool {
 		}
 		s.logger.Info("scheduler: probe sweep finished", "total", res.Total, "failed", res.Failed, "suspect", res.Suspect, "applied", res.Applied)
 		s.publishLog(ctx, "info", "probe sweep finished", attrs)
-	}()
-	return true
-}
-
-func (s *Scheduler) startAutoChainProbe(ctx context.Context) bool {
-	const key = "auto_chain_probe"
-	if !s.tryStart(key) {
-		return false
-	}
-	s.mu.Lock()
-	prober := s.autoProber
-	s.mu.Unlock()
-	if prober == nil {
-		s.finish(key)
-		return false
-	}
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		defer s.finish(key)
-		if err := prober.ProbeAllAutoChains(ctx); err != nil {
-			if ctx.Err() == nil {
-				s.logger.Warn("scheduler: auto-chain probe failed", "error", err)
-				s.publishLog(ctx, "warn", "auto-chain probe failed", map[string]any{"error": err.Error()})
-			}
-			return
-		}
-		s.logger.Info("scheduler: auto-chain probe finished")
-		s.publishLog(ctx, "info", "auto-chain probe finished", map[string]any{})
 	}()
 	return true
 }

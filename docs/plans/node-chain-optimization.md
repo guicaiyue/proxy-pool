@@ -1,5 +1,7 @@
 # 节点链路优化（固定落地节点）最终开发方案
 
+> 已被 [entry-mode-removal.md](entry-mode-removal.md) 取代（用户链路部分）：显式 `node` 链与 `/chains*` 接口已删除，只保留系统维护的 managed node 链；本文为历史记录。
+
 状态：定稿（2026-12-19）。范围：`~/Projects/proxy-pool`，分支 `rewrite/go`；本文件只定方案，不改业务代码。接口唯一源为 `backend/api/openapi.yaml`；代码引用行号基于编写时工作树，实现时以文件现状为准。
 
 > **2026-12-25 修订（节点自动访问优化 / node access）**：本文 v1 中「仅显式 `entry.mode=chain` 与 `specify` 账号的 chain target 使用 node 链；`random/sticky/specify` 的 node target 不透明替换」的限制已被 `~/.codex/plans/proxy-pool-90fdec0/node-access-plan.md` / `node-access-design.md` 取代。现状：普通端口（`random` / `sticky` / `specify` 的 node target）按原策略选定落地节点 `L` 后，自动使用程序为该落地按需维护的**受管 node 链（managed chain）**；用户无需创建或选择链路。显式 `fixed` / `auto` / `node` 链、`entry.mode=chain` 与 `specify` 账号 chain target 的语义保持不变。本文 §0 非目标、§1 决议、§1.5、§2 节点详情、§3 数据模型/API、§4 运行时/探测、§5 entry/健康、§6 迁移、§8 验收与 §10 已同步；已随 `v2026.12.26`（commit `73a6795`）提交、打 tag 并上线。

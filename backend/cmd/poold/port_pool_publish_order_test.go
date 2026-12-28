@@ -38,7 +38,7 @@ func TestPortPoolConcurrentGatePublicationKeepsSwitchedAccountGated(t *testing.T
 	st, entry := portPoolPublishFixture(t)
 	acc, err := st.CreateAccount(ctx, domain.Account{
 		EntryID: entry.ID, Username: "alice", Enabled: true,
-		Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_old"},
+		Target: &domain.AccountTarget{NodeKey: "nk_old"},
 	}, "pw-alice")
 	if err != nil {
 		t.Fatalf("CreateAccount(alice): %v", err)
@@ -59,13 +59,13 @@ func TestPortPoolConcurrentGatePublicationKeepsSwitchedAccountGated(t *testing.T
 	}
 	sibling, err := st.CreateEntry(ctx, domain.Entry{
 		Name: "sibling", ListenHost: "127.0.0.1", Port: 23334, Enabled: true,
-		Mode: domain.EntryModeSpecify, Failover: &domain.EntryFailover{RankBy: domain.FailoverRankLatency},
+		Strategy: domain.StrategyRotate, Failover: &domain.EntryFailover{RankBy: domain.FailoverRankLatency},
 		Filter: domain.Filter{Countries: []string{"de"}}, Listener: domain.ListenerStatus{State: domain.ListenerStopped},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.CreateAccount(ctx, domain.Account{EntryID: sibling.ID, Username: "bob", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_spare"}}, "pw-bob"); err != nil {
+	if _, err := st.CreateAccount(ctx, domain.Account{EntryID: sibling.ID, Username: "bob", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_spare"}}, "pw-bob"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.UpdateNodeHealth(ctx, "nk_spare", func(h *domain.Health) error { h.State = domain.HealthDown; return nil }); err != nil {
@@ -182,7 +182,7 @@ func TestPortPoolRefreshPublicationOrdering(t *testing.T) {
 	st := &portPoolPausedRefreshStore{Store: raw, paused: make(chan struct{}), release: make(chan struct{})}
 	acc, err := st.CreateAccount(ctx, domain.Account{
 		EntryID: entry.ID, Username: "alice", Enabled: true,
-		Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_old"},
+		Target: &domain.AccountTarget{NodeKey: "nk_old"},
 	}, "pw-alice")
 	if err != nil {
 		t.Fatalf("CreateAccount(alice): %v", err)

@@ -35,7 +35,7 @@ func TestDecideHonoursCountryAndIPFamilyAxes(t *testing.T) {
 	m.SetHealth(healthy)
 	m.SetPolicy(domain.PolicySnapshot{
 		Entries: []domain.Entry{{
-			ID: 1, Enabled: true, Mode: domain.EntryModeRandom, Strategy: domain.StrategyRotate,
+			ID: 1, Enabled: true, Strategy: domain.StrategyRotate,
 			Filter: domain.Filter{Countries: []string{"us"}, IPFamilies: []string{domain.IPFamilyV4}},
 		}},
 		Nodes: routes,
@@ -54,7 +54,7 @@ func TestDecideHonoursCountryAndIPFamilyAxes(t *testing.T) {
 	// no known country stays eligible (it is not a positive exclude match).
 	m.SetPolicy(domain.PolicySnapshot{
 		Entries: []domain.Entry{{
-			ID: 2, Enabled: true, Mode: domain.EntryModeRandom, Strategy: domain.StrategyRotate,
+			ID: 2, Enabled: true, Strategy: domain.StrategyRotate,
 			Filter: domain.Filter{ExcludeCountries: []string{"hk"}, IPFamilies: []string{domain.IPFamilyV4}},
 		}},
 		Nodes: routes,
@@ -81,7 +81,7 @@ func TestDecideHonoursCountryAndIPFamilyAxes(t *testing.T) {
 	// instead of silently routing to an unmeasured node.
 	m.SetPolicy(domain.PolicySnapshot{
 		Entries: []domain.Entry{{
-			ID: 3, Enabled: true, Mode: domain.EntryModeRandom, Strategy: domain.StrategyRotate,
+			ID: 3, Enabled: true, Strategy: domain.StrategyRotate,
 			Filter: domain.Filter{IPFamilies: []string{domain.IPFamilyV4}},
 		}},
 		Nodes: []domain.NodeRoute{{Key: "nk_v4_us"}, {Key: "nk_v6_us"}},
@@ -118,7 +118,7 @@ func TestDecideHonoursQualityTierAxis(t *testing.T) {
 	})
 	m.SetPolicy(domain.PolicySnapshot{
 		Entries: []domain.Entry{{
-			ID: 1, Enabled: true, Mode: domain.EntryModeRandom, Strategy: domain.StrategyLeastConn,
+			ID: 1, Enabled: true, Strategy: domain.StrategyLeastConn,
 			Filter: domain.Filter{
 				MaxLatencyMS: &limit,
 				QualityTiers: []domain.NodeTier{domain.NodeTierHigh},
@@ -140,7 +140,7 @@ func TestDecideHonoursQualityTierAxis(t *testing.T) {
 	// entry with no tier gate may pick any fast node.
 	m.SetPolicy(domain.PolicySnapshot{
 		Entries: []domain.Entry{{
-			ID: 2, Enabled: true, Mode: domain.EntryModeRandom, Strategy: domain.StrategyRotate,
+			ID: 2, Enabled: true, Strategy: domain.StrategyRotate,
 			Filter: domain.Filter{MaxLatencyMS: &limit},
 		}},
 		Nodes: []domain.NodeRoute{{Key: "nk_t1"}, {Key: "nk_t2"}, {Key: "nk_unevaluated"}},
@@ -162,7 +162,7 @@ func TestDecideHonoursQualityTierAxis(t *testing.T) {
 	// candidate.
 	m.SetPolicy(domain.PolicySnapshot{
 		Entries: []domain.Entry{{
-			ID: 1, Enabled: true, Mode: domain.EntryModeRandom, Strategy: domain.StrategyLeastConn,
+			ID: 1, Enabled: true, Strategy: domain.StrategyLeastConn,
 			Filter: domain.Filter{
 				MaxLatencyMS: &limit,
 				QualityTiers: []domain.NodeTier{domain.NodeTierHigh},

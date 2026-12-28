@@ -105,8 +105,8 @@ func TestCandidatesOnlyReturnsMeasuredFastNodes(t *testing.T) {
 		"nk_fast": true, "nk_slow": true, "nk_new": true,
 	}}, domain.Entry{
 		Name: "fast", ListenHost: "127.0.0.1", Port: 20000,
-		Mode: domain.EntryModeRandom, Strategy: domain.StrategyRotate,
-		Filter: domain.Filter{MaxLatencyMS: &limit},
+		Strategy: domain.StrategyRotate,
+		Filter:   domain.Filter{MaxLatencyMS: &limit},
 	})
 
 	got, err := svc.Candidates(context.Background(), 1)
@@ -147,7 +147,7 @@ func TestCandidatesQualityTierGate(t *testing.T) {
 		"nk_fast": true, "nk_slow": true, "nk_new": true,
 	}}, domain.Entry{
 		Name: "high quality", ListenHost: "127.0.0.1", Port: 20000,
-		Mode: domain.EntryModeRandom, Strategy: domain.StrategyLeastConn,
+		Strategy: domain.StrategyLeastConn,
 		Filter: domain.Filter{
 			MaxLatencyMS: &limit,
 			QualityTiers: []domain.NodeTier{domain.NodeTierHigh},
@@ -173,8 +173,8 @@ func TestCandidatesReportNodesWithoutEngineOutbound(t *testing.T) {
 		"nk_slow": true,
 	}}, domain.Entry{
 		Name: "fast", ListenHost: "127.0.0.1", Port: 20000,
-		Mode: domain.EntryModeRandom, Strategy: domain.StrategyRotate,
-		Filter: domain.Filter{MaxLatencyMS: &limit},
+		Strategy: domain.StrategyRotate,
+		Filter:   domain.Filter{MaxLatencyMS: &limit},
 	})
 
 	got, err := svc.Candidates(context.Background(), 1)
@@ -194,8 +194,8 @@ func TestCandidatesFallBackToFilterWhenRuntimeCannotBeAsked(t *testing.T) {
 	limit := domain.SystemCategoryLowLatencyMS
 	svc := newCandidateService(t, store, noopEngine{}, domain.Entry{
 		Name: "fast", ListenHost: "127.0.0.1", Port: 20000,
-		Mode: domain.EntryModeRandom, Strategy: domain.StrategyRotate,
-		Filter: domain.Filter{MaxLatencyMS: &limit},
+		Strategy: domain.StrategyRotate,
+		Filter:   domain.Filter{MaxLatencyMS: &limit},
 	})
 
 	got, err := svc.Candidates(context.Background(), 1)
@@ -210,28 +210,24 @@ func TestCandidatesFallBackToFilterWhenRuntimeCannotBeAsked(t *testing.T) {
 	}
 }
 
-func TestCandidatesEmptyForSpecifyAndChainModes(t *testing.T) {
-	for _, mode := range []domain.EntryMode{domain.EntryModeSpecify, domain.EntryModeChain} {
-		store := candidateFixture()
-		chainID := int64(1)
-		entry := domain.Entry{
-			Name: "pinned", ListenHost: "127.0.0.1", Port: 20000,
-			Mode: mode, Strategy: domain.StrategyRotate,
-		}
-		if mode == domain.EntryModeChain {
-			entry.ChainID = &chainID
-		}
-		svc := newCandidateService(t, store, taggingEngine{tags: map[domain.NodeKey]bool{"nk_fast": true}}, entry)
-		got, err := svc.Candidates(context.Background(), 1)
-		if err != nil {
-			t.Fatalf("%s: Candidates: %v", mode, err)
-		}
-		if len(got.Items) != 0 || len(got.MissingOutbound) != 0 {
-			t.Fatalf("%s: items = %+v, want none (routing does not draw from the filter)", mode, got.Items)
-		}
-		if got.Mode != mode {
-			t.Fatalf("%s: mode = %q", mode, got.Mode)
-		}
+// TestCandidatesReturnNodePoolForEveryPort pins the new model: every port
+// returns its node pool (the old specify/chain ports no longer hide it), and a
+// port without a failover policy carries no account impact preview.
+func TestCandidatesReturnNodePoolForEveryPort(t *testing.T) {
+	store := candidateFixture()
+	svc := newCandidateService(t, store, taggingEngine{tags: map[domain.NodeKey]bool{"nk_fast": true}}, domain.Entry{
+		Name: "pinned", ListenHost: "127.0.0.1", Port: 20000,
+		Strategy: domain.StrategyRotate,
+	})
+	got, err := svc.Candidates(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("Candidates: %v", err)
+	}
+	if len(got.Items) != 1 || got.Items[0].NodeKey != "nk_fast" {
+		t.Fatalf("items = %+v, want the node pool", got.Items)
+	}
+	if got.FailoverPreview != nil {
+		t.Fatalf("failover preview = %+v, want nil without a failover policy", got.FailoverPreview)
 	}
 }
 
@@ -252,7 +248,7 @@ func TestCandidatesSortFastestFirstWithUnmeasuredLast(t *testing.T) {
 		"nk_a": true, "nk_b": true, "nk_c": true,
 	}}, domain.Entry{
 		Name: "any", ListenHost: "127.0.0.1", Port: 20000,
-		Mode: domain.EntryModeRandom, Strategy: domain.StrategyRotate,
+		Strategy: domain.StrategyRotate,
 	})
 
 	got, err := svc.Candidates(context.Background(), 1)
@@ -281,7 +277,7 @@ func TestCandidatesUnknownEntry(t *testing.T) {
 	store := candidateFixture()
 	svc := newCandidateService(t, store, noopEngine{}, domain.Entry{
 		Name: "x", ListenHost: "127.0.0.1", Port: 20000,
-		Mode: domain.EntryModeRandom, Strategy: domain.StrategyRotate,
+		Strategy: domain.StrategyRotate,
 	})
 	if _, err := svc.Candidates(context.Background(), 99); err == nil {
 		t.Fatal("missing entry returned no error")
@@ -308,7 +304,7 @@ func TestCandidatesPreferPublishedRuntimeView(t *testing.T) {
 	limit := domain.SystemCategoryHighQualityMS
 	svc := newCandidateService(t, store, engine, domain.Entry{
 		Name: "high quality", ListenHost: "127.0.0.1", Port: 20000,
-		Mode: domain.EntryModeRandom, Strategy: domain.StrategyLeastConn,
+		Strategy: domain.StrategyLeastConn,
 		Filter: domain.Filter{
 			MaxLatencyMS: &limit,
 			QualityTiers: []domain.NodeTier{domain.NodeTierHigh},
@@ -351,8 +347,8 @@ func TestCandidatesRuntimeViewWithoutPolicyFallsBackToStore(t *testing.T) {
 	limit := domain.SystemCategoryLowLatencyMS
 	svc := newCandidateService(t, store, viewEngine{view: RoutingView{Loaded: false}}, domain.Entry{
 		Name: "fast", ListenHost: "127.0.0.1", Port: 20000,
-		Mode: domain.EntryModeRandom, Strategy: domain.StrategyRotate,
-		Filter: domain.Filter{MaxLatencyMS: &limit},
+		Strategy: domain.StrategyRotate,
+		Filter:   domain.Filter{MaxLatencyMS: &limit},
 	})
 
 	got, err := svc.Candidates(context.Background(), 1)
@@ -376,8 +372,8 @@ func TestCandidatesStoreFallbackMarksItsSource(t *testing.T) {
 	limit := domain.SystemCategoryLowLatencyMS
 	svc := newCandidateService(t, store, taggingEngine{tags: map[domain.NodeKey]bool{"nk_fast": true}}, domain.Entry{
 		Name: "fast", ListenHost: "127.0.0.1", Port: 20000,
-		Mode: domain.EntryModeRandom, Strategy: domain.StrategyRotate,
-		Filter: domain.Filter{MaxLatencyMS: &limit},
+		Strategy: domain.StrategyRotate,
+		Filter:   domain.Filter{MaxLatencyMS: &limit},
 	})
 
 	got, err := svc.Candidates(context.Background(), 1)
@@ -420,7 +416,7 @@ func TestCandidatesStaleQualityKeepsRoutingOnSnapshot(t *testing.T) {
 	limit := domain.SystemCategoryHighQualityMS
 	svc := newCandidateService(t, store, engine, domain.Entry{
 		Name: "high quality", ListenHost: "127.0.0.1", Port: 20000,
-		Mode: domain.EntryModeRandom, Strategy: domain.StrategyLeastConn,
+		Strategy: domain.StrategyLeastConn,
 		Filter: domain.Filter{
 			MaxLatencyMS: &limit,
 			QualityTiers: []domain.NodeTier{domain.NodeTierHigh},
@@ -458,8 +454,8 @@ func TestCandidatesDegradeWhenQualityIsUnreadable(t *testing.T) {
 	limit := domain.SystemCategoryLowLatencyMS
 	svc := newCandidateService(t, store, taggingEngine{tags: map[domain.NodeKey]bool{"nk_fast": true}}, domain.Entry{
 		Name: "fast", ListenHost: "127.0.0.1", Port: 20000,
-		Mode: domain.EntryModeRandom, Strategy: domain.StrategyRotate,
-		Filter: domain.Filter{MaxLatencyMS: &limit},
+		Strategy: domain.StrategyRotate,
+		Filter:   domain.Filter{MaxLatencyMS: &limit},
 	})
 
 	got, err := svc.Candidates(context.Background(), 1)
@@ -492,7 +488,7 @@ func TestCandidatesQualityGateFailsWhenQualityIsUnreadable(t *testing.T) {
 	limit := domain.SystemCategoryHighQualityMS
 	svc := newCandidateService(t, store, taggingEngine{tags: map[domain.NodeKey]bool{"nk_fast": true}}, domain.Entry{
 		Name: "high quality", ListenHost: "127.0.0.1", Port: 20000,
-		Mode: domain.EntryModeRandom, Strategy: domain.StrategyLeastConn,
+		Strategy: domain.StrategyLeastConn,
 		Filter: domain.Filter{
 			MaxLatencyMS: &limit,
 			QualityTiers: []domain.NodeTier{domain.NodeTierHigh},

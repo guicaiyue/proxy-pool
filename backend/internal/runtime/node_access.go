@@ -330,7 +330,7 @@ func (m *Manager) resolveNodeAccess(p *domain.PolicySnapshot, health domain.Heal
 		if res.found {
 			chosen := res.chosen
 			return RouteDecision{
-				Tag:           domain.AutoChainTerminalTag(chain.ID, chosen.Slot, len(chosen.Hops)),
+				Tag:           domain.ChainCandidateTerminalTag(chain.ID, chosen.Slot, len(chosen.Hops)),
 				Node:          key,
 				ChainID:       chain.ID,
 				CandidateSlot: chosen.Slot,
@@ -493,7 +493,7 @@ func (m *Manager) DialNodeAccess(ctx context.Context, key domain.NodeKey, networ
 		res := m.evalNodeAccess(p, health, tags, chain, m.opts.Now(), false)
 		if res.found {
 			cand := res.chosen
-			if t := domain.AutoChainTerminalTag(chain.ID, cand.Slot, len(cand.Hops)); t != "" && tags.candidateReady(chain.ID, cand) {
+			if t := domain.ChainCandidateTerminalTag(chain.ID, cand.Slot, len(cand.Hops)); t != "" && tags.candidateReady(chain.ID, cand) {
 				tag = t
 			}
 		}
@@ -585,24 +585,19 @@ func (m *Manager) recordExplorationDemand(entryID int64, p *domain.PolicySnapsho
 	m.recordLandingDemand(excluded[idx%uint64(len(excluded))])
 }
 
-// recordOrdinaryLandingDemand records the landing node of an ordinary
-// decision so the app can start optimizing it. Chain entries and explicit
-// chain targets never create demand: their paths stay explicitly referenced.
+// recordOrdinaryLandingDemand records the landing node of a routing decision
+// so the app can start optimizing it. Explicit-chain resolutions never create
+// demand: their paths stay explicitly referenced.
 func (m *Manager) recordOrdinaryLandingDemand(p *domain.PolicySnapshot, d RouteDecision) {
-	switch d.Mode {
-	case domain.EntryModeRandom, domain.EntryModeSticky:
-		m.recordLandingDemand(d.Node)
-	case domain.EntryModeSpecify:
-		if d.ChainID == 0 {
-			m.recordLandingDemand(d.Node)
+	if d.Node == "" {
+		return
+	}
+	if d.ChainID != 0 && p != nil {
+		if c, ok := p.ChainByID(d.ChainID); !ok || !c.Managed {
 			return
 		}
-		if p != nil {
-			if c, ok := p.ChainByID(d.ChainID); ok && c.Managed {
-				m.recordLandingDemand(d.Node)
-			}
-		}
 	}
+	m.recordLandingDemand(d.Node)
 }
 
 // pathHealthLoaded returns the published candidate health map without copying

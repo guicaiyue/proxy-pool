@@ -31,13 +31,6 @@ function flagEmoji(country: string): string {
   );
 }
 
-const ENTRY_MODE_LABELS: Record<string, string> = {
-  random: '随机',
-  sticky: '粘性',
-  specify: '指定',
-  chain: '链路',
-};
-
 /**
  * Connections view: one row per accepted entry connection (active first, then
  * the bounded closed history). Rates are derived from consecutive list
@@ -136,7 +129,6 @@ export function ConnectionsView() {
             <div className="text-xs">{entry?.name ?? `条目 #${row.entry_id}`}</div>
             <div className="font-mono text-xs text-text-muted">
               {row.listen_addr || `#${row.entry_id}`}
-              {entry ? ` · ${ENTRY_MODE_LABELS[entry.mode] ?? entry.mode}` : ''}
             </div>
           </div>
         );

@@ -91,14 +91,14 @@ sing-box DNS 选项与每个 `domain_resolver`；DoH/DoT 服务器主机名自�
 
 ## 1. runtime（`internal/runtime`）
 
-对外实现 `app.EngineRuntime` 与 entry 的认证/拨号端口；`runtime.Manager` 也可直接作为 `entry.PolicyView`（`EntryRequiresAuth` / `AccountPassword`）并满足 `entry.DialFunc` 签名（`Dial`）。
+对外实现 `app.EngineRuntime` 与 entry 的认证/拨号端口；`runtime.Manager` 也可直接作为 `entry.PolicyView`（`EntryAuth` / `AccountPassword`）并满足 `entry.DialFunc` 签名（`Dial`）。
 
 ### 1.1 快照
 
 - `SetPolicy(domain.PolicySnapshot)` / `Policy()`：`atomic.Pointer`，写入时深拷贝 Entries/Accounts/Chains/Nodes/Filter 等切片与指针，调用方修改原对象不影响快照。
 - `SetHealth(domain.HealthIndex)` / `Health()`：`atomic.Pointer`，写入时拷贝 map。
 - `SetQuality(domain.QualityIndex)` / `Quality()`：可选接口方法（`app.QualityIndexSetter`），发布节点质量层级索引；写入时 `Clone()`，`Quality()` 返回副本供候选视图使用，连接决策路径（`Decide`）直接读已发布索引、不逐连接复制整表。质量层级与 `PolicySnapshot` 相互独立，单独升降级不触发策略或 Box 重建，也不改变 `EngineHash`。
-- `SetPathHealth(domain.PathHealthIndex)` / `SetAutoChainTolerance(ms int)` / `SetCandidateSampleTTL(d time.Duration)`：可选接口方法（`app.PathHealthSetter`、`app.AutoChainToleranceSetter`、`app.CandidateSampleTTLSetter`），用于推送自动链与 node 链（含 managed）候选健康、容差与近期成功样本有效期（默认 `3 × 自动/node 链探测间隔`，Catalog 按 settings 推送）；同样不触发 Box 重建，也不改变 `EngineHash`。
+- `SetPathHealth(domain.PathHealthIndex)` / `SetAutoChainTolerance(ms int)` / `SetCandidateSampleTTL(d time.Duration)`：可选接口方法（`app.PathHealthSetter`、`app.AutoChainToleranceSetter`、`app.CandidateSampleTTLSetter`），用于推送 managed node 链候选健康与切换容差；`SetCandidateSampleTTL` 仍保留并推送 `3 × nodeChainProbeInterval`，但 node 链选路与详情按落地 tier 的 `domain.NodeChainCandidateSampleTTL` 推导，不读取该全局值。同样不触发 Box 重建，也不改变 `EngineHash`。
 - `RoutingView()`（`app.RoutingViewSource`）：一次返回已发布的节点路由、健康、质量与活动代节点出站集合（健康与质量是副本，路由切片与不可变策略快照共享），供 `GET /entries/{id}/candidates` 与选路共用同一份视图；运行时视图不可用时候选接口才回查存储并标 `view_source=store`。它不重建引擎、不修改已发布状态。
 - **生效路径、服务索引与账号 gate（2026-12-26）**：`RoutingView()` 还返回 `Effective`
   （按落地计算：managed 链路选中且可用时取该路径的近期成功样本延迟；否则取直连，
@@ -108,8 +108,8 @@ sing-box DNS 选项与每个 `domain_resolver`；DoH/DoT 服务器主机名自�
   与 `SetAccountUnavailableNotifier`；`ObservationGeneration` 在策略、健康、质量、路径健康、
   服务、gate、选路状态变化时自增，`RoutingView` 读取前后若代次变化则重试至多 4 次。
   `SetServices`/`SetAccountGates` 不触发 Box 重建、不改变 `EngineHash`。
-- node 链候选与 auto 共用 `PathHealthIndex`（node 的 path_key 带 `nodev1` 命名空间）；`EvaluateNodeChainSelection(chainID)` 由 runtime 持有链级选择状态，app 在推送后调用并发布 `chain.node_switched`。
-- 节点自动访问（2026-12-25）：`Manager` 实现 `app.LandingDemandSource`（`LandingDemand()` 返回普通端口最近使用过的落地，最多 128 个、TTL 15min；冷启动无候选时还包含按过滤规则有界登记的探索落地）与 `app.NodeAccessRuntimeSource`（`NodeAccessRuntimeView(chainID)`（返回 `Evaluated=true` 的下一条连接预测，与路由共用只读选择函数，不写选择状态/不发事件/不登记需求） 返回当前选择路径 `CurrentPathKey`、每个候选路径是否在活动引擎代 `tag 存在且 path 身份匹配`（`CandidateReady`，由 `outboundView.candidateReady` 校验 `EngineSpec.CandidatePaths`）与引擎构建/待协调标志 `Pending`，供 `GET /nodes/{key}/access` 与 `CurrentNodeChainPath` 读取）；managed 链的选择状态仍用 `n:<chainID>`，与显式 node 链共用驻留/冷却/容差与样本有效期机制；`EvaluateNodeChainSelection` 对 managed 链也发布 `chain.node_switched`。
+- node 链候选使用 `PathHealthIndex`（path_key 带 `nodev1` 命名空间）；`EvaluateNodeChainSelection(chainID)` 由 runtime 持有链级选择状态，app 在推送后调用并发布 `chain.node_switched`。
+- 节点自动访问：`Manager` 实现 `app.LandingDemandSource`（`LandingDemand()` 返回端口最近使用过的落地，最多 128 个、TTL 15min；冷启动无候选时还包含按过滤规则有界登记的探索落地）与 `app.NodeAccessRuntimeSource`（`NodeAccessRuntimeView(chainID)`（返回 `Evaluated=true` 的下一条连接预测，与路由共用只读选择函数，不写选择状态/不发事件/不登记需求） 返回当前选择路径 `CurrentPathKey`、每个候选路径是否在活动引擎代 `tag 存在且 path 身份匹配`（`CandidateReady`，由 `outboundView.candidateReady` 校验 `EngineSpec.CandidatePaths`）与引擎构建/待协调标志 `Pending`，供 `GET /nodes/{key}/access` 与 `CurrentNodeChainPath` 读取）；managed 链的选择状态用 `n:<chainID>`，与 node 链选路共用驻留/冷却/容差与样本有效期机制；`EvaluateNodeChainSelection` 发布 `chain.node_switched`。
 - 这些状态变化（健康、质量、路径健康/容差、策略重发）都不触发 Box 重建，也不改变 EngineHash。
 
 ### 1.2 EngineSpec 与 BuildSpec
@@ -120,15 +120,11 @@ sing-box DNS 选项与每个 `domain_resolver`；DoH/DoT 服务器主机名自�
    - `Tag = "n:" + node_key`（`runtime.NodeTag`）
    - `Type/Server/ServerPort` 取自节点，`Options` = `NodeConfig.Config` 去掉 `type/tag/server/server_port/detour` 后的剩余键
    - 逐个调用 `EngineBuilder.ValidateOutbound`，失败节点**跳过**（坏节点隔离，避免污染整包构建）
-2. 被引用链：`Policy.Entries` 中 `chain_id != nil` 的、`Policy.Accounts` 中 target 为 chain 的 chain id；对每个 `Policy.Chains` 中启用的链生成 outbounds（**2026-12-25**：同样包含所有启用且 `managed` 的 node 链——它们由普通端口隐式使用；显式 node 链仍只被显式引用时构建）：
-   - **固定链**（`mode=fixed`）：`ValidateChainHops` 合法且所有 hop 节点有效未禁用时生成 hop outbounds：
-   - `Tag = domain.ChainTag(chainID, i)`（`c:<id>:<i>`），`Detour = domain.ChainTag(chainID, i-1)`（i>0），终端 tag 为 `domain.ChainTerminalTag`
-   - 未引用链、含无效/禁用 hop 的链不生成
-   - **自动链**（`mode=auto`）：遍历 `chain.Candidates`（`ChainCandidate`，`active` 且 `hops` 合法），为每个候选 slot 生成 1..4 个 hop outbound：
-     - `Tag = domain.AutoChainTag(chainID, slot, i)`（`ac:<id>:<slot>:<i>`），`Detour = AutoChainTag(chainID, slot, i-1)`（i>0），终端 tag 为 `AutoChainTerminalTag`
-     - 候选内任一 hop 无效/禁用或 `nodeOutbound` 失败则跳过该候选；固定链的 `c:` tag 不受影响
-     - 候选 outbounds 参与 `EngineHash`；仅候选集合/配置/路径身份变化时 hash 变化，候选健康更新不改变 hash
-3. 填 `BuilderVersion` / `SingBoxVersion`（来自 builder），经 `domain.CanonicalizeEngineSpec` 按 tag 排序。Hash 使用 `domain.EngineHash`（含 builder/sing-box 版本、key 序归一）。**2026-12-25 复审补**：BuildSpec 为每个候选 `ac:` tag 与固定链 `c:` tag 写入 `EngineSpec.CandidatePaths`（值分别为候选 `PathKey` 与 `domain.FixedChainPathIdentity`，参与 hash），运行时 `outboundView` 以它校验当前引擎代 tag 承载的身份，覆盖路由、可达性、候选探测、`DialNodeAccess` 与节点详情。
+2. 启用 managed node 链：遍历 `Policy.Chains` 中启用且 `managed` 的 node 链（端口隐式使用，无显式引用），为每个候选 slot 生成 1..4 个 hop outbound：
+   - `Tag = domain.ChainCandidateTag(chainID, slot, i)`（`ac:<id>:<slot>:<i>`），`Detour = ChainCandidateTag(chainID, slot, i-1)`（i>0），终端 tag 为 `ChainCandidateTerminalTag`
+   - 候选内任一 hop 无效/禁用或 `nodeOutbound` 失败则跳过该候选；含无效/禁用 hop 的链不生成
+   - 候选 outbounds 参与 `EngineHash`；仅候选集合/配置/路径身份变化时 hash 变化，候选健康更新不改变 hash
+3. 填 `BuilderVersion` / `SingBoxVersion`（来自 builder），经 `domain.CanonicalizeEngineSpec` 按 tag 排序。Hash 使用 `domain.EngineHash`（含 builder/sing-box 版本、key 序归一）。BuildSpec 为每个候选 `ac:` tag 写入 `EngineSpec.CandidatePaths`（值为候选 `PathKey`，参与 hash），运行时 `outboundView` 以它校验当前引擎代 tag 承载的身份，覆盖路由、可达性、候选探测、`DialNodeAccess` 与节点详情。
 
 与 app 对齐：`EngineService.Reconcile` 计算 `domain.EngineHash(spec)`；`Manager.Apply` 内部对同一 spec 归一后算出的 hash 与之相同（`TestApplyHashMatchesDomainEngineHash` 验证）。`Apply` 对空版本 spec 会回填 builder 版本，不改变 hash。
 
@@ -148,35 +144,41 @@ sing-box DNS 选项与每个 `domain_resolver`；DoH/DoT 服务器主机名自�
 - 为什么必须 drain：见 0.2，`Box.Close` 会关闭所有直拨连接。
 - `trackedConn` 提供 `CloseWrite` 解包（见 0.2）。
 
-### 1.5 路由（四种 entry 模式 + managed 自动路径）
+### 1.5 路由（策略 / 账号哈希 / 指定节点 + managed 路径）
 
 - `Decide(entryID, username)` 读当前 Policy/Health 与活动 Engine 的 outbound tag 集合（无活动 Engine 视为无出站）；候选/链 hop 就绪同时校验 tag 存在与当前代 path 身份（`outboundView`），待重建期间旧槽位不会被用来拨新路径。入口不存在/禁用 → `target_unavailable`。
-- `random`：`domain.SelectCandidatesWithReachability(policy.Nodes, health, quality, entry.Filter, reachable)`（质量条件读已发布的 `QualityIndex`，未评估节点不通过已启用的质量条件；`reachable` 覆盖见下）再按 `NodeTag` 是否在 Engine 中过滤；排序由 SelectCandidates 保证。选定落地后经 `resolveNodeAccess` 使用该落地的 managed 路径或直连。
+- 匿名连接（不带凭据）或端口没有任何账号：按 `entry.Strategy` 选落地。候选集用
+  `domain.SelectEntryCandidates(policy.Nodes, health, quality, services, effective, entry.Filter, now)`
+  （按生效路径延迟、`reachable` 覆盖与必需服务证据筛选，质量条件读已发布的 `QualityIndex`）再按
+  `NodeTag` 是否在 Engine 中过滤；选定落地后经 `resolveNodeAccess` 使用该落地的 managed 路径或直连。
   - `rotate`：每 entry 独立的原子计数器（首个请求计数 0），`domain.RotatePick`。
   - `random`：`domain.RandomPick`；支持注入 `Options.Rand`（测试可复现），未注入用 `math/rand/v2` 全局源。
-  - `least_conn`：按当前节点活跃连接数（Manager 维护 `loads`，任意通过路由/DialNode/DialChain/DialNodeAccess 建立的连接在打开期间 +1，关闭/强制关闭时 -1）选最少，平局随机（`domain.LeastConnPick`）。
+  - `least_conn`：按当前节点活跃连接数（Manager 维护 `loads`，任意通过路由/DialNode/DialNodeAccess 建立的连接在打开期间 +1，关闭/强制关闭时 -1）选最少，平局随机（`domain.LeastConnPick`）。
   - 无候选 → `no_available_node`。
-- `sticky`：对过滤后的候选（同样使用 `reachable` 覆盖）调用 `domain.StickyPick(entryID, username, candidates)`，即 `SHA256("sticky:v1\0"+entryID+"\0"+username+"\0"+nodeKey)` 取最大；无状态、首选取 down 时取次高、恢复自动回原桶；无候选 → `no_available_node`。账号校验在认证层完成。选定落地后经 `resolveNodeAccess`；优化只换中转前缀，不改变 sticky 映射的落地。
-- `specify`：`domain.ResolveAccount(policy.Accounts, entryID, username)` 必须存在且启用；`Target.Kind=node` 选定落地后经 `resolveNodeAccess`（managed 路径或直连；落地禁用/缺失或 health down 且无可用端到端路径 → `target_unavailable`，不回退）；`Target.Kind=chain` 走显式链解析（失败 `chain_unavailable`）；无 target/未知 kind → `target_unavailable`。
-- **自动换绑的拨号门（2026-12-26）**：只有 `entry.Failover != nil` 且目标为 node 的 specify 账号
+- 带账号但未指定节点：对候选调用 `domain.StickyPick(entryID, username, candidates)`，即
+  `SHA256("sticky:v1\0"+entryID+"\0"+username+"\0"+nodeKey)` 取最大；无状态、首选取 down 时取次高、
+  恢复自动回原桶；无候选 → `no_available_node`。选定落地后经 `resolveNodeAccess`；优化只换中转前缀，
+  不改变哈希映射的落地。
+- 带账号且指定节点：`domain.ResolveAccount(policy.Accounts, entryID, username)` 必须存在且启用；
+  选定 `Target.NodeKey` 后经 `resolveNodeAccess`（managed 路径或直连；落地禁用/缺失或 health down
+  且无可用端到端路径 → `target_unavailable`，不回退）。
+- **自动换绑的拨号门**：`entry.Failover != nil` 的端口（含系统端口）上指定节点的账号
   读取 `AccountGate`：`allow` 正常拨号，`wait` 返回 `target_unavailable`（提交中的换绑），
   `deny` 返回明确不可用（无可用替补）。当前目标不可用或被 gate 时，对**尚未转发业务数据**
   的新连接最多调用一次不可用通知器（`NotifyAccountUnavailable`），拿到已提交的新目标或
   gate 变为 `allow` 后重新决策一次；仍不可用则返回 `target_unavailable`。未开启
-  `failover` 的 specify 与 chain 目标不读 gate、不通知，保持严格固定。
-- **节点自动访问（managed，2026-12-25）**：`resolveNodeAccess(p, health, tags, L)` 在 `p.Chains` 找 `Managed && Enabled && LandingNodeKey == L`（至多一条）；有则 `evalNodeAccess` 复用 `SelectNodeAccessCandidate` 与 `n:<chainID>` 状态（驻留/冷却/容差与 node 链一致，候选就绪由 `tags.candidateReady` 校验 `EngineSpec.CandidatePaths` 中的路径身份），选中后返回 `RouteDecision{Tag: ac:<chainID>:<slot>:<hop>, Node: L, ChainID, CandidateSlot, PathKey, Managed: true, Hops}`。managed 链不存在/无选择时，仅当落地未禁用、health usable 且 `n:<L>` tag 存在才回退直连（`PathKey=""`、`Managed=false`、`Hops=[L]`）；否则 `no_available_node`（random/sticky 候选集已按可达性过滤）或 `target_unavailable`（specify），绝不换落地、不回退到其它节点或显式链。`reachable` 覆盖：对每个 managed 链，若落地未禁用且存在「可用中转 hop + 近期成功路径样本（`CandidateSampleFresh`，有效期 `NodeChainCandidateSampleTTL`，按实际调度层）」的候选则 `reachable[L]=true`；`SelectCandidatesWithReachability` 允许 health down 但 `reachable` 的节点通过健康门禁，其它过滤轴照常生效。`random`/`sticky` 候选集为空且没有可用过滤匹配节点时，`decideWith` 仍返回 `no_available_node`，但会调用 `recordExplorationDemand` 为「通过全部过滤轴、仅因直探 down 被排除且 tag 已构建」的落地登记有界探索需求（单次决策最多 1 个、多个候选按 entry 轮转，遵守禁用/过滤/去重/128 上限）；待 Reconcile 建链并探测出近期成功样本后，`reachable` 与候选才放行。`RouteDecision`/`domain.DialRoute` 增 `Managed`、`Hops`；连接记录用建立时 route。显式链内部每跳不再展开。
-- `chain`（固定）：`entry.chain_id` 必须存在、链启用、hops 1..4 且无重复（`domain.ValidateChainHops`）、链健康状态可用（`chain.Health.State.Usable()`，`down` 排除；unknown/degraded 可用）、每个 hop 节点存在未禁用且健康可用且 Engine 该代 `c:<id>:<i>` tag 身份等于当前 hop 序列（`fixedChainReady`）；终端 tag 为 `c:<id>:<len-1>`；任一不满足 → `chain_unavailable`。
-- `chain`（自动）：链启用且有候选；候选须 `active`、hops 非空、每个 hop 节点未禁用且健康可用、且 Engine 有对应 `ac:<id>:<slot>:<i>` tag。选择键按 entry（`specify` 账号按 `entryID+username+chainID`）保存当前候选；`domain.PickAutoChainCandidate` 过滤不可用候选后按候选健康评分：最近成功样本 ≥5 时用真实 p95（nearest-rank），否则用 EWMA，加失败率、连续失败、stale 惩罚；未测候选排在已测健康候选之后。若当前候选仍可用且 `bestScore + auto_chain_tolerance_ms >= currentScore` 则保持当前候选，否则切换；当前候选不可用或优势超过容差时切换，无可用候选返回 `chain_unavailable`。固定链仍走原 `resolveChain` 路径。
-- `chain`（node，显式链 `managed=0`）：链启用、落地节点存在/未禁用/健康可用/有 `n:<landing>` tag；候选 active、末跳恒为 landing、每个 hop 可用且 `ac:<id>:<slot>:<i>` tag 已建；按同一评分选择前缀，链级共享状态 `n:<chainID>`，带 120s 驻留/60s 切换冷却与 tolerance 滞回；落地不可用返回 `target_unavailable`，无候选返回 `chain_unavailable`。BuildSpec 只为启用且被 entry/specify 引用的显式 node 链构建候选 outbound（managed 链另由 `spec.go` refs 纳入，见 §1.2）；auto 仍无条件预构建启用 auto 链。普通端口不使用显式 node 链，而是使用上述 managed 路径。
-- 健康：`down` 排除；`unknown`/`stale`/`degraded` 可用（通过 `domain.HealthState.Usable` 与 `domain.Filter.Matches`）。**2026-12-25**：普通端口在 managed 链有独立有效端到端样本时经 `reachable` 覆盖放行 health down 的落地，仅作用于健康门禁，其它过滤轴不变；节点健康与路径健康分离（路径探测不回写节点健康）。
-- 错误同时包装 runtime sentinel（`ErrNoAvailableNode`/`ErrTargetUnavailable`/`ErrChainUnavailable`/`ErrClosed`）与 `*app.Error`（`no_available_node`/`target_unavailable`/`chain_unavailable`/`internal`），`errors.Is` 与 `app.CodeOf` 均可用。
+  `failover` 的端口不读 gate、不通知，保持严格固定。端口没有任何账号时客户端凭据被忽略，
+  走上面的 strategy 路径；有账号的端口里未知/停用用户由 entry 认证层拒绝。
+- **节点自动访问（managed）**：`resolveNodeAccess(p, health, tags, L)` 在 `p.Chains` 找 `Managed && Enabled && LandingNodeKey == L`（至多一条）；有则 `evalNodeAccess` 复用 `SelectNodeAccessCandidate` 与 `n:<chainID>` 状态（驻留/冷却/容差与 node 链一致，候选就绪由 `tags.candidateReady` 校验 `EngineSpec.CandidatePaths` 中的路径身份），选中后返回 `RouteDecision{Tag: ac:<chainID>:<slot>:<hop>, Node: L, ChainID, CandidateSlot, PathKey, Managed: true, Hops}`。managed 链不存在/无选择时，仅当落地未禁用、health usable 且 `n:<L>` tag 存在才回退直连（`PathKey=""`、`Managed=false`、`Hops=[L]`）；否则 `no_available_node`（策略/哈希路径候选集已按可达性过滤）或 `target_unavailable`（指定节点路径），绝不换落地、不回退到其它节点。`reachable` 覆盖：对每个 managed 链，若落地未禁用且存在「可用中转 hop + 近期成功路径样本（`CandidateSampleFresh`，有效期 `NodeChainCandidateSampleTTL`，按实际调度层）」的候选则 `reachable[L]=true`；`SelectEntryCandidates`/`MatchesWithReachability` 允许 health down 但 `reachable` 的节点通过健康门禁，其它过滤轴照常生效。候选集为空且没有可用过滤匹配节点时，`decideWith` 仍返回 `no_available_node`，但会调用 `recordExplorationDemand` 为「通过全部过滤轴、仅因直探 down 被排除且 tag 已构建」的落地登记有界探索需求（单次决策最多 1 个、多个候选按 entry 轮转，遵守禁用/过滤/去重/128 上限）；待 Reconcile 建链并探测出近期成功样本后，`reachable` 与候选才放行。`RouteDecision`/`domain.DialRoute` 含 `Managed`、`Hops`；连接记录用建立时 route。
+- 健康：`down` 排除；`unknown`/`stale`/`degraded` 可用（通过 `domain.HealthState.Usable` 与 `domain.Filter.Matches`）。端口在 managed 链有独立有效端到端样本时经 `reachable` 覆盖放行 health down 的落地，仅作用于健康门禁，其它过滤轴不变；节点健康与路径健康分离（路径探测不回写节点健康）。
+- 错误同时包装 runtime sentinel（`ErrNoAvailableNode`/`ErrTargetUnavailable`/`ErrClosed`）与 `*app.Error`（`no_available_node`/`target_unavailable`/`internal`），`errors.Is` 与 `app.CodeOf` 均可用。
 
 ### 1.6 认证与拨号端口
 
-- `EntryRequiresAuth(entryID) (exists, required)`：entry 存在且启用时，`sticky`/`specify` 为 true，`random`/`chain` 为 false。
+- `EntryAuth(entryID) (exists, hasAccounts)`：entry 存在且启用时返回；`hasAccounts` 表示该端口是否存在任何账号（含停用账号）。匿名访问始终允许；entry 层只在客户端提供凭据且 `hasAccounts` 时校验（SOCKS5 有账号时优先用户名密码方式，HTTP CONNECT 有 `Proxy-Authorization` 才校验）。
 - `AccountPassword(entryID, username)`：要求 entry 启用、账号在 Policy 中存在且启用；密码通过 `Options.Credentials` 回调**实时**读取（供 app/store 轮换后立即生效）。常量时间比较由 entry 侧完成（SHA-256 + `subtle.ConstantTimeCompare`）。
-- `Dial(ctx, entryID, username, network, host, port)`：先 `Acquire` 活动代（旧代连接保持到结束或 drain 超时），路由决策，调用 `Engine.DialContext(tag, network, Dest{host,port})`（FQDN 透传），成功则包装跟踪并计负载；失败释放引用。
-- 额外探测/直拨辅助：`DialChainCandidate(ctx, chainID, pathKey, tag, ...)`（2026-12-25 复审新增：校验当前引擎代该 tag 承载的 path 身份后才拨候选终端 tag，供自动/node 链候选探测；`probe.RuntimeDialers` 在 TagDialer 实现 `probe.CandidateDialer` 时使用，否则回退）、`DialTag`（任意 engine tag，原始/兼容拨号）、`DialNode`（不按健康/过滤拦截，供探测恢复）、`DialChain`（校验当前代固定链 hop 身份，不按健康拦截）、`DialNodeAccess`（2026-12-25：按该落地当前有效路径与身份校验拨号——有 managed 路径用其选中终端 tag，否则 `n:` 直连 tag；供可达性检查走有效路径，不写回 health/path health；每次拨号前按当前策略确认落地存在且未禁用，旧引擎代仍带标签也不出站）。`NodeTag` 导出。
+- `Dial(ctx, entryID, username, network, host, port)`：先 `Acquire` 活动代（旧代连接保持到结束或 drain 超时），路由决策（`username` 为空表示匿名），调用 `Engine.DialContext(tag, network, Dest{host,port})`（FQDN 透传），成功则包装跟踪并计负载；失败释放引用。
+- 额外探测/直拨辅助：`DialChainCandidate(ctx, chainID, pathKey, tag, ...)`（校验当前引擎代该 tag 承载的 path 身份后才拨候选终端 tag，供 node 链候选探测；`probe.RuntimeDialers` 在 TagDialer 实现 `probe.CandidateDialer` 时使用，否则回退）、`DialTag`（任意 engine tag，原始/兼容拨号）、`DialNode`（不按健康/过滤拦截，供探测恢复）、`DialNodeAccess`（按该落地当前有效路径与身份校验拨号——有 managed 路径用其选中终端 tag，否则 `n:` 直连 tag；供可达性检查走有效路径，不写回 health/path health；每次拨号前按当前策略确认落地存在且未禁用，旧引擎代仍带标签也不出站）。`NodeTag` 导出。
 
 ## 2. singbox adapter（`internal/adapters/singbox`）
 
@@ -189,13 +191,13 @@ sing-box DNS 选项与每个 `domain_resolver`；DoH/DoT 服务器主机名自�
 ## 3. entry（`internal/entry`）
 
 - `Manager` 实现 `app.ListenerManager`：`Sync(ctx, []domain.Entry)`、`Status()`、`Close(ctx)`；另有 `DetailOf/Details` 暴露 `Detail{EntryID,State,Code,Error,Addr,Since}`（`Code` = `port_in_use`/`listener_failed`）。
-- listener diff 键：`(entryID, ListenHost, Port, Enabled)`。相同则完全不动（不重启、不改 Since、不改重试定时器）；非 listener 字段（name/mode/filter/strategy/accounts）不参与。关闭/删除/禁用会关闭 listener、停重试定时器并使旧 accept loop/定时器失效（epoch 递增）。`Sync` 返回所有 entry 的 `domain.ListenerStatus{State,Error,Since}`（State：`starting/running/stopped/error`）。
+- listener diff 键：`(entryID, ListenHost, Port, Enabled)`。相同则完全不动（不重启、不改 Since、不改重试定时器）；非 listener 字段（name/filter/strategy/failover/accounts）不参与。关闭/删除/禁用会关闭 listener、停重试定时器并使旧 accept loop/定时器失效（epoch 递增）。`Sync` 返回所有 entry 的 `domain.ListenerStatus{State,Error,Since}`（State：`starting/running/stopped/error`）。
 - 绑定失败：state=`error`，端口占用识别为 `CodePortInUse`（`syscall.EADDRINUSE`），其余 `listener_failed`；按 5s→10s→20s→40s→60s 封顶 60s 退避重试（`Options.BackoffBase/Max` 可调，默认 5s/60s），端口释放后自动恢复 running；不影响其他 entry/Engine。
 - `Close`：停止定时器、关闭所有 listener 与活动连接、等待 handler/accept goroutine（或 ctx 取消），端口释放；幂等；关闭后 `Sync` 返回错误。
 - 协议：
   - 首字节 0x05 → SOCKS5；0x04 直接关闭（不支持 SOCKS4）；其余 → HTTP。
-  - SOCKS5：认证要求实时读取 `PolicyView.EntryRequiresAuth`；sticky/specify 必须 `0x02` 用户名密码（否则 `0xFF`），校验后回 `0x01 0x00/0x01`；random/chain 接受无认证（若客户端只提供 0x02 也接受并忽略凭据）。仅 `CONNECT(0x01)`；`BIND(0x02)`、`UDP ASSOCIATE(0x03)` 及其他命令明确回 `0x07`（command not supported）；ATYP 支持 IPv4/IPv6/域名（域名原样透传）；拨号失败映射 0x05/0x06/0x03/0x04/0x01。
-  - HTTP：仅 `CONNECT`（其他方法 `405` + `Allow: CONNECT`）；sticky/specify 要求 `Proxy-Authorization: Basic`，缺失/错误回 `407` + `Proxy-Authenticate: Basic realm="proxy-pool"`；random/chain 匿名可连。authority 解析支持 `host:port`、缺省端口 443、IPv6 `[::1]:443`；拨号失败 `502`。
+  - SOCKS5：认证状态实时读取 `PolicyView.EntryAuth`（`hasAccounts`）。有账号的端口优先 `0x02` 用户名密码：客户端同时提供 `0x00` 与 `0x02` 时选 `0x02`，校验失败回 `0x01 0x01` 并断开；客户端只提供 `0x00` 时按匿名连接（`username` 为空）。没有账号的端口忽略凭据：优先 `0x00`，只提供 `0x02` 时也接受并忽略用户名密码（`username` 为空）。仅 `CONNECT(0x01)`；`BIND(0x02)`、`UDP ASSOCIATE(0x03)` 及其他命令明确回 `0x07`（command not supported）；ATYP 支持 IPv4/IPv6/域名（域名原样透传）；拨号失败映射 0x05/0x06/0x03/0x04/0x01。
+  - HTTP：仅 `CONNECT`（其他方法 `405` + `Allow: CONNECT`）；有账号的端口仅在请求带 `Proxy-Authorization: Basic` 时校验，凭据错误/未知用户回 `407` + `Proxy-Authenticate: Basic realm="proxy-pool"`；不带该头按匿名连接（不再先回 407）；没有账号的端口忽略该头。authority 解析支持 `host:port`、缺省端口 443、IPv6 `[::1]:443`；拨号失败 `502`。
   - 认证：用户名即路由键原样传给 `DialFunc`；密码比较用 SHA-256 摘要 + `subtle.ConstantTimeCompare`（长度无关）；每次认证尝试都实时读 Policy/凭据回调，无需重启 listener；错误回调 `OnError` 只带错误文本，不写密码。
   - relay：双向 copy + 半关闭传播（解包 `Upstream()`/`Unwrap()`），不支持半关闭时降级关闭对端，避免挂起。
 - 限制：不实现 SOCKS5 UDP ASSOCIATE/BIND（按需求拒绝）；HTTP 仅 CONNECT，不代理普通 HTTP 请求。
@@ -216,10 +218,10 @@ golangci-lint run ./internal/adapters/singbox/... ./internal/runtime/... ./inter
 覆盖要点：
 
 - singbox：FQDN 透传、链 detour 逐跳目标、`Engine.Close` 关闭直拨连接 + 关闭后拒拨、8 路并发 Build/Dial/Close（-race）、ValidateOutbound（有效/未知类型/字段类型错/空 tag/detour hop）、零 outbound 构建、重复 tag、取消上下文。
-- runtime：BuildSpec 节点/链/过滤/校验跳过/确定性、版本进入 hash、Policy/Health 不重建且快照隔离、认证端口、rotate/random/least_conn、sticky HRW 最小迁移与恢复、specify 节点/链/不回退、chain 可用性（禁用/无效 hop/缺链/健康 down/hop down）、Dial 路由与负载计数、Apply 失败保留旧 Engine 与事件、同 hash no-op、hash 与 `domain.EngineHash` 一致、drain 等待/超时强制关闭/手动引用计数、RequestReconcile 防抖单飞失败重试、非法 spec、Close 强关、状态 building/ready/empty。
-- entry：真实 loopback SOCKS5/HTTP CONNECT 认证与拒绝、错口令 407 / SOCKS auth fail 且不拨号、random 匿名、不支持命令 0x07、HTTP 405、域名透传、实时策略（改密码/切匿名无需重启）、listener diff 不重启（Since 不变）、改端口/禁用/删除释放端口、端口占用错误 + 退避恢复、多 entry 单点失败互不影响、Close 释放端口与连接、5s→60s 退避序列、缺省端口 443、拨号失败错误码。
-- auto chain：候选 tag 与 BuildSpec/EngineHash、候选选择与容差滞回、PathHealth 更新不重建、节点 sweep 探测自动链候选、单次 timeout 保留候选（`internal/domain/auto_chain_test.go`、`internal/app/auto_chain_test.go`、`internal/runtime/auto_chain_test.go` 等）。
-- 另在 /tmp 镜像做过一次全链路临时测试（未入库，避免跨包 import 破坏 archtest）：entry(真实 listener) → runtime.Manager（sticky 认证 + chain 路由）→ singbox Engine → 本地 SOCKS5 上游；验证 sticky 认证 + FQDN、chain 双跳 `upA→upB→target.invalid:8080`、HTTP CONNECT + Basic 认证，通过。
+- runtime：BuildSpec 节点/候选 outbound/过滤/校验跳过/确定性、版本进入 hash、Policy/Health 不重建且快照隔离、认证端口、rotate/random/least_conn、无指定节点账号的 HRW 最小迁移与恢复、指定节点不可用时不回退、自动换绑 gate/通知（含系统端口）、Dial 路由与负载计数、Apply 失败保留旧 Engine 与事件、同 hash no-op、hash 与 `domain.EngineHash` 一致、drain 等待/超时强制关闭/手动引用计数、RequestReconcile 防抖单飞失败重试、非法 spec、Close 强关、状态 building/ready/empty。
+- entry：真实 loopback SOCKS5/HTTP CONNECT 认证表（无账号/有账号 × 匿名/正确/未知/错密码）、错口令 407 / SOCKS auth fail 且不拨号、无账号忽略凭据、不支持命令 0x07、HTTP 405、域名透传、实时策略（改密码/切匿名无需重启）、listener diff 不重启（Since 不变）、改端口/禁用/删除释放端口、端口占用错误 + 退避恢复、多 entry 单点失败互不影响、Close 释放端口与连接、5s→60s 退避序列、缺省端口 443、拨号失败错误码。
+- 节点自动访问：候选 tag 与 BuildSpec/EngineHash、候选选择与容差滞回、PathHealth 更新不重建、node 链候选探测、单次 timeout 保留候选（`internal/domain/node_chain_test.go`、`internal/app/node_chain_test.go`、`internal/runtime/node_chain_test.go`、`internal/app/node_access_*_test.go` 等）。
+- 另在 /tmp 镜像做过一次全链路临时测试（未入库，避免跨包 import 破坏 archtest）：entry(真实 listener) → runtime.Manager（账号认证 + 节点路由）→ singbox Engine → 本地 SOCKS5 上游；验证认证 + FQDN、HTTP CONNECT + Basic 认证，通过。
 
 ## 5. 与 app / 装配层的接口现状
 
@@ -227,8 +229,8 @@ golangci-lint run ./internal/adapters/singbox/... ./internal/runtime/... ./inter
 
 - `runtime.Manager` 实现 `app.EngineRuntime`（`BuildSpec(EngineInput)`、`Apply(ctx,spec)`、`SetPolicy`、`SetHealth`、`Status()`、`Close() error`）；`Status.State` 复用 `app.EngineState*`，`Apply` 成功 status.Hash == `domain.EngineHash(spec)`。
 - `entry.Manager` 实现 `app.ListenerManager`（`Sync(ctx, []domain.Entry)`、`Status()`、`Close(ctx)`）；返回 `domain.ListenerStatus`（`Since *time.Time`）。
-- domain 类型：`PolicySnapshot/Entry/Account/Chain/ChainCandidate/ChainCandidateHealth/PathHealthIndex/NodeRoute/Filter/HealthIndex/SelectCandidates/StickyPick/RotatePick/RandomPick/LeastConnPick/PickAutoChainCandidate/ChainTag/ChainTerminalTag/AutoChainTag/AutoChainTerminalTag/EngineSpec/OutboundSpec/EngineHash/CanonicalizeEngineSpec/ValidateChainHops/ResolveAccount`；**2026-12-25 新增** `SelectNodeAccessCandidate`/`NodeAccessCandidateUsable`/`SelectCandidatesWithReachability`/`Filter.MatchesWithReachability`/`DialRoute{Managed,Hops}`/`Chain.Managed`；复审新增 `CandidateSampleFresh`/`CandidateSampleLatency`/`CandidateSampleExpired`/`Filter.MatchesIgnoringHealth`/`EngineSpec.CandidatePaths`/`FixedChainPathIdentity`。
-- 节点 tag 约定 `n:<node_key>`（runtime.NodeTag）；固定链 tag 用 `domain.ChainTag`/`ChainTerminalTag`，自动链与 node/managed 链候选 tag 用 `domain.AutoChainTag`/`AutoChainTerminalTag`（`ac:<chainID>:<slot>:<hop>`）。
+- domain 类型：`PolicySnapshot/Entry/Account/Chain/ChainCandidate/ChainCandidateHealth/PathHealthIndex/NodeRoute/Filter/HealthIndex/SelectEntryCandidates/StickyPick/RotatePick/RandomPick/LeastConnPick/ChainCandidateTag/ChainCandidateTerminalTag/EngineSpec/OutboundSpec/EngineHash/CanonicalizeEngineSpec/ValidateChainHops/ResolveAccount`；节点自动访问相关 `SelectNodeAccessCandidate`/`NodeAccessCandidateUsable`/`SelectCandidatesWithReachability`/`Filter.MatchesWithReachability`/`DialRoute{Managed,Hops}`/`Chain.Managed`/`CandidateSampleFresh`/`CandidateSampleLatency`/`CandidateSampleExpired`/`Filter.MatchesIgnoringHealth`/`EngineSpec.CandidatePaths`。
+- 节点 tag 约定 `n:<node_key>`（runtime.NodeTag）；node 链候选 tag 用 `domain.ChainCandidateTag`/`ChainCandidateTerminalTag`（`ac:<chainID>:<slot>:<hop>`）。
 
 已装配：
 
@@ -237,11 +239,11 @@ golangci-lint run ./internal/adapters/singbox/... ./internal/runtime/... ./inter
 3. **入口状态字段**：`domain.ListenerStatus` 为 `{State,Error,Since}`，`entry.Detail.Code` 提供 `port_in_use`/`listener_failed`；`cmd/poold` 的 `entryListenerDetails` 实现 `app.ListenerDetailSource`，`EntryService` 将 `Code`/`Addr` 合并后写入 store 并在 `entry.listener_changed` 事件中携带。
 4. **同步 vs 防抖**：`app.EngineRuntime.Apply` 仍是同步单飞；`runtime.Manager.RequestReconcile`（300ms 防抖 + 失败退避重试）通过可选的 `app.RequestReconciler` 接口被 `EngineService.Reconcile` 检测并优先使用，运行时事件由 `OnEvent` 发出，旧 Engine 在失败时保留。
 5. **entry 持久化**：`EntryService` 在 listener 同步后调用 `store.SetEntryListenerStatus` 保存状态；启动时 `cmd/poold` 对已持久化 entries 调用 `entryMgr.Sync` 并回写状态。
-6. **自动链/node 链健康推送**：`CatalogService.PushPathHealth` 读取各自动链与 node 链（含 managed）的 `chain_candidate_health`，汇总为 `PathHealthIndex` 推给 runtime 的 `PathHealthSetter`，并推送 `auto_chain_tolerance_ms`；该路径不调用 engine reconcile，不触发重建。
+6. **node 链健康推送**：`CatalogService.PushPathHealth` 读取各 managed node 链的 `chain_candidate_health`，汇总为 `PathHealthIndex` 推给 runtime 的 `PathHealthSetter`，并推送 `auto_chain_tolerance_ms`；该路径不调用 engine reconcile，不触发重建。
 7. **质量索引推送**：`CatalogService.PushHealth` 独立读取 `node_quality_state`，经 `domain.NewQualityIndex` 归一后推给 `QualityIndexSetter`（`Manager.SetQuality`）；读取失败只记限频告警并按「上次快照仍在用（stale）/没有可用快照（unavailable）」记录，不中断路径健康推送、容差更新与 node 链选路评估，成功读取空表是有效空快照并清除已发布层级。该路径不调用 engine reconcile、不改变 `EngineHash`。
 8. **出口画像变化重发策略**：`CatalogService.PublishPolicyForExitChange` 比较「实测出口 IP + 选路用出口国家」与上次已发布快照，只有变化时才 `PublishPolicy`；单节点探测结束后调用一次，整轮 sweep 合并为每轮至多一次，发送失败把 key 记为 pending 留待下一轮重试。策略重发不调用 reconcile，因此不会改变 `EngineHash` 或重建 sing-box。
 9. **AI 入口可达性**：`ReachabilityService` 经节点当前有效路径发探测（2026-12-25：`DialNodeAccess`——有 managed node 链时用其选中的终端 tag，否则 `n:` 直连 tag；不再固定直连）、把结果写入 `node_reachability` 并发布 `node.reachability_checked`；不调用 `SetHealth`/`SetQuality`/`SetPolicy`/`Apply`，不写回任何 health/path health，不参与 sweep 与选路；引擎未就绪或该节点没有可用出站时直接返回 `target_unavailable`（不回退直连）；探测执行层保留本地策略不可用错误，批次中任一次拨号被本地策略拒绝（例如检测中途节点被禁用）即终止整批并以 `target_unavailable` 失败，旧结果/时间戳保留且不发布完成事件，不依赖写库前节点状态；HTTP Transport 底层拨号绑定本次探测上下文（pctx），批次取消或超时会同步终止在途拨号，释放全局探测并发槽位。
-10. **节点自动访问运行时接口（2026-12-25 实施，2026-12-26 随 `v2026.12.26` 上线）**：`runtime.Manager` 实现 `app.LandingDemandSource`（`LandingDemand()`，供 `NodeAccessService.Reconcile` 计算需求）与 `app.NodeAccessRuntimeSource`（`NodeAccessRuntimeView(chainID)`，供节点访问视图读取当前选择）；`probe.RuntimeDialers` 的 `Nodes`/`Chains`/`Tags` 之外有可选 `Access`（`NodeAccessDialer`），空时回退到实现了 `NodeAccessDialer` 的 `Tags`；`runtime.Manager` 实现 `DialNodeAccess`，可达性检查因此走有效路径。`cmd/poold` 装配 `NodeAccessService`，并通过 `scheduler.BindNodeAccessReconciler` 每 10s 触发 `MaybeReconcile`（节流/单飞）；scheduler 另有 `DialNodeAccess` 的探测接线（见 §5 第 9 条）。
+10. **节点自动访问运行时接口**：`runtime.Manager` 实现 `app.LandingDemandSource`（`LandingDemand()`，供 `NodeAccessService.Reconcile` 计算需求）与 `app.NodeAccessRuntimeSource`（`NodeAccessRuntimeView(chainID)`，供节点访问视图读取当前选择）；`probe.RuntimeDialers` 的 `Nodes`/`Tags` 之外有可选 `Access`（`NodeAccessDialer`），空时回退到实现了 `NodeAccessDialer` 的 `Tags`；`runtime.Manager` 实现 `DialNodeAccess`，可达性检查因此走有效路径。`cmd/poold` 装配 `NodeAccessService`，并通过 `scheduler.BindNodeAccessReconciler` 每 10s 触发 `MaybeReconcile`（节流/单飞）；scheduler 另有 `DialNodeAccess` 的探测接线（见 §5 第 9 条）。
 
 已知边界：
 

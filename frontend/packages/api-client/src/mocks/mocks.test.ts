@@ -41,16 +41,4 @@ describe('openapi-msw mocks', () => {
     }
   });
 
-  it('serves the chain list and candidate endpoints', async () => {
-    const api = createApiClient({
-      baseUrl: 'http://localhost',
-      getToken: () => 'tok',
-    });
-    const chains = await api.raw.GET('/api/v1/chains');
-    expect(api.unwrap(chains)).toEqual({ items: [], next_cursor: null });
-    const candidates = await api.raw.GET('/api/v1/chains/{id}/candidates', {
-      params: { path: { id: 2 } },
-    });
-    expect(api.unwrap(candidates)).toEqual({ items: [], next_cursor: null });
-  });
 });

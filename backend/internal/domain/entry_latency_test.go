@@ -72,7 +72,6 @@ func TestEntryValidateLatencyBounds(t *testing.T) {
 		Name:       "low latency",
 		ListenHost: "127.0.0.1",
 		Port:       20000,
-		Mode:       EntryModeRandom,
 		Strategy:   StrategyRotate,
 	}
 	ok := base

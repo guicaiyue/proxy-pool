@@ -23,7 +23,7 @@ import (
 
 type testPolicy struct {
 	mu      sync.Mutex
-	entries map[int64]bool // id -> requires auth
+	entries map[int64]bool // id -> has accounts
 	creds   map[int64]map[string]string
 }
 
@@ -49,11 +49,11 @@ func (p *testPolicy) setPassword(entryID int64, username, password string) {
 	p.creds[entryID][username] = password
 }
 
-func (p *testPolicy) EntryRequiresAuth(entryID int64) (bool, bool) {
+func (p *testPolicy) EntryAuth(entryID int64) (bool, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	required, ok := p.entries[entryID]
-	return ok, required
+	hasAccounts, ok := p.entries[entryID]
+	return ok, hasAccounts
 }
 
 func (p *testPolicy) AccountPassword(entryID int64, username string) (string, bool) {
@@ -366,13 +366,15 @@ func TestSOCKS5WrongPasswordRejected(t *testing.T) {
 	if err == nil {
 		t.Fatal("unknown user accepted")
 	}
-	// Only no-auth method offered on an auth-required entry -> 0xff.
-	_, _, selected, err := socks5Dial(t, addr, []byte{0x00}, "", "", "fqdn.example", 80, 0x01)
-	if err == nil || selected != 0xff {
-		t.Fatalf("no-auth offered: selected=%d err=%v", selected, err)
+	// An entry with accounts still accepts a client that offers only no-auth:
+	// it is treated as an anonymous connection.
+	conn, code, selected, err := socks5Dial(t, addr, []byte{0x00}, "", "", "fqdn.example", 80, 0x01)
+	if err != nil || code != 0 || selected != 0x00 {
+		t.Fatalf("anonymous on account entry: code=%d selected=%d err=%v", code, selected, err)
 	}
-	if got := len(dialer.callsCopy()); got != 0 {
-		t.Fatalf("dial called on failed auth: %d", got)
+	_ = conn.Close()
+	if got := len(dialer.callsCopy()); got != 1 {
+		t.Fatalf("dial calls = %d, want 1 (anonymous after rejected credentials)", got)
 	}
 }
 
@@ -448,16 +450,17 @@ func TestHTTPConnectBasicAuth(t *testing.T) {
 		t.Fatalf("dial calls = %+v", calls)
 	}
 
-	// Missing credentials -> 407 with Proxy-Authenticate.
+	// Missing Proxy-Authorization is an anonymous request (no 407 challenge).
 	c2, _, code, headers, err := httpProxyRequest(t, addr, http.MethodConnect, "target.example:443", "")
+	if err != nil || code != 200 {
+		t.Fatalf("anonymous http code = %d err=%v", code, err)
+	}
+	echoRoundTrip(t, c2, c2, "http-anon")
 	if err == nil {
 		_ = c2.Close()
 	}
-	if code != http.StatusProxyAuthRequired {
-		t.Fatalf("missing auth code = %d", code)
-	}
-	if !strings.HasPrefix(headers["proxy-authenticate"], "Basic ") {
-		t.Fatalf("Proxy-Authenticate = %q", headers["proxy-authenticate"])
+	if headers["proxy-authenticate"] != "" {
+		t.Fatalf("anonymous response must not send Proxy-Authenticate: %q", headers["proxy-authenticate"])
 	}
 	// Wrong password -> 407.
 	c3, _, code, _, err := httpProxyRequest(t, addr, http.MethodConnect, "target.example:443", basicAuth("bob", "wrong"))
@@ -475,12 +478,12 @@ func TestHTTPConnectBasicAuth(t *testing.T) {
 	if code != http.StatusMethodNotAllowed || !strings.Contains(headers["allow"], "CONNECT") {
 		t.Fatalf("GET code=%d allow=%q", code, headers["allow"])
 	}
-	if got := len(dialer.callsCopy()); got != 1 {
-		t.Fatalf("dial called for rejected requests: %d", got)
+	if got := len(dialer.callsCopy()); got != 2 {
+		t.Fatalf("dial calls = %d, want 2 (authenticated + anonymous)", got)
 	}
 }
 
-func TestStickyRequiresAuthHTTPAndSOCKS(t *testing.T) {
+func TestAccountEntryAcceptsAnonymousHTTPAndSOCKS(t *testing.T) {
 	echo := startEchoServer(t)
 	policy := newTestPolicy()
 	policy.setEntry(1, true)
@@ -490,15 +493,17 @@ func TestStickyRequiresAuthHTTPAndSOCKS(t *testing.T) {
 	m := startEntryManager(t, policy, dialer.dial, Options{}, testEntry(1, port, true))
 	addr := m.runningAddr(t, 1)
 
-	if _, _, selected, err := socks5Dial(t, addr, []byte{0x00}, "", "", "x.example", 80, 0x01); err == nil || selected != 0xff {
-		t.Fatalf("sticky accepted anonymous socks: selected=%d err=%v", selected, err)
+	conn, code, selected, err := socks5Dial(t, addr, []byte{0x00}, "", "", "x.example", 80, 0x01)
+	if err != nil || code != 0 || selected != 0x00 {
+		t.Fatalf("anonymous socks on account entry: code=%d selected=%d err=%v", code, selected, err)
 	}
-	c, _, code, _, err := httpProxyRequest(t, addr, http.MethodConnect, "x.example:443", "")
+	_ = conn.Close()
+	c, _, hcode, _, err := httpProxyRequest(t, addr, http.MethodConnect, "x.example:443", "")
+	if err != nil || hcode != 200 {
+		t.Fatalf("anonymous http on account entry: code=%d err=%v", hcode, err)
+	}
 	if err == nil {
 		_ = c.Close()
-	}
-	if code != http.StatusProxyAuthRequired {
-		t.Fatalf("sticky anonymous http code = %d", code)
 	}
 }
 
@@ -556,7 +561,6 @@ func TestSyncDiffOnlyRestartsChangedListeners(t *testing.T) {
 	// Sync with identical listener specs but different non-listener fields
 	// (name/mode/filter) must not restart listeners: Since stays identical.
 	e1.Name = "renamed"
-	e1.Mode = domain.EntryModeRandom
 	e1.Filter = domain.Filter{Countries: []string{"US"}}
 	e2.Filter = domain.Filter{Tags: []string{"fast"}}
 	if _, err := m.Sync(context.Background(), []domain.Entry{e1, e2}); err != nil {
@@ -874,5 +878,113 @@ func TestConnectionsTrackRouteBytesAndClose(t *testing.T) {
 	}
 	if err := m.CloseConnection(9999); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("unknown close err = %v, want not found", err)
+	}
+}
+
+func TestAuthTableSOCKS5AndHTTP(t *testing.T) {
+	echo := startEchoServer(t)
+
+	cases := []struct {
+		name           string
+		hasAccounts    bool
+		passwordSet    bool
+		socksMethods   []byte
+		socksUser      string
+		socksPass      string
+		httpAuth       string
+		wantMethod     byte
+		wantSocksErr   bool
+		wantHTTPCode   int
+		wantUsername   string
+		wantDialCalled bool
+	}{
+		{
+			name: "no accounts no credentials", hasAccounts: false,
+			socksMethods: []byte{0x00}, wantMethod: 0x00, wantHTTPCode: 200,
+			wantUsername: "", wantDialCalled: true,
+		},
+		{
+			name: "no accounts ignores supplied credentials", hasAccounts: false,
+			socksMethods: []byte{0x00, 0x02}, socksUser: "ghost", socksPass: "bad",
+			httpAuth: basicAuth("ghost", "bad"), wantMethod: 0x00, wantHTTPCode: 200,
+			wantUsername: "", wantDialCalled: true,
+		},
+		{
+			name: "accounts no credentials anonymous", hasAccounts: true, passwordSet: true,
+			socksMethods: []byte{0x00}, wantMethod: 0x00, wantHTTPCode: 200,
+			wantUsername: "", wantDialCalled: true,
+		},
+		{
+			name: "accounts correct credentials", hasAccounts: true, passwordSet: true,
+			socksMethods: []byte{0x00, 0x02}, socksUser: "alice", socksPass: "secret",
+			httpAuth: basicAuth("alice", "secret"), wantMethod: 0x02, wantHTTPCode: 200,
+			wantUsername: "alice", wantDialCalled: true,
+		},
+		{
+			name: "accounts unknown user rejected", hasAccounts: true, passwordSet: true,
+			socksMethods: []byte{0x02}, socksUser: "bob", socksPass: "secret",
+			httpAuth: basicAuth("bob", "secret"), wantMethod: 0x02, wantSocksErr: true,
+			wantHTTPCode: http.StatusProxyAuthRequired, wantDialCalled: false,
+		},
+		{
+			name: "accounts wrong password rejected", hasAccounts: true, passwordSet: true,
+			socksMethods: []byte{0x02}, socksUser: "alice", socksPass: "wrong",
+			httpAuth: basicAuth("alice", "wrong"), wantMethod: 0x02, wantSocksErr: true,
+			wantHTTPCode: http.StatusProxyAuthRequired, wantDialCalled: false,
+		},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := newTestPolicy()
+			policy.setEntry(int64(i+1), tc.hasAccounts)
+			if tc.passwordSet {
+				policy.setPassword(int64(i+1), "alice", "secret")
+			}
+			dialer := &testDialer{echoAddr: echo}
+			port := freePort(t)
+			entryID := int64(i + 1)
+			m := startEntryManager(t, policy, dialer.dial, Options{}, testEntry(entryID, port, true))
+			addr := m.runningAddr(t, entryID)
+
+			conn, code, method, err := socks5Dial(t, addr, tc.socksMethods, tc.socksUser, tc.socksPass, "target.example", 80, 0x01)
+			if tc.wantSocksErr {
+				if err == nil {
+					_ = conn.Close()
+					t.Fatal("socks5 authentication unexpectedly succeeded")
+				}
+			} else {
+				if err != nil || code != 0 || method != tc.wantMethod {
+					t.Fatalf("socks5: code=%d method=%d err=%v", code, method, err)
+				}
+				echoRoundTrip(t, conn, conn, "socks")
+				_ = conn.Close()
+			}
+
+			hconn, _, hcode, _, herr := httpProxyRequest(t, addr, http.MethodConnect, "target.example:443", tc.httpAuth)
+			if herr != nil && hcode == 0 {
+				t.Fatalf("http request: %v", herr)
+			}
+			if hcode != tc.wantHTTPCode {
+				t.Fatalf("http code = %d, want %d", hcode, tc.wantHTTPCode)
+			}
+			if hcode == 200 {
+				echoRoundTrip(t, hconn, hconn, "http")
+				_ = hconn.Close()
+			} else if hconn != nil {
+				_ = hconn.Close()
+			}
+
+			calls := dialer.callsCopy()
+			if tc.wantDialCalled {
+				if len(calls) != 2 {
+					t.Fatalf("dial calls = %d, want 2", len(calls))
+				}
+				if calls[0].Username != tc.wantUsername || calls[1].Username != tc.wantUsername {
+					t.Fatalf("dial usernames = %q, %q, want %q", calls[0].Username, calls[1].Username, tc.wantUsername)
+				}
+			} else if len(calls) != 0 {
+				t.Fatalf("dial called on rejected auth: %+v", calls)
+			}
+		})
 	}
 }

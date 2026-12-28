@@ -492,9 +492,9 @@ func (d nodeAccessDemandSet) contains(key domain.NodeKey) bool {
 }
 
 // demandSet computes the landing demand from its two sources:
-//   - pinned: enabled specify entries' enabled accounts with a node target,
-//     ignoring node health (only the node must exist and not be disabled), so
-//     a landing whose direct probe is down is still explored through transit;
+//   - pinned: enabled entries' enabled accounts with a node target, ignoring
+//     node health (only the node must exist and not be disabled), so a landing
+//     whose direct probe is down is still explored through transit;
 //   - runtime: LandingDemand() of the engine (recently used landings), bounded
 //     by the runtime and filtered to existing, enabled nodes.
 //
@@ -513,7 +513,7 @@ func (s *NodeAccessService) demandSet(ctx context.Context, configByKey map[domai
 		return set, mapStoreErr(err)
 	}
 	for _, e := range entries {
-		if !e.Enabled || e.Mode != domain.EntryModeSpecify {
+		if !e.Enabled {
 			continue
 		}
 		accounts, err := s.store.ListAccounts(ctx, e.ID)
@@ -521,7 +521,7 @@ func (s *NodeAccessService) demandSet(ctx context.Context, configByKey map[domai
 			return set, mapStoreErr(err)
 		}
 		for _, a := range accounts {
-			if !a.Enabled || a.Target == nil || a.Target.Kind != domain.TargetKindNode {
+			if !a.Enabled || a.Target == nil {
 				continue
 			}
 			key := a.Target.NodeKey

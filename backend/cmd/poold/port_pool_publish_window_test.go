@@ -52,7 +52,7 @@ func TestPortPoolPublishWindowKeepsSwitchedAccountGated(t *testing.T) {
 	st, entry := portPoolPublishFixture(t)
 	acc, err := st.CreateAccount(ctx, domain.Account{
 		EntryID: entry.ID, Username: "alice", Enabled: true,
-		Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_old"},
+		Target: &domain.AccountTarget{NodeKey: "nk_old"},
 	}, "pw-alice")
 	if err != nil {
 		t.Fatalf("CreateAccount(alice): %v", err)
@@ -144,7 +144,7 @@ func TestPortPoolChangedExitRevalidatesServiceEvidence(t *testing.T) {
 	st, entry := portPoolPublishFixture(t)
 	acc, err := st.CreateAccount(ctx, domain.Account{
 		EntryID: entry.ID, Username: "alice", Enabled: true,
-		Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_old"},
+		Target: &domain.AccountTarget{NodeKey: "nk_old"},
 	}, "pw-alice")
 	if err != nil {
 		t.Fatalf("CreateAccount(alice): %v", err)

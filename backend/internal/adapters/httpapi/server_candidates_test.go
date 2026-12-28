@@ -36,7 +36,6 @@ func TestEntryCandidatesEndpoint(t *testing.T) {
 	resp, body := env.do(http.MethodPost, "/api/v1/entries", map[string]any{
 		"name":   "fast",
 		"port":   21000,
-		"mode":   "random",
 		"filter": map[string]any{"max_latency_ms": 500},
 	}, nil)
 	if resp.StatusCode != http.StatusCreated {
@@ -63,8 +62,10 @@ func TestEntryCandidatesEndpoint(t *testing.T) {
 	if row["health_state"] != "healthy" {
 		t.Fatalf("health_state = %v", row["health_state"])
 	}
-	if got["mode"] != "random" {
-		t.Fatalf("mode = %v", got["mode"])
+	// The candidate view carries no entry mode anymore: the port no longer has
+	// one, and its strategy is not part of the read model.
+	if _, has := got["mode"]; has {
+		t.Fatalf("candidates view still exposes mode: %v", got["mode"])
 	}
 	if checked, _ := got["engine_checked"].(bool); checked {
 		t.Fatal("engine_checked = true although the test app has no runtime")
@@ -209,7 +210,7 @@ func seedFastNode(store *fakeStore) {
 func createCandidateEntry(t *testing.T, env *testEnv, filter map[string]any) int64 {
 	t.Helper()
 	body := map[string]any{
-		"name": "port", "port": 21000, "mode": "random",
+		"name": "port", "port": 21000,
 	}
 	if filter != nil {
 		body["filter"] = filter

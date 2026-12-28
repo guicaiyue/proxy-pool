@@ -57,10 +57,11 @@ const (
 type nodeAccessPort struct {
 	EntryID int64
 	Filter  domain.Filter
-	// Specify marks a specify-mode port. Its formal candidate admission is
-	// domain.Admits (the same predicate the specify preview and failover use);
-	// ordinary ports use domain.SelectEntryCandidates.
-	Specify bool
+	// Failover marks a port with an auto-failover policy. Its formal
+	// candidate admission is domain.Admits (the same predicate the failover
+	// preview and allocator use); other ports use
+	// domain.SelectEntryCandidates.
+	Failover bool
 	// System is true for a permanent system port. System capacity is not a
 	// reason to reclaim a working chain; a custom port with no usable landing
 	// is the pressure that may rotate an optimization-only path.
@@ -222,9 +223,9 @@ func (p nodeAccessProgress) clone() nodeAccessProgress {
 // mode change changes the pairs this port would actually consider.
 func nodeAccessPortSignature(port nodeAccessPort) string {
 	payload, err := json.Marshal(struct {
-		Specify bool          `json:"specify"`
-		Filter  domain.Filter `json:"filter"`
-	}{Specify: port.Specify, Filter: port.Filter})
+		Failover bool          `json:"failover"`
+		Filter   domain.Filter `json:"filter"`
+	}{Failover: port.Failover, Filter: port.Filter})
 	if err != nil {
 		return ""
 	}

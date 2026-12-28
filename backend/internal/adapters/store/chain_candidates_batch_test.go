@@ -169,22 +169,6 @@ func TestSetChainCandidateHealthBatchGuardsRollback(t *testing.T) {
 		t.Fatalf("missing chain err = %v, want ErrNotFound", err)
 	}
 
-	// Auto chain => conflict.
-	auto, err := st.CreateChain(ctx, domain.Chain{Name: "auto", Enabled: true, Mode: domain.ChainModeAuto})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := st.ReplaceChainCandidates(ctx, auto.ID, []domain.ChainCandidate{storeAutoCandidate(auto.ID, 0, "pa", "nk_a")}, nil); err != nil {
-		t.Fatal(err)
-	}
-	err = st.SetChainCandidateHealthBatch(ctx, auto.ID, landing, map[string]domain.ChainCandidateHealth{"pa": updated})
-	if !errors.Is(err, domain.ErrConflict) {
-		t.Fatalf("auto chain err = %v, want ErrConflict", err)
-	}
-	if idx, err := st.GetChainCandidateHealth(ctx, auto.ID); err != nil || len(idx) != 0 {
-		t.Fatalf("auto chain health = %+v, %v; want none", idx, err)
-	}
-
 	// A missing path_key in the same batch must roll back the valid update.
 	// "zzzz" sorts after the hex path_key and "0000" sorts before it; both
 	// orders must leave the baseline untouched.

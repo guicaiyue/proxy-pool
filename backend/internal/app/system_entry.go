@@ -75,7 +75,6 @@ func (s *EntryService) EnsureSystemEntries(ctx context.Context) ([]string, error
 			ListenHost: SystemEntryListenHost,
 			Port:       port,
 			Enabled:    true,
-			Mode:       domain.EntryModeRandom,
 			Strategy:   domain.StrategyLeastConn,
 			Filter: domain.Filter{
 				Countries:        append([]string(nil), slot.Countries...),

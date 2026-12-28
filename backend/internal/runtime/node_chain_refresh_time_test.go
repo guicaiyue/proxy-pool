@@ -28,7 +28,10 @@ func TestBuildSpecIgnoresNodeChainRefreshTimestamp(t *testing.T) {
 
 	build := func(revision string, stamp time.Time, candidates []domain.ChainCandidate) string {
 		t.Helper()
-		policy := nodeChainPolicy(chainID, []int64{1}, landing, candidates)
+		policy := nodeChainPolicy(chainID, landing, candidates)
+		// Only managed node-access chains are built by BuildSpec now, so the
+		// chain must be managed for its candidates to reach the engine hash.
+		policy.Chains[0].Managed = true
 		policy.Revision = revision
 		policy.Chains[0].CandidatesUpdatedAt = &stamp
 		spec, err := m.BuildSpec(app.EngineInput{Revision: revision, Policy: policy, Nodes: nodes})

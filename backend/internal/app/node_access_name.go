@@ -2,18 +2,15 @@ package app
 
 import (
 	"strconv"
-	"strings"
 
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
 // nodeAccessInternalNamePrefix marks managed chain rows in the chains table.
 // Managed chains are identified by their managed flag and landing node, never
-// by name; the stored name is an internal key in a namespace users cannot
-// create, so a user chain named "node-access:<landing>" (or any other name)
-// can coexist with the managed chain without a UNIQUE conflict. API/UI reads
-// still display the product name "node-access:<landing>" through
-// ChainDisplayName.
+// by name; the stored name is an internal key so it never collides with a
+// legacy user chain row. API/UI reads still display the product name
+// "node-access:<landing>" through ChainDisplayName.
 const nodeAccessInternalNamePrefix = "__node_access__:"
 
 // nodeAccessInternalName returns the reserved stored name of the managed chain
@@ -35,29 +32,6 @@ func ChainDisplayName(c domain.Chain) string {
 		return managedChainDisplayName(c.LandingNodeKey)
 	}
 	return c.Name
-}
-
-// validateUserChainName reserves the internal managed-chain namespace for new
-// user-created chains. Existing user chains (including ones named
-// "node-access:<landing>") are unaffected because only the reserved prefix is
-// rejected.
-func validateUserChainName(name string) error {
-	if strings.HasPrefix(name, nodeAccessInternalNamePrefix) {
-		return ValidationErrorf("name", "chain names starting with %q are reserved for managed node-access chains", nodeAccessInternalNamePrefix)
-	}
-	return nil
-}
-
-// validateUserChainRename applies the reserved-name rule only when the name is
-// actually changed. Older databases may already contain a user chain whose
-// name uses the reserved prefix (the namespace was introduced later); such a
-// row must remain disableable and editable without being renamed, while any
-// rename into the reserved namespace is rejected.
-func validateUserChainRename(curName, nextName string) error {
-	if nextName == curName {
-		return nil
-	}
-	return validateUserChainName(nextName)
 }
 
 // nodeAccessInternalNameFor returns the stored internal name for a new managed

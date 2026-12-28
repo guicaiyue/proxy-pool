@@ -50,7 +50,7 @@ func newNodeAccessStack(t *testing.T, clock app.Clock, wrap func(*probe.Prober) 
 	})
 	entryMgr := entry.NewManager(mgr, entryDial(mgr), entry.Options{})
 	baseProber := &probe.Prober{
-		Dialers: &probe.RuntimeDialers{Nodes: mgr, Chains: mgr, Tags: mgr},
+		Dialers: &probe.RuntimeDialers{Nodes: mgr, Tags: mgr},
 		Now:     clock.Now,
 	}
 	var prober app.Prober = baseProber
@@ -377,16 +377,13 @@ func nodeAccessWaitEntryRunning(t *testing.T, e *env, entryID int64) {
 	t.Fatalf("entry %d listener not running: %v", entryID, state)
 }
 
-// nodeAccessListChains reads GET /api/v1/chains, optionally including managed
-// node-access chains.
-func nodeAccessListChains(t *testing.T, e *env, includeManaged bool) []map[string]any {
+// nodeAccessListChains reads the chains published in the snapshot. After the
+// chain management API was removed this is the only read path; only managed
+// node-access chains exist in the live model.
+func nodeAccessListChains(t *testing.T, e *env, _ bool) []map[string]any {
 	t.Helper()
-	path := "/api/v1/chains"
-	if includeManaged {
-		path += "?include_managed=true"
-	}
-	res := e.doOK(http.MethodGet, path, nil, nil, http.StatusOK)
-	raw, _ := res["items"].([]any)
+	snap := e.doOK(http.MethodGet, "/api/v1/snapshot", nil, nil, http.StatusOK)
+	raw, _ := snap["chains"].([]any)
 	out := make([]map[string]any, 0, len(raw))
 	for i, item := range raw {
 		out = append(out, mustMap(t, item, fmt.Sprintf("chain[%d]", i)))

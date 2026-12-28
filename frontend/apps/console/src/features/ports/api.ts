@@ -5,7 +5,6 @@ import { apiClient } from '../../shared/api/client';
 export type Entry = components['schemas']['Entry'];
 export type EntryCreate = components['schemas']['EntryCreate'];
 export type EntryPatch = components['schemas']['EntryPatch'];
-export type EntryMode = components['schemas']['EntryMode'];
 export type EntryStrategy = components['schemas']['Strategy'];
 export type EntryFilter = components['schemas']['EntryFilter'];
 export type EntryFailover = components['schemas']['EntryFailover'];
@@ -35,7 +34,6 @@ export type AccountFailoverSwitch =
 export type AccountTarget = components['schemas']['AccountTarget'];
 export type AccountSecret = components['schemas']['AccountSecret'];
 
-export type Chain = components['schemas']['Chain'];
 export type Zone = components['schemas']['Zone'];
 export type NodeBase = components['schemas']['NodeBase'];
 /** Full node record: health, exit profile and quality fields. */
@@ -50,7 +48,6 @@ export const PORT_QUERY_KEYS = {
   candidatesRoot: ['ports', 'entry-candidates'] as const,
   candidates: (entryId: number) =>
     ['ports', 'entry-candidates', entryId] as const,
-  chains: ['ports', 'chains'] as const,
   zones: ['ports', 'zones'] as const,
   snapshot: ['ports', 'snapshot'] as const,
   accountsRoot: ['ports', 'accounts'] as const,
@@ -125,15 +122,6 @@ export async function fetchEntryCandidates(
     signal,
   });
   return apiClient.unwrap(result);
-}
-
-export async function fetchChains(): Promise<Chain[]> {
-  return fetchAllPages(async (cursor) => {
-    const result = await apiClient.raw.GET('/api/v1/chains', {
-      params: { query: pageQuery(cursor) },
-    });
-    return apiClient.unwrap(result);
-  });
 }
 
 export async function fetchAccount(
@@ -212,12 +200,6 @@ export function candidatesQueryOptions(entryId: number) {
     gcTime: 30_000,
   });
 }
-
-export const chainsQueryOptions = queryOptions({
-  queryKey: PORT_QUERY_KEYS.chains,
-  queryFn: fetchChains,
-  staleTime: 30_000,
-});
 
 export const zonesQueryOptions = queryOptions({
   queryKey: PORT_QUERY_KEYS.zones,

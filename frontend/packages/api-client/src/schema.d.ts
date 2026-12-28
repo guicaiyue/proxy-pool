@@ -686,7 +686,7 @@ export interface paths {
         };
         /**
          * List the nodes this entry would route to right now
-         * @description Computed on demand from the entry filter, the node health index and the active engine generation; nothing is cached, so two calls can differ. random and sticky entries list the nodes they would draw from. A custom-port specify entry lists its admitted landing pool: the nodes admitted by its filter (including required_services, latency and quality gates) with exit IP, occupancy and per-service evidence, plus an impact preview of its accounts when failover is enabled. Explicit chain entries return an empty list: their routing follows the chain.
+         * @description Computed on demand from the entry filter, the node health index and the active engine generation; nothing is cached, so two calls can differ. Every port lists its node pool: the nodes admitted by its filter (including required_services, latency and quality gates) with exit IP, occupancy and per-service evidence. When failover is enabled the response also carries an impact preview of the port's accounts.
          */
         get: operations["listEntryCandidates"];
         put?: never;
@@ -773,114 +773,6 @@ export interface paths {
         put?: never;
         /** Reveal an account password (audited, no-store) */
         post: operations["revealAccountPassword"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/chains": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List chains */
-        get: operations["listChains"];
-        put?: never;
-        /** Create a chain */
-        post: operations["createChain"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/chains/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: number;
-            };
-            cookie?: never;
-        };
-        /** Get a chain */
-        get: operations["getChain"];
-        put?: never;
-        post?: never;
-        /** Delete a chain */
-        delete: operations["deleteChain"];
-        options?: never;
-        head?: never;
-        /** Update a chain */
-        patch: operations["patchChain"];
-        trace?: never;
-    };
-    "/api/v1/chains/{id}/probe": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: number;
-            };
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Probe a chain, or all active candidates of an auto/node chain (202 Operation)
-         * @description Fixed chains probe the chain as a whole. Auto and node chains probe
-         *     every active candidate path end to end and update candidate health;
-         *     the operation result summarizes the per-candidate outcomes and includes
-         *     the candidate list for auto and node chains.
-         */
-        post: operations["probeChain"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/chains/{id}/candidates/refresh": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: number;
-            };
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Refresh candidate paths of an auto or node chain (202 Operation)
-         * @description Regenerates the candidate paths for an auto or node chain. Node chains
-         *     keep the landing node fixed (every candidate ends at landing_node_key).
-         *     The operation result contains chain_id, whether the active candidate
-         *     set changed, and the refreshed candidates.
-         */
-        post: operations["refreshChainCandidates"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/chains/{id}/candidates": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: number;
-            };
-            cookie?: never;
-        };
-        /** List candidate paths of a chain */
-        get: operations["listChainCandidates"];
-        put?: never;
-        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1187,8 +1079,6 @@ export interface components {
             updated: number;
         };
         /** @enum {string} */
-        EntryMode: "random" | "sticky" | "specify" | "chain";
-        /** @enum {string} */
         Strategy: "rotate" | "random" | "least_conn";
         Filter: {
             countries: string[];
@@ -1233,17 +1123,14 @@ export interface components {
             listen_host: string;
             port: number;
             enabled: boolean;
-            mode: components["schemas"]["EntryMode"];
             strategy: components["schemas"]["Strategy"];
             filter: components["schemas"]["EntryFilter"];
             /** @description Stable key of a permanent system port entry (low_latency, hk, sg, tw, us, jp, other, high_quality). Empty for ordinary entries; read-only. */
             system_slot: string;
             /** Format: int64 */
             category_id: number | null;
-            /** Format: int64 */
-            chain_id: number | null;
             listener: components["schemas"]["ListenerStatus"];
-            /** @description Automatic account failover policy for this custom port. null means failover is disabled (specify bindings stay strictly fixed). */
+            /** @description Automatic account failover policy for this port (including system ports). null means failover is disabled (node-bound accounts stay strictly fixed). */
             failover?: components["schemas"]["EntryFailover"] | null;
             revision: string;
             /** Format: date-time */
@@ -1339,11 +1226,10 @@ export interface components {
         EntryCandidates: {
             /** Format: int64 */
             entry_id: number;
-            mode: components["schemas"]["EntryMode"];
             items: components["schemas"]["EntryCandidate"][];
             /** @description Nodes that pass the filter and health checks but have no outbound in the active engine generation yet, so they cannot be dialed. */
             missing_outbound: string[];
-            /** @description Only meaningful for random/sticky entries. False when the runtime could not be asked, so items rest on filter and health only. */
+            /** @description False when the runtime could not be asked, so items rest on filter and health only. */
             engine_checked: boolean;
             /**
              * @description Where this view was read from. runtime = the routing state the runtime has published right now; store = the persisted snapshot used only when the runtime view cannot be read.
@@ -1376,7 +1262,7 @@ export interface components {
             to_explore_count: number;
             /** @description Subset of eligible_count with a fresh effective latency above max_latency_ms (still waiting for a faster measured path). */
             over_limit_count: number;
-            /** @description Account impact preview for a custom-port specify entry when failover is enabled; null for other entries or when failover is disabled. */
+            /** @description Account impact preview when failover is enabled; null when failover is disabled. */
             failover_preview?: components["schemas"]["EntryFailoverPreview"] | null;
         };
         EntryFailover: {
@@ -1425,13 +1311,10 @@ export interface components {
             port: number;
             /** @default true */
             enabled: boolean;
-            mode: components["schemas"]["EntryMode"];
             strategy?: components["schemas"]["Strategy"];
             filter?: components["schemas"]["EntryFilter"];
             /** Format: int64 */
             category_id?: number | null;
-            /** Format: int64 */
-            chain_id?: number | null;
             /** @description Optional automatic account failover policy. Omitted or null keeps failover disabled. */
             failover?: components["schemas"]["EntryFailover"] | null;
         };
@@ -1440,7 +1323,6 @@ export interface components {
             listen_host?: string;
             port?: number;
             enabled?: boolean;
-            mode?: components["schemas"]["EntryMode"];
             strategy?: components["schemas"]["Strategy"];
             filter?: components["schemas"]["EntryFilter"];
             /**
@@ -1448,18 +1330,12 @@ export interface components {
              * @description Omitted keeps the current category; explicit null clears it (uncategorized). Entries of a system category cannot be moved out.
              */
             category_id?: number | null;
-            /** Format: int64 */
-            chain_id?: number | null;
-            /** @description Omitted keeps the current failover policy; explicit null disables failover (specify bindings stay strictly fixed); an object sets the policy. */
+            /** @description Omitted keeps the current failover policy; explicit null disables failover (node-bound accounts stay strictly fixed); an object sets the policy. */
             failover?: components["schemas"]["EntryFailover"] | null;
         };
-        /** @enum {string} */
-        TargetKind: "node" | "chain";
         AccountTarget: {
-            kind: components["schemas"]["TargetKind"];
-            node_key?: string;
-            /** Format: int64 */
-            chain_id?: number;
+            /** @description Landing node the account is bound to. */
+            node_key: string;
         };
         Account: {
             /** Format: int64 */
@@ -1469,7 +1345,7 @@ export interface components {
             username: string;
             enabled: boolean;
             target: components["schemas"]["AccountTarget"] | null;
-            /** @description Server-computed failover state for specify accounts whose entry enables failover; omitted when failover does not apply. */
+            /** @description Server-computed failover state for node-bound accounts whose entry enables failover; omitted when failover does not apply. */
             failover?: components["schemas"]["AccountFailover"] | null;
             revision: string;
         };
@@ -1540,20 +1416,20 @@ export interface components {
             id: number;
             name: string;
             enabled: boolean;
-            /** @description Fixed chains require 1..4 hops; auto and node chains expose the currently selected path and may be empty. Node-chain paths always end at landing_node_key. Read-only view; candidate generation uses candidate_limit with min_hops..max_hops, and the outbound budget always reserves candidate_limit x max_hops regardless of the stored/selected hops length. */
+            /** @description Read-only view of the currently selected path (may be empty). Node-chain paths always end at landing_node_key. Candidate generation uses candidate_limit with min_hops..max_hops, and the outbound budget always reserves candidate_limit x max_hops regardless of the selected hops length. */
             hops: string[];
             /**
-             * @description Fixed chains use explicit hops; auto chains compose and select candidate paths; node chains optimize the transit prefix while keeping landing_node_key fixed. Defaults to fixed.
+             * @description System-maintained node-access chains optimize the transit prefix while keeping landing_node_key fixed.
              * @enum {string}
              */
-            mode?: "fixed" | "auto" | "node";
-            /** @description Fixed final hop of a node chain (required for mode=node, empty for fixed/auto). Immutable after creation. */
+            mode?: "node";
+            /** @description Fixed final hop of a node chain. Immutable after creation. */
             landing_node_key?: string;
-            /** @description Read-only. True for a system-maintained managed node-access chain of an ordinary landing node. Managed chains are hidden from listChains unless include_managed=true and cannot be patched or deleted (409 conflict). */
+            /** @description Read-only. True for a system-maintained managed node-access chain of an ordinary landing node. Managed chains are not user-manageable through the API. */
             managed: boolean;
             /**
              * Format: date-time
-             * @description When the candidate set was last refreshed. Read-only; auto chains may omit it.
+             * @description When the candidate set was last refreshed. Read-only.
              */
             candidates_updated_at?: string;
             filter?: components["schemas"]["Filter"];
@@ -1561,50 +1437,12 @@ export interface components {
             min_hops?: number;
             /** @description Defaults to 2. */
             max_hops?: number;
-            /** @description Defaults to 8. Node chains accept 2..16; auto chains accept 2..32. */
+            /** @description Defaults to 8. Node chains accept 2..16. */
             candidate_limit?: number;
             /** @description Optional per-chain probe URL; empty uses the global probe_latency_url. */
             probe_url?: string;
             revision: string;
             health: components["schemas"]["Health"];
-        };
-        ChainList: {
-            items: components["schemas"]["Chain"][];
-            next_cursor: string | null;
-        };
-        ChainCreate: {
-            name: string;
-            /** @default true */
-            enabled: boolean;
-            /** @description Required for fixed chains (1..4 hops). For auto and node chains hops is a read-only selected view; input hops do not limit candidate generation and the budget reserves candidate_limit x max_hops. */
-            hops?: string[];
-            /**
-             * @description Defaults to fixed.
-             * @enum {string}
-             */
-            mode?: "fixed" | "auto" | "node";
-            /** @description Landing node of a node chain (required for mode=node). Fixed final hop; immutable after creation. */
-            landing_node_key?: string;
-            filter?: components["schemas"]["Filter"];
-            /** @description Defaults to 1. */
-            min_hops?: number;
-            /** @description Defaults to 2. */
-            max_hops?: number;
-            /** @description Defaults to 8. */
-            candidate_limit?: number;
-            probe_url?: string;
-        };
-        ChainPatch: {
-            name?: string;
-            enabled?: boolean;
-            hops?: string[];
-            /** @enum {string} */
-            mode?: "fixed" | "auto" | "node";
-            filter?: components["schemas"]["Filter"];
-            min_hops?: number;
-            max_hops?: number;
-            candidate_limit?: number;
-            probe_url?: string;
         };
         NodeAccessView: {
             node_key: string;
@@ -1620,7 +1458,7 @@ export interface components {
             reason_code: "transit_faster" | "direct_faster" | "direct_unmeasured" | "transit_unmeasured" | "within_tolerance_or_dwell" | "direct_unavailable" | "landing_unavailable" | "no_usable_path" | "pending_engine" | "not_demanded" | "no_candidates" | "cap_exceeded" | "budget_exhausted" | "disabled" | "direct_within_limit" | "queued" | "backoff" | "no_source";
             /** @description Human-readable Chinese explanation of the state and reason. */
             detail?: string;
-            /** @description True when the landing is demanded by an enabled specify account node target or recently used by ordinary entry traffic. */
+            /** @description True when the landing is demanded by an enabled account node target or recently used by entry traffic. */
             demand: boolean;
             /** @description Whether a managed node-access chain exists for this node. */
             managed?: boolean;
@@ -1729,21 +1567,6 @@ export interface components {
             updated_at: string;
             /** @description Recent successful and failed probe samples in chronological order. */
             recent_samples?: components["schemas"]["ChainCandidateSample"][];
-        };
-        ChainCandidate: {
-            /** Format: int64 */
-            id: number;
-            /** Format: int64 */
-            chain_id: number;
-            slot: number;
-            hops: string[];
-            path_key: string;
-            active: boolean;
-            health: components["schemas"]["ChainCandidateHealth"];
-        };
-        ChainCandidateList: {
-            items: components["schemas"]["ChainCandidate"][];
-            next_cursor: string | null;
         };
         /** @enum {string} */
         SourceKind: "url" | "file";
@@ -1915,11 +1738,11 @@ export interface components {
             probe_geo_fallback_url: string;
             probe_geo_ttl_s: number;
             /**
-             * @description Hysteresis in milliseconds before switching an auto-chain selection to a faster candidate.
+             * @description Hysteresis in milliseconds before switching a managed node-access path to a faster candidate. The setting name is kept for compatibility.
              * @default 50
              */
             auto_chain_tolerance_ms: number;
-            /** @description Seconds between independent auto-chain probe runs; defaults to 0 (0 reuses the node probe sweep). */
+            /** @description Base node-chain probe interval in seconds used for path-health stale windows and slow candidate refresh; defaults to 0 (0 reuses probe_interval_s). The setting name is kept for compatibility. */
             auto_chain_probe_interval_s?: number;
             /** @enum {string} */
             log_level: "debug" | "info" | "warn" | "error";
@@ -1950,7 +1773,9 @@ export interface components {
             probe_geo_url?: string;
             probe_geo_fallback_url?: string;
             probe_geo_ttl_s?: number;
+            /** @description Hysteresis in milliseconds before switching a managed node-access path to a faster candidate. */
             auto_chain_tolerance_ms?: number;
+            /** @description Base node-chain probe interval in seconds used for path-health stale windows and slow candidate refresh. */
             auto_chain_probe_interval_s?: number;
             /** @enum {string} */
             log_level?: "debug" | "info" | "warn" | "error";
@@ -2083,7 +1908,7 @@ export interface components {
             tag: string;
             /** @description Effective exit country (configured, else measured) at dial time. */
             country: string;
-            /** @description True when the connection used the transparent node-access path of an ordinary entry (random/sticky/specify node target) instead of an explicit chain. */
+            /** @description True when the connection used the transparent node-access path of a port (anonymous strategy traffic or a node-bound account) instead of an explicit chain. */
             managed?: boolean;
             /** @description Full path actually dialed, ending at the landing node. A direct fallback is [node_key]; a transit path lists the prefix hops then the landing node. */
             hops?: string[];
@@ -3813,219 +3638,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AccountSecret"];
-                };
-            };
-            401: components["responses"]["Unauthorized"];
-            404: components["responses"]["NotFound"];
-            500: components["responses"]["InternalError"];
-        };
-    };
-    listChains: {
-        parameters: {
-            query?: {
-                limit?: components["parameters"]["Limit"];
-                cursor?: components["parameters"]["Cursor"];
-                mode?: "fixed" | "auto" | "node";
-                landing_node_key?: string;
-                /** @description Include system-maintained managed node-access chains. Default false: only explicit chains are listed. */
-                include_managed?: boolean;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Chains */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ChainList"];
-                };
-            };
-            401: components["responses"]["Unauthorized"];
-            500: components["responses"]["InternalError"];
-        };
-    };
-    createChain: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ChainCreate"];
-            };
-        };
-        responses: {
-            /** @description Created chain */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Chain"];
-                };
-            };
-            400: components["responses"]["BadRequest"];
-            401: components["responses"]["Unauthorized"];
-            409: components["responses"]["Conflict"];
-            500: components["responses"]["InternalError"];
-        };
-    };
-    getChain: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Chain */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Chain"];
-                };
-            };
-            401: components["responses"]["Unauthorized"];
-            404: components["responses"]["NotFound"];
-            500: components["responses"]["InternalError"];
-        };
-    };
-    deleteChain: {
-        parameters: {
-            query?: never;
-            header?: {
-                /** @description Optional opaque revision; when present it is validated. */
-                "If-Match"?: components["parameters"]["IfMatchOptional"];
-            };
-            path: {
-                id: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Deleted */
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            401: components["responses"]["Unauthorized"];
-            404: components["responses"]["NotFound"];
-            409: components["responses"]["Conflict"];
-            412: components["responses"]["PreconditionFailed"];
-            500: components["responses"]["InternalError"];
-        };
-    };
-    patchChain: {
-        parameters: {
-            query?: never;
-            header: {
-                /** @description Opaque revision from the latest GET, quoted as "<revision>". */
-                "If-Match": components["parameters"]["IfMatch"];
-            };
-            path: {
-                id: number;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ChainPatch"];
-            };
-        };
-        responses: {
-            /** @description Updated chain */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Chain"];
-                };
-            };
-            400: components["responses"]["BadRequest"];
-            401: components["responses"]["Unauthorized"];
-            404: components["responses"]["NotFound"];
-            412: components["responses"]["PreconditionFailed"];
-            500: components["responses"]["InternalError"];
-        };
-    };
-    probeChain: {
-        parameters: {
-            query?: never;
-            header?: {
-                /** @description Deduplicates long-running operations for 24h. */
-                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
-            };
-            path: {
-                id: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            202: components["responses"]["AcceptedOperation"];
-            401: components["responses"]["Unauthorized"];
-            404: components["responses"]["NotFound"];
-            500: components["responses"]["InternalError"];
-        };
-    };
-    refreshChainCandidates: {
-        parameters: {
-            query?: never;
-            header?: {
-                /** @description Deduplicates long-running operations for 24h. */
-                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
-            };
-            path: {
-                id: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            202: components["responses"]["AcceptedOperation"];
-            400: components["responses"]["BadRequest"];
-            401: components["responses"]["Unauthorized"];
-            404: components["responses"]["NotFound"];
-            500: components["responses"]["InternalError"];
-        };
-    };
-    listChainCandidates: {
-        parameters: {
-            query?: {
-                limit?: components["parameters"]["Limit"];
-                cursor?: components["parameters"]["Cursor"];
-            };
-            header?: never;
-            path: {
-                id: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Chain candidates with measured health */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ChainCandidateList"];
                 };
             };
             401: components["responses"]["Unauthorized"];

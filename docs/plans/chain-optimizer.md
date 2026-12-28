@@ -1,5 +1,7 @@
 # 智能链路选路（Chain Optimizer）设计与现状
 
+> 已被 [entry-mode-removal.md](entry-mode-removal.md) 取代：fixed/auto 链与 `/chains*` 接口已删除，链路只剩系统维护的 managed node 链；本文为历史记录。
+
 状态：实现方案（2026-12-19）。范围：`~/Projects/proxy-pool`，分支 `rewrite/go`。接口以 `backend/api/openapi.yaml` 为准；本文记录当前实现的候选生成、探测、评分与选路语义。
 
 ## 0. 背景与目标

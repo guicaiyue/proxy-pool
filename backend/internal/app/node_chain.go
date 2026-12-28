@@ -33,10 +33,10 @@ func buildNodeChainCandidates(chain domain.Chain, configs []domain.NodeConfig, h
 		if cfg.Key == landing {
 			continue
 		}
-		if !autoChainNodeValid(cfg) || !autoChainNodeMatches(cfg, chain.Filter) {
+		if !nodeChainNodeValid(cfg) || !nodeChainNodeMatches(cfg, chain.Filter) {
 			continue
 		}
-		pool = append(pool, poolNode{key: cfg.Key, prior: autoChainNodePrior(cfg.Key, health)})
+		pool = append(pool, poolNode{key: cfg.Key, prior: nodeChainNodePrior(cfg.Key, health)})
 	}
 	sort.Slice(pool, func(i, j int) bool {
 		if pool[i].prior != pool[j].prior {
@@ -44,8 +44,8 @@ func buildNodeChainCandidates(chain domain.Chain, configs []domain.NodeConfig, h
 		}
 		return pool[i].key < pool[j].key
 	})
-	if len(pool) > autoChainNodePoolSize {
-		pool = pool[:autoChainNodePoolSize]
+	if len(pool) > nodeChainNodePoolSize {
+		pool = pool[:nodeChainNodePoolSize]
 	}
 
 	minHops := chain.MinHops
@@ -71,43 +71,43 @@ func buildNodeChainCandidates(chain domain.Chain, configs []domain.NodeConfig, h
 		beamWidth = 8
 	}
 
-	all := make([]autoChainPath, 0)
+	all := make([]nodeChainPath, 0)
 	// Prefix length 0 is the direct [landing] path; it is valid only when the
 	// total hop count (1) satisfies min_hops.
 	if minHops <= 1 {
-		all = append(all, autoChainPath{hops: []domain.NodeKey{}, score: 0})
+		all = append(all, nodeChainPath{hops: []domain.NodeKey{}, score: 0})
 	}
 
 	if len(pool) > 0 && maxHops-1 >= 1 {
-		beam := make([]autoChainPath, 0, len(pool))
+		beam := make([]nodeChainPath, 0, len(pool))
 		for _, n := range pool {
-			beam = append(beam, autoChainPath{
+			beam = append(beam, nodeChainPath{
 				hops:  []domain.NodeKey{n.key},
-				score: n.prior + autoChainHopPenaltyMS,
+				score: n.prior + nodeChainHopPenaltyMS,
 			})
 		}
-		sortAutoChainPaths(beam)
+		sortNodeChainPaths(beam)
 		if len(beam) > beamWidth {
 			beam = beam[:beamWidth]
 		}
 		for prefixLen := 1; prefixLen <= maxHops-1; prefixLen++ {
 			if prefixLen > 1 {
-				next := make([]autoChainPath, 0, len(beam)*len(pool))
+				next := make([]nodeChainPath, 0, len(beam)*len(pool))
 				for _, p := range beam {
 					for _, n := range pool {
-						if autoChainContains(p.hops, n.key) {
+						if nodeChainContains(p.hops, n.key) {
 							continue
 						}
 						// The transit prefix never repeats a node and never
 						// contains the landing node (excluded from the pool).
 						hops := append(append([]domain.NodeKey(nil), p.hops...), n.key)
-						next = append(next, autoChainPath{
+						next = append(next, nodeChainPath{
 							hops:  hops,
-							score: p.score + n.prior + autoChainHopPenaltyMS,
+							score: p.score + n.prior + nodeChainHopPenaltyMS,
 						})
 					}
 				}
-				sortAutoChainPaths(next)
+				sortNodeChainPaths(next)
 				if len(next) > beamWidth {
 					next = next[:beamWidth]
 				}
@@ -122,7 +122,7 @@ func buildNodeChainCandidates(chain domain.Chain, configs []domain.NodeConfig, h
 			}
 		}
 	}
-	sortAutoChainPaths(all)
+	sortNodeChainPaths(all)
 	if len(all) > limit {
 		all = all[:limit]
 	}
@@ -304,50 +304,4 @@ func nodeChainLandingFromCandidates(candidates []domain.ChainCandidate) domain.N
 		}
 	}
 	return landing
-}
-
-// selectNodeChainHops is the stateless read-view selection used when no
-// runtime selection state is consulted. It validates that all candidates end
-// at the same landing node and returns the best usable path, or an empty slice.
-func selectNodeChainHops(candidates []domain.ChainCandidate, pathHealth domain.PathHealthIndex, routes []domain.NodeRoute, health domain.HealthIndex, toleranceMS int) []domain.NodeKey {
-	return selectNodeChainHopsAt(candidates, pathHealth, routes, health, time.Time{}, toleranceMS, 0)
-}
-
-// selectNodeChainHopsAt is selectNodeChainHops with the caller's clock and the
-// shared sample freshness window, so a read view does not honor an aged sample
-// as measured evidence.
-func selectNodeChainHopsAt(candidates []domain.ChainCandidate, pathHealth domain.PathHealthIndex, routes []domain.NodeRoute, health domain.HealthIndex, now time.Time, toleranceMS int, staleAfter time.Duration) []domain.NodeKey {
-	landing := nodeChainLandingFromCandidates(candidates)
-	if landing == "" {
-		return []domain.NodeKey{}
-	}
-	chosen, ok := domain.SelectNodeChainCandidate(
-		candidates, pathHealth, routes, health, landing,
-		domain.NodeChainSelection{}, now, toleranceMS, staleAfter,
-	)
-	if !ok {
-		return []domain.NodeKey{}
-	}
-	return append([]domain.NodeKey(nil), chosen.Hops...)
-}
-
-// selectNodeAccessHops is the read-view selection of a managed node-access
-// chain. It follows the node-access availability rule (a down direct probe
-// does not exclude the landing when a fresh end-to-end path sample proves it
-// reachable), matching what routing would select for ordinary entries.
-// selectNodeAccessHopsAt is the read-view selection of a managed node-access
-// chain with the caller's clock and the shared sample freshness window.
-func selectNodeAccessHopsAt(candidates []domain.ChainCandidate, pathHealth domain.PathHealthIndex, routes []domain.NodeRoute, health domain.HealthIndex, now time.Time, toleranceMS int, staleAfter time.Duration) []domain.NodeKey {
-	landing := nodeChainLandingFromCandidates(candidates)
-	if landing == "" {
-		return []domain.NodeKey{}
-	}
-	chosen, ok := domain.SelectNodeAccessCandidate(
-		candidates, pathHealth, routes, health, landing,
-		domain.NodeChainSelection{}, now, toleranceMS, staleAfter,
-	)
-	if !ok {
-		return []domain.NodeKey{}
-	}
-	return append([]domain.NodeKey(nil), chosen.Hops...)
 }

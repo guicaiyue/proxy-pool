@@ -412,9 +412,12 @@ func TestProbeServiceGlobalLimiterAcrossEntryPoints(t *testing.T) {
 	}
 	store.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierNormal}
 	store.quality["nk_b"] = domain.NodeQualityState{NodeKey: "nk_b", Tier: domain.NodeTierHigh}
-	store.entries = []domain.Entry{
-		{ID: 1, Name: "e1", Mode: domain.EntryModeChain, ChainID: &chainT1.ID},
-		{ID: 2, Name: "e2", Mode: domain.EntryModeChain, ChainID: &chainT2.ID},
+	// Entries no longer reference chains explicitly; only managed node-access
+	// chains are implicitly referenced by the probe rounds.
+	for i := range store.chains {
+		if store.chains[i].ID == chainT1.ID || store.chains[i].ID == chainT2.ID {
+			store.chains[i].Managed = true
+		}
 	}
 	wrapped := &lockedMemStore{memStore: store}
 	prober := newConcurrencyTrackingProber(5 * time.Millisecond)
@@ -422,6 +425,7 @@ func TestProbeServiceGlobalLimiterAcrossEntryPoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pauseNodeAccessWake(a)
 	var wg sync.WaitGroup
 	errs := make(chan error, 3)
 	wg.Add(3)
@@ -453,52 +457,5 @@ func TestProbeServiceGlobalLimiterAcrossEntryPoints(t *testing.T) {
 	}
 	if prober.calls.Load() == 0 {
 		t.Fatal("no probe calls executed")
-	}
-}
-
-func TestProbeAutoChainConcurrencyClamped(t *testing.T) {
-	ctx := context.Background()
-	store := newMemStore()
-	configs := make([]domain.NodeConfig, 0, 16)
-	for i := 0; i < 16; i++ {
-		key := domain.NodeKey("nk_" + string(rune('a'+i)))
-		configs = append(configs, domain.NodeConfig{
-			Key: key, Name: string(key), Protocol: "vless", Server: string(key) + ".example",
-			Port: 443, Country: "JP", SourceIDs: []int64{1},
-		})
-	}
-	store.configs = configs
-	store.settings.ProbeConcurrency = 64
-	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
-	chain, err := store.CreateChain(ctx, domain.Chain{
-		Name: "auto", Enabled: true, Mode: domain.ChainModeAuto,
-		MinHops: 1, MaxHops: 2, CandidateLimit: 32,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := replaceAutoChainCandidates(ctx, store, chain); err != nil {
-		t.Fatal(err)
-	}
-	cands, err := store.ListChainCandidates(ctx, chain.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(cands) <= 16 {
-		t.Fatalf("auto chain candidates = %d, want > 16 to exercise the local clamp", len(cands))
-	}
-	prober := newConcurrencyTrackingProber(3 * time.Millisecond)
-	a, err := New(Deps{Clock: clock, Store: store, Prober: prober})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.Probes.ProbeAutoChain(ctx, chain.ID); err != nil {
-		t.Fatalf("ProbeAutoChain: %v", err)
-	}
-	if max := prober.max.Load(); max > 16 {
-		t.Fatalf("auto-chain peak concurrency = %d, local clamp is 16", max)
-	}
-	if got := a.Probes.limiter.Capacity(); got != 64 {
-		t.Fatalf("limiter capacity = %d, want 64 from settings", got)
 	}
 }

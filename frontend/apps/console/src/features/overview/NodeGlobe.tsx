@@ -23,17 +23,11 @@ import {
   type LatLon,
   type Vec3,
 } from './globe-math';
-import {
-  buildRoutePaths,
-  type CatalogSnapshot,
-  type GlobeNode,
-} from './model';
+import { buildRoutePaths, type GlobeNode } from './model';
 import { Card } from './ui';
 
 const RAD = Math.PI / 180;
 const ORIGIN_STORAGE_KEY = 'mpool_origin';
-const EMPTY_ENTRIES: CatalogSnapshot['entries'] = [];
-const EMPTY_CHAINS: CatalogSnapshot['chains'] = [];
 const LAND_VECTORS: Vec3[] = LAND_DOTS.map(([lon, lat]) => geoToVec([lat, lon]));
 
 interface ResolvedNode {
@@ -76,8 +70,6 @@ interface Hit {
 
 export interface NodeGlobeProps {
   nodes: readonly GlobeNode[];
-  entries?: CatalogSnapshot['entries'];
-  chains?: CatalogSnapshot['chains'];
   loading?: boolean;
   unavailable?: boolean;
 }
@@ -114,8 +106,6 @@ function prefersReducedMotion(): boolean {
  */
 export function NodeGlobe({
   nodes,
-  entries = EMPTY_ENTRIES,
-  chains = EMPTY_CHAINS,
   loading = false,
   unavailable = false,
 }: NodeGlobeProps) {
@@ -193,10 +183,7 @@ export function NodeGlobe({
       ? selectedState
       : fallbackSelectedKey;
   const selected = selectedKey ? (resolvedByKey.get(selectedKey) ?? null) : null;
-  const paths = useMemo(
-    () => buildRoutePaths(selectedKey, entries, chains),
-    [selectedKey, entries, chains],
-  );
+  const paths = useMemo(() => buildRoutePaths(selectedKey), [selectedKey]);
   const activeRouteIndex =
     paths.length === 0 ? 0 : Math.min(routeIndex, paths.length - 1);
   const activePath = paths[activeRouteIndex] ?? null;
@@ -888,7 +875,7 @@ export function NodeGlobe({
 
           {paths.length >= 2 ? (
             <Select
-              aria-label="选择链路"
+              aria-label="选择路径"
               value={String(activeRouteIndex)}
               onChange={(event) => {
                 stopAnimation();

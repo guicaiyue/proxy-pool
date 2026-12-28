@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,8 +12,8 @@ import (
 )
 
 // TestOpenOldDatabaseAddsManagedChainColumn proves the managed flag is an
-// additive, idempotent column migration: an old database opens with existing
-// chains marked explicit and the partial unique index in place.
+// additive, idempotent column migration and that migration 0009 removes the
+// legacy user chain (managed=0) after ensureColumns adds the flag.
 func TestOpenOldDatabaseAddsManagedChainColumn(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -53,12 +54,8 @@ func TestOpenOldDatabaseAddsManagedChainColumn(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 	ctx := context.Background()
-	old, err := st.GetChain(ctx, 1)
-	if err != nil {
-		t.Fatalf("GetChain old: %v", err)
-	}
-	if old.Managed {
-		t.Fatalf("legacy chain marked managed: %+v", old)
+	if _, err := st.GetChain(ctx, 1); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("legacy manual chain not removed: %v", err)
 	}
 	has, err := tableHasColumn(ctx, st.writeDB, "chains", "managed")
 	if err != nil || !has {
@@ -69,11 +66,11 @@ func TestOpenOldDatabaseAddsManagedChainColumn(t *testing.T) {
 	}
 }
 
-// TestManagedChainUniqueLandingAndSourceProtection covers the two store
+// TestManagedChainUniqueLandingAndNoSourceProtection covers the two store
 // invariants of managed node-access chains: at most one managed chain per
 // landing node, and managed chains never protect their landing/hops from
-// source-refresh deletion (only explicit chains do).
-func TestManagedChainUniqueLandingAndSourceProtection(t *testing.T) {
+// source-refresh deletion.
+func TestManagedChainUniqueLandingAndNoSourceProtection(t *testing.T) {
 	st, err := Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -97,28 +94,21 @@ func TestManagedChainUniqueLandingAndSourceProtection(t *testing.T) {
 	}); err == nil {
 		t.Fatal("second managed chain for the same landing accepted")
 	}
-	// An explicit chain on the same landing is allowed alongside the managed one.
-	explicit, err := st.CreateChain(ctx, domain.Chain{
-		Name: "explicit-node", Enabled: true, Mode: domain.ChainModeNode,
-		LandingNodeKey: "nk_l", MinHops: 2, MaxHops: 2, CandidateLimit: 4,
-	})
-	if err != nil {
-		t.Fatalf("explicit chain on same landing: %v", err)
-	}
-
+	// Managed chains never pin nodes: neither the landing nor any hop is a
+	// hard node reference, so a source refresh can drop the node and the next
+	// reconcile cleans up the managed chain.
 	refs, err := st.nodeReferences(ctx, "nk_l")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(refs.chains) != 1 || refs.chains[0] != explicit.ID {
-		t.Fatalf("nodeReferences(chains) = %v, want only explicit chain %d", refs.chains, explicit.ID)
+	if refs.any() {
+		t.Fatalf("managed landing protected node: %+v", refs)
 	}
-	// The managed chain's own mid/hop list never pins nodes either.
 	refsHop, err := st.nodeReferences(ctx, "nk_a")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(refsHop.chains) != 0 {
-		t.Fatalf("managed landing/hops protected nodes: %v", refsHop.chains)
+	if refsHop.any() {
+		t.Fatalf("managed hop protected node: %+v", refsHop)
 	}
 }

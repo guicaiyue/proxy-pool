@@ -353,7 +353,6 @@ func entryFailoverFromGen(f *gen.EntryFailover) *domain.EntryFailover {
 }
 
 func entryToGen(e domain.Entry) gen.Entry {
-	mode := gen.EntryMode(e.Mode)
 	strategy := gen.Strategy(e.Strategy)
 	return gen.Entry{
 		Id:         e.ID,
@@ -361,13 +360,11 @@ func entryToGen(e domain.Entry) gen.Entry {
 		ListenHost: e.ListenHost,
 		Port:       e.Port,
 		Enabled:    e.Enabled,
-		Mode:       mode,
 		Strategy:   strategy,
 		Filter:     entryFilterToGen(e.Filter),
 		Failover:   entryFailoverToGen(e.Failover),
 		SystemSlot: e.SystemSlot,
 		CategoryId: e.CategoryID,
-		ChainId:    e.ChainID,
 		Listener:   listenerToGen(e.Listener),
 		Revision:   e.Revision,
 		CreatedAt:  e.CreatedAt,
@@ -452,10 +449,6 @@ func entryCandidatesToGen(c app.EntryCandidates) gen.EntryCandidates {
 	for _, key := range c.MissingOutbound {
 		missing = append(missing, string(key))
 	}
-	mode := gen.EntryMode(c.Mode)
-	if !mode.Valid() {
-		mode = gen.EntryModeRandom
-	}
 	// The four provenance fields are required by the contract: fall back to the
 	// conservative reading (view from the store, no quality data) when the app
 	// left one empty, so an unknown value can never claim the runtime's state.
@@ -473,7 +466,6 @@ func entryCandidatesToGen(c app.EntryCandidates) gen.EntryCandidates {
 	}
 	return gen.EntryCandidates{
 		EntryId:          c.EntryID,
-		Mode:             mode,
 		Items:            items,
 		MissingOutbound:  missing,
 		EngineChecked:    c.EngineChecked,
@@ -686,12 +678,7 @@ func accountTargetToGen(t *domain.AccountTarget) *gen.AccountTarget {
 	if t == nil {
 		return nil
 	}
-	out := &gen.AccountTarget{Kind: gen.TargetKind(t.Kind), ChainId: t.ChainID}
-	if t.NodeKey != "" {
-		k := string(t.NodeKey)
-		out.NodeKey = &k
-	}
-	return out
+	return &gen.AccountTarget{NodeKey: string(t.NodeKey)}
 }
 
 func chainToGen(c domain.Chain) gen.Chain {
@@ -701,7 +688,7 @@ func chainToGen(c domain.Chain) gen.Chain {
 	}
 	mode := gen.ChainMode(c.Mode)
 	if mode == "" || !mode.Valid() {
-		mode = gen.ChainModeFixed
+		mode = gen.ChainModeNode
 	}
 	filter := filterToGen(c.Filter)
 	out := gen.Chain{
@@ -773,22 +760,6 @@ func chainCandidateHealthToGen(h domain.ChainCandidateHealth) gen.ChainCandidate
 		CooldownUntil:       h.CooldownUntil,
 		UpdatedAt:           h.UpdatedAt,
 		RecentSamples:       recentSamples,
-	}
-}
-
-func chainCandidateToGen(c domain.ChainCandidate) gen.ChainCandidate {
-	hops := make([]string, 0, len(c.Hops))
-	for _, h := range c.Hops {
-		hops = append(hops, string(h))
-	}
-	return gen.ChainCandidate{
-		Id:      c.ID,
-		ChainId: c.ChainID,
-		Slot:    c.Slot,
-		Hops:    hops,
-		PathKey: c.PathKey,
-		Active:  c.Active,
-		Health:  chainCandidateHealthToGen(c.Health),
 	}
 }
 
@@ -1149,29 +1120,14 @@ func operationToGen(op domain.Operation) gen.Operation {
 
 // ---- request models -> app inputs ----
 
-func filterFromGen(f *gen.Filter) *domain.Filter {
-	if f == nil {
-		return nil
-	}
-	out := domain.Filter{
-		Countries: append([]string(nil), f.Countries...),
-		Protocols: append([]string(nil), f.Protocols...),
-		SourceIDs: append([]int64(nil), f.SourceIds...),
-		Tags:      append([]string(nil), f.Tags...),
-	}
-	return &out
-}
-
 func entryInputFromCreate(in gen.EntryCreate) app.EntryInput {
 	input := app.EntryInput{
 		Name:       in.Name,
 		ListenHost: "127.0.0.1",
 		Port:       in.Port,
 		Enabled:    true,
-		Mode:       domain.EntryMode(in.Mode),
 		Filter:     domain.Filter{},
 		CategoryID: in.CategoryId,
-		ChainID:    in.ChainId,
 	}
 	if in.ListenHost != nil {
 		input.ListenHost = *in.ListenHost
@@ -1200,7 +1156,6 @@ func entryPatchFromGen(in gen.EntryPatch, keys map[string]json.RawMessage) app.E
 		Port:       in.Port,
 		Enabled:    in.Enabled,
 		CategoryID: in.CategoryId,
-		ChainID:    in.ChainId,
 	}
 	if _, ok := keys["category_id"]; ok {
 		patch.CategorySet = true
@@ -1208,10 +1163,6 @@ func entryPatchFromGen(in gen.EntryPatch, keys map[string]json.RawMessage) app.E
 	if _, ok := keys["failover"]; ok {
 		patch.FailoverSet = true
 		patch.Failover = entryFailoverFromGen(in.Failover)
-	}
-	if in.Mode != nil {
-		m := domain.EntryMode(*in.Mode)
-		patch.Mode = &m
 	}
 	if in.Strategy != nil {
 		s := domain.Strategy(*in.Strategy)
@@ -1245,11 +1196,7 @@ func accountTargetFromGen(t *gen.AccountTarget) *domain.AccountTarget {
 	if t == nil {
 		return nil
 	}
-	out := &domain.AccountTarget{Kind: domain.TargetKind(t.Kind), ChainID: t.ChainId}
-	if t.NodeKey != nil {
-		out.NodeKey = domain.NodeKey(*t.NodeKey)
-	}
-	return out
+	return &domain.AccountTarget{NodeKey: domain.NodeKey(t.NodeKey)}
 }
 
 func accountInputFromCreate(in gen.AccountCreate) app.AccountInput {
@@ -1276,79 +1223,6 @@ func accountPatchFromGen(in gen.AccountPatch) app.AccountPatch {
 		patch.AutoAssign = *in.AutoAssign
 	}
 	return patch
-}
-
-func chainInputFromCreate(in gen.ChainCreate) app.ChainInput {
-	hops := []domain.NodeKey{}
-	if in.Hops != nil {
-		hops = hopsFromStrings(*in.Hops)
-	}
-	input := app.ChainInput{Name: in.Name, Enabled: true, Hops: hops}
-	if in.Enabled != nil {
-		input.Enabled = *in.Enabled
-	}
-	if in.Mode != nil {
-		input.Mode = domain.ChainMode(*in.Mode)
-	}
-	if f := filterFromGen(in.Filter); f != nil {
-		input.Filter = *f
-	}
-	if in.MinHops != nil {
-		input.MinHops = *in.MinHops
-	}
-	if in.MaxHops != nil {
-		input.MaxHops = *in.MaxHops
-	}
-	if in.CandidateLimit != nil {
-		input.CandidateLimit = *in.CandidateLimit
-	}
-	if in.ProbeUrl != nil {
-		input.ProbeURL = *in.ProbeUrl
-	}
-	if in.LandingNodeKey != nil {
-		input.LandingNodeKey = domain.NodeKey(*in.LandingNodeKey)
-	}
-	return input
-}
-
-func chainPatchFromGen(in gen.ChainPatch) app.ChainPatch {
-	patch := app.ChainPatch{Name: in.Name, Enabled: in.Enabled}
-	if in.Hops != nil {
-		hops := hopsFromStrings(*in.Hops)
-		patch.Hops = &hops
-	}
-	if in.Mode != nil {
-		m := domain.ChainMode(*in.Mode)
-		patch.Mode = &m
-	}
-	if f := filterFromGen(in.Filter); f != nil {
-		patch.Filter = f
-	}
-	if in.MinHops != nil {
-		v := *in.MinHops
-		patch.MinHops = &v
-	}
-	if in.MaxHops != nil {
-		v := *in.MaxHops
-		patch.MaxHops = &v
-	}
-	if in.CandidateLimit != nil {
-		v := *in.CandidateLimit
-		patch.CandidateLimit = &v
-	}
-	if in.ProbeUrl != nil {
-		v := *in.ProbeUrl
-		patch.ProbeURL = &v
-	}
-	return patch
-}
-
-func hopsFromStrings(in []string) []domain.NodeKey {
-	out := make([]domain.NodeKey, len(in))
-	for i, h := range in {
-		out[i] = domain.NodeKey(h)
-	}
-	return out
 }
 
 func nodePatchFromGen(in gen.NodePatch) app.NodePatch {

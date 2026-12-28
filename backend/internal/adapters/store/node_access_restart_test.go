@@ -28,7 +28,7 @@ func newRestartReviewApp(t *testing.T, st *Store) *app.App {
 	// background discovery wake before the test runs its own explicit passes.
 	e, err := st.CreateEntry(ctx, domain.Entry{
 		Name: "spec", ListenHost: "127.0.0.1", Port: 1080, Enabled: true,
-		Mode: domain.EntryModeSpecify, SystemSlot: domain.SystemSlotJapan,
+		Strategy: domain.StrategyRotate, SystemSlot: domain.SystemSlotJapan,
 		Listener: domain.ListenerStatus{State: domain.ListenerStopped},
 	})
 	if err != nil {
@@ -36,7 +36,7 @@ func newRestartReviewApp(t *testing.T, st *Store) *app.App {
 	}
 	if _, err := st.CreateAccount(ctx, domain.Account{
 		EntryID: e.ID, Username: "alice", Enabled: true,
-		Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_land"},
+		Target: &domain.AccountTarget{NodeKey: "nk_land"},
 	}, "pass"); err != nil {
 		t.Fatal(err)
 	}

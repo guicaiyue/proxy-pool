@@ -131,7 +131,7 @@ func (s *failoverTestStore) ApplyAccountFailoverSwitches(_ context.Context, batc
 		if a.Revision != sw.ExpectRevision {
 			return domain.FailoverBatchResult{}, fmt.Errorf("%w: account %d revision changed", domain.ErrConflict, a.ID)
 		}
-		if !a.Enabled || a.Target == nil || a.Target.Kind != domain.TargetKindNode || a.Target.NodeKey != sw.OldNodeKey {
+		if !a.Enabled || a.Target == nil || a.Target.NodeKey != sw.OldNodeKey {
 			return domain.FailoverBatchResult{}, fmt.Errorf("%w: account %d target changed", domain.ErrConflict, a.ID)
 		}
 	}
@@ -145,7 +145,7 @@ func (s *failoverTestStore) ApplyAccountFailoverSwitches(_ context.Context, batc
 			if s.accounts[i].EntryID != batch.EntryID || s.accounts[i].ID != sw.AccountID {
 				continue
 			}
-			s.accounts[i].Target = &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: sw.NewNodeKey}
+			s.accounts[i].Target = &domain.AccountTarget{NodeKey: sw.NewNodeKey}
 			s.accounts[i].Revision = fmt.Sprintf("%d", mustAtoi(s.accounts[i].Revision)+1)
 			s.switchSeq++
 			rec := domain.AccountFailoverSwitch{
@@ -317,7 +317,6 @@ func newFailoverFixture(t *testing.T, entry domain.Entry, accounts []domain.Acco
 	entry.ID = 1
 	entry.Revision = "1"
 	entry.Enabled = true
-	entry.Mode = domain.EntryModeSpecify
 	entry.Filter = entry.Filter.Normalize()
 	store.entries = []domain.Entry{entry}
 
@@ -370,15 +369,15 @@ func newFailoverFixture(t *testing.T, entry domain.Entry, accounts []domain.Acco
 func failoverAccount(id int64, username string, node domain.NodeKey) domain.Account {
 	return domain.Account{
 		ID: id, EntryID: 1, Username: username, Enabled: true, Revision: "1",
-		Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: node},
+		Target: &domain.AccountTarget{NodeKey: node},
 	}
 }
 
 func failoverEntryWithLimit(limit int64) domain.Entry {
 	return domain.Entry{
 		Name: "pool", ListenHost: "127.0.0.1", Port: 21000,
-		Mode:   domain.EntryModeSpecify,
-		Filter: domain.Filter{MaxLatencyMS: &limit},
+		Strategy: domain.StrategyRotate,
+		Filter:   domain.Filter{MaxLatencyMS: &limit},
 		Failover: &domain.EntryFailover{
 			RankBy: domain.FailoverRankLatency,
 		},

@@ -27,21 +27,24 @@ func TestBuildSpecNodesChainsAndValidation(t *testing.T) {
 	m := NewManager(b, Options{Debounce: time.Hour})
 	defer func() { _ = m.Close() }()
 
-	chain7 := int64(7)
-	chain8 := int64(8)
 	policy := domain.PolicySnapshot{
 		Entries: []domain.Entry{
-			{ID: 1, Enabled: true, Mode: domain.EntryModeChain, ChainID: &chain7},
-			{ID: 2, Enabled: true, Mode: domain.EntryModeSpecify},
+			{ID: 1, Enabled: true},
+			{ID: 2, Enabled: true},
 		},
 		Accounts: []domain.Account{
-			{ID: 1, EntryID: 2, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindChain, ChainID: &chain8}},
+			{ID: 1, EntryID: 2, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_a"}},
 		},
 		Chains: []domain.Chain{
-			{ID: 7, Enabled: true, Hops: []domain.NodeKey{"nk_a", "nk_b"}},
-			{ID: 8, Enabled: true, Hops: []domain.NodeKey{"nk_b"}},
-			{ID: 9, Enabled: true, Hops: []domain.NodeKey{"nk_a"}}, // unreferenced
-			{ID: 10, Enabled: true, Hops: []domain.NodeKey{"nk_bad"}},
+			// Enabled managed node-access chains are prebuilt; entries and
+			// accounts cannot reference chains anymore.
+			{ID: 7, Enabled: true, Mode: domain.ChainModeNode, LandingNodeKey: "nk_b", Managed: true, Candidates: []domain.ChainCandidate{
+				{ChainID: 7, Slot: 0, Hops: []domain.NodeKey{"nk_a", "nk_b"}, PathKey: "p7", Active: true},
+			}},
+			// An unmanaged node chain is not built (only managed chains remain).
+			{ID: 9, Enabled: true, Mode: domain.ChainModeNode, LandingNodeKey: "nk_b", Candidates: []domain.ChainCandidate{
+				{ChainID: 9, Slot: 0, Hops: []domain.NodeKey{"nk_a", "nk_b"}, PathKey: "p9", Active: true},
+			}},
 		},
 	}
 	nodes := []domain.NodeConfig{
@@ -65,7 +68,7 @@ func TestBuildSpecNodesChainsAndValidation(t *testing.T) {
 		tags = append(tags, ob.Tag)
 		byTag[ob.Tag] = ob
 	}
-	want := []string{"c:7:0", "c:7:1", "c:8:0", "n:nk_a", "n:nk_b"}
+	want := []string{"ac:7:0:0", "ac:7:0:1", "n:nk_a", "n:nk_b"}
 	if len(tags) != len(want) {
 		t.Fatalf("tags = %v, want %v", tags, want)
 	}
@@ -80,11 +83,8 @@ func TestBuildSpecNodesChainsAndValidation(t *testing.T) {
 	if _, ok := byTag["n:nk_bad"]; ok {
 		t.Fatal("invalid node included")
 	}
-	if _, ok := byTag["c:9:0"]; ok {
-		t.Fatal("unreferenced chain included")
-	}
-	if _, ok := byTag["c:10:0"]; ok {
-		t.Fatal("chain with invalid hop included")
+	if _, ok := byTag["ac:9:0:0"]; ok {
+		t.Fatal("unmanaged node chain included")
 	}
 
 	a := byTag["n:nk_a"]
@@ -100,12 +100,12 @@ func TestBuildSpecNodesChainsAndValidation(t *testing.T) {
 	if a.Options["password"] != "secret" {
 		t.Fatalf("options lost: %+v", a.Options)
 	}
-	hop0 := byTag["c:7:0"]
-	hop1 := byTag["c:7:1"]
+	hop0 := byTag["ac:7:0:0"]
+	hop1 := byTag["ac:7:0:1"]
 	if hop0.Detour != "" {
 		t.Fatalf("hop0 detour = %q", hop0.Detour)
 	}
-	if hop1.Detour != "c:7:0" || hop1.Server != "127.0.0.2" || hop1.ServerPort != 1081 {
+	if hop1.Detour != "ac:7:0:0" || hop1.Server != "127.0.0.2" || hop1.ServerPort != 1081 {
 		t.Fatalf("hop1 = %+v", hop1)
 	}
 
@@ -157,7 +157,7 @@ func TestBuildSpecCanonicalVersionHash(t *testing.T) {
 func basePolicy() domain.PolicySnapshot {
 	return domain.PolicySnapshot{
 		Entries: []domain.Entry{
-			{ID: 1, Enabled: true, Mode: domain.EntryModeRandom, Strategy: domain.StrategyRotate},
+			{ID: 1, Enabled: true, Strategy: domain.StrategyRotate},
 		},
 		Nodes: []domain.NodeRoute{
 			{Key: "nk_a", Protocol: "socks"},
@@ -240,11 +240,11 @@ func TestAuthLookups(t *testing.T) {
 	}})
 	p := basePolicy()
 	p.Entries = append(p.Entries,
-		domain.Entry{ID: 2, Enabled: true, Mode: domain.EntryModeSticky},
-		domain.Entry{ID: 3, Enabled: true, Mode: domain.EntryModeSpecify},
-		domain.Entry{ID: 4, Enabled: true, Mode: domain.EntryModeChain},
-		domain.Entry{ID: 5, Enabled: true, Mode: domain.EntryModeSticky},
-		domain.Entry{ID: 6, Enabled: false, Mode: domain.EntryModeSticky},
+		domain.Entry{ID: 2, Enabled: true},
+		domain.Entry{ID: 3, Enabled: true},
+		domain.Entry{ID: 4, Enabled: true},
+		domain.Entry{ID: 5, Enabled: true},
+		domain.Entry{ID: 6, Enabled: false},
 	)
 	p.Accounts = []domain.Account{
 		{ID: 1, EntryID: 3, Username: "bob", Enabled: true},
@@ -254,20 +254,22 @@ func TestAuthLookups(t *testing.T) {
 	m.SetPolicy(p)
 
 	for _, tc := range []struct {
-		id       int64
-		exists   bool
-		required bool
+		id          int64
+		exists      bool
+		hasAccounts bool
 	}{
 		{1, true, false},
-		{2, true, true},
+		// An entry without accounts is anonymous: credentials are ignored and
+		// auth is no longer required by entry mode.
+		{2, true, false},
 		{3, true, true},
-		{4, true, false},
+		{4, true, true},
 		{6, false, false},
 		{99, false, false},
 	} {
-		exists, required := m.EntryRequiresAuth(tc.id)
-		if exists != tc.exists || required != tc.required {
-			t.Errorf("EntryRequiresAuth(%d) = %v,%v want %v,%v", tc.id, exists, required, tc.exists, tc.required)
+		exists, hasAccounts := m.EntryAuth(tc.id)
+		if exists != tc.exists || hasAccounts != tc.hasAccounts {
+			t.Errorf("EntryAuth(%d) = %v,%v want %v,%v", tc.id, exists, hasAccounts, tc.exists, tc.hasAccounts)
 		}
 	}
 	if pw, ok := m.AccountPassword(3, "bob"); !ok || pw != "pw-bob" {
@@ -283,10 +285,10 @@ func TestAuthLookups(t *testing.T) {
 		t.Fatal("account allowed on wrong entry")
 	}
 	if pw, ok := m.AccountPassword(4, "carol"); !ok || pw != "pw-carol" {
-		t.Fatalf("chain entry account lookup = %q,%v", pw, ok)
+		t.Fatalf("entry account lookup = %q,%v", pw, ok)
 	}
 	if _, ok := m.AccountPassword(1, "bob"); ok {
-		t.Fatal("account allowed on random entry")
+		t.Fatal("account allowed on wrong entry")
 	}
 }
 
@@ -317,7 +319,7 @@ func TestRoutingRandomStrategies(t *testing.T) {
 
 	// Independent counter per entry.
 	p := basePolicy()
-	p.Entries = append(p.Entries, domain.Entry{ID: 2, Enabled: true, Mode: domain.EntryModeRandom, Strategy: domain.StrategyRotate})
+	p.Entries = append(p.Entries, domain.Entry{ID: 2, Enabled: true, Strategy: domain.StrategyRotate})
 	m.SetPolicy(p)
 	d, _ := m.Decide(2, "")
 	if d.Node != "nk_a" {
@@ -377,7 +379,8 @@ func TestRoutingStickyHRW(t *testing.T) {
 	b := newFakeBuilder()
 	m := newTestManager(t, b, Options{})
 	p := basePolicy()
-	p.Entries = []domain.Entry{{ID: 9, Enabled: true, Mode: domain.EntryModeSticky}}
+	p.Entries = []domain.Entry{{ID: 9, Enabled: true}}
+	p.Accounts = []domain.Account{{ID: 1, EntryID: 9, Username: "alice", Enabled: true}}
 	p.Nodes = []domain.NodeRoute{{Key: "nk_a", Protocol: "socks"}, {Key: "nk_b", Protocol: "socks"}, {Key: "nk_c", Protocol: "socks"}}
 	m.SetPolicy(p)
 	applyBase(t, m)
@@ -440,19 +443,15 @@ func TestRoutingStickyHRW(t *testing.T) {
 func TestRoutingSpecify(t *testing.T) {
 	b := newFakeBuilder()
 	m := newTestManager(t, b, Options{})
-	chain8 := int64(8)
 	p := basePolicy()
-	p.Entries = []domain.Entry{{ID: 3, Enabled: true, Mode: domain.EntryModeSpecify}}
+	p.Entries = []domain.Entry{{ID: 3, Enabled: true}}
 	p.Nodes = []domain.NodeRoute{{Key: "nk_a", Protocol: "socks"}, {Key: "nk_b", Protocol: "socks"}, {Key: "nk_c", Protocol: "socks"}}
 	p.Accounts = []domain.Account{
-		{ID: 1, EntryID: 3, Username: "tonode", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_b"}},
-		{ID: 2, EntryID: 3, Username: "tochain", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindChain, ChainID: &chain8}},
+		{ID: 1, EntryID: 3, Username: "tonode", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_b"}},
 		{ID: 3, EntryID: 3, Username: "notarget", Enabled: true},
-		{ID: 4, EntryID: 3, Username: "disabled", Enabled: false, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_a"}},
+		{ID: 4, EntryID: 3, Username: "disabled", Enabled: false, Target: &domain.AccountTarget{NodeKey: "nk_a"}},
 	}
-	p.Chains = []domain.Chain{{ID: 8, Enabled: true, Hops: []domain.NodeKey{"nk_a", "nk_b"}}}
 	m.SetPolicy(p)
-	// Engine includes the referenced chain too.
 	input := buildInput(p,
 		testNode("nk_a", "socks", "127.0.0.1", 1080),
 		testNode("nk_b", "socks", "127.0.0.2", 1081),
@@ -470,18 +469,18 @@ func TestRoutingSpecify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Node != "nk_b" || d.Tag != NodeTag("nk_b") || d.Mode != domain.EntryModeSpecify {
+	if d.Node != "nk_b" || d.Tag != NodeTag("nk_b") {
 		t.Fatalf("specify node decision = %+v", d)
 	}
-	d, err = m.Decide(3, "tochain")
+	// An account without a target node uses the sticky hash over the entry's
+	// candidates instead of failing.
+	wantSticky, _ := domain.StickyPick(3, "notarget", []domain.NodeKey{"nk_a", "nk_b", "nk_c"})
+	d, err = m.Decide(3, "notarget")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Tag != "c:8:1" || d.ChainID != 8 || d.Node != "nk_b" {
-		t.Fatalf("specify chain decision = %+v", d)
-	}
-	if _, err := m.Decide(3, "notarget"); codeOf(err) != app.CodeTargetUnavailable {
-		t.Fatalf("no target code = %q", codeOf(err))
+	if d.Node != wantSticky || d.Tag != NodeTag(wantSticky) {
+		t.Fatalf("account without target decision = %+v, want sticky %s", d, wantSticky)
 	}
 	if _, err := m.Decide(3, "disabled"); codeOf(err) != app.CodeTargetUnavailable {
 		t.Fatalf("disabled account code = %q", codeOf(err))
@@ -490,80 +489,6 @@ func TestRoutingSpecify(t *testing.T) {
 	m.SetHealth(domain.HealthIndex{"nk_b": {State: domain.HealthDown}})
 	if _, err := m.Decide(3, "tonode"); codeOf(err) != app.CodeTargetUnavailable {
 		t.Fatalf("down target code = %q", codeOf(err))
-	}
-	if _, err := m.Decide(3, "tochain"); codeOf(err) != app.CodeChainUnavailable {
-		t.Fatalf("down chain hop code = %q", codeOf(err))
-	}
-	// Chain health down -> chain_unavailable.
-	m.SetHealth(domain.HealthIndex{})
-	p.Chains[0].Health.State = domain.HealthDown
-	m.SetPolicy(p)
-	if _, err := m.Decide(3, "tochain"); codeOf(err) != app.CodeChainUnavailable {
-		t.Fatalf("chain health down code = %q", codeOf(err))
-	}
-}
-
-func TestRoutingChain(t *testing.T) {
-	b := newFakeBuilder()
-	m := newTestManager(t, b, Options{})
-	chainID := int64(5)
-	p := basePolicy()
-	p.Entries = []domain.Entry{{ID: 4, Enabled: true, Mode: domain.EntryModeChain, ChainID: &chainID}}
-	p.Nodes = []domain.NodeRoute{{Key: "nk_a", Protocol: "socks"}, {Key: "nk_b", Protocol: "socks"}}
-	p.Chains = []domain.Chain{{ID: 5, Enabled: true, Hops: []domain.NodeKey{"nk_a", "nk_b"}}}
-	m.SetPolicy(p)
-	input := buildInput(p,
-		testNode("nk_a", "socks", "127.0.0.1", 1080),
-		testNode("nk_b", "socks", "127.0.0.2", 1081),
-	)
-	spec, err := m.BuildSpec(input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.Apply(context.Background(), spec); err != nil {
-		t.Fatal(err)
-	}
-	d, err := m.Decide(4, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if d.Tag != "c:5:1" || d.Node != "nk_b" || d.ChainID != 5 {
-		t.Fatalf("chain decision = %+v", d)
-	}
-
-	// Chain disabled.
-	p.Chains[0].Enabled = false
-	m.SetPolicy(p)
-	if _, err := m.Decide(4, ""); codeOf(err) != app.CodeChainUnavailable {
-		t.Fatalf("disabled chain code = %q", codeOf(err))
-	}
-	// Missing chain reference.
-	p.Chains = nil
-	m.SetPolicy(p)
-	if _, err := m.Decide(4, ""); codeOf(err) != app.CodeChainUnavailable {
-		t.Fatalf("missing chain code = %q", codeOf(err))
-	}
-	// Entry without chain id.
-	p.Chains = []domain.Chain{{ID: 5, Enabled: true, Hops: []domain.NodeKey{"nk_a", "nk_b"}}}
-	p.Entries[0].ChainID = nil
-	m.SetPolicy(p)
-	if _, err := m.Decide(4, ""); codeOf(err) != app.CodeChainUnavailable {
-		t.Fatalf("no chain id code = %q", codeOf(err))
-	}
-	// Invalid hops (5 > max) and duplicate hops.
-	bad := int64(5)
-	p.Entries[0].ChainID = &bad
-	p.Chains = []domain.Chain{{ID: 5, Enabled: true, Hops: []domain.NodeKey{"nk_a", "nk_b", "nk_a"}}}
-	m.SetPolicy(p)
-	if _, err := m.Decide(4, ""); codeOf(err) != app.CodeChainUnavailable {
-		t.Fatalf("duplicate hops code = %q", codeOf(err))
-	}
-	// Hop node down -> chain_unavailable.
-	p.Chains = []domain.Chain{{ID: 5, Enabled: true, Hops: []domain.NodeKey{"nk_a", "nk_b"}}}
-	m.SetPolicy(p)
-	m.SetHealth(domain.HealthIndex{"nk_b": {State: domain.HealthDown}})
-	if _, err := m.Decide(4, ""); codeOf(err) != app.CodeChainUnavailable {
-		t.Fatalf("down hop code = %q", codeOf(err))
 	}
 }
 
@@ -620,12 +545,6 @@ func TestDialRoutesAndTracksLoad(t *testing.T) {
 		t.Fatalf("DialNode down node: %v", err)
 	}
 	_ = c2.Close()
-	// DialChain dials the terminal hop directly.
-	c3, err := m.DialChain(context.Background(), 5, "tcp", "z.example", 80)
-	if err == nil {
-		_ = c3.Close()
-		t.Fatal("DialChain without policy chain succeeded")
-	}
 }
 
 func TestDialWithRouteReportsDecisionAndCountry(t *testing.T) {

@@ -52,7 +52,7 @@ type nodeAccessExploreRecord struct {
 // enabled, structurally valid, and still provided by at least one present
 // source.
 func nodeAccessExplorable(cfg domain.NodeConfig) bool {
-	return !cfg.Disabled && len(cfg.SourceIDs) > 0 && autoChainNodeValid(cfg)
+	return !cfg.Disabled && len(cfg.SourceIDs) > 0 && nodeChainNodeValid(cfg)
 }
 
 // nodeAccessExploreDwellFor gives a newly created (or newly first-observed)
@@ -158,12 +158,12 @@ func nodeAccessWaitForOutcome(reason string, chosen *domain.ChainCandidate, dire
 // and one path observation. It deliberately reuses the same pure domain
 // selectors as candidate previews: ordinary ports call
 // domain.SelectEntryCandidates (with the runtime's reachability override) and
-// specify ports call domain.Admits. It never performs I/O.
+// failover-enabled ports call domain.Admits. It never performs I/O.
 func nodeAccessPortAdmits(port nodeAccessPort, n *nodeAccessLanding, path domain.EffectivePathObservation) bool {
 	if n == nil || !path.Known || !path.Usable {
 		return false
 	}
-	if port.Specify {
+	if port.Failover {
 		services := make(map[string]domain.ServiceObservation, len(n.ServiceEvidence))
 		for name, so := range n.ServiceEvidence {
 			services[name] = so
@@ -363,14 +363,14 @@ func (s *NodeAccessService) buildNodeAccessSnapshot(ctx context.Context, configs
 	}
 	ports := make([]nodeAccessPort, 0, len(entries))
 	for _, e := range entries {
-		if !e.Enabled || e.Mode == domain.EntryModeChain {
+		if !e.Enabled {
 			continue
 		}
 		ports = append(ports, nodeAccessPort{
-			EntryID: e.ID,
-			Filter:  e.Filter,
-			Specify: e.Mode == domain.EntryModeSpecify,
-			System:  e.SystemSlot != "",
+			EntryID:  e.ID,
+			Filter:   e.Filter,
+			Failover: e.Failover != nil,
+			System:   e.SystemSlot != "",
 		})
 	}
 	sort.Slice(ports, func(i, j int) bool { return ports[i].EntryID < ports[j].EntryID })
@@ -664,14 +664,14 @@ func (s *NodeAccessService) nodeAccessLandingProtectedNow(
 	now := s.clock.Now()
 	ports := make([]nodeAccessPort, 0, len(entries))
 	for _, e := range entries {
-		if !e.Enabled || e.Mode == domain.EntryModeChain {
+		if !e.Enabled {
 			continue
 		}
 		ports = append(ports, nodeAccessPort{
-			EntryID: e.ID,
-			Filter:  e.Filter,
-			Specify: e.Mode == domain.EntryModeSpecify,
-			System:  e.SystemSlot != "",
+			EntryID:  e.ID,
+			Filter:   e.Filter,
+			Failover: e.Failover != nil,
+			System:   e.SystemSlot != "",
 		})
 	}
 	if len(ports) == 0 {
@@ -797,19 +797,10 @@ func (s *NodeAccessService) Reconcile(ctx context.Context) (NodeAccessSyncResult
 	if err != nil {
 		return result, mapStoreErr(err)
 	}
-	refs, err := referencedChainIDs(ctx, s.store)
-	if err != nil {
-		return result, err
-	}
-	baseBudget := 0
-	allManaged := make([]domain.Chain, 0)
+	allManaged := make([]domain.Chain, 0, len(chains))
 	for _, c := range chains {
 		if c.Managed {
 			allManaged = append(allManaged, c)
-			continue
-		}
-		if c.Mode == domain.ChainModeNode && c.Enabled && refs[c.ID] {
-			baseBudget += nodeChainOutboundCost(c)
 		}
 	}
 	managedByLanding := map[domain.NodeKey]domain.Chain{}
@@ -823,10 +814,7 @@ func (s *NodeAccessService) Reconcile(ctx context.Context) (NodeAccessSyncResult
 	if err != nil {
 		return result, err
 	}
-	snap.Budget = NodeChainOutboundBudget - baseBudget
-	if snap.Budget < 0 {
-		snap.Budget = 0
-	}
+	snap.Budget = NodeChainOutboundBudget
 	result.Eligible = len(snap.Order)
 
 	s.mu.Lock()
@@ -990,7 +978,7 @@ func (s *NodeAccessService) Reconcile(ctx context.Context) (NodeAccessSyncResult
 			result.Capped = append(result.Capped, landing)
 			continue
 		}
-		if baseBudget+actualManagedCost+cost > NodeChainOutboundBudget {
+		if actualManagedCost+cost > NodeChainOutboundBudget {
 			result.OverBudget = append(result.OverBudget, landing)
 			continue
 		}

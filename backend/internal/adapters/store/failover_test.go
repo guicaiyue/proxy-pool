@@ -19,7 +19,7 @@ func failoverTestEntry(t *testing.T, st *Store, name string, port int) domain.En
 	t.Helper()
 	ensureFailoverTestNodes(t, st)
 	entry, err := st.CreateEntry(context.Background(), domain.Entry{
-		Name: name, ListenHost: "127.0.0.1", Port: port, Enabled: true, Mode: domain.EntryModeSpecify,
+		Name: name, ListenHost: "127.0.0.1", Port: port, Enabled: true, Strategy: domain.StrategyRotate,
 		Listener: domain.ListenerStatus{State: domain.ListenerStopped},
 	})
 	if err != nil {
@@ -53,7 +53,7 @@ func failoverTestNodeAccount(t *testing.T, st *Store, entryID int64, username st
 	t.Helper()
 	acc, err := st.CreateAccount(context.Background(), domain.Account{
 		EntryID: entryID, Username: username, Enabled: enabled,
-		Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: node},
+		Target: &domain.AccountTarget{NodeKey: node},
 	}, "pw-"+username)
 	if err != nil {
 		t.Fatalf("CreateAccount(%s): %v", username, err)
@@ -61,16 +61,11 @@ func failoverTestNodeAccount(t *testing.T, st *Store, entryID int64, username st
 	return acc
 }
 
-func failoverTestChainAccount(t *testing.T, st *Store, entryID int64, username string) domain.Account {
+func failoverTestUntargetedAccount(t *testing.T, st *Store, entryID int64, username string) domain.Account {
 	t.Helper()
 	ctx := context.Background()
-	chain, err := st.CreateChain(ctx, domain.Chain{Name: "chain-" + username, Enabled: true, Hops: []domain.NodeKey{"nk_x", "nk_y"}})
-	if err != nil {
-		t.Fatalf("CreateChain: %v", err)
-	}
 	acc, err := st.CreateAccount(ctx, domain.Account{
 		EntryID: entryID, Username: username, Enabled: true,
-		Target: &domain.AccountTarget{Kind: domain.TargetKindChain, ChainID: &chain.ID},
 	}, "pw-"+username)
 	if err != nil {
 		t.Fatalf("CreateAccount(%s): %v", username, err)
@@ -136,7 +131,7 @@ func TestEntryFailoverRoundTrip(t *testing.T) {
 		CountryOrder:  order,
 	}
 	entry, err := st.CreateEntry(ctx, domain.Entry{
-		Name: "pool", ListenHost: "127.0.0.1", Port: 2080, Enabled: true, Mode: domain.EntryModeSpecify,
+		Name: "pool", ListenHost: "127.0.0.1", Port: 2080, Enabled: true, Strategy: domain.StrategyRotate,
 		Failover: failover, Listener: domain.ListenerStatus{State: domain.ListenerStopped},
 	})
 	if err != nil {
@@ -274,7 +269,7 @@ func TestApplyAccountFailoverSwitchesBatch(t *testing.T) {
 		if got.ID != want.id || got.Username != want.user || !got.Enabled || got.Revision != "2" {
 			t.Errorf("returned account[%d] = %+v", i, got)
 		}
-		if got.Target == nil || got.Target.Kind != domain.TargetKindNode || got.Target.NodeKey != want.key || got.Target.ChainID != nil {
+		if got.Target == nil || got.Target.NodeKey != want.key {
 			t.Errorf("returned account[%d] target = %+v, want node %q", i, got.Target, want.key)
 		}
 		loaded, err := st.GetAccount(ctx, entry.ID, want.id)
@@ -380,12 +375,12 @@ func TestApplyAccountFailoverSwitchesRollback(t *testing.T) {
 	// Each case builds a separate store so "no partial change" is easy to
 	// assert against the untouched initial rows.
 	type fixture struct {
-		entry   domain.Entry
-		alice   domain.Account
-		bob     domain.Account
-		carol   domain.Account // disabled
-		chained domain.Account // targets a chain, not a node
-		initial []domain.Account
+		entry      domain.Entry
+		alice      domain.Account
+		bob        domain.Account
+		carol      domain.Account // disabled
+		untargeted domain.Account // no node target
+		initial    []domain.Account
 	}
 	setup := func(t *testing.T) (*Store, fixture) {
 		t.Helper()
@@ -394,9 +389,9 @@ func TestApplyAccountFailoverSwitchesRollback(t *testing.T) {
 		alice := failoverTestNodeAccount(t, st, entry.ID, "alice", "nk_a", true)
 		bob := failoverTestNodeAccount(t, st, entry.ID, "bob", "nk_b", true)
 		carol := failoverTestNodeAccount(t, st, entry.ID, "carol", "nk_c", false)
-		chained := failoverTestChainAccount(t, st, entry.ID, "dave")
-		initial := []domain.Account{alice, bob, carol, chained}
-		return st, fixture{entry: entry, alice: alice, bob: bob, carol: carol, chained: chained, initial: initial}
+		untargeted := failoverTestUntargetedAccount(t, st, entry.ID, "dave")
+		initial := []domain.Account{alice, bob, carol, untargeted}
+		return st, fixture{entry: entry, alice: alice, bob: bob, carol: carol, untargeted: untargeted, initial: initial}
 	}
 
 	t.Run("entry revision", func(t *testing.T) {
@@ -459,13 +454,13 @@ func TestApplyAccountFailoverSwitchesRollback(t *testing.T) {
 		assertFailoverUnchanged(t, st, f.entry.ID, f.initial)
 	})
 
-	t.Run("chain target is not a node binding", func(t *testing.T) {
+	t.Run("untargeted account is not a node binding", func(t *testing.T) {
 		st, f := setup(t)
 		_, err := st.ApplyAccountFailoverSwitches(context.Background(), domain.FailoverBatch{
 			EntryID: f.entry.ID, ExpectEntryRevision: f.entry.Revision,
 			Switches: []domain.FailoverSwitchRequest{
 				{AccountID: f.alice.ID, ExpectRevision: f.alice.Revision, OldNodeKey: "nk_a", NewNodeKey: "nk_c", Reason: domain.FailoverReasonLatencyExceeded},
-				{AccountID: f.chained.ID, ExpectRevision: f.chained.Revision, OldNodeKey: "", NewNodeKey: "nk_c", Reason: domain.FailoverReasonLatencyExceeded},
+				{AccountID: f.untargeted.ID, ExpectRevision: f.untargeted.Revision, OldNodeKey: "", NewNodeKey: "nk_c", Reason: domain.FailoverReasonLatencyExceeded},
 			},
 		})
 		if !errors.Is(err, domain.ErrConflict) {

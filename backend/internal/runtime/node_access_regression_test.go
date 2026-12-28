@@ -22,9 +22,9 @@ func TestNodeAccessPendingSlotSwapUsesVerifiedPath(t *testing.T) {
 	viaA := nodeChainCandidate(40, 1, "nk_l", "nk_a", "nk_l")
 	viaB := nodeChainCandidate(40, 1, "nk_l", "nk_b", "nk_l")
 	direct := nodeChainCandidate(40, 0, "nk_l", "nk_l")
-	p1 := nodeAccessPolicy(40, "nk_l", []domain.ChainCandidate{direct, viaA}, 0, nil, false)
+	p1 := nodeAccessPolicy(40, "nk_l", []domain.ChainCandidate{direct, viaA}, 0, nil)
 	m, _, eng := setupNodeAccessRuntime(t, p1, Options{Debounce: time.Hour})
-	p2 := nodeAccessPolicy(40, "nk_l", []domain.ChainCandidate{direct, viaB}, 0, nil, false)
+	p2 := nodeAccessPolicy(40, "nk_l", []domain.ChainCandidate{direct, viaB}, 0, nil)
 	p2.Nodes[0].Disabled = true // transit A disabled in the new policy
 	m.SetPolicy(p2)
 	m.SetPathHealth(domain.PathHealthIndex{direct.PathKey: {State: domain.HealthDown}})
@@ -65,7 +65,7 @@ func TestNodeAccessPendingSlotSwapUsesVerifiedPath(t *testing.T) {
 	// Candidate probing scheduled for the new path must be rejected against
 	// the old generation instead of measuring the old transit.
 	callsBefore := len(eng.callsCopy())
-	_, derr := m.DialChainCandidate(ctx, 40, viaB.PathKey, domain.AutoChainTerminalTag(40, viaB.Slot, len(viaB.Hops)), "tcp", "example.test", 443)
+	_, derr := m.DialChainCandidate(ctx, 40, viaB.PathKey, domain.ChainCandidateTerminalTag(40, viaB.Slot, len(viaB.Hops)), "tcp", "example.test", 443)
 	if derr == nil || !strings.Contains(derr.Error(), "not available") {
 		t.Fatalf("candidate probe on stale slot err = %v, want unavailable", derr)
 	}
@@ -95,7 +95,7 @@ func TestNodeAccessPendingSlotSwapUsesVerifiedPath(t *testing.T) {
 	if view.Pending || !view.CandidateReady[viaB.PathKey] {
 		t.Fatalf("rebuilt view = %+v, want not pending and viaB ready", view)
 	}
-	c, perr := m.DialChainCandidate(ctx, 40, viaB.PathKey, domain.AutoChainTerminalTag(40, viaB.Slot, len(viaB.Hops)), "tcp", "example.test", 443)
+	c, perr := m.DialChainCandidate(ctx, 40, viaB.PathKey, domain.ChainCandidateTerminalTag(40, viaB.Slot, len(viaB.Hops)), "tcp", "example.test", 443)
 	if perr != nil {
 		t.Fatalf("rebuilt candidate probe: %v", perr)
 	}
@@ -111,7 +111,7 @@ func TestNodeAccessAgedSamplesRequireRecentSuccess(t *testing.T) {
 	l := domain.NodeKey("nk_l")
 	via := nodeChainCandidate(41, 0, l, "nk_a", l)
 	direct := nodeChainCandidate(41, 1, l, l)
-	p := nodeAccessPolicy(41, l, []domain.ChainCandidate{via, direct}, 0, nil, false)
+	p := nodeAccessPolicy(41, l, []domain.ChainCandidate{via, direct}, 0, nil)
 	modes := []struct {
 		name string
 		set  func(*domain.ChainCandidateHealth, time.Time)
@@ -168,7 +168,7 @@ func TestNodeAccessAgedDirectDoesNotWinSelection(t *testing.T) {
 	l := domain.NodeKey("nk_l")
 	via := nodeChainCandidate(41, 0, l, "nk_a", l)
 	direct := nodeChainCandidate(41, 1, l, l)
-	p := nodeAccessPolicy(41, l, []domain.ChainCandidate{via, direct}, 0, nil, false)
+	p := nodeAccessPolicy(41, l, []domain.ChainCandidate{via, direct}, 0, nil)
 	now := time.Now().UTC()
 
 	m, _, _ := setupNodeAccessRuntime(t, p, Options{})
@@ -208,7 +208,7 @@ func TestNodeAccessAgedDirectDoesNotWinSelection(t *testing.T) {
 // exploration demand.
 func TestOrdinaryEntryColdStartRecordsBoundedExplorationDemand(t *testing.T) {
 	l := domain.NodeKey("nk_l")
-	p := nodeAccessPolicy(0, l, nil, 0, nil, false)
+	p := nodeAccessPolicy(0, l, nil, 0, nil)
 
 	m, _, _ := setupNodeAccessRuntime(t, p, Options{Debounce: time.Hour})
 	m.SetHealth(domain.HealthIndex{l: {State: domain.HealthDown}})
@@ -237,7 +237,7 @@ func TestOrdinaryEntryColdStartRecordsBoundedExplorationDemand(t *testing.T) {
 	// Entry 35 filters protocol socks (all nodes), so nk_a is a valid candidate.
 	pAll := domain.PolicySnapshot{
 		Nodes:   nodeAccessRoutes(),
-		Entries: []domain.Entry{{ID: 35, Enabled: true, Mode: domain.EntryModeRandom, Filter: domain.Filter{Protocols: []string{"socks"}}}},
+		Entries: []domain.Entry{{ID: 35, Enabled: true, Filter: domain.Filter{Protocols: []string{"socks"}}}},
 	}
 	m2.SetPolicy(pAll)
 	conn, route, err := m2.DialWithRoute(context.Background(), 35, "", "tcp", "example.test", 443)
@@ -260,7 +260,7 @@ func TestOrdinaryEntryColdStartRecordsBoundedExplorationDemand(t *testing.T) {
 			{Key: "nk_a", Protocol: "socks", Disabled: true},
 			{Key: "nk_l", Protocol: "socks"},
 		},
-		Entries: []domain.Entry{{ID: 36, Enabled: true, Mode: domain.EntryModeRandom, Filter: domain.Filter{Tags: []string{"only"}}}},
+		Entries: []domain.Entry{{ID: 36, Enabled: true, Filter: domain.Filter{Tags: []string{"only"}}}},
 	}
 	pDisabled.Nodes[1].Tags = []string{"only"}
 	pDisabled.Nodes[0].Tags = []string{"only"}
@@ -293,7 +293,7 @@ func TestNodeAccessSampleTTLFollowsTierSchedule(t *testing.T) {
 	l := domain.NodeKey("nk_l")
 	via := nodeChainCandidate(42, 0, l, "nk_a", l)
 	direct := nodeChainCandidate(42, 1, l, l)
-	p := nodeAccessPolicy(42, l, []domain.ChainCandidate{via, direct}, 0, nil, false)
+	p := nodeAccessPolicy(42, l, []domain.ChainCandidate{via, direct}, 0, nil)
 	down := domain.ChainCandidateHealth{State: domain.HealthDown, FailureCount: 3, ConsecutiveFailures: 3, CheckedAt: &base}
 
 	cases := []struct {
@@ -346,7 +346,7 @@ func TestDialNodeAccessRefusesDisabledNodeInPendingWindow(t *testing.T) {
 	l := domain.NodeKey("nk_l")
 	via := nodeChainCandidate(42, 0, l, "nk_a", l)
 	direct := nodeChainCandidate(42, 1, l, l)
-	p := nodeAccessPolicy(42, l, []domain.ChainCandidate{via, direct}, 0, nil, false)
+	p := nodeAccessPolicy(42, l, []domain.ChainCandidate{via, direct}, 0, nil)
 	m, _, eng := setupNodeAccessRuntime(t, p, Options{})
 	pDisabled := p
 	pDisabled.Nodes = append([]domain.NodeRoute(nil), p.Nodes...)
@@ -387,7 +387,7 @@ func TestNodeAccessRuntimeViewPredictsNextSelectionWithoutMutation(t *testing.T)
 	l := domain.NodeKey("nk_l")
 	via := nodeChainCandidate(42, 0, l, "nk_a", l)
 	direct := nodeChainCandidate(42, 1, l, l)
-	p := nodeAccessPolicy(42, l, []domain.ChainCandidate{via, direct}, 0, nil, false)
+	p := nodeAccessPolicy(42, l, []domain.ChainCandidate{via, direct}, 0, nil)
 	base := time.Unix(12000, 0).UTC()
 	now := base
 	m, _, _ := setupNodeAccessRuntime(t, p, Options{Now: func() time.Time { return now }})
@@ -466,7 +466,7 @@ func TestNodeAccessRuntimeViewPredictsExpiredTransitAsDirect(t *testing.T) {
 	l := domain.NodeKey("nk_l")
 	via := nodeChainCandidate(42, 0, l, "nk_a", l)
 	direct := nodeChainCandidate(42, 1, l, l)
-	p := nodeAccessPolicy(42, l, []domain.ChainCandidate{via, direct}, 0, nil, false)
+	p := nodeAccessPolicy(42, l, []domain.ChainCandidate{via, direct}, 0, nil)
 	base := time.Unix(14000, 0).UTC()
 	now := base
 	m, _, _ := setupNodeAccessRuntime(t, p, Options{Now: func() time.Time { return now }})

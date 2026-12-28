@@ -67,6 +67,7 @@ func newNodeProbeApp(t *testing.T, store *memStore, prober Prober, engine Engine
 	// racing those assertions. Tests that exercise a real wake call
 	// resumeNodeAccessWake explicitly.
 	pauseNodeAccessWake(a)
+	pauseFailoverWake(a)
 	return a, clock
 }
 
@@ -150,7 +151,7 @@ func TestProbeNodeChainUpdatesCandidateHealthAndSamples(t *testing.T) {
 	}
 	latencies := map[string]int64{}
 	for i, c := range cands {
-		tag := domain.AutoChainTerminalTag(chain.ID, c.Slot, len(c.Hops))
+		tag := domain.ChainCandidateTerminalTag(chain.ID, c.Slot, len(c.Hops))
 		lat := int64(100 + i*20)
 		latencies[tag] = lat
 		prober.outcomes[tag] = ProbeOutcome{OK: true, LatencyMS: lat}
@@ -160,7 +161,7 @@ func TestProbeNodeChainUpdatesCandidateHealthAndSamples(t *testing.T) {
 		if round > 0 {
 			clock.now = clock.now.Add(6 * time.Second)
 		}
-		health, err := a.Probes.ProbeChain(ctx, chain.ID)
+		health, err := a.Probes.ProbeNodeChain(ctx, chain.ID)
 		if err != nil {
 			t.Fatalf("ProbeChain round %d: %v", round, err)
 		}
@@ -195,7 +196,7 @@ func TestProbeNodeChainUpdatesCandidateHealthAndSamples(t *testing.T) {
 		if h.State != domain.HealthHealthy {
 			t.Fatalf("candidate %s state = %q", c.PathKey, h.State)
 		}
-		wantLat := latencies[domain.AutoChainTerminalTag(chain.ID, c.Slot, len(c.Hops))]
+		wantLat := latencies[domain.ChainCandidateTerminalTag(chain.ID, c.Slot, len(c.Hops))]
 		if h.P95ms != float64(wantLat) {
 			t.Fatalf("candidate %s p95 = %v, want %d", c.PathKey, h.P95ms, wantLat)
 		}
@@ -225,7 +226,7 @@ func TestProbeNodeChainFailureKeepsCandidateAndRecordsSample(t *testing.T) {
 		t.Fatalf("candidates = %+v, %v", cands, err)
 	}
 	// Fail the first candidate (direct path) on every round.
-	failing := domain.AutoChainTerminalTag(chain.ID, cands[0].Slot, len(cands[0].Hops))
+	failing := domain.ChainCandidateTerminalTag(chain.ID, cands[0].Slot, len(cands[0].Hops))
 	prober.outcomes[failing] = ProbeOutcome{OK: false, Error: "timeout"}
 
 	if _, err := a.Probes.ProbeNodeChain(ctx, chain.ID); err != nil {
@@ -279,7 +280,7 @@ func TestProbeNodeChainLandingUnavailableSkipsRound(t *testing.T) {
 	// Landing down: skip whole round without candidate writes, return
 	// target_unavailable for the manual probe path.
 	store.health["nk_l"] = domain.Health{State: domain.HealthDown}
-	_, err := a.Probes.ProbeChain(ctx, chain.ID)
+	_, err := a.Probes.ProbeNodeChain(ctx, chain.ID)
 	code, _ := CodeOf(err)
 	if code != CodeTargetUnavailable {
 		t.Fatalf("landing down code = %q err=%v, want target_unavailable", code, err)
@@ -331,7 +332,7 @@ func TestProbeNodeChainBudgetTwoNeverSuspect(t *testing.T) {
 		t.Fatalf("candidates = %d, %v, want 5", len(cands), err)
 	}
 	for _, c := range cands {
-		tag := domain.AutoChainTerminalTag(chain.ID, c.Slot, len(c.Hops))
+		tag := domain.ChainCandidateTerminalTag(chain.ID, c.Slot, len(c.Hops))
 		prober.outcomes[tag] = ProbeOutcome{OK: false, Error: "timeout"}
 	}
 	if _, err := a.Probes.ProbeNodeChain(ctx, chain.ID); err != nil {
@@ -368,8 +369,8 @@ func TestProbeNodeChainInfraErrorsSkipSamples(t *testing.T) {
 	if err != nil || len(cands) != 2 {
 		t.Fatalf("candidates = %+v, %v", cands, err)
 	}
-	tagInfra := domain.AutoChainTerminalTag(chain.ID, cands[0].Slot, len(cands[0].Hops))
-	tagOK := domain.AutoChainTerminalTag(chain.ID, cands[1].Slot, len(cands[1].Hops))
+	tagInfra := domain.ChainCandidateTerminalTag(chain.ID, cands[0].Slot, len(cands[0].Hops))
+	tagOK := domain.ChainCandidateTerminalTag(chain.ID, cands[1].Slot, len(cands[1].Hops))
 	prober.outcomes[tagInfra] = ProbeOutcome{
 		OK:    false,
 		Error: "Get latency: runtime: target unavailable: target_unavailable: outbound not available",
@@ -411,8 +412,8 @@ func TestProbeNodeChainMarksStaleCandidates(t *testing.T) {
 	a, clock := newNodeProbeApp(t, store, prober, nil)
 	chain := nodeProbeTestChain(t, store, 1, 2, 2)
 	cands, _ := store.ListChainCandidates(ctx, chain.ID)
-	tagStale := domain.AutoChainTerminalTag(chain.ID, cands[0].Slot, len(cands[0].Hops))
-	tagOK := domain.AutoChainTerminalTag(chain.ID, cands[1].Slot, len(cands[1].Hops))
+	tagStale := domain.ChainCandidateTerminalTag(chain.ID, cands[0].Slot, len(cands[0].Hops))
+	tagOK := domain.ChainCandidateTerminalTag(chain.ID, cands[1].Slot, len(cands[1].Hops))
 	oldChecked := clock.now.Add(-1000 * time.Second)
 	lat := int64(90)
 	if err := store.SetChainCandidateHealth(ctx, chain.ID, cands[0].PathKey, domain.ChainCandidateHealth{
@@ -460,9 +461,13 @@ func TestProbeNodeChainsForTierFiltersReferencesAndTiers(t *testing.T) {
 		t.Fatalf("unreferenced chain probed: %d calls", prober.callCount())
 	}
 
-	// Reference the chain through a chain-mode entry.
-	id := chain.ID
-	store.entries = []domain.Entry{{ID: 1, Name: "e", Mode: domain.EntryModeChain, ChainID: &id}}
+	// Reference the chain implicitly: only managed node-access chains are
+	// referenced now that entries no longer point at chains.
+	for i := range store.chains {
+		if store.chains[i].ID == chain.ID {
+			store.chains[i].Managed = true
+		}
+	}
 	if err := a.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierHigh); err != nil {
 		t.Fatal(err)
 	}
@@ -527,8 +532,11 @@ func TestProbeNodeChainsForTierSlowRefresh(t *testing.T) {
 	prober := newNodeFakeProber()
 	a, clock := newNodeProbeApp(t, store, prober, nil)
 	chain := nodeProbeTestChain(t, store, 2, 2, 8)
-	id := chain.ID
-	store.entries = []domain.Entry{{ID: 1, Name: "e", Mode: domain.EntryModeChain, ChainID: &id}}
+	for i := range store.chains {
+		if store.chains[i].ID == chain.ID {
+			store.chains[i].Managed = true
+		}
+	}
 	store.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierNormal}
 	old := clock.now.Add(-2 * time.Hour)
 	if err := store.setChainCandidatesUpdatedAt(ctx, chain.ID, old); err != nil {

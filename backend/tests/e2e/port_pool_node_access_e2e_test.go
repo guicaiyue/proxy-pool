@@ -133,7 +133,6 @@ func TestPortPoolNodeAccessPathMeasurementKeepsBindingAndRoute(t *testing.T) {
 	entry := e.doOK(http.MethodPost, "/api/v1/entries", map[string]any{
 		"name": "e2e-port-pool-node-access",
 		"port": entryPort,
-		"mode": "specify",
 		"filter": map[string]any{
 			"countries":      []string{"jp"},
 			"max_latency_ms": 500,
@@ -145,7 +144,7 @@ func TestPortPoolNodeAccessPathMeasurementKeepsBindingAndRoute(t *testing.T) {
 
 	acc := e.doOK(http.MethodPost, fmt.Sprintf("/api/v1/entries/%d/accounts", entryID), map[string]any{
 		"username": "alice", "enabled": true,
-		"target": map[string]any{"kind": "node", "node_key": keyL},
+		"target": map[string]any{"node_key": keyL},
 	}, nil, http.StatusCreated)
 	accID := int64(mustNumber(t, acc["id"], "account.id"))
 	_, pass := nodeAccessReveal(t, e, entryID, accID)

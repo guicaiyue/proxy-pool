@@ -26,10 +26,15 @@ func TestBuildSpecDNSResolutionPerNode(t *testing.T) {
 	settings.DNSDisableCache = true
 	settings.DNSTimeoutMS = 3000
 
-	chain7 := int64(7)
 	policy := domain.PolicySnapshot{
-		Entries: []domain.Entry{{ID: 1, Enabled: true, Mode: domain.EntryModeChain, ChainID: &chain7}},
-		Chains:  []domain.Chain{{ID: 7, Enabled: true, Hops: []domain.NodeKey{"nk_a", "nk_b"}}},
+		Entries: []domain.Entry{{ID: 1, Enabled: true}},
+		// An enabled managed node-access chain is built by BuildSpec.
+		Chains: []domain.Chain{{
+			ID: 7, Enabled: true, Mode: domain.ChainModeNode, LandingNodeKey: "nk_b", Managed: true,
+			Candidates: []domain.ChainCandidate{
+				{ChainID: 7, Slot: 0, Hops: []domain.NodeKey{"nk_a", "nk_b"}, PathKey: "p7", Active: true},
+			},
+		}},
 	}
 	nodes := []domain.NodeConfig{
 		testNode("nk_a", "socks", "node-a.example.com", 1080),
@@ -77,8 +82,8 @@ func TestBuildSpecDNSResolutionPerNode(t *testing.T) {
 	}
 	checkResolver("n:nk_a", nodeDNS[0].Tag)
 	checkResolver("n:nk_b", global[0].Tag)
-	checkResolver("c:7:0", nodeDNS[0].Tag)
-	checkResolver("c:7:1", global[0].Tag)
+	checkResolver("ac:7:0:0", nodeDNS[0].Tag)
+	checkResolver("ac:7:0:1", global[0].Tag)
 
 	// Changing DNS settings or a node override changes the engine hash.
 	h1, err := domain.EngineHash(spec)

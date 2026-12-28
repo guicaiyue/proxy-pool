@@ -171,9 +171,6 @@ function installBaseHandlers() {
     mockHttp.get('/api/v1/nodes/{key}/profile', ({ response }) =>
       response(404).json(notFoundProblem),
     ),
-    mockHttp.get('/api/v1/chains', ({ response }) =>
-      response(200).json({ items: [], next_cursor: null }),
-    ),
     // The drawer also renders the automatic path optimization section; this
     // test only cares about reachability, so serve the "not demanded" default.
     mockHttp.get('/api/v1/nodes/{key}/access', ({ params, response }) =>

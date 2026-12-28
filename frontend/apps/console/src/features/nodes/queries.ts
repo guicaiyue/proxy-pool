@@ -1,7 +1,5 @@
 import { type QueryClient, queryOptions } from '@tanstack/react-query';
 import {
-  fetchChainCandidates,
-  fetchLandingChains,
   fetchNodeAccess,
   fetchNodeProfile,
   fetchNodeReachability,
@@ -23,8 +21,6 @@ export const nodeQueryKeys = {
   /** Prefix of every node-access query; invalidate to refresh all mounted views. */
   accessAll: ['nodes', 'access'] as const,
   access: (key: string) => ['nodes', 'access', key] as const,
-  landingChains: (key: string) => ['nodes', 'landing-chains', key] as const,
-  chainCandidates: (chainId: number) => ['nodes', 'chain-candidates', chainId] as const,
 };
 
 /**
@@ -55,23 +51,6 @@ export const nodesListQueryOptions = queryOptions({
   queryFn: fetchNodes,
   staleTime: 15_000,
 });
-
-export function landingChainsQueryOptions(key: string) {
-  return queryOptions({
-    queryKey: nodeQueryKeys.landingChains(key),
-    queryFn: () => fetchLandingChains(key),
-    staleTime: 10_000,
-    enabled: key !== '',
-  });
-}
-
-export function nodeChainCandidatesQueryOptions(chainId: number) {
-  return queryOptions({
-    queryKey: nodeQueryKeys.chainCandidates(chainId),
-    queryFn: () => fetchChainCandidates(chainId),
-    staleTime: 10_000,
-  });
-}
 
 /**
  * Automatic path optimization for one landing node. SSE events refresh this
@@ -152,8 +131,8 @@ export function refreshNodeAccessView(
 
 /**
  * After "measure now" finishes: re-read the access view for this landing,
- * node status/list (effective latency may have changed) and every candidate
- * view (node landing chains, chain candidates, port entry candidates).
+ * node status/list (effective latency may have changed) and the port entry
+ * candidate views.
  */
 export async function refreshAfterNodeAccessMeasure(
   client: QueryClient,
@@ -163,12 +142,6 @@ export async function refreshAfterNodeAccessMeasure(
     refreshNodeAccessView(client, nodeKey),
     client.invalidateQueries({ queryKey: nodeQueryKeys.status }),
     client.invalidateQueries({ queryKey: nodeQueryKeys.list }),
-    client.invalidateQueries({
-      predicate: (query) =>
-        query.queryKey[0] === 'nodes' &&
-        (query.queryKey[1] === 'landing-chains' ||
-          query.queryKey[1] === 'chain-candidates'),
-    }),
     client.invalidateQueries({
       predicate: (query) =>
         query.queryKey[0] === 'ports' &&

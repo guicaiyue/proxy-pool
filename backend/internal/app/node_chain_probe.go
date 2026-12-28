@@ -397,7 +397,7 @@ func (s *ProbeService) ProbeNodeChainsForTier(ctx context.Context, tier domain.N
 }
 
 // ProbeNodeChain is the public entry point for probing one node chain's active
-// candidates (used by ProbeChain and callers/tests).
+// candidates (used by ProbeNodeChain and callers/tests).
 func (s *ProbeService) ProbeNodeChain(ctx context.Context, chainID int64) (domain.Health, error) {
 	health, _, err := s.probeNodeChainWithOutcome(ctx, chainID)
 	return health, err
@@ -419,11 +419,6 @@ func (s *ProbeService) probeNodeChainWithOutcome(ctx context.Context, chainID in
 		return domain.Health{}, nodeChainProbeOutcome{}, WrapInvalid("chain", domain.ErrInvalid)
 	}
 	return s.probeNodeChainShared(ctx, chain, nodeChainProbeManual, nil, probePriorityHigh, nil)
-}
-
-func (s *ProbeService) probeNodeChain(ctx context.Context, chain domain.Chain) (domain.Health, error) {
-	health, _, err := s.probeNodeChainShared(ctx, chain, nodeChainProbeManual, nil, probePriorityHigh, nil)
-	return health, err
 }
 
 func isNodeChainContextError(err error) bool {
@@ -771,7 +766,7 @@ func (s *ProbeService) probeNodeChainLocked(ctx context.Context, chain domain.Ch
 	}
 	samples := make([]nodeProbeSample, 0, len(selection.probes))
 	for _, cand := range selection.probes {
-		tag := domain.AutoChainTerminalTag(chain.ID, cand.Slot, len(cand.Hops))
+		tag := domain.ChainCandidateTerminalTag(chain.ID, cand.Slot, len(cand.Hops))
 		if tag == "" {
 			continue
 		}
@@ -989,40 +984,20 @@ func aggregateNodeChainHealth(chain domain.Chain, candidates []domain.ChainCandi
 	return out
 }
 
-// nodeChainSelectCandidate selects the best candidate of one node chain with
-// the rule of its kind: managed node-access chains use the node-access
-// availability rule (a down direct probe does not exclude the landing), while
-// explicit chains keep the strict node-chain rule.
+// nodeChainSelectCandidate selects the best candidate of one managed node
+// chain with the node-access availability rule (a down direct probe does not
+// exclude the landing when a fresh end-to-end path sample proves it
+// reachable).
 func nodeChainSelectCandidate(chain domain.Chain, candidates []domain.ChainCandidate, healthIdx domain.PathHealthIndex, routes []domain.NodeRoute, nodeHealth domain.HealthIndex, landing domain.NodeKey, current domain.NodeChainSelection, now time.Time, toleranceMS int, staleAfter time.Duration) (domain.ChainCandidate, bool) {
-	if chain.Managed {
-		return domain.SelectNodeAccessCandidate(candidates, healthIdx, routes, nodeHealth, landing, current, now, toleranceMS, staleAfter)
-	}
-	return domain.SelectNodeChainCandidate(candidates, healthIdx, routes, nodeHealth, landing, current, now, toleranceMS, staleAfter)
+	return domain.SelectNodeAccessCandidate(candidates, healthIdx, routes, nodeHealth, landing, current, now, toleranceMS, staleAfter)
 }
 
-// nodeChainReferences returns chain IDs referenced by an entry (mode=chain's
-// chain_id) or by a specify account targeting a chain, matching BuildSpec's
-// reference collection.
+// nodeChainReferences returns the chain IDs the engine builds, matching
+// BuildSpec's reference collection: only enabled managed node-access chains
+// remain implicitly referenced now that entries and accounts no longer point
+// at chains.
 func (s *ProbeService) nodeChainReferences(ctx context.Context, chains []domain.Chain) (map[int64]bool, error) {
 	refs := map[int64]bool{}
-	entries, err := s.store.ListEntries(ctx)
-	if err != nil {
-		return nil, mapStoreErr(err)
-	}
-	for _, e := range entries {
-		if e.ChainID != nil && *e.ChainID > 0 {
-			refs[*e.ChainID] = true
-		}
-		accounts, err := s.store.ListAccounts(ctx, e.ID)
-		if err != nil {
-			return nil, mapStoreErr(err)
-		}
-		for _, a := range accounts {
-			if a.Target != nil && a.Target.Kind == domain.TargetKindChain && a.Target.ChainID != nil && *a.Target.ChainID > 0 {
-				refs[*a.Target.ChainID] = true
-			}
-		}
-	}
 	// Enabled managed node-access chains are used implicitly by ordinary
 	// entries, matching BuildSpec's reference collection. The round's light
 	// snapshot already listed every chain, so no second read is needed.

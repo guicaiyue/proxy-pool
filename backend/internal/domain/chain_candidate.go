@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// ChainCandidate is one candidate path of an auto chain.
+// ChainCandidate is one candidate path of a node chain.
 type ChainCandidate struct {
 	ID      int64                `json:"id"`
 	ChainID int64                `json:"chain_id"`
@@ -84,7 +84,7 @@ func CandidateRecentSuccessCount(samples []ChainCandidateSample) int {
 
 // CandidateP95MS computes the nearest-rank p95 latency over the successful
 // samples (for n successes the ceil(0.95*n)-th smallest latency). Fewer than
-// autoChainP95MinSamples successes return 0 so scoring falls back to EWMA.
+// candidateP95MinSamples successes return 0 so scoring falls back to EWMA.
 func CandidateP95MS(samples []ChainCandidateSample) float64 {
 	latencies := make([]int64, 0, len(samples))
 	for _, s := range samples {
@@ -92,7 +92,7 @@ func CandidateP95MS(samples []ChainCandidateSample) float64 {
 			latencies = append(latencies, s.LatencyMS)
 		}
 	}
-	if len(latencies) < autoChainP95MinSamples {
+	if len(latencies) < candidateP95MinSamples {
 		return 0
 	}
 	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
@@ -106,134 +106,49 @@ func CandidateP95MS(samples []ChainCandidateSample) float64 {
 	return float64(latencies[rank-1])
 }
 
-// AutoChainTag returns the outbound tag for hop i of candidate slot of an auto
-// chain: ac:<chainID>:<slot>:<hop>.
-func AutoChainTag(chainID int64, slot, hop int) string {
+// ChainCandidateTag returns the outbound tag for hop i of candidate slot of a
+// node chain: ac:<chainID>:<slot>:<hop>.
+func ChainCandidateTag(chainID int64, slot, hop int) string {
 	return "ac:" + strconv.FormatInt(chainID, 10) + ":" + strconv.Itoa(slot) + ":" + strconv.Itoa(hop)
 }
 
-// AutoChainTerminalTag returns the terminal outbound tag of an auto-chain
+// ChainCandidateTerminalTag returns the terminal outbound tag of a node-chain
 // candidate. A zero-hop path has no terminal tag.
-func AutoChainTerminalTag(chainID int64, slot, hops int) string {
+func ChainCandidateTerminalTag(chainID int64, slot, hops int) string {
 	if hops <= 0 {
 		return ""
 	}
-	return AutoChainTag(chainID, slot, hops-1)
+	return ChainCandidateTag(chainID, slot, hops-1)
 }
 
 const (
-	autoChainP95MinSamples               = 5
-	autoChainFailurePenaltyMS            = 1000.0
-	autoChainConsecutiveFailurePenaltyMS = 250.0
-	autoChainStalePenaltyMS              = 500.0
-	autoChainUnmeasuredPenaltyMS         = 1e9
+	candidateP95MinSamples               = 5
+	candidateFailurePenaltyMS            = 1000.0
+	candidateConsecutiveFailurePenaltyMS = 250.0
+	candidateStalePenaltyMS              = 500.0
+	candidateUnmeasuredPenaltyMS         = 1e9
 )
 
-// PickAutoChainCandidate selects the best usable candidate path for an auto
-// chain. Candidates whose hops are disabled, missing, or health-down are
-// ignored. Candidate health is scored with p95 when enough samples exist,
-// otherwise EWMA, plus failure/stale penalties; unmeasured candidates rank
-// behind measured healthy candidates. If currentPathKey is still usable and
-// bestScore+tolerance >= currentScore, the current path is kept to avoid
-// flapping. Negative tolerance is treated as zero.
-func PickAutoChainCandidate(candidates []ChainCandidate, health PathHealthIndex, nodeRoutes []NodeRoute, nodeHealth HealthIndex, currentPathKey string, toleranceMS int) (ChainCandidate, bool) {
-	return PickAutoChainCandidateAt(candidates, health, nodeRoutes, nodeHealth, currentPathKey, toleranceMS, time.Time{}, 0)
+// NodeChainCandidateScore exposes the shared candidate scoring rule for
+// node-chain probe planning (lower is better; measured candidates win ties).
+// It is the same score used by node-chain selection.
+func NodeChainCandidateScore(h ChainCandidateHealth, ok bool) (float64, bool) {
+	return candidateScore(h, ok)
 }
 
-// PickAutoChainCandidateAt is PickAutoChainCandidate with the caller's clock
-// and the shared successful-sample freshness window (see candidateScoreHealth).
-// Explicitly stale or aged samples are not trusted as measured evidence; the
-// zero time / zero maxAge wrapper keeps the legacy behavior for callers/tests
-// that do not have a clock.
-func PickAutoChainCandidateAt(candidates []ChainCandidate, health PathHealthIndex, nodeRoutes []NodeRoute, nodeHealth HealthIndex, currentPathKey string, toleranceMS int, now time.Time, staleAfter time.Duration) (ChainCandidate, bool) {
-	if toleranceMS < 0 {
-		toleranceMS = 0
-	}
-	var (
-		best         ChainCandidate
-		bestScore    float64
-		bestMeasured bool
-		haveBest     bool
-		current      ChainCandidate
-		currentScore float64
-		haveCurrent  bool
-	)
-	for _, cand := range candidates {
-		if !autoChainHopsUsable(cand.Hops, nodeRoutes, nodeHealth) {
-			continue
-		}
-		h, ok := health[cand.PathKey]
-		if ok && h.State == HealthDown {
-			continue
-		}
-		scoreHealth, scoreOK := candidateScoreHealth(h, ok, now, staleAfter)
-		score, measured := autoChainScore(scoreHealth, scoreOK)
-		if !haveBest || score < bestScore || (score == bestScore && measured && !bestMeasured) {
-			best = cand
-			bestScore = score
-			bestMeasured = measured
-			haveBest = true
-		}
-		if currentPathKey != "" && cand.PathKey == currentPathKey {
-			current = cand
-			currentScore = score
-			haveCurrent = true
-		}
-	}
-	if !haveBest {
-		return ChainCandidate{}, false
-	}
-	chosen := best
-	if haveCurrent && bestScore+float64(toleranceMS) >= currentScore {
-		chosen = current
-	}
-	if h, ok := health[chosen.PathKey]; ok {
-		chosen.Health = h
-	}
-	return chosen, true
-}
-
-func autoChainHopsUsable(hops []NodeKey, routes []NodeRoute, health HealthIndex) bool {
-	if len(hops) == 0 {
-		return false
-	}
-	for _, key := range hops {
-		found := false
-		for _, r := range routes {
-			if r.Key != key {
-				continue
-			}
-			found = true
-			if r.Disabled {
-				return false
-			}
-			st := HealthUnknown
-			if health != nil {
-				if h, ok := health[key]; ok && h.State != "" {
-					st = h.State
-				}
-			}
-			if !st.Usable() {
-				return false
-			}
-			break
-		}
-		if !found {
-			return false
-		}
-	}
-	return true
-}
-
-func autoChainScore(h ChainCandidateHealth, ok bool) (float64, bool) {
+// candidateScore scores one candidate path; lower is better. Candidate health
+// is scored with p95 when enough samples exist, otherwise EWMA, plus
+// failure/stale penalties; unmeasured candidates rank behind measured healthy
+// candidates.
+func candidateScore(h ChainCandidateHealth, ok bool) (float64, bool) {
 	measured := ok && (h.SampleCount > 0 || len(h.RecentSamples) > 0 || h.State == HealthHealthy || h.State == HealthDegraded ||
 		h.EWMAms > 0 || h.P95ms > 0 || h.LatencyMS != nil)
 	base := h.EWMAms
 	if len(h.RecentSamples) > 0 {
-		if CandidateRecentSuccessCount(h.RecentSamples) >= autoChainP95MinSamples && h.P95ms > 0 {
+		if CandidateRecentSuccessCount(h.RecentSamples) >= candidateP95MinSamples && h.P95ms > 0 {
 			base = h.P95ms
 		}
-	} else if h.SampleCount >= autoChainP95MinSamples && h.P95ms > 0 {
+	} else if h.SampleCount >= candidateP95MinSamples && h.P95ms > 0 {
 		base = h.P95ms
 	}
 	if base <= 0 && h.LatencyMS != nil {
@@ -245,16 +160,16 @@ func autoChainScore(h ChainCandidateHealth, ok bool) (float64, bool) {
 	penalty := 0.0
 	total := h.SuccessCount + h.FailureCount
 	if total > 0 {
-		penalty += float64(h.FailureCount) / float64(total) * autoChainFailurePenaltyMS
+		penalty += float64(h.FailureCount) / float64(total) * candidateFailurePenaltyMS
 	}
 	if h.ConsecutiveFailures > 0 {
-		penalty += float64(h.ConsecutiveFailures) * autoChainConsecutiveFailurePenaltyMS
+		penalty += float64(h.ConsecutiveFailures) * candidateConsecutiveFailurePenaltyMS
 	}
 	if h.Stale {
-		penalty += autoChainStalePenaltyMS
+		penalty += candidateStalePenaltyMS
 	}
 	if !measured {
-		return autoChainUnmeasuredPenaltyMS + base + penalty, false
+		return candidateUnmeasuredPenaltyMS + base + penalty, false
 	}
 	return base + penalty, true
 }

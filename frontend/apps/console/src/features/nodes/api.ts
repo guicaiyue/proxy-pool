@@ -13,8 +13,6 @@ export type Operation = components['schemas']['Operation'];
 export type OperationState = components['schemas']['OperationState'];
 export type Health = components['schemas']['Health'];
 export type HealthState = components['schemas']['HealthState'];
-export type Chain = components['schemas']['Chain'];
-export type ChainCandidate = components['schemas']['ChainCandidate'];
 export type NodeList = components['schemas']['NodeList'];
 export type NodeReachability = components['schemas']['NodeReachability'];
 export type ReachabilityItem = components['schemas']['ReachabilityItem'];
@@ -81,34 +79,6 @@ export async function fetchNode(key: string): Promise<Node> {
     params: { path: { key } },
   });
   return apiClient.unwrap(result);
-}
-
-/** Node chains whose landing node is the given key. */
-export async function fetchLandingChains(nodeKey: string): Promise<Chain[]> {
-  return fetchAllPages(async (cursor) => {
-    const result = await apiClient.raw.GET('/api/v1/chains', {
-      params: {
-        query: {
-          ...pageQuery(cursor),
-          mode: 'node',
-          landing_node_key: nodeKey,
-          // Managed chains drive the automatic path optimization above; the
-          // explicit-chain section only lists user-created chains.
-          include_managed: false,
-        },
-      },
-    });
-    return apiClient.unwrap(result);
-  });
-}
-
-export async function fetchChainCandidates(chainId: number): Promise<ChainCandidate[]> {
-  return fetchAllPages(async (cursor) => {
-    const result = await apiClient.raw.GET('/api/v1/chains/{id}/candidates', {
-      params: { path: { id: chainId }, query: pageQuery(cursor) },
-    });
-    return apiClient.unwrap(result);
-  });
 }
 
 export async function fetchNodeStatus(): Promise<NodeStatusView> {
@@ -221,26 +191,6 @@ export async function probeNodes(keys?: string[]): Promise<Operation> {
       header: { 'Idempotency-Key': idempotencyKey() },
     },
     body: keys && keys.length > 0 ? { keys } : {},
-  });
-  return apiClient.unwrap(result);
-}
-
-export async function probeChain(chainId: number): Promise<Operation> {
-  const result = await apiClient.raw.POST('/api/v1/chains/{id}/probe', {
-    params: {
-      path: { id: chainId },
-      header: { 'Idempotency-Key': idempotencyKey() },
-    },
-  });
-  return apiClient.unwrap(result);
-}
-
-export async function refreshChainCandidates(chainId: number): Promise<Operation> {
-  const result = await apiClient.raw.POST('/api/v1/chains/{id}/candidates/refresh', {
-    params: {
-      path: { id: chainId },
-      header: { 'Idempotency-Key': idempotencyKey() },
-    },
   });
   return apiClient.unwrap(result);
 }

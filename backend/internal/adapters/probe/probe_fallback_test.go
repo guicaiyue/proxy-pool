@@ -375,40 +375,14 @@ func TestProbeSingleTargetKeepsConfiguredTimeout(t *testing.T) {
 	}
 }
 
-// Fixed chain and entry probes keep their existing single-target behavior: the
-// app layer hands them one-element heartbeat and profile lists holding the
-// highest-priority target, so they issue exactly one request per group and never
-// walk the fallback lists.
+// Entry probes keep their existing single-target behavior: the app layer
+// hands them one-element heartbeat and profile lists holding the highest-
+// priority target, so they issue exactly one request per group and never walk
+// the fallback lists.
 func TestProbeSingleTargetPathsIssueOneRequest(t *testing.T) {
 	srv := newFallbackServer(t)
 	first := srv.URL + "/hb/ok"
 	profile := srv.URL + "/ip/json"
-
-	out, err := newFallbackProber().Probe(context.Background(),
-		app.ProbeTarget{Kind: app.ProbeTargetChain, ChainID: 7},
-		app.ProbeOptions{LatencyURLs: []string{first}, IPURLs: []string{profile}, TimeoutMS: 2000})
-	if err != nil {
-		t.Fatalf("fixed chain probe: %v", err)
-	}
-	if !out.OK || out.LatencyAttempts != 1 || out.LatencyURL != first || out.LatencyTargetIndex != 1 {
-		t.Fatalf("fixed chain outcome = %+v", out)
-	}
-	if out.ExitProfile == nil || out.ExitProfile.ExitIP != "198.51.100.9" ||
-		out.ProfileAttempts != 1 || out.ProfileTargetIndex != 1 {
-		t.Fatalf("fixed chain profile outcome = %+v", out)
-	}
-	if got := srv.hitCount(t, "/hb/ok"); got != 1 {
-		t.Fatalf("fixed chain requested the first target %d times, want 1", got)
-	}
-	if got := srv.hitCount(t, "/hb/backup"); got != 0 {
-		t.Fatalf("fixed chain requested a backup target %d times, want 0", got)
-	}
-	if got := srv.hitCount(t, "/ip/json"); got != 1 {
-		t.Fatalf("fixed chain requested the first profile target %d times, want 1", got)
-	}
-	if got := srv.hitCount(t, "/ip/plain"); got != 0 {
-		t.Fatalf("fixed chain requested a backup profile target %d times, want 0", got)
-	}
 
 	addr, _, _ := startTestSOCKS5(t, "entryuser", "entrypass")
 	_, portStr, err := net.SplitHostPort(addr)
@@ -419,7 +393,7 @@ func TestProbeSingleTargetPathsIssueOneRequest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve socks5 port: %v", err)
 	}
-	out, err = (&Prober{}).Probe(context.Background(),
+	out, err := (&Prober{}).Probe(context.Background(),
 		app.ProbeTarget{
 			Kind: app.ProbeTargetEntry, EntryID: 3, ListenHost: "127.0.0.1", Port: port,
 			Username: "entryuser", Password: "entrypass",
@@ -434,14 +408,14 @@ func TestProbeSingleTargetPathsIssueOneRequest(t *testing.T) {
 	if out.ExitProfile == nil || out.ProfileAttempts != 1 || out.ProfileTargetIndex != 1 {
 		t.Fatalf("entry profile outcome = %+v", out)
 	}
-	if got := srv.hitCount(t, "/hb/ok"); got != 2 {
-		t.Fatalf("entry probe requested the first target total %d times, want 2", got)
+	if got := srv.hitCount(t, "/hb/ok"); got != 1 {
+		t.Fatalf("entry probe requested the first target %d times, want 1", got)
 	}
 	if got := srv.hitCount(t, "/hb/backup"); got != 0 {
 		t.Fatalf("entry probe requested a backup target %d times, want 0", got)
 	}
-	if got := srv.hitCount(t, "/ip/json"); got != 2 {
-		t.Fatalf("entry probe requested the first profile target total %d times, want 2", got)
+	if got := srv.hitCount(t, "/ip/json"); got != 1 {
+		t.Fatalf("entry probe requested the first profile target %d times, want 1", got)
 	}
 	if got := srv.hitCount(t, "/ip/plain"); got != 0 {
 		t.Fatalf("entry probe requested a backup profile target %d times, want 0", got)

@@ -2,7 +2,6 @@ package domain
 
 import (
 	"encoding/json"
-	"strings"
 	"testing"
 )
 
@@ -144,17 +143,5 @@ func TestCanonicalJSON(t *testing.T) {
 	want := `{"a":{"x":[1,"s",null,true],"y":2},"b":1,"c":"<&>"}`
 	if string(raw) != want {
 		t.Fatalf("canonical = %s, want %s", raw, want)
-	}
-}
-
-func TestChainTags(t *testing.T) {
-	if got := ChainTag(12, 0); got != "c:12:0" {
-		t.Fatalf("ChainTag = %q", got)
-	}
-	if got := ChainTerminalTag(12, 3); got != "c:12:2" {
-		t.Fatalf("ChainTerminalTag = %q", got)
-	}
-	if got := ChainTag(0, 4); !strings.HasPrefix(got, "c:0:") {
-		t.Fatalf("ChainTag unexpected = %q", got)
 	}
 }

@@ -14,11 +14,6 @@ NAMES=(
   pp-node
   pp-node-probe
   pp-node-profile
-  pp-chains
-  pp-chain
-  pp-chain-add
-  pp-chain-probe
-  pp-chain-candidates
   pp-ports
   pp-port
   pp-port-add

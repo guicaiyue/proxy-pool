@@ -121,11 +121,23 @@ func Open(dataDir string, opts ...Option) (*Store, error) {
 		return nil, fmt.Errorf("store: ping write db: %w", err)
 	}
 	fixFilePerms(dbPath)
-	if err := migrate(context.Background(), writeDB); err != nil {
+	// Migrations up to 0008 run before ensureColumns. The legacy account
+	// target migration needs chains.mode/landing_node_key (added by
+	// ensureColumns), and 0009 deletes the manual chains those targets were
+	// converted from, so 0009 must run after the Go migration below.
+	if err := migrate(context.Background(), writeDB, legacyChainRemovalCutoff); err != nil {
 		_ = writeDB.Close()
 		return nil, err
 	}
 	if err := ensureColumns(context.Background(), writeDB); err != nil {
+		_ = writeDB.Close()
+		return nil, err
+	}
+	if err := migrateLegacyChainAccountTargets(context.Background(), writeDB); err != nil {
+		_ = writeDB.Close()
+		return nil, err
+	}
+	if err := migrate(context.Background(), writeDB, 0); err != nil {
 		_ = writeDB.Close()
 		return nil, err
 	}
@@ -376,7 +388,16 @@ func loadMigrations() ([]migrationFile, error) {
 	return files, nil
 }
 
-func migrate(ctx context.Context, db *sql.DB) error {
+// legacyChainRemovalCutoff is the last SQL migration applied before
+// ensureColumns and migrateLegacyChainAccountTargets. Migration 0009 deletes
+// the manual chains (managed=0) whose exit/landing nodes the account-target
+// migration must read first, so it is applied by the second migrate call.
+const legacyChainRemovalCutoff = 8
+
+// migrate applies pending embedded migrations with version <= upTo (0 applies
+// all). Each file and its schema_migrations row commit atomically, and
+// PRAGMA user_version records the highest version seen.
+func migrate(ctx context.Context, db *sql.DB, upTo int) error {
 	files, err := loadMigrations()
 	if err != nil {
 		return err
@@ -389,6 +410,7 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("store: create schema_migrations: %w", err)
 	}
 	applied := map[int]bool{}
+	maxVersion := 0
 	rows, err := db.QueryContext(ctx, `SELECT version FROM schema_migrations`)
 	if err != nil {
 		return fmt.Errorf("store: list schema_migrations: %w", err)
@@ -400,6 +422,9 @@ func migrate(ctx context.Context, db *sql.DB) error {
 			return fmt.Errorf("store: scan schema_migrations: %w", err)
 		}
 		applied[v] = true
+		if v > maxVersion {
+			maxVersion = v
+		}
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -407,8 +432,10 @@ func migrate(ctx context.Context, db *sql.DB) error {
 	}
 	_ = rows.Close()
 
-	maxVersion := 0
 	for _, f := range files {
+		if upTo > 0 && f.version > upTo {
+			continue
+		}
 		if f.version > maxVersion {
 			maxVersion = f.version
 		}
@@ -526,4 +553,71 @@ func tableHasColumn(ctx context.Context, db *sql.DB, table, column string) (bool
 		}
 	}
 	return false, rows.Err()
+}
+
+// migrateLegacyChainAccountTargets is the account-target half of migration
+// 0008: fixed-chain targets move to the chain's exit node (the last stored
+// hop), node-chain targets move to the chain's fixed landing node (not the
+// read-only selected hops view), and auto-chain or dangling chain targets are
+// cleared. It runs after ensureColumns because chains.mode and
+// chains.landing_node_key are added there rather than by the SQL migrations,
+// so a fresh database does not have those columns while 0008 runs. The
+// statements are idempotent: after the first run no account has
+// target_kind='chain' or a non-null target_chain_id, so every later open is a
+// no-op.
+func migrateLegacyChainAccountTargets(ctx context.Context, db *sql.DB) error {
+	stmts := []string{
+		`UPDATE accounts
+		 SET target_kind = 'node',
+		     target_node_key = (
+		         SELECT json_extract(c.hops, '$[' || (json_array_length(c.hops) - 1) || ']')
+		         FROM chains c
+		         WHERE c.id = accounts.target_chain_id
+		     ),
+		     target_chain_id = NULL
+		 WHERE target_kind = 'chain'
+		   AND EXISTS (
+		       SELECT 1 FROM chains c
+		       WHERE c.id = accounts.target_chain_id
+		         AND c.mode = 'fixed'
+		         AND json_valid(c.hops)
+		         AND json_type(c.hops) = 'array'
+		         AND json_array_length(c.hops) > 0
+		         AND COALESCE(json_extract(c.hops, '$[' || (json_array_length(c.hops) - 1) || ']'), '') <> ''
+		   )`,
+		`UPDATE accounts
+		 SET target_kind = 'node',
+		     target_node_key = (
+		         SELECT TRIM(c.landing_node_key)
+		         FROM chains c
+		         WHERE c.id = accounts.target_chain_id
+		     ),
+		     target_chain_id = NULL
+		 WHERE target_kind = 'chain'
+		   AND EXISTS (
+		       SELECT 1 FROM chains c
+		       WHERE c.id = accounts.target_chain_id
+		         AND c.mode = 'node'
+		         AND TRIM(COALESCE(c.landing_node_key, '')) <> ''
+		   )`,
+		`UPDATE accounts
+		 SET target_kind = '',
+		     target_node_key = '',
+		     target_chain_id = NULL
+		 WHERE target_kind = 'chain' OR target_chain_id IS NOT NULL`,
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin legacy account target migration: %w", err)
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("store: migrate legacy account targets: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit legacy account target migration: %w", err)
+	}
+	return nil
 }

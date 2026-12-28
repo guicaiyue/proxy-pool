@@ -158,25 +158,22 @@ func TestSelectCandidates(t *testing.T) {
 }
 
 func TestEntryValidationAndNormalize(t *testing.T) {
-	chainID := int64(3)
-	valid := Entry{Name: "p1", ListenHost: "127.0.0.1", Port: 18080, Mode: EntryModeChain, ChainID: &chainID}
+	valid := Entry{Name: "p1", ListenHost: "127.0.0.1", Port: 18080, Strategy: StrategyLeastConn}
 	if err := valid.Validate(); err != nil {
 		t.Fatalf("valid entry rejected: %v", err)
 	}
-	random := Entry{Name: "p2", ListenHost: "127.0.0.1", Port: 18081, Mode: EntryModeRandom, Strategy: StrategyRotate}
+	random := Entry{Name: "p2", ListenHost: "127.0.0.1", Port: 18081, Strategy: StrategyRotate}
 	if err := random.Validate(); err != nil {
 		t.Fatalf("valid random entry rejected: %v", err)
 	}
 	bad := []Entry{
-		{Name: "", ListenHost: "127.0.0.1", Port: 1, Mode: EntryModeSticky},
-		{Name: "x", ListenHost: "", Port: 1, Mode: EntryModeSticky},
-		{Name: "x", ListenHost: "127.0.0.1", Port: 0, Mode: EntryModeSticky},
-		{Name: "x", ListenHost: "127.0.0.1", Port: 70000, Mode: EntryModeSticky},
-		{Name: "x", ListenHost: "127.0.0.1", Port: 1, Mode: "bogus"},
-		{Name: "x", ListenHost: "127.0.0.1", Port: 1, Mode: EntryModeRandom, Strategy: "bogus"},
-		{Name: "x", ListenHost: "127.0.0.1", Port: 1, Mode: EntryModeChain},
-		{Name: "x", ListenHost: "127.0.0.1", Port: 1, Mode: EntryModeSticky, ChainID: &chainID},
-		{Name: "x", ListenHost: "127.0.0.1", Port: 1, Mode: EntryModeSticky, Filter: Filter{Countries: []string{"JPN"}}},
+		{Name: "", ListenHost: "127.0.0.1", Port: 1, Strategy: StrategyRotate},
+		{Name: "x", ListenHost: "", Port: 1, Strategy: StrategyRotate},
+		{Name: "x", ListenHost: "127.0.0.1", Port: 0, Strategy: StrategyRotate},
+		{Name: "x", ListenHost: "127.0.0.1", Port: 70000, Strategy: StrategyRotate},
+		{Name: "x", ListenHost: "127.0.0.1", Port: 1, Strategy: "bogus"},
+		{Name: "x", ListenHost: "127.0.0.1", Port: 1},
+		{Name: "x", ListenHost: "127.0.0.1", Port: 1, Strategy: StrategyRotate, Filter: Filter{Countries: []string{"JPN"}}},
 	}
 	for i, e := range bad {
 		if err := e.Validate(); err == nil {

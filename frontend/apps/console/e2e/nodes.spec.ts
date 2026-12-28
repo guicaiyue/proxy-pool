@@ -71,7 +71,7 @@ test.describe('节点页', () => {
     expect(rowKeys[rowKeys.length - 1]).toBe('nk_disabled');
   });
 
-  test('打开节点详情并加载出口画像、质量分层、自动路径优化与显式链路优化区块', async ({ page }) => {
+  test('打开节点详情并加载出口画像、质量分层与自动路径优化区块', async ({ page }) => {
     await page.getByRole('button', { name: '查看 节点-健康 详情' }).click();
     const dialog = page.getByRole('dialog', { name: '节点-健康' });
     await expect(dialog).toBeVisible();
@@ -126,22 +126,9 @@ test.describe('节点页', () => {
       accessSection.getByTestId('node-access-measure-notice'),
     ).toContainText('测路径已完成', { timeout: 15_000 });
 
-    // Explicit chains stay a separate, opt-in section. The managed chain
-    // `node-access:nk_healthy` exists in the fixture but must not be listed.
-    const chainsSection = dialog.locator('section', { hasText: '显式链路优化' });
-    await expect(chainsSection).toContainText('显式链路优化');
-    await expect(chainsSection).not.toContainText('node-access:nk_healthy');
-    await expect(chainsSection).toContainText('节点优化链路');
-    await expect(chainsSection).toContainText('当前前缀：');
-    await expect(chainsSection).toContainText('候选数：');
-    await expect(chainsSection).toContainText('候选刷新：');
-    await expect(chainsSection.getByRole('button', { name: '刷新 节点优化链路 的候选' })).toBeVisible();
-    await expect(chainsSection.getByRole('button', { name: '立即探测 节点优化链路' })).toBeVisible();
-    await chainsSection.getByRole('button', { name: '立即探测 节点优化链路' }).click();
-    await expect(chainsSection.getByText(/候选探测完成/)).toBeVisible({ timeout: 15_000 });
   });
 
-  test('直连未测与不可用节点展示自动优化原因，显式链路空态提供创建入口', async ({ page }) => {
+  test('直连未测与不可用节点展示自动优化原因', async ({ page }) => {
     await page.getByRole('button', { name: '查看 节点-未测速 详情' }).click();
     let dialog = page.getByRole('dialog', { name: '节点-未测速' });
     await expect(dialog).toBeVisible();
@@ -163,14 +150,6 @@ test.describe('节点页', () => {
     await expect(neverMeasured).not.toContainText('0 ms');
     await expect(unknownAccess).not.toContainText('最快');
 
-    const unknownChains = dialog.locator('section', { hasText: '显式链路优化' });
-    await expect(unknownChains).toContainText(
-      '普通端口已自动优化，无需创建链路；显式链路仅用于指定固定路径或高级用法。',
-    );
-    await expect(dialog.getByRole('link', { name: '创建链路优化' })).toHaveAttribute(
-      'href',
-      '/chains?mode=node&landing_node_key=nk_unknown',
-    );
     await dialog.getByRole('button', { name: '关闭' }).click();
 
     await page.getByRole('button', { name: '查看 节点-不可用 详情' }).click();
@@ -189,7 +168,6 @@ test.describe('节点页', () => {
       '不可用：无可用路径',
     );
 
-    await expect(dialog).toContainText('节点不可用，优化不会切换到其他出口');
     await expect(dialog).toContainText('T3 暂停优化');
     await expect(dialog).toContainText('仅做恢复探测，暂停候选优化');
   });

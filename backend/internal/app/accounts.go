@@ -43,9 +43,6 @@ type AccountService struct {
 	bus      EventBus
 	catalog  *CatalogService
 	failover *FailoverService
-	// budget serializes chain-reference additions with chain writes and
-	// Reconcile; nil behaves as a single-process writer in unit tests.
-	budget *nodeChainBudgetGate
 }
 
 // List returns accounts of one entry.
@@ -85,9 +82,8 @@ func (s *AccountService) Create(ctx context.Context, entryID int64, in AccountIn
 	if err != nil {
 		return domain.Account{}, mapStoreErr(err)
 	}
-	customSpecify := entry.Mode == domain.EntryModeSpecify && entry.SystemSlot == ""
 	var unlockEntry func()
-	if customSpecify && s.failover != nil {
+	if s.failover != nil && (entry.Failover != nil || in.AutoAssign) {
 		unlock, ok := s.failover.lockEntry(ctx, entryID, failoverEntryLockWait, false)
 		if !ok {
 			return domain.Account{}, ConflictError("port pool is busy; retry the account creation")
@@ -113,15 +109,9 @@ func (s *AccountService) Create(ctx context.Context, entryID int64, in AccountIn
 		if target != nil {
 			return domain.Account{}, ValidationErrorf("auto_assign", "auto_assign and target are mutually exclusive")
 		}
-		if entry.Mode != domain.EntryModeSpecify || entry.SystemSlot != "" {
-			return domain.Account{}, ValidationErrorf("auto_assign", "auto_assign is only available for custom specify ports")
-		}
 		if s.failover == nil {
 			return domain.Account{}, &Error{Code: CodeOperationFailed, Detail: "failover service is not available"}
 		}
-	}
-	if entry.Mode == domain.EntryModeSpecify && target == nil && !in.AutoAssign {
-		return domain.Account{}, ValidationErrorf("target", "specify mode requires an account target")
 	}
 	acc := domain.Account{
 		EntryID:  entryID,
@@ -163,13 +153,13 @@ func (s *AccountService) Create(ctx context.Context, entryID int64, in AccountIn
 			if err != nil {
 				return domain.Account{}, err
 			}
-			target = &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: key}
+			target = &domain.AccountTarget{NodeKey: key}
 		}
 		if target != nil {
 			if err := s.validateTarget(ctx, target); err != nil {
 				return domain.Account{}, err
 			}
-			if !in.AutoAssign && customSpecify && target.Kind == domain.TargetKindNode && s.failover != nil {
+			if !in.AutoAssign && s.failover != nil {
 				accounts, err := s.store.ListAccounts(ctx, entryID)
 				if err != nil {
 					return domain.Account{}, mapStoreErr(err)
@@ -201,20 +191,9 @@ func (s *AccountService) Create(ctx context.Context, entryID int64, in AccountIn
 }
 
 // createAccountWithBudget commits the account insert with the entry revision
-// the app read, holding the shared node-chain budget gate across the chain
-// reference check and the store write.
+// the app read.
 func (s *AccountService) createAccountWithBudget(ctx context.Context, entry domain.Entry, acc domain.Account, password string) (domain.Account, error) {
 	writeCtx := domain.WithExpectedEntryRevision(ctx, entry.Revision)
-	if chainID, ok := accountChainReference(acc); ok {
-		unlockBudget := s.budget.lock()
-		if err := checkReferenceBudget(ctx, s.store, referenceExclusion{}, []int64{chainID}); err != nil {
-			unlockBudget()
-			return domain.Account{}, err
-		}
-		created, err := s.store.CreateAccount(writeCtx, acc, password)
-		unlockBudget()
-		return created, err
-	}
 	return s.store.CreateAccount(writeCtx, acc, password)
 }
 
@@ -231,9 +210,8 @@ func (s *AccountService) Update(ctx context.Context, entryID, id int64, expectRe
 	if err != nil {
 		return domain.Account{}, mapStoreErr(err)
 	}
-	customSpecify := entry.Mode == domain.EntryModeSpecify && entry.SystemSlot == ""
 	var unlockEntry func()
-	if customSpecify && s.failover != nil {
+	if s.failover != nil && (entry.Failover != nil || patch.AutoAssign) {
 		unlock, ok := s.failover.lockEntry(ctx, entryID, failoverEntryLockWait, false)
 		if !ok {
 			return domain.Account{}, ConflictError("port pool is busy; retry the account update")
@@ -258,9 +236,6 @@ func (s *AccountService) Update(ctx context.Context, entryID, id int64, expectRe
 	if patch.AutoAssign {
 		if patch.Target != nil || patch.ClearTarget {
 			return domain.Account{}, ValidationErrorf("auto_assign", "auto_assign is mutually exclusive with target and clear_target")
-		}
-		if entry.Mode != domain.EntryModeSpecify || entry.SystemSlot != "" {
-			return domain.Account{}, ValidationErrorf("auto_assign", "auto_assign is only available for custom specify ports")
 		}
 		if s.failover == nil {
 			return domain.Account{}, &Error{Code: CodeOperationFailed, Detail: "failover service is not available"}
@@ -306,14 +281,14 @@ func (s *AccountService) Update(ctx context.Context, entryID, id int64, expectRe
 			if err != nil {
 				return domain.Account{}, err
 			}
-			nextTarget = &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: key}
+			nextTarget = &domain.AccountTarget{NodeKey: key}
 		}
 		targetChanged := !domain.AccountTargetsEqual(cur.Target, nextTarget)
 		if targetChanged && nextTarget != nil {
 			if err := s.validateTarget(ctx, nextTarget); err != nil {
 				return domain.Account{}, err
 			}
-			if !patch.AutoAssign && customSpecify && patch.Target != nil && nextTarget.Kind == domain.TargetKindNode && s.failover != nil {
+			if !patch.AutoAssign && patch.Target != nil && s.failover != nil {
 				accounts, err := s.store.ListAccounts(ctx, entryID)
 				if err != nil {
 					return domain.Account{}, mapStoreErr(err)
@@ -341,19 +316,8 @@ func (s *AccountService) Update(ctx context.Context, entryID, id int64, expectRe
 }
 
 // updateAccountWithBudget commits an account update with the entry revision
-// the app read. The shared node-chain budget gate is held across the reference
-// check and the store write only when the target actually moves to a chain.
+// the app read.
 func (s *AccountService) updateAccountWithBudget(ctx context.Context, entry domain.Entry, cur domain.Account, entryID, id int64, expectRevision string, nextTarget *domain.AccountTarget, targetChanged bool, patch AccountPatch) (domain.Account, error) {
-	var unlockBudget func()
-	if targetChanged {
-		if chainID, ok := accountChainReference(domain.Account{ID: cur.ID, Target: nextTarget}); ok {
-			unlockBudget = s.budget.lock()
-			if err := checkReferenceBudget(ctx, s.store, referenceExclusion{accountID: cur.ID}, []int64{chainID}); err != nil {
-				unlockBudget()
-				return domain.Account{}, err
-			}
-		}
-	}
 	writeCtx := domain.WithExpectedEntryRevision(ctx, entry.Revision)
 	updated, err := s.store.UpdateAccount(writeCtx, entryID, id, expectRevision, func(a *domain.Account) error {
 		if patch.Username != nil {
@@ -371,14 +335,8 @@ func (s *AccountService) updateAccountWithBudget(ctx context.Context, entry doma
 		if err := a.Validate(); err != nil {
 			return WrapInvalid("account", err)
 		}
-		if entry.Mode == domain.EntryModeSpecify && a.Target == nil {
-			return ValidationErrorf("target", "specify mode requires an account target")
-		}
 		return nil
 	})
-	if unlockBudget != nil {
-		unlockBudget()
-	}
 	return updated, err
 }
 
@@ -457,26 +415,12 @@ func normalizeAccountTarget(t *domain.AccountTarget) (*domain.AccountTarget, err
 }
 
 func (s *AccountService) validateTarget(ctx context.Context, target *domain.AccountTarget) error {
-	switch target.Kind {
-	case domain.TargetKindNode:
-		node, err := s.store.GetNode(ctx, target.NodeKey)
-		if err != nil {
-			return mapStoreErr(err)
-		}
-		if node.Disabled {
-			return &Error{Code: CodeTargetUnavailable, Detail: "target node is disabled"}
-		}
-	case domain.TargetKindChain:
-		chain, err := s.store.GetChain(ctx, *target.ChainID)
-		if err != nil {
-			return mapStoreErr(err)
-		}
-		if chain.Managed {
-			return ConflictError("managed node-access chains cannot be referenced by an account")
-		}
-		if !chain.Enabled {
-			return &Error{Code: CodeChainUnavailable, Detail: "target chain is disabled"}
-		}
+	node, err := s.store.GetNode(ctx, target.NodeKey)
+	if err != nil {
+		return mapStoreErr(err)
+	}
+	if node.Disabled {
+		return &Error{Code: CodeTargetUnavailable, Detail: "target node is disabled"}
 	}
 	return nil
 }

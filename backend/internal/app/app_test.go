@@ -473,6 +473,16 @@ func (s *memStore) GetNodeConfig(ctx context.Context, key domain.NodeKey) (domai
 	}
 	return domain.NodeConfig{}, domain.ErrNotFound
 }
+func (s *memStore) GetNode(ctx context.Context, key domain.NodeKey) (domain.Node, error) {
+	cfg, err := s.GetNodeConfig(ctx, key)
+	if err != nil {
+		return domain.Node{}, err
+	}
+	return domain.Node{NodeBase: domain.NodeBase{
+		Key: cfg.Key, Name: cfg.Name, Protocol: cfg.Protocol, Server: cfg.Server,
+		Port: cfg.Port, Country: cfg.Country, Disabled: cfg.Disabled,
+	}}, nil
+}
 func (s *memStore) GetNodeQualityState(ctx context.Context, key domain.NodeKey) (domain.NodeQualityState, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -773,12 +783,30 @@ func newTestApp(t *testing.T, store *memStore, engine EngineRuntime) *App {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pauseFailoverWake(a)
 	return a
+}
+
+// pauseFailoverWake detaches the asynchronous failover allocation/retest wake
+// so fixtures that mutate the store between synchronous steps do not race it.
+// Failover now applies to every port, so any failover entry would otherwise
+// wake a background pass after each policy publication. Tests that need the
+// pass call Reconcile/RetestOnce explicitly.
+func pauseFailoverWake(a *App) {
+	if a == nil {
+		return
+	}
+	if a.Catalog != nil {
+		a.Catalog.failover = nil
+	}
+	if a.Reachability != nil {
+		a.Reachability.afterExecute = nil
+	}
 }
 
 func TestCatalogRevisionStableAndPolicyOnly(t *testing.T) {
 	store := newMemStore()
-	store.entries = []domain.Entry{{ID: 1, Name: "p", ListenHost: "127.0.0.1", Port: 18080, Mode: domain.EntryModeSticky}}
+	store.entries = []domain.Entry{{ID: 1, Name: "p", ListenHost: "127.0.0.1", Port: 18080, Strategy: domain.StrategyRotate}}
 	store.configs = []domain.NodeConfig{
 		{Key: "nk_a", Protocol: "vless", Server: "a.example", Port: 443, Country: "JP", SourceIDs: []int64{1}},
 		{Key: "nk_b", Protocol: "trojan", Server: "b.example", Port: 443, Country: "US", SourceIDs: []int64{2}, Disabled: true},
@@ -809,7 +837,7 @@ func TestCatalogRevisionStableAndPolicyOnly(t *testing.T) {
 		t.Fatal("generated_at not set")
 	}
 	// Policy change changes the revision.
-	store.entries[0].Mode = domain.EntryModeRandom
+	store.entries[0].Strategy = domain.StrategyLeastConn
 	s3, err := a.Catalog.BuildPolicy(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -818,7 +846,7 @@ func TestCatalogRevisionStableAndPolicyOnly(t *testing.T) {
 		t.Fatalf("policy change did not change revision")
 	}
 	// Entry order must not matter for the revision.
-	store.entries = append(store.entries, domain.Entry{ID: 2, Name: "q", ListenHost: "127.0.0.1", Port: 18081, Mode: domain.EntryModeSticky})
+	store.entries = append(store.entries, domain.Entry{ID: 2, Name: "q", ListenHost: "127.0.0.1", Port: 18081, Strategy: domain.StrategyRotate})
 	s4, _ := a.Catalog.BuildPolicy(ctx)
 	store.entries[0], store.entries[1] = store.entries[1], store.entries[0]
 	s5, _ := a.Catalog.BuildPolicy(ctx)
@@ -829,7 +857,7 @@ func TestCatalogRevisionStableAndPolicyOnly(t *testing.T) {
 
 func TestEngineReconcileSkipsUnchangedHash(t *testing.T) {
 	store := newMemStore()
-	store.entries = []domain.Entry{{ID: 1, Name: "p", ListenHost: "127.0.0.1", Port: 18080, Mode: domain.EntryModeSticky}}
+	store.entries = []domain.Entry{{ID: 1, Name: "p", ListenHost: "127.0.0.1", Port: 18080, Strategy: domain.StrategyRotate}}
 	store.configs = []domain.NodeConfig{
 		{Key: "nk_a", Protocol: "vless", Server: "a.example", Port: 443, Country: "JP", SourceIDs: []int64{1}},
 	}
@@ -996,7 +1024,7 @@ func (f fakeDetailSource) ListenerDetail(id int64) (ListenerDetail, bool) {
 
 func TestListenerDetailCodeSurfaced(t *testing.T) {
 	store := newMemStore()
-	store.entries = []domain.Entry{{ID: 3, Name: "p3", ListenHost: "127.0.0.1", Port: 18083, Mode: domain.EntryModeSticky}}
+	store.entries = []domain.Entry{{ID: 3, Name: "p3", ListenHost: "127.0.0.1", Port: 18083, Strategy: domain.StrategyRotate}}
 	listeners := &fakeListeners{status: map[int64]domain.ListenerStatus{
 		3: {State: domain.ListenerError, Error: "address already in use"},
 	}}

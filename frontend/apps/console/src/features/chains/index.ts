@@ -1,1 +1,0 @@
-export { ChainsPage } from './ChainsPage';

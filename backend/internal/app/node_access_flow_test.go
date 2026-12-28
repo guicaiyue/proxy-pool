@@ -76,15 +76,15 @@ func TestNodeAccessReconcileCreatesSharedChainsAndPrunes(t *testing.T) {
 	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
 	store.health["nk_a"] = domain.Health{State: domain.HealthHealthy}
 	store.entries = []domain.Entry{
-		{ID: 1, Name: "spec-l", Enabled: true, Mode: domain.EntryModeSpecify},
-		{ID: 2, Name: "spec-a", Enabled: true, Mode: domain.EntryModeSpecify},
+		{ID: 1, Name: "spec-l", Enabled: true, Failover: &domain.EntryFailover{}},
+		{ID: 2, Name: "spec-a", Enabled: true, Failover: &domain.EntryFailover{}},
 	}
 	store.accounts[1] = []domain.Account{
-		{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_l"}},
-		{ID: 2, EntryID: 1, Username: "bob", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_l"}},
+		{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}},
+		{ID: 2, EntryID: 1, Username: "bob", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}},
 	}
 	store.accounts[2] = []domain.Account{
-		{ID: 3, EntryID: 2, Username: "carol", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_a"}},
+		{ID: 3, EntryID: 2, Username: "carol", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_a"}},
 	}
 	a, clock := newNodeProbeApp(t, store, newNodeFakeProber(), &fakeEngine{})
 	if a.NodeAccess == nil {
@@ -113,19 +113,12 @@ func TestNodeAccessReconcileCreatesSharedChainsAndPrunes(t *testing.T) {
 		t.Fatalf("created order = %v, want the two pinned landings first", res.Created)
 	}
 
-	all, err := a.Chains.ListFiltered(ctx, domain.ChainModeNode, "", true)
+	all, err := store.ListChains(ctx)
 	if err != nil {
-		t.Fatalf("ListFiltered includeManaged: %v", err)
+		t.Fatalf("ListChains: %v", err)
 	}
 	if len(all) != 4 {
 		t.Fatalf("managed chains = %d, want 4 (two accounts on nk_l share one)", len(all))
-	}
-	visible, err := a.Chains.ListFiltered(ctx, "", "", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(visible) != 0 {
-		t.Fatalf("managed chains leaked into default list: %+v", visible)
 	}
 	for _, c := range all {
 		if !c.Managed || c.Mode != domain.ChainModeNode || !c.Enabled {
@@ -231,9 +224,9 @@ func TestNodeAccessReconcileRuntimeDemandPriorityAndCap(t *testing.T) {
 		store.health[key] = h
 	}
 	// Pinned demand: nk_000 through an enabled specify account.
-	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Mode: domain.EntryModeSpecify}}
+	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Failover: &domain.EntryFailover{}}}
 	store.accounts[1] = []domain.Account{
-		{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_000"}},
+		{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_000"}},
 	}
 	base := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	engine := &nodeAccessDemandEngine{fakeEngine: &fakeEngine{}}
@@ -286,7 +279,7 @@ func TestNodeAccessReconcileRuntimeDemandPriorityAndCap(t *testing.T) {
 	for _, k := range res.Capped {
 		capped[k] = true
 	}
-	all, err := a.Chains.ListFiltered(ctx, domain.ChainModeNode, "", true)
+	all, err := store.ListChains(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,9 +303,9 @@ func TestNodeAccessViewStatesAndGain(t *testing.T) {
 	store.health["nk_b"] = domain.Health{State: domain.HealthHealthy}
 	store.health["nk_c"] = domain.Health{State: domain.HealthHealthy}
 	store.settings.AutoChainToleranceMS = 50
-	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Mode: domain.EntryModeSpecify}}
+	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Failover: &domain.EntryFailover{}}}
 	store.accounts[1] = []domain.Account{
-		{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_l"}},
+		{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}},
 	}
 	chain, cands := nodeAccessSeedManagedChain(t, store, "nk_l", now)
 	directKey, transits := nodeAccessCandidateKeys(cands, "nk_l")
@@ -511,7 +504,7 @@ func TestNodeAccessViewStatesAndGain(t *testing.T) {
 	lat := int64(40)
 	store2.health["nk_l"] = domain.Health{State: domain.HealthHealthy, LatencyMS: &lat, CheckedAt: &directNow}
 	store2.entries = []domain.Entry{{
-		ID: 1, Name: "spec", Enabled: true, Mode: domain.EntryModeSpecify,
+		ID: 1, Name: "spec", Enabled: true,
 		Filter: domain.Filter{MaxLatencyMS: int64Ptr(100)},
 	}}
 	view, err = a4.NodeAccess.View(ctx, "nk_l")
@@ -560,13 +553,13 @@ func TestNodeAccessManagedProbeRecoversDownLanding(t *testing.T) {
 	store.health["nk_a"] = domain.Health{State: domain.HealthHealthy}
 	store.health["nk_b"] = domain.Health{State: domain.HealthHealthy}
 	store.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierBad}
-	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Mode: domain.EntryModeSpecify}}
-	store.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_l"}}}
+	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Failover: &domain.EntryFailover{}}}
+	store.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}}}
 	clock := &fixedClock{now: time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)}
 	chain, cands := nodeAccessSeedManagedChain(t, store, "nk_l", clock.now)
 	prober := newNodeFakeProber()
 	for _, c := range cands {
-		tag := domain.AutoChainTerminalTag(chain.ID, c.Slot, len(c.Hops))
+		tag := domain.ChainCandidateTerminalTag(chain.ID, c.Slot, len(c.Hops))
 		if len(c.Hops) == 1 {
 			prober.outcomes[tag] = ProbeOutcome{OK: false, Error: "timeout", At: clock.now}
 			continue
@@ -632,13 +625,13 @@ func TestNodeAccessManagedProbeInfraSkipDoesNotAdvanceDue(t *testing.T) {
 	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
 	store.health["nk_a"] = domain.Health{State: domain.HealthHealthy}
 	store.health["nk_b"] = domain.Health{State: domain.HealthHealthy}
-	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Mode: domain.EntryModeSpecify}}
-	store.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_l"}}}
+	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Failover: &domain.EntryFailover{}}}
+	store.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}}}
 	clock := &fixedClock{now: time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)}
 	chain, cands := nodeAccessSeedManagedChain(t, store, "nk_l", clock.now)
 	prober := newNodeFakeProber()
 	for _, c := range cands {
-		prober.outcomes[domain.AutoChainTerminalTag(chain.ID, c.Slot, len(c.Hops))] = ProbeOutcome{
+		prober.outcomes[domain.ChainCandidateTerminalTag(chain.ID, c.Slot, len(c.Hops))] = ProbeOutcome{
 			OK: false, Error: "runtime: target unavailable: target_unavailable: outbound not available", At: clock.now,
 		}
 	}
@@ -667,7 +660,7 @@ func TestNodeAccessManagedProbeInfraSkipDoesNotAdvanceDue(t *testing.T) {
 	}
 	// Now the tags exist: one successful round writes health and advances due.
 	for _, c := range cands {
-		prober.outcomes[domain.AutoChainTerminalTag(chain.ID, c.Slot, len(c.Hops))] = ProbeOutcome{OK: true, LatencyMS: 80, At: clock.now}
+		prober.outcomes[domain.ChainCandidateTerminalTag(chain.ID, c.Slot, len(c.Hops))] = ProbeOutcome{OK: true, LatencyMS: 80, At: clock.now}
 	}
 	if err := a.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierNormal); err != nil {
 		t.Fatal(err)
@@ -683,108 +676,6 @@ func TestNodeAccessManagedProbeInfraSkipDoesNotAdvanceDue(t *testing.T) {
 	if prober.callCount() != afterSuccess {
 		t.Fatalf("same-clock rerun probed %d, want 0 (not due)", prober.callCount()-afterSuccess)
 	}
-}
-
-// TestNodeAccessBudgetCountsManagedChains: the shared node-chain outbound
-// budget includes enabled managed chains even though no entry references them.
-func TestNodeAccessBudgetCountsManagedChains(t *testing.T) {
-	ctx := context.Background()
-	store := newMemStore()
-	store.configs = nodeTestConfigs()
-	// One fewer than the full budget's worth of referenced explicit node
-	// chains at candidate_limit=16/max_hops=4 leaves room for exactly one more
-	// same-size chain (but not for a managed chain on top).
-	exactChains := NodeChainOutboundBudget/64 - 1
-	for i := 0; i < exactChains; i++ {
-		chain, err := store.CreateChain(ctx, domain.Chain{
-			Name: fmt.Sprintf("explicit-%d", i), Enabled: true, Mode: domain.ChainModeNode,
-			LandingNodeKey: "nk_l", MinHops: 1, MaxHops: 4, CandidateLimit: 16,
-		})
-		if err != nil {
-			t.Fatalf("create explicit chain: %v", err)
-		}
-		id := chain.ID
-		store.entries = append(store.entries, domain.Entry{ID: id, Name: "e", Mode: domain.EntryModeChain, ChainID: &id})
-	}
-	a := newTestApp(t, store, &fakeEngine{})
-	target := domain.Chain{
-		Name: "target", Enabled: true, Mode: domain.ChainModeNode,
-		LandingNodeKey: "nk_l", MinHops: 1, MaxHops: 4, CandidateLimit: 16,
-	}
-	// Without any managed chain: (budget/64 - 1) * 64 + 64 = budget exactly,
-	// allowed.
-	if err := a.Chains.checkNodeChainBudget(ctx, nil, &target); err != nil {
-		t.Fatalf("budget at exact limit rejected: %v", err)
-	}
-	// Add one managed chain (cost 4 * 2 = 8) on top, rejected.
-	if _, _, err := nodeAccessSeedManagedChainNoCandidates(t, store); err != nil {
-		t.Fatal(err)
-	}
-	err := a.Chains.checkNodeChainBudget(ctx, nil, &target)
-	if err == nil {
-		t.Fatal("budget over limit accepted with managed chain counted")
-	}
-	var ae *Error
-	if !errors.As(err, &ae) || ae.Code != CodeConflict {
-		t.Fatalf("budget error = %v, want conflict", err)
-	}
-}
-
-func nodeAccessSeedManagedChainNoCandidates(t *testing.T, store *memStore) (domain.Chain, int, error) {
-	t.Helper()
-	c, err := store.CreateChain(context.Background(), nodeAccessManagedChain("nk_l"))
-	return c, 0, err
-}
-
-// TestManagedChainsRejectExplicitReferences covers the API-level guards: a
-// managed chain cannot be patched/deleted by a user, and neither an entry nor
-// an account target may reference one explicitly (while an explicit chain on
-// the same landing keeps working).
-func TestManagedChainsRejectExplicitReferences(t *testing.T) {
-	ctx := context.Background()
-	store := newMemStore()
-	store.configs = nodeTestConfigs()
-	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
-	managed, _ := nodeAccessSeedManagedChain(t, store, "nk_l", time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC))
-	explicit, err := store.CreateChain(ctx, domain.Chain{
-		Name: "explicit-node", Enabled: true, Mode: domain.ChainModeNode,
-		LandingNodeKey: "nk_l", MinHops: 2, MaxHops: 2, CandidateLimit: 4,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	a := newTestApp(t, store, &fakeEngine{})
-
-	managedID := managed.ID
-	// Both reference guards reject a managed chain explicitly.
-	if err := a.Entries.validateEntryChain(ctx, domain.Entry{Mode: domain.EntryModeChain, ChainID: &managedID}); err == nil || !hasErrorCode(err, CodeConflict) {
-		t.Fatalf("entry referencing managed chain = %v, want conflict", err)
-	}
-	if err := a.Entries.validateEntryChain(ctx, domain.Entry{Mode: domain.EntryModeChain, ChainID: &explicit.ID}); err != nil {
-		t.Fatalf("entry referencing explicit chain: %v", err)
-	}
-	if err := a.Accounts.validateTarget(ctx, &domain.AccountTarget{Kind: domain.TargetKindChain, ChainID: &managedID}); err == nil || !hasErrorCode(err, CodeConflict) {
-		t.Fatalf("account targeting managed chain = %v, want conflict", err)
-	}
-	if err := a.Accounts.validateTarget(ctx, &domain.AccountTarget{Kind: domain.TargetKindChain, ChainID: &explicit.ID}); err != nil {
-		t.Fatalf("account targeting explicit chain: %v", err)
-	}
-
-	name := "renamed"
-	if _, err := a.Chains.Update(ctx, managed.ID, managed.Revision, ChainPatch{Name: &name}); err == nil || !hasErrorCode(err, CodeConflict) {
-		t.Fatalf("patch managed chain = %v, want conflict", err)
-	}
-	if err := a.Chains.Delete(ctx, managed.ID, managed.Revision); err == nil || !hasErrorCode(err, CodeConflict) {
-		t.Fatalf("delete managed chain = %v, want conflict", err)
-	}
-	if _, err := a.Chains.Update(ctx, explicit.ID, explicit.Revision, ChainPatch{Name: &name}); err != nil {
-		t.Fatalf("patch explicit chain: %v", err)
-	}
-}
-
-func hasErrorCode(err error, code string) bool {
-	var ae *Error
-	return errors.As(err, &ae) && ae.Code == code
 }
 
 // TestNodeAccessReconcileRestartGraceAndLRU: managed chains that existed before
@@ -916,10 +807,10 @@ func (s *nodeAccessPublishFaultStore) setFail(fail bool) {
 func (s *nodeAccessPublishFaultStore) ListEntries(ctx context.Context) ([]domain.Entry, error) {
 	s.mu.Lock()
 	s.calls++
-	// Reconcile itself reads entries three times before creation (demand,
-	// plan, explicit-chain references); the fourth read is the catalog publish
-	// refresh, so the injected failure lands after the chains were created.
-	fail := s.fail && s.calls >= 4
+	// Reconcile reads entries twice before creation (demand, snapshot); the
+	// third read is the catalog publish refresh, so the injected failure lands
+	// after the chains were created.
+	fail := s.fail && s.calls >= 3
 	s.mu.Unlock()
 	if fail {
 		return nil, errors.New("injected catalog read failure")
@@ -936,8 +827,8 @@ func TestNodeAccessReconcilePublishFailureRetries(t *testing.T) {
 	base := newMemStore()
 	base.configs = nodeTestConfigs()
 	base.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
-	base.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Mode: domain.EntryModeSpecify}}
-	base.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_l"}}}
+	base.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true}}
+	base.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}}}
 	fault := &nodeAccessPublishFaultStore{memStore: base}
 	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
 	a, err := New(Deps{Clock: clock, Store: fault, Prober: newNodeFakeProber(), Engine: &fakeEngine{}})
@@ -971,7 +862,7 @@ func TestNodeAccessReconcilePublishFailureRetries(t *testing.T) {
 	if !res.Refreshed || len(res.Created) != 0 || res.Managed != 4 {
 		t.Fatalf("retry reconcile = %+v, want publish-only retry", res)
 	}
-	all, err := a.Chains.ListFiltered(ctx, domain.ChainModeNode, "", true)
+	all, err := base.ListChains(ctx)
 	if err != nil || len(all) != 4 {
 		t.Fatalf("managed chains after retry = %d err=%v, want 4", len(all), err)
 	}
@@ -995,8 +886,8 @@ func TestEntryCandidatesUseReachableOverride(t *testing.T) {
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
 	store.entries = []domain.Entry{
-		{ID: 1, Name: "all", Enabled: true, Mode: domain.EntryModeRandom},
-		{ID: 2, Name: "jp", Enabled: true, Mode: domain.EntryModeRandom, Filter: domain.Filter{Countries: []string{"JP"}}},
+		{ID: 1, Name: "all", Enabled: true},
+		{ID: 2, Name: "jp", Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}}},
 	}
 	routes := nodeRoutesFromConfigs(store.configs)
 	health := domain.HealthIndex{

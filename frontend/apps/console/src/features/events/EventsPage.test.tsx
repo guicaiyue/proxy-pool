@@ -283,33 +283,6 @@ describe('EventsPage', () => {
     expect(alert).toHaveTextContent('trace-events-1');
   });
 
-  it('knows chain.auto_switched and offers it in the type filter', async () => {
-    server.use(
-      mockHttp.get('/api/v1/events', ({ response }) =>
-        response(200).json({
-          items: [
-            {
-              seq: 1,
-              type: 'chain.auto_switched',
-              at: '2026-12-18T05:10:00Z',
-              data: { chain_id: 2, from: 'demo-a', to: 'demo-b' },
-            },
-          ],
-          latest_seq: 1,
-        }),
-      ),
-    );
-    expect(KNOWN_EVENT_TYPES).toContain('chain.auto_switched');
-    expect(eventTypeTone('chain.auto_switched')).toBe('info');
-
-    await renderEventsPage();
-    const list = await screen.findByRole('list', { name: '事件列表' });
-    expect(within(list).getByText('chain.auto_switched')).toBeInTheDocument();
-    expect(
-      screen.getByRole('option', { name: 'chain.auto_switched' }),
-    ).toBeInTheDocument();
-  });
-
   it('knows chain.node_switched and node.tier_changed and exposes them in the filter', async () => {
     server.use(
       mockHttp.get('/api/v1/events', ({ response }) =>

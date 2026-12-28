@@ -54,24 +54,40 @@ func nodeChainRoutes() []domain.NodeRoute {
 	}
 }
 
-func nodeChainPolicy(chainID int64, entryIDs []int64, landing domain.NodeKey, candidates []domain.ChainCandidate) domain.PolicySnapshot {
-	entries := make([]domain.Entry, 0, len(entryIDs))
-	for _, id := range entryIDs {
-		cid := chainID
-		entries = append(entries, domain.Entry{ID: id, Enabled: true, Mode: domain.EntryModeChain, ChainID: &cid})
-	}
+// nodeChainPolicy builds a policy with one managed node-access chain. Only
+// system-maintained managed chains exist; BuildSpec emits their candidate
+// outbounds.
+func nodeChainPolicy(chainID int64, landing domain.NodeKey, candidates []domain.ChainCandidate) domain.PolicySnapshot {
 	return domain.PolicySnapshot{
-		Entries: entries,
-		Nodes:   nodeChainRoutes(),
+		Nodes: nodeChainRoutes(),
 		Chains: []domain.Chain{{
 			ID:             chainID,
-			Name:           "node",
+			Name:           "node-access:" + string(landing),
 			Enabled:        true,
 			Mode:           domain.ChainModeNode,
 			LandingNodeKey: landing,
+			Managed:        true,
+			MinHops:        1,
+			MaxHops:        2,
+			CandidateLimit: 4,
 			Candidates:     candidates,
 		}},
 	}
+}
+
+// resolveNodeAccessForTest calls the runtime managed-path resolver directly,
+// mirroring what an entry or node-bound account reaches through Decide.
+func resolveNodeAccessForTest(m *Manager, landing domain.NodeKey) (RouteDecision, error) {
+	p := m.policy.Load()
+	if p == nil {
+		return RouteDecision{}, codedError(app.CodeTargetUnavailable, "policy not loaded", ErrTargetUnavailable)
+	}
+	var health domain.HealthIndex
+	if hp := m.health.Load(); hp != nil {
+		health = *hp
+	}
+	tags := newOutboundView(m.active.Load())
+	return m.resolveNodeAccess(p, health, tags, landing)
 }
 
 func setupNodeChainRuntime(t *testing.T, policy domain.PolicySnapshot, nodes []domain.NodeConfig, opts Options) (*Manager, *fakeBuilder) {
@@ -89,28 +105,27 @@ func setupNodeChainRuntime(t *testing.T, policy domain.PolicySnapshot, nodes []d
 	return m, b
 }
 
-func TestBuildSpecNodeChainOnlyReferencedValidCandidates(t *testing.T) {
+// TestBuildSpecChainOutbounds pins which chain outbounds BuildSpec emits under
+// the final model: only enabled managed node-access chains are built. Invalid
+// candidates of a built chain are skipped.
+func TestBuildSpecChainOutbounds(t *testing.T) {
 	b := newFakeBuilder()
 	m := newTestManager(t, b, Options{})
 	chainID := int64(30)
 	landing := domain.NodeKey("nk_l")
-	entryChain := chainID
-	referencedFixed := int64(34)
-	specifyChain := int64(35)
+	unmanagedChain := int64(35)
 	policy := domain.PolicySnapshot{
-		Entries: []domain.Entry{
-			{ID: 1, Enabled: true, Mode: domain.EntryModeChain, ChainID: &entryChain},
-			{ID: 2, Enabled: true, Mode: domain.EntryModeChain, ChainID: &referencedFixed},
-			{ID: 3, Enabled: true, Mode: domain.EntryModeSpecify},
-		},
+		Entries: []domain.Entry{{ID: 1, Enabled: true}},
 		Accounts: []domain.Account{{
-			ID: 1, EntryID: 3, Username: "alice", Enabled: true,
-			Target: &domain.AccountTarget{Kind: domain.TargetKindChain, ChainID: &specifyChain},
+			ID: 1, EntryID: 1, Username: "alice", Enabled: true,
+			Target: &domain.AccountTarget{NodeKey: "nk_a"},
 		}},
 		Nodes: nodeChainRoutes(),
 		Chains: []domain.Chain{
 			{
+				// Managed node-access chain: its candidates are built.
 				ID: chainID, Name: "node", Enabled: true, Mode: domain.ChainModeNode, LandingNodeKey: landing,
+				Managed: true,
 				Candidates: []domain.ChainCandidate{
 					nodeChainCandidate(chainID, 0, landing, "nk_a", landing),
 					nodeChainCandidate(chainID, 1, landing, landing),
@@ -127,28 +142,9 @@ func TestBuildSpecNodeChainOnlyReferencedValidCandidates(t *testing.T) {
 				},
 			},
 			{
-				// Unreferenced enabled node chain: no outbounds are built.
-				ID: 31, Name: "node-unref", Enabled: true, Mode: domain.ChainModeNode, LandingNodeKey: landing,
-				Candidates: []domain.ChainCandidate{nodeChainCandidate(31, 0, landing, "nk_a", landing)},
-			},
-			{
-				// Unreferenced auto chain keeps its existing prebuild behavior.
-				ID: 32, Name: "auto-unref", Enabled: true, Mode: domain.ChainModeAuto,
-				Candidates: []domain.ChainCandidate{nodeChainCandidate(32, 0, landing, "nk_a", landing)},
-			},
-			{
-				// Unreferenced fixed chains are not built.
-				ID: 33, Name: "fixed-unref", Enabled: true, Mode: domain.ChainModeFixed,
-				Hops: []domain.NodeKey{"nk_a"},
-			},
-			{
-				ID: referencedFixed, Name: "fixed-ref", Enabled: true, Mode: domain.ChainModeFixed,
-				Hops: []domain.NodeKey{"nk_a", "nk_b"},
-			},
-			{
-				// Referenced only by a specify account target.
-				ID: specifyChain, Name: "node-specify", Enabled: true, Mode: domain.ChainModeNode, LandingNodeKey: landing,
-				Candidates: []domain.ChainCandidate{nodeChainCandidate(specifyChain, 0, landing, "nk_b", landing)},
+				// Unmanaged node chain: no outbounds are built.
+				ID: unmanagedChain, Name: "node-specify", Enabled: true, Mode: domain.ChainModeNode, LandingNodeKey: landing,
+				Candidates: []domain.ChainCandidate{nodeChainCandidate(unmanagedChain, 0, landing, "nk_b", landing)},
 			},
 		},
 	}
@@ -164,40 +160,27 @@ func TestBuildSpecNodeChainOnlyReferencedValidCandidates(t *testing.T) {
 		byTag[ob.Tag] = ob
 	}
 
-	hop0, ok := byTag[domain.AutoChainTag(chainID, 0, 0)]
+	hop0, ok := byTag[domain.ChainCandidateTag(chainID, 0, 0)]
 	if !ok || hop0.Detour != "" || hop0.Server != "127.0.0.1" {
 		t.Fatalf("node candidate hop0 = %+v (ok=%v)", hop0, ok)
 	}
-	hop1, ok := byTag[domain.AutoChainTag(chainID, 0, 1)]
-	if !ok || hop1.Detour != domain.AutoChainTag(chainID, 0, 0) || hop1.Server != "127.0.0.3" {
+	hop1, ok := byTag[domain.ChainCandidateTag(chainID, 0, 1)]
+	if !ok || hop1.Detour != domain.ChainCandidateTag(chainID, 0, 0) || hop1.Server != "127.0.0.3" {
 		t.Fatalf("node candidate hop1 = %+v (ok=%v)", hop1, ok)
 	}
-	direct, ok := byTag[domain.AutoChainTag(chainID, 1, 0)]
+	direct, ok := byTag[domain.ChainCandidateTag(chainID, 1, 0)]
 	if !ok || direct.Detour != "" || direct.Server != "127.0.0.3" {
 		t.Fatalf("direct landing candidate = %+v (ok=%v)", direct, ok)
 	}
 	for _, slot := range []int{2, 3, 4, 5, 6} {
-		if _, ok := byTag[domain.AutoChainTag(chainID, slot, 0)]; ok {
+		if _, ok := byTag[domain.ChainCandidateTag(chainID, slot, 0)]; ok {
 			t.Fatalf("invalid candidate slot %d was built", slot)
 		}
 	}
 	for tag := range byTag {
-		if strings.HasPrefix(tag, "ac:31:") {
-			t.Fatalf("unreferenced node chain was built: %s", tag)
+		if strings.HasPrefix(tag, "ac:35:") {
+			t.Fatalf("unmanaged node chain was built: %s", tag)
 		}
-		if strings.HasPrefix(tag, "c:33:") {
-			t.Fatalf("unreferenced fixed chain was built: %s", tag)
-		}
-	}
-	if _, ok := byTag[domain.AutoChainTag(32, 0, 0)]; !ok {
-		t.Fatal("unreferenced auto chain candidate missing")
-	}
-	if _, ok := byTag[domain.ChainTag(referencedFixed, 0)]; !ok {
-		t.Fatal("referenced fixed chain missing")
-	}
-	tag := domain.AutoChainTag(specifyChain, 0, 1)
-	if ob, ok := byTag[tag]; !ok || ob.Detour != domain.AutoChainTag(specifyChain, 0, 0) || ob.Server != "127.0.0.3" {
-		t.Fatalf("specify-referenced node chain candidate = %+v (ok=%v)", ob, ok)
 	}
 }
 
@@ -207,23 +190,23 @@ func TestRuntimeNodeChainSharedSelectionToleranceAndDwell(t *testing.T) {
 	landing := domain.NodeKey("nk_l")
 	c0 := nodeChainCandidate(chainID, 0, landing, "nk_a", landing)
 	c1 := nodeChainCandidate(chainID, 1, landing, "nk_b", landing)
-	policy := nodeChainPolicy(chainID, []int64{1, 2}, landing, []domain.ChainCandidate{c0, c1})
+	policy := nodeChainPolicy(chainID, landing, []domain.ChainCandidate{c0, c1})
 	m, _ := setupNodeChainRuntime(t, policy, nodeChainNodeConfigs(), Options{Now: clock.Now})
 	m.SetAutoChainTolerance(50)
 	pk0, pk1 := c0.PathKey, c1.PathKey
 
 	m.SetPathHealth(domain.PathHealthIndex{pk0: candidateHealth(100), pk1: candidateHealth(40)})
-	for _, entry := range []int64{1, 2} {
-		d, err := m.Decide(entry, "")
+	for i := 0; i < 2; i++ {
+		d, err := resolveNodeAccessForTest(m, landing)
 		if err != nil {
-			t.Fatalf("Decide(entry=%d): %v", entry, err)
+			t.Fatalf("resolveNodeAccess call %d: %v", i, err)
 		}
 		if d.Node != landing || d.ChainID != chainID || d.PathKey != pk1 || d.CandidateSlot != 1 ||
-			d.Tag != domain.AutoChainTerminalTag(chainID, 1, 2) {
-			t.Fatalf("entry %d decision = %+v", entry, d)
+			d.Tag != domain.ChainCandidateTerminalTag(chainID, 1, 2) || !d.Managed {
+			t.Fatalf("caller %d decision = %+v", i, d)
 		}
 	}
-	// Both entries share one chain-level selection state key (n:<chainID>).
+	// All callers share one chain-level selection state key (n:<chainID>).
 	m.nodeSelMu.Lock()
 	if len(m.nodeSel) != 1 {
 		t.Fatalf("node selection keys = %v", m.nodeSel)
@@ -236,25 +219,25 @@ func TestRuntimeNodeChainSharedSelectionToleranceAndDwell(t *testing.T) {
 	// A better candidate within tolerance is ignored even after dwell expires.
 	clock.Advance(121 * time.Second)
 	m.SetPathHealth(domain.PathHealthIndex{pk0: candidateHealth(20), pk1: candidateHealth(40)})
-	if d, err := m.Decide(1, ""); err != nil || d.PathKey != pk1 {
+	if d, err := resolveNodeAccessForTest(m, landing); err != nil || d.PathKey != pk1 {
 		t.Fatalf("within tolerance decision = %+v, err=%v", d, err)
 	}
 
 	// Beyond tolerance switches only after dwell; a fresh switch starts a new
 	// dwell window.
 	m.SetPathHealth(domain.PathHealthIndex{pk0: candidateHealth(10), pk1: candidateHealth(100)})
-	d, err := m.Decide(1, "")
+	d, err := resolveNodeAccessForTest(m, landing)
 	if err != nil || d.PathKey != pk0 || d.CandidateSlot != 0 || d.Node != landing ||
-		d.Tag != domain.AutoChainTerminalTag(chainID, 0, 2) {
+		d.Tag != domain.ChainCandidateTerminalTag(chainID, 0, 2) {
 		t.Fatalf("switch decision = %+v, err=%v", d, err)
 	}
 	m.SetPathHealth(domain.PathHealthIndex{pk0: candidateHealth(100), pk1: candidateHealth(10)})
 	clock.Advance(119 * time.Second)
-	if d, err := m.Decide(2, ""); err != nil || d.PathKey != pk0 {
+	if d, err := resolveNodeAccessForTest(m, landing); err != nil || d.PathKey != pk0 {
 		t.Fatalf("dwell-active decision = %+v, err=%v", d, err)
 	}
 	clock.Advance(2 * time.Second)
-	if d, err := m.Decide(2, ""); err != nil || d.PathKey != pk1 || d.Node != landing {
+	if d, err := resolveNodeAccessForTest(m, landing); err != nil || d.PathKey != pk1 || d.Node != landing {
 		t.Fatalf("dwell-expired decision = %+v, err=%v", d, err)
 	}
 }
@@ -264,20 +247,22 @@ func TestRuntimeNodeChainLandingDownIsTargetUnavailableNoFallback(t *testing.T) 
 	landing := domain.NodeKey("nk_l")
 	c0 := nodeChainCandidate(chainID, 0, landing, "nk_a", landing)
 	c1 := nodeChainCandidate(chainID, 1, landing, "nk_b", landing)
-	policy := nodeChainPolicy(chainID, []int64{1}, landing, []domain.ChainCandidate{c0, c1})
+	policy := nodeChainPolicy(chainID, landing, []domain.ChainCandidate{c0, c1})
 	m, b := setupNodeChainRuntime(t, policy, nodeChainNodeConfigs(), Options{})
 	m.SetHealth(domain.HealthIndex{landing: {State: domain.HealthDown}})
 
-	_, err := m.Decide(1, "")
+	_, err := resolveNodeAccessForTest(m, landing)
 	if codeOf(err) != app.CodeTargetUnavailable {
 		t.Fatalf("landing down code = %q (err=%v)", codeOf(err), err)
 	}
 	if err == nil || !strings.Contains(err.Error(), "landing") {
 		t.Fatalf("landing down error = %v", err)
 	}
-	// Dialing must not touch any candidate/other outbound.
-	if _, err := m.Dial(context.Background(), 1, "", "tcp", "example.com", 443); codeOf(err) != app.CodeTargetUnavailable {
-		t.Fatalf("Dial landing down code = %q", codeOf(err))
+	if d, err := resolveNodeAccessForTest(m, landing); err == nil {
+		if conn, derr := m.DialTag(context.Background(), d.Tag, "tcp", "example.com", 443); derr == nil {
+			_ = conn.Close()
+			t.Fatalf("landing down dialed %s", d.Tag)
+		}
 	}
 	if calls := b.lastEngine().callsCopy(); len(calls) != 0 {
 		t.Fatalf("landing down dialed outbounds: %+v", calls)
@@ -293,7 +278,7 @@ func TestRuntimeNodeChainLandingDownIsTargetUnavailableNoFallback(t *testing.T) 
 		}
 	}
 	m.SetPolicy(disabledPolicy)
-	if _, err := m.Decide(1, ""); codeOf(err) != app.CodeTargetUnavailable {
+	if _, err := resolveNodeAccessForTest(m, landing); codeOf(err) != app.CodeTargetUnavailable {
 		t.Fatalf("landing disabled code = %q (err=%v)", codeOf(err), err)
 	}
 
@@ -301,28 +286,37 @@ func TestRuntimeNodeChainLandingDownIsTargetUnavailableNoFallback(t *testing.T) 
 	missing := policy
 	missing.Nodes = []domain.NodeRoute{{Key: "nk_a", Protocol: "socks"}, {Key: "nk_b", Protocol: "socks"}}
 	m.SetPolicy(missing)
-	if _, err := m.Decide(1, ""); codeOf(err) != app.CodeTargetUnavailable {
+	if _, err := resolveNodeAccessForTest(m, landing); codeOf(err) != app.CodeTargetUnavailable {
 		t.Fatalf("landing missing code = %q (err=%v)", codeOf(err), err)
 	}
 }
 
-func TestRuntimeNodeChainUnavailableCases(t *testing.T) {
+// TestRuntimeNodeChainFallbackAndCandidateFiltering keeps the candidate
+// filtering assertions for managed chains: unusable/invalid candidates are
+// skipped, a down candidate loses to a healthy one, and when no candidate is
+// usable the ordinary landing falls back to its direct outbound.
+func TestRuntimeNodeChainFallbackAndCandidateFiltering(t *testing.T) {
 	chainID := int64(42)
 	landing := domain.NodeKey("nk_l")
 	c0 := nodeChainCandidate(chainID, 0, landing, "nk_a", landing)
 	c1 := nodeChainCandidate(chainID, 1, landing, "nk_b", landing)
-	policy := nodeChainPolicy(chainID, []int64{1}, landing, []domain.ChainCandidate{c0, c1})
+	policy := nodeChainPolicy(chainID, landing, []domain.ChainCandidate{c0, c1})
 	m, _ := setupNodeChainRuntime(t, policy, nodeChainNodeConfigs(), Options{})
 
-	// All transit hops down: chain_unavailable, never fall back to another
-	// landing or to direct dialing.
+	assertDirectFallback := func(t *testing.T, name string) {
+		t.Helper()
+		d, err := resolveNodeAccessForTest(m, landing)
+		if err != nil || d.Node != landing || d.Tag != NodeTag(landing) || d.ChainID != 0 {
+			t.Fatalf("%s: decision = %+v, err=%v; want direct fallback", name, d, err)
+		}
+	}
+
+	// All transit hops down: no candidate is usable, direct landing fallback.
 	m.SetHealth(domain.HealthIndex{
 		"nk_a": {State: domain.HealthDown},
 		"nk_b": {State: domain.HealthDown},
 	})
-	if _, err := m.Decide(1, ""); codeOf(err) != app.CodeChainUnavailable {
-		t.Fatalf("all prefix hops down code = %q (err=%v)", codeOf(err), err)
-	}
+	assertDirectFallback(t, "all prefix hops down")
 	m.SetHealth(domain.HealthIndex{})
 
 	// No candidates at all.
@@ -330,9 +324,7 @@ func TestRuntimeNodeChainUnavailableCases(t *testing.T) {
 	empty.Chains = append([]domain.Chain(nil), policy.Chains...)
 	empty.Chains[0].Candidates = nil
 	m.SetPolicy(empty)
-	if _, err := m.Decide(1, ""); codeOf(err) != app.CodeChainUnavailable {
-		t.Fatalf("no candidates code = %q (err=%v)", codeOf(err), err)
-	}
+	assertDirectFallback(t, "no candidates")
 
 	// Invalid candidates (wrong landing / landing inside prefix) are ignored.
 	invalid := policy
@@ -342,28 +334,21 @@ func TestRuntimeNodeChainUnavailableCases(t *testing.T) {
 		{ChainID: chainID, Slot: 1, Hops: []domain.NodeKey{landing, "nk_b", landing}, PathKey: "bad-prefix", Active: true},
 	}
 	m.SetPolicy(invalid)
-	if _, err := m.Decide(1, ""); codeOf(err) != app.CodeChainUnavailable {
-		t.Fatalf("invalid candidates code = %q (err=%v)", codeOf(err), err)
-	}
+	assertDirectFallback(t, "invalid candidates")
 
 	// Active candidate whose outbound tags were never built.
 	unbuilt := policy
 	unbuilt.Chains = append([]domain.Chain(nil), policy.Chains...)
 	unbuilt.Chains[0].Candidates = []domain.ChainCandidate{nodeChainCandidate(chainID, 9, landing, "nk_a", landing)}
 	m.SetPolicy(unbuilt)
-	if _, err := m.Decide(1, ""); codeOf(err) != app.CodeChainUnavailable {
-		t.Fatalf("unbuilt candidate code = %q (err=%v)", codeOf(err), err)
-	}
+	assertDirectFallback(t, "unbuilt candidate")
 
-	// Disabled chain.
-	m.SetPolicy(policy)
+	// Disabled chain: no managed path, direct fallback.
 	disabled := policy
 	disabled.Chains = append([]domain.Chain(nil), policy.Chains...)
 	disabled.Chains[0].Enabled = false
 	m.SetPolicy(disabled)
-	if _, err := m.Decide(1, ""); codeOf(err) != app.CodeChainUnavailable {
-		t.Fatalf("disabled chain code = %q (err=%v)", codeOf(err), err)
-	}
+	assertDirectFallback(t, "disabled chain")
 
 	// Candidate path health down is skipped in favor of another candidate.
 	m.SetPolicy(policy)
@@ -371,18 +356,16 @@ func TestRuntimeNodeChainUnavailableCases(t *testing.T) {
 		c0.PathKey: {State: domain.HealthDown},
 		c1.PathKey: candidateHealth(80),
 	})
-	d, err := m.Decide(1, "")
+	d, err := resolveNodeAccessForTest(m, landing)
 	if err != nil || d.PathKey != c1.PathKey || d.Node != landing {
 		t.Fatalf("down-candidate fallback decision = %+v, err=%v", d, err)
 	}
-	// All candidates down -> chain_unavailable.
+	// All candidates down -> direct fallback.
 	m.SetPathHealth(domain.PathHealthIndex{
 		c0.PathKey: {State: domain.HealthDown},
 		c1.PathKey: {State: domain.HealthDown},
 	})
-	if _, err := m.Decide(1, ""); codeOf(err) != app.CodeChainUnavailable {
-		t.Fatalf("all candidates down code = %q (err=%v)", codeOf(err), err)
-	}
+	assertDirectFallback(t, "all candidates down")
 }
 
 func TestRuntimeNodeChainEvaluateTransitions(t *testing.T) {
@@ -391,7 +374,7 @@ func TestRuntimeNodeChainEvaluateTransitions(t *testing.T) {
 	landing := domain.NodeKey("nk_l")
 	c0 := nodeChainCandidate(chainID, 0, landing, "nk_a", landing)
 	c1 := nodeChainCandidate(chainID, 1, landing, "nk_b", landing)
-	policy := nodeChainPolicy(chainID, []int64{1}, landing, []domain.ChainCandidate{c0, c1})
+	policy := nodeChainPolicy(chainID, landing, []domain.ChainCandidate{c0, c1})
 	m, _ := setupNodeChainRuntime(t, policy, nodeChainNodeConfigs(), Options{Now: clock.Now})
 	m.SetAutoChainTolerance(50)
 	pk0, pk1 := c0.PathKey, c1.PathKey
@@ -428,7 +411,9 @@ func TestRuntimeNodeChainEvaluateTransitions(t *testing.T) {
 		t.Fatal("unchanged selection after switch returned a transition")
 	}
 
-	// Landing goes down: transition to unavailable, reported once.
+	// Landing goes down with no fresh end-to-end sample: transition to
+	// unavailable, reported once.
+	m.SetPathHealth(domain.PathHealthIndex{})
 	m.SetHealth(domain.HealthIndex{landing: {State: domain.HealthDown}})
 	tr, ok = m.EvaluateNodeChainSelection(chainID)
 	if !ok {
@@ -442,12 +427,13 @@ func TestRuntimeNodeChainEvaluateTransitions(t *testing.T) {
 		t.Fatal("repeated unavailable returned a transition")
 	}
 	// Routing agrees with the evaluated state.
-	if _, err := m.Decide(1, ""); codeOf(err) != app.CodeTargetUnavailable {
+	if _, err := resolveNodeAccessForTest(m, landing); codeOf(err) != app.CodeTargetUnavailable {
 		t.Fatalf("routing after landing down code = %q", codeOf(err))
 	}
 
 	// Landing recovers: transition back with reason recovered.
 	m.SetHealth(domain.HealthIndex{})
+	m.SetPathHealth(domain.PathHealthIndex{pk0: candidateHealth(10), pk1: candidateHealth(100)})
 	tr, ok = m.EvaluateNodeChainSelection(chainID)
 	if !ok {
 		t.Fatal("recovery transition missing")
@@ -481,13 +467,12 @@ func TestRuntimeNodeChainSelectionStateCleanedOnPolicyUpdate(t *testing.T) {
 	chainID := int64(44)
 	landing := domain.NodeKey("nk_l")
 	c0 := nodeChainCandidate(chainID, 0, landing, "nk_a", landing)
-	policy := nodeChainPolicy(chainID, []int64{1}, landing, []domain.ChainCandidate{c0})
+	policy := nodeChainPolicy(chainID, landing, []domain.ChainCandidate{c0})
 	m, _ := setupNodeChainRuntime(t, policy, nodeChainNodeConfigs(), Options{})
 	m.SetPathHealth(domain.PathHealthIndex{c0.PathKey: candidateHealth(50)})
-	if _, err := m.Decide(1, ""); err != nil {
+	if _, err := resolveNodeAccessForTest(m, landing); err != nil {
 		t.Fatal(err)
 	}
-	m.setAutoPath("e:1:99", "auto-pk")
 	key := nodeChainSelectionKey(chainID)
 	m.nodeSelMu.Lock()
 	if _, ok := m.nodeSel[key]; !ok {
@@ -506,54 +491,31 @@ func TestRuntimeNodeChainSelectionStateCleanedOnPolicyUpdate(t *testing.T) {
 	if _, ok := m.EvaluateNodeChainSelection(chainID); ok {
 		t.Fatal("deleted chain returned a transition")
 	}
-	if _, err := m.Decide(1, ""); codeOf(err) != app.CodeChainUnavailable {
-		t.Fatalf("deleted chain code = %q", codeOf(err))
-	}
-	// Auto-chain selection state is untouched by node-chain cleanup.
-	if got := m.currentAutoPath("e:1:99"); got != "auto-pk" {
-		t.Fatalf("auto selection state = %q", got)
+	// Without a managed chain the ordinary landing still resolves directly.
+	if d, err := resolveNodeAccessForTest(m, landing); err != nil || d.Node != landing || d.ChainID != 0 {
+		t.Fatalf("deleted chain decision = %+v, err=%v; want direct", d, err)
 	}
 }
 
-func TestRuntimeFixedAndAutoChainsUnaffectedByNodeMode(t *testing.T) {
-	b := newFakeBuilder()
-	m := newTestManager(t, b, Options{})
-	chainID := int64(45)
-	policy := basePolicy()
-	policy.Entries = []domain.Entry{{ID: 4, Enabled: true, Mode: domain.EntryModeChain, ChainID: &chainID}}
-	policy.Nodes = []domain.NodeRoute{{Key: "nk_a", Protocol: "socks"}, {Key: "nk_b", Protocol: "socks"}}
-	policy.Chains = []domain.Chain{{ID: chainID, Enabled: true, Mode: domain.ChainModeFixed, Hops: []domain.NodeKey{"nk_a", "nk_b"}}}
-	m.SetPolicy(policy)
-	spec, err := m.BuildSpec(buildInput(policy,
-		testNode("nk_a", "socks", "127.0.0.1", 1080),
-		testNode("nk_b", "socks", "127.0.0.2", 1081),
-	))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.Apply(context.Background(), spec); err != nil {
-		t.Fatal(err)
-	}
-	d, err := m.Decide(4, "")
-	if err != nil || d.Tag != "c:45:1" || d.Node != "nk_b" || d.ChainID != chainID {
-		t.Fatalf("fixed decision = %+v, err=%v", d, err)
-	}
-}
-
-func TestRuntimeNodeChainSpecifyAccountTarget(t *testing.T) {
+// TestRuntimeNodeChainAccountTargetsUseManagedPath keeps the shared-selection
+// assertions for node-bound accounts: two accounts targeting the same landing
+// node both route through the landing's managed node-access chain and share its
+// path selection.
+func TestRuntimeNodeChainAccountTargetsUseManagedPath(t *testing.T) {
 	chainID := int64(46)
 	landing := domain.NodeKey("nk_l")
 	c0 := nodeChainCandidate(chainID, 0, landing, "nk_a", landing)
 	c1 := nodeChainCandidate(chainID, 1, landing, "nk_b", landing)
 	policy := domain.PolicySnapshot{
-		Entries: []domain.Entry{{ID: 7, Enabled: true, Mode: domain.EntryModeSpecify}},
+		Entries: []domain.Entry{{ID: 7, Enabled: true}},
 		Accounts: []domain.Account{
-			{ID: 1, EntryID: 7, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindChain, ChainID: &chainID}},
-			{ID: 2, EntryID: 7, Username: "bob", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindChain, ChainID: &chainID}},
+			{ID: 1, EntryID: 7, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: landing}},
+			{ID: 2, EntryID: 7, Username: "bob", Enabled: true, Target: &domain.AccountTarget{NodeKey: landing}},
 		},
 		Nodes: nodeChainRoutes(),
 		Chains: []domain.Chain{{
 			ID: chainID, Name: "node", Enabled: true, Mode: domain.ChainModeNode, LandingNodeKey: landing,
+			Managed:    true,
 			Candidates: []domain.ChainCandidate{c0, c1},
 		}},
 	}
@@ -568,7 +530,7 @@ func TestRuntimeNodeChainSpecifyAccountTarget(t *testing.T) {
 			t.Fatalf("Decide(%s): %v", user, err)
 		}
 		if d.Node != landing || d.ChainID != chainID || d.PathKey != c1.PathKey ||
-			d.Tag != domain.AutoChainTerminalTag(chainID, 1, 2) {
+			d.Tag != domain.ChainCandidateTerminalTag(chainID, 1, 2) {
 			t.Fatalf("specify decision(%s) = %+v", user, d)
 		}
 	}
@@ -579,10 +541,10 @@ func TestRuntimeNodeChainEvaluateSkipsDuringEngineBuildAndRecomputesAfterSwap(t 
 	landing := domain.NodeKey("nk_l")
 	c0 := nodeChainCandidate(chainID, 0, landing, "nk_a", landing)
 	c1 := nodeChainCandidate(chainID, 1, landing, "nk_b", landing)
-	policy := nodeChainPolicy(chainID, []int64{1}, landing, []domain.ChainCandidate{c0, c1})
+	policy := nodeChainPolicy(chainID, landing, []domain.ChainCandidate{c0, c1})
 	m, b := setupNodeChainRuntime(t, policy, nodeChainNodeConfigs(), Options{})
 	m.SetPathHealth(domain.PathHealthIndex{c0.PathKey: candidateHealth(10), c1.PathKey: candidateHealth(100)})
-	if d, err := m.Decide(1, ""); err != nil || d.PathKey != c0.PathKey {
+	if d, err := resolveNodeAccessForTest(m, landing); err != nil || d.PathKey != c0.PathKey {
 		t.Fatalf("initial decision = %+v, err=%v", d, err)
 	}
 	if tr, ok := m.EvaluateNodeChainSelection(chainID); !ok || tr.NewPathKey != c0.PathKey {
@@ -592,7 +554,7 @@ func TestRuntimeNodeChainEvaluateSkipsDuringEngineBuildAndRecomputesAfterSwap(t 
 	// Policy drops the selected path and adds a candidate in a slot the old
 	// engine never built (slot 2).
 	c2 := nodeChainCandidate(chainID, 2, landing, "nk_b", landing)
-	newPolicy := nodeChainPolicy(chainID, []int64{1}, landing, []domain.ChainCandidate{c2})
+	newPolicy := nodeChainPolicy(chainID, landing, []domain.ChainCandidate{c2})
 	m.SetPolicy(newPolicy)
 	spec, err := m.BuildSpec(buildInput(newPolicy, nodeChainNodeConfigs()...))
 	if err != nil {
@@ -627,7 +589,7 @@ func TestRuntimeCurrentNodeChainPathReadOnly(t *testing.T) {
 	landing := domain.NodeKey("nk_l")
 	c0 := nodeChainCandidate(chainID, 0, landing, "nk_a", landing)
 	c1 := nodeChainCandidate(chainID, 1, landing, "nk_b", landing)
-	policy := nodeChainPolicy(chainID, []int64{1}, landing, []domain.ChainCandidate{c0, c1})
+	policy := nodeChainPolicy(chainID, landing, []domain.ChainCandidate{c0, c1})
 	m, _ := setupNodeChainRuntime(t, policy, nodeChainNodeConfigs(), Options{})
 	if _, ok := m.CurrentNodeChainPath(chainID); ok {
 		t.Fatal("reader returned a path before any selection")
@@ -637,9 +599,9 @@ func TestRuntimeCurrentNodeChainPathReadOnly(t *testing.T) {
 	}
 
 	m.SetPathHealth(domain.PathHealthIndex{c0.PathKey: candidateHealth(100), c1.PathKey: candidateHealth(40)})
-	decision, err := m.Decide(1, "")
+	decision, err := resolveNodeAccessForTest(m, landing)
 	if err != nil {
-		t.Fatalf("Decide: %v", err)
+		t.Fatalf("resolveNodeAccess: %v", err)
 	}
 	if decision.PathKey != c1.PathKey {
 		t.Fatalf("decision path = %s, want %s", decision.PathKey, c1.PathKey)
@@ -649,7 +611,7 @@ func TestRuntimeCurrentNodeChainPathReadOnly(t *testing.T) {
 	st := m.nodeSel[key]
 	if st == nil {
 		m.nodeSelMu.Unlock()
-		t.Fatal("selection state missing after Decide")
+		t.Fatal("selection state missing after resolve")
 	}
 	before := *st
 	m.nodeSelMu.Unlock()
@@ -673,10 +635,12 @@ func TestRuntimeCurrentNodeChainPathReadOnly(t *testing.T) {
 		t.Fatalf("second reader call = %q ok=%v, want stable %q", got2, ok2, got)
 	}
 
-	// Landing down clears availability; the reader reports no path.
+	// Landing down without a fresh sample clears availability; the reader
+	// reports no path.
+	m.SetPathHealth(domain.PathHealthIndex{})
 	m.SetHealth(domain.HealthIndex{landing: {State: domain.HealthDown}})
-	if _, err := m.Decide(1, ""); codeOf(err) != app.CodeTargetUnavailable {
-		t.Fatalf("Decide with landing down code = %q", codeOf(err))
+	if _, err := resolveNodeAccessForTest(m, landing); codeOf(err) != app.CodeTargetUnavailable {
+		t.Fatalf("resolve with landing down code = %q", codeOf(err))
 	}
 	if got, ok := m.CurrentNodeChainPath(chainID); ok || got != "" {
 		t.Fatalf("reader with landing down = %q ok=%v, want none", got, ok)
@@ -684,8 +648,9 @@ func TestRuntimeCurrentNodeChainPathReadOnly(t *testing.T) {
 
 	// Recovery selects a path again; the reader reflects it.
 	m.SetHealth(domain.HealthIndex{})
-	if _, err := m.Decide(1, ""); err != nil {
-		t.Fatalf("Decide after recovery: %v", err)
+	m.SetPathHealth(domain.PathHealthIndex{c0.PathKey: candidateHealth(100), c1.PathKey: candidateHealth(40)})
+	if _, err := resolveNodeAccessForTest(m, landing); err != nil {
+		t.Fatalf("resolve after recovery: %v", err)
 	}
 	if got, ok := m.CurrentNodeChainPath(chainID); !ok || got == "" {
 		t.Fatalf("reader after recovery = %q ok=%v, want path", got, ok)

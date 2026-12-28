@@ -46,7 +46,7 @@ func accountGuardApp(t *testing.T, st app.Store) *app.App {
 }
 
 func nodeTarget(key domain.NodeKey) *domain.AccountTarget {
-	return &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: key}
+	return &domain.AccountTarget{NodeKey: key}
 }
 
 // dropSnapshotNode applies a new source snapshot without one node, as a
@@ -163,7 +163,7 @@ func TestAccountCreateAutoRetriesAfterStoreConflict(t *testing.T) {
 	paused := &accountTargetRaceStore{Store: st}
 	paused.onCreate = func(ctx context.Context, account domain.Account, call int) {
 		rev, _ := domain.ExpectedEntryRevision(ctx)
-		if account.Target == nil || account.Target.Kind != domain.TargetKindNode {
+		if account.Target == nil {
 			t.Fatalf("auto create target = %+v, want node", account.Target)
 		}
 		switch call {
@@ -232,7 +232,7 @@ func TestAccountCreateAutoTargetConflictRetries(t *testing.T) {
 	paused := &accountTargetRaceStore{Store: st}
 	paused.onCreate = func(ctx context.Context, account domain.Account, call int) {
 		calls = call
-		if account.Target == nil || account.Target.Kind != domain.TargetKindNode {
+		if account.Target == nil {
 			t.Fatalf("auto create target = %+v, want node", account.Target)
 		}
 		if call == 1 {
@@ -378,7 +378,7 @@ func TestAccountUpdateAutoRetriesAfterStoreConflict(t *testing.T) {
 			if err := mutate(&next); err != nil {
 				t.Fatalf("apply insight mutate: %v", err)
 			}
-			if next.Target == nil || next.Target.Kind != domain.TargetKindNode {
+			if next.Target == nil {
 				t.Fatalf("auto update target = %+v, want node", next.Target)
 			}
 			picked = next.Target.NodeKey
@@ -409,7 +409,7 @@ func TestAccountUpdateAutoRetriesAfterStoreConflict(t *testing.T) {
 	if secondRev != "2" {
 		t.Fatalf("retry expected entry revision = %q, want 2", secondRev)
 	}
-	if picked == "" || updated.Target == nil || updated.Target.Kind != domain.TargetKindNode {
+	if picked == "" || updated.Target == nil {
 		t.Fatalf("picked=%q updated target=%+v", picked, updated.Target)
 	}
 	if updated.Target.NodeKey == picked {
@@ -455,7 +455,7 @@ func TestAccountUpdateAutoTargetConflictRetries(t *testing.T) {
 		if err := mutate(&next); err != nil {
 			t.Fatalf("apply update mutate: %v", err)
 		}
-		if next.Target == nil || next.Target.Kind != domain.TargetKindNode {
+		if next.Target == nil {
 			t.Fatalf("auto update target = %+v, want node", next.Target)
 		}
 		picked = next.Target.NodeKey
@@ -554,7 +554,7 @@ func TestAccountUpdateOtherFieldsKeepsUnavailableTarget(t *testing.T) {
 			if err != nil {
 				t.Fatalf("update other fields with unavailable target: %v", err)
 			}
-			if updated.Enabled || updated.Target == nil || updated.Target.Kind != domain.TargetKindNode || updated.Target.NodeKey != "nk_old" {
+			if updated.Enabled || updated.Target == nil || updated.Target.NodeKey != "nk_old" {
 				t.Fatalf("updated account = %+v, want disabled with retained nk_old target", updated)
 			}
 			if updated.Revision != "2" {
@@ -661,42 +661,29 @@ func TestAccountDisableAfterNodeDisabledThroughApp(t *testing.T) {
 	}
 }
 
-// TestAccountChainTargetValidation covers the chain-target invariants in the
-// account write transaction: the chain must exist, be enabled and not be a
-// managed node-access chain.
-func TestAccountChainTargetValidation(t *testing.T) {
+// TestAccountNodeTargetValidation covers the durable node-target invariants
+// in the account write transaction: the node must exist, be enabled and have a
+// present source. Account targets are landing nodes only since the entry-mode
+// removal; chain targets no longer exist.
+func TestAccountNodeTargetValidation(t *testing.T) {
 	ctx := context.Background()
 	st, entry, _, _ := portPoolGuardFixture(t)
-	enabled, err := st.CreateChain(ctx, domain.Chain{Name: "account-chain-ok", Enabled: true, Hops: []domain.NodeKey{"nk_old"}})
-	if err != nil {
-		t.Fatalf("create enabled chain: %v", err)
+	if _, err := st.UpdateNode(ctx, "nk_new", func(n *domain.Node) error { n.Disabled = true; return nil }); err != nil {
+		t.Fatalf("disable node: %v", err)
 	}
-	disabled, err := st.CreateChain(ctx, domain.Chain{Name: "account-chain-off", Enabled: false, Hops: []domain.NodeKey{"nk_old"}})
-	if err != nil {
-		t.Fatalf("create disabled chain: %v", err)
-	}
-	managed, err := st.CreateChain(ctx, domain.Chain{
-		Name: "node-access:nk_new", Enabled: true, Mode: domain.ChainModeNode,
-		LandingNodeKey: "nk_new", MinHops: 1, MaxHops: 2, CandidateLimit: 4, Managed: true,
-	})
-	if err != nil {
-		t.Fatalf("create managed chain: %v", err)
-	}
-	chainTarget := func(id int64) *domain.AccountTarget {
-		return &domain.AccountTarget{Kind: domain.TargetKindChain, ChainID: &id}
-	}
+	clearFixturePresent(t, st, "nk_spare")
 	for _, tc := range []struct {
 		name string
 		user string
-		id   int64
+		key  domain.NodeKey
 	}{
-		{name: "missing chain", user: "chain-missing", id: 99999},
-		{name: "disabled chain", user: "chain-disabled", id: disabled.ID},
-		{name: "managed chain", user: "chain-managed", id: managed.ID},
+		{name: "missing node", user: "node-missing", key: "nk_missing"},
+		{name: "disabled node", user: "node-disabled", key: "nk_new"},
+		{name: "no present source", user: "node-no-present", key: "nk_spare"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := st.CreateAccount(ctx, domain.Account{
-				EntryID: entry.ID, Username: tc.user, Enabled: true, Target: chainTarget(tc.id),
+				EntryID: entry.ID, Username: tc.user, Enabled: true, Target: nodeTarget(tc.key),
 			}, "pw")
 			if !errors.Is(err, domain.ErrConflict) {
 				t.Fatalf("create account with %s err = %v, want ErrConflict", tc.name, err)
@@ -704,25 +691,25 @@ func TestAccountChainTargetValidation(t *testing.T) {
 		})
 	}
 	acc, err := st.CreateAccount(ctx, domain.Account{
-		EntryID: entry.ID, Username: "chain-ok", Enabled: true, Target: chainTarget(enabled.ID),
+		EntryID: entry.ID, Username: "node-ok", Enabled: true, Target: nodeTarget("nk_old"),
 	}, "pw")
 	if err != nil {
-		t.Fatalf("create account with enabled chain: %v", err)
+		t.Fatalf("create account with available node: %v", err)
 	}
-	// Moving an existing account to a disabled chain conflicts and keeps the
+	// Moving an existing account to a disabled node conflicts and keeps the
 	// old binding.
 	if _, err := st.UpdateAccount(ctx, entry.ID, acc.ID, acc.Revision, func(a *domain.Account) error {
-		a.Target = chainTarget(disabled.ID)
+		a.Target = nodeTarget("nk_new")
 		return nil
 	}); !errors.Is(err, domain.ErrConflict) {
-		t.Fatalf("move to disabled chain err = %v, want ErrConflict", err)
+		t.Fatalf("move to disabled node err = %v, want ErrConflict", err)
 	}
 	row, err := st.GetAccount(ctx, entry.ID, acc.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if row.Target == nil || row.Target.Kind != domain.TargetKindChain || row.Target.ChainID == nil || *row.Target.ChainID != enabled.ID {
-		t.Fatalf("account after rejected chain move = %+v, want chain %d", row.Target, enabled.ID)
+	if row.Target == nil || row.Target.NodeKey != "nk_old" {
+		t.Fatalf("account after rejected target move = %+v, want nk_old", row.Target)
 	}
 }
 

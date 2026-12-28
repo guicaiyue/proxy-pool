@@ -76,107 +76,6 @@ func NodeChainPathKey(chainID int64, landing NodeKey, hops []NodeKey) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// SelectNodeChainCandidate selects the best usable candidate path for a node
-// chain while keeping the landing node fixed. The landing node must exist, be
-// enabled, and be node-health Usable; every candidate must end at landing,
-// not repeat landing in its prefix, and have all hops usable. Candidate health
-// is scored with the same rules as auto chains (p95 when enough samples exist,
-// otherwise EWMA, plus failure/stale penalties). If the current path is still
-// usable and either its dwell has not elapsed or the best score plus tolerance
-// does not beat it, the current path is kept. Negative tolerance is treated
-// as zero.
-func SelectNodeChainCandidate(candidates []ChainCandidate, health PathHealthIndex, routes []NodeRoute, nodeHealth HealthIndex, landing NodeKey, current NodeChainSelection, now time.Time, toleranceMS int, staleAfter time.Duration) (ChainCandidate, bool) {
-	if toleranceMS < 0 {
-		toleranceMS = 0
-	}
-	if !nodeChainLandingUsable(landing, routes, nodeHealth) {
-		return ChainCandidate{}, false
-	}
-	var (
-		best         ChainCandidate
-		bestScore    float64
-		bestMeasured bool
-		haveBest     bool
-		cur          ChainCandidate
-		curScore     float64
-		haveCur      bool
-	)
-	for _, cand := range candidates {
-		if !nodeChainCandidateUsable(cand.Hops, landing, routes, nodeHealth) {
-			continue
-		}
-		if current.PathKey != "" && cand.PathKey == current.PathKey {
-			cur = cand
-		}
-		h, ok := health[cand.PathKey]
-		if ok && h.State == HealthDown {
-			continue
-		}
-		scoreHealth, scoreOK := candidateScoreHealth(h, ok, now, staleAfter)
-		score, measured := autoChainScore(scoreHealth, scoreOK)
-		if !haveBest || score < bestScore || (score == bestScore && measured && !bestMeasured) {
-			best = cand
-			bestScore = score
-			bestMeasured = measured
-			haveBest = true
-		}
-		if current.PathKey != "" && cand.PathKey == current.PathKey {
-			curScore = score
-			haveCur = true
-		}
-	}
-	if !haveBest {
-		return ChainCandidate{}, false
-	}
-	chosen := best
-	if haveCur {
-		dwellActive := !current.Since.IsZero() && now.Before(current.Since.Add(NodeChainDwell))
-		if dwellActive || bestScore+float64(toleranceMS) >= curScore {
-			chosen = cur
-		}
-	}
-	if h, ok := health[chosen.PathKey]; ok {
-		chosen.Health = h
-	}
-	return chosen, true
-}
-
-func nodeChainLandingUsable(landing NodeKey, routes []NodeRoute, health HealthIndex) bool {
-	if strings.TrimSpace(string(landing)) == "" {
-		return false
-	}
-	for _, r := range routes {
-		if r.Key != landing {
-			continue
-		}
-		if r.Disabled {
-			return false
-		}
-		st := HealthUnknown
-		if health != nil {
-			if h, ok := health[landing]; ok && h.State != "" {
-				st = h.State
-			}
-		}
-		return st.Usable()
-	}
-	return false
-}
-
-func nodeChainCandidateUsable(hops []NodeKey, landing NodeKey, routes []NodeRoute, health HealthIndex) bool {
-	if ValidateNodeChainHops(hops, landing) != nil {
-		return false
-	}
-	return autoChainHopsUsable(hops, routes, health)
-}
-
-// NodeChainCandidateScore exposes the shared auto-chain scoring rule for
-// node-chain candidate selection (lower is better; measured candidates win
-// ties). It is the same score used by SelectNodeChainCandidate.
-func NodeChainCandidateScore(h ChainCandidateHealth, ok bool) (float64, bool) {
-	return autoChainScore(h, ok)
-}
-
 // NodeAccessCandidateUsable reports whether one candidate path may carry
 // traffic to its fixed landing node for transparent node-access routing.
 // Unlike an explicit node chain, a landing whose direct node probe is down is
@@ -350,7 +249,7 @@ func SelectNodeAccessCandidate(candidates []ChainCandidate, health PathHealthInd
 			cur = cand
 		}
 		scoreHealth, scoreOK := candidateScoreHealth(h, ok, now, staleAfter)
-		score, measured := autoChainScore(scoreHealth, scoreOK)
+		score, measured := candidateScore(scoreHealth, scoreOK)
 		if !haveBest || score < bestScore || (score == bestScore && measured && !bestMeasured) {
 			best = cand
 			bestScore = score

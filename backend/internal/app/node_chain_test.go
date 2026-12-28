@@ -22,10 +22,11 @@ func nodeTestConfigs() []domain.NodeConfig {
 func nodeTestChain() domain.Chain {
 	return domain.Chain{
 		ID:             1,
-		Name:           "node",
+		Name:           "node-access:nk_l",
 		Enabled:        true,
 		Mode:           domain.ChainModeNode,
 		LandingNodeKey: "nk_l",
+		Managed:        true,
 		MinHops:        1,
 		MaxHops:        2,
 		CandidateLimit: 8,
@@ -81,7 +82,7 @@ func TestBuildNodeChainCandidatesInvariantsAndDeterminism(t *testing.T) {
 		t.Fatalf("reversed candidates = %d, want %d", len(cands2), len(cands))
 	}
 	for i := range cands {
-		if cands[i].PathKey != cands2[i].PathKey || !sameAutoChainHops(cands[i].Hops, cands2[i].Hops) {
+		if cands[i].PathKey != cands2[i].PathKey || !sameNodeChainHops(cands[i].Hops, cands2[i].Hops) {
 			t.Fatalf("candidate %d not deterministic: %v vs %v", i, cands[i].Hops, cands2[i].Hops)
 		}
 	}
@@ -172,10 +173,10 @@ func TestBuildNodeChainCandidatesInvariantsAndDeterminism(t *testing.T) {
 	}
 
 	// A non-node chain never generates candidates.
-	auto := chain
-	auto.Mode = domain.ChainModeAuto
-	if got := buildNodeChainCandidates(auto, configs, health); len(got) != 0 {
-		t.Fatalf("auto chain generated node candidates: %+v", got)
+	other := chain
+	other.Mode = domain.ChainMode("legacy")
+	if got := buildNodeChainCandidates(other, configs, health); len(got) != 0 {
+		t.Fatalf("non-node chain generated node candidates: %+v", got)
 	}
 }
 
@@ -185,10 +186,11 @@ func TestReplaceNodeChainCandidatesStableSlots(t *testing.T) {
 	store.configs = nodeTestConfigs()
 	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
 	chain, err := store.CreateChain(ctx, domain.Chain{
-		Name:           "node",
+		Name:           "node-access:nk_l",
 		Enabled:        true,
 		Mode:           domain.ChainModeNode,
 		LandingNodeKey: "nk_l",
+		Managed:        true,
 		MinHops:        2,
 		MaxHops:        2,
 		CandidateLimit: 8,
@@ -379,10 +381,11 @@ func (s *nodeChainReadCountingStore) GetHealthIndex(ctx context.Context) (domain
 func newNodeChainTestChain(t *testing.T, store *memStore) domain.Chain {
 	t.Helper()
 	chain, err := store.CreateChain(context.Background(), domain.Chain{
-		Name:           "node",
+		Name:           "node-access:nk_l",
 		Enabled:        true,
 		Mode:           domain.ChainModeNode,
 		LandingNodeKey: "nk_l",
+		Managed:        true,
 		MinHops:        2,
 		MaxHops:        2,
 		CandidateLimit: 8,
@@ -602,10 +605,10 @@ func TestReplaceNodeChainCandidatesSnapshotErrors(t *testing.T) {
 	}
 
 	// A non-node chain returns before any candidate read or write.
-	fixed := chain
-	fixed.Mode = domain.ChainModeFixed
+	other := chain
+	other.Mode = domain.ChainMode("legacy")
 	store = &nodeChainWriteFaultStore{memStore: base}
-	if changed, err := replaceNodeChainCandidatesWithSnapshot(ctx, store, fixed, configs, health, t1); err != nil || changed {
+	if changed, err := replaceNodeChainCandidatesWithSnapshot(ctx, store, other, configs, health, t1); err != nil || changed {
 		t.Fatalf("non-node chain changed=%v err=%v, want false and nil", changed, err)
 	}
 	if store.listCandidatesCalls != 0 || store.replaceCalls != 0 || len(store.refreshTimes) != 0 {
@@ -642,9 +645,9 @@ func TestReplaceNodeChainCandidatesEntryReadsAndErrors(t *testing.T) {
 	}
 
 	// Non-node mode returns before any store read.
-	fixed := chain
-	fixed.Mode = domain.ChainModeFixed
-	if changed, err := replaceNodeChainCandidates(ctx, store, fixed, now); err != nil || changed {
+	other := chain
+	other.Mode = domain.ChainMode("legacy")
+	if changed, err := replaceNodeChainCandidates(ctx, store, other, now); err != nil || changed {
 		t.Fatalf("non-node entry changed=%v err=%v, want false and nil", changed, err)
 	}
 	if store.listConfigsCalls != 1 || store.getHealthCalls != 1 {
@@ -668,7 +671,7 @@ func TestReplaceNodeChainCandidatesEntryReadsAndErrors(t *testing.T) {
 	}
 }
 
-func TestSelectNodeChainHops(t *testing.T) {
+func TestSelectNodeAccessHops(t *testing.T) {
 	configs := nodeTestConfigs()
 	routes := nodeRoutesFromConfigs(configs)
 	chain := nodeTestChain()
@@ -682,7 +685,7 @@ func TestSelectNodeChainHops(t *testing.T) {
 	cands := buildNodeChainCandidates(chain, configs, health)
 	byHops := func(hops ...domain.NodeKey) domain.ChainCandidate {
 		for _, c := range cands {
-			if sameAutoChainHops(c.Hops, hops) {
+			if sameNodeChainHops(c.Hops, hops) {
 				return c
 			}
 		}
@@ -695,9 +698,13 @@ func TestSelectNodeChainHops(t *testing.T) {
 		byHops("nk_b", "nk_l").PathKey: {State: domain.HealthHealthy, LatencyMS: &latB, EWMAms: 200, SampleCount: 1},
 		byHops("nk_l").PathKey:         {State: domain.HealthHealthy, LatencyMS: &latL, EWMAms: 300, SampleCount: 1},
 	}
-	hops := selectNodeChainHops(cands, pathHealth, routes, health, 50)
+	now := time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC)
+	selectHops := func(cands []domain.ChainCandidate, ph domain.PathHealthIndex, h domain.HealthIndex) []domain.NodeKey {
+		return selectNodeAccessHopsAt(cands, ph, routes, h, now, 50, 0)
+	}
+	hops := selectHops(cands, pathHealth, health)
 	want := []domain.NodeKey{"nk_a", "nk_l"}
-	if !sameAutoChainHops(hops, want) {
+	if !sameNodeChainHops(hops, want) {
 		t.Fatalf("selected hops = %v, want %v", hops, want)
 	}
 
@@ -705,20 +712,21 @@ func TestSelectNodeChainHops(t *testing.T) {
 	health["nk_b"] = domain.Health{State: domain.HealthDown}
 	fast := int64(10)
 	pathHealth[byHops("nk_b", "nk_l").PathKey] = domain.ChainCandidateHealth{State: domain.HealthHealthy, LatencyMS: &fast, EWMAms: 10, SampleCount: 1}
-	if got := selectNodeChainHops(cands, pathHealth, routes, health, 50); !sameAutoChainHops(got, want) {
+	if got := selectHops(cands, pathHealth, health); !sameNodeChainHops(got, want) {
 		t.Fatalf("selected down-transit hops = %v, want %v", got, want)
 	}
 
 	// Unmeasured candidates rank behind measured ones.
 	delete(pathHealth, byHops("nk_a", "nk_l").PathKey)
-	got := selectNodeChainHops(cands, pathHealth, routes, health, 50)
-	if !sameAutoChainHops(got, []domain.NodeKey{"nk_l"}) {
+	got := selectHops(cands, pathHealth, health)
+	if !sameNodeChainHops(got, []domain.NodeKey{"nk_l"}) {
 		t.Fatalf("selected with unmeasured fast path = %v, want direct", got)
 	}
 
-	// Landing down means nothing is selectable.
+	// Landing down without a fresh end-to-end sample means nothing is
+	// selectable.
 	downHealth := domain.HealthIndex{"nk_l": {State: domain.HealthDown}}
-	if got := selectNodeChainHops(cands, pathHealth, routes, downHealth, 50); len(got) != 0 {
+	if got := selectHops(cands, pathHealth, downHealth); len(got) != 0 {
 		t.Fatalf("selected hops with down landing = %v", got)
 	}
 
@@ -729,7 +737,7 @@ func TestSelectNodeChainHops(t *testing.T) {
 		Hops:    []domain.NodeKey{"nk_a", "nk_b"},
 		PathKey: domain.NodeChainPathKey(chain.ID, "nk_b", []domain.NodeKey{"nk_a", "nk_b"}),
 	})
-	if got := selectNodeChainHops(mixed, pathHealth, routes, health, 50); len(got) != 0 {
+	if got := selectHops(mixed, pathHealth, health); len(got) != 0 {
 		t.Fatalf("mixed landing selection = %v", got)
 	}
 }
@@ -740,10 +748,11 @@ func TestCatalogNodeChainViewAndCatalogRefresh(t *testing.T) {
 	store.configs = nodeTestConfigs()
 	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
 	chain, err := store.CreateChain(ctx, domain.Chain{
-		Name:           "node-view",
+		Name:           "node-access:nk_l",
 		Enabled:        true,
 		Mode:           domain.ChainModeNode,
 		LandingNodeKey: "nk_l",
+		Managed:        true,
 		MinHops:        2,
 		MaxHops:        2,
 		CandidateLimit: 8,

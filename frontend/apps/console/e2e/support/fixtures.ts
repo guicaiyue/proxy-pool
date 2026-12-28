@@ -218,12 +218,10 @@ export function entriesFixture(): Schemas['Entry'][] {
       listen_host: '127.0.0.1',
       port: 18080,
       enabled: true,
-      mode: 'random',
       strategy: 'rotate',
       filter: { countries: [], protocols: [], source_ids: [], tags: [] },
       system_slot: '',
       category_id: null,
-      chain_id: null,
       listener: { state: 'running', error: '', since: FIXTURE_TIME },
       revision: 'e1',
       created_at: FIXTURE_TIME,
@@ -233,131 +231,12 @@ export function entriesFixture(): Schemas['Entry'][] {
 }
 
 export const CHAIN_IDS = {
-  fixed: 1,
-  auto: 2,
-  node: 3,
   managed: 4,
 } as const;
-
-export type ChainCandidateSample = Schemas['ChainCandidateSample'];
-export type ChainCandidateHealthWithSamples = Schemas['ChainCandidateHealth'];
-export type ChainCandidateRecord = Schemas['ChainCandidate'];
-
-export function unmeasuredCandidateHealth(
-  overrides: Partial<ChainCandidateHealthWithSamples> = {},
-): ChainCandidateHealthWithSamples {
-  return {
-    state: 'unknown',
-    latency_ms: null,
-    ewma_ms: 0,
-    p95_ms: 0,
-    jitter_ms: 0,
-    success_count: 0,
-    failure_count: 0,
-    consecutive_failures: 0,
-    sample_count: 0,
-    last_error: '',
-    checked_at: null,
-    stale: false,
-    source: '',
-    cooldown_until: null,
-    updated_at: FIXTURE_TIME,
-    recent_samples: [],
-    ...overrides,
-  };
-}
-
-export function chainCandidateFixture(
-  overrides: Partial<Omit<ChainCandidateRecord, 'health'>> & {
-    health?: Partial<ChainCandidateHealthWithSamples>;
-  } = {},
-): ChainCandidateRecord {
-  const { health: healthOverrides, ...rest } = overrides;
-  return {
-    id: 21,
-    chain_id: CHAIN_IDS.auto,
-    slot: 0,
-    hops: [NODE_KEYS.healthy],
-    path_key: 'hk-direct',
-    active: true,
-    ...rest,
-    health: {
-      state: 'healthy',
-      latency_ms: 180,
-      ewma_ms: 185.5,
-      p95_ms: 210,
-      jitter_ms: 12,
-      success_count: 3,
-      failure_count: 1,
-      consecutive_failures: 0,
-      sample_count: 4,
-      last_error: '',
-      checked_at: FIXTURE_TIME,
-      stale: false,
-      source: 'probe',
-      cooldown_until: null,
-      updated_at: FIXTURE_TIME,
-      recent_samples: [
-        { at: '2026-12-18T04:40:00Z', latency_ms: 168, ok: true },
-        { at: '2026-12-18T04:45:00Z', latency_ms: 176, ok: true },
-        { at: '2026-12-18T04:50:00Z', latency_ms: 0, ok: false },
-        { at: '2026-12-18T04:55:00Z', latency_ms: 180, ok: true },
-      ],
-      ...healthOverrides,
-    },
-  };
-}
 
 export function chainsFixture(): Schemas['Chain'][] {
   return [
     {
-      id: CHAIN_IDS.fixed,
-      name: '双跳链',
-      enabled: true,
-      hops: [NODE_KEYS.healthy],
-      mode: 'fixed',
-      managed: false,
-      min_hops: 1,
-      max_hops: 2,
-      candidate_limit: 8,
-      revision: 'c1',
-      health: healthyHealth(120),
-    },
-    {
-      id: CHAIN_IDS.auto,
-      name: '自动香港链路',
-      enabled: true,
-      hops: [NODE_KEYS.healthy],
-      mode: 'auto',
-      managed: false,
-      filter: { countries: ['HK'], protocols: [], source_ids: [], tags: [] },
-      min_hops: 1,
-      max_hops: 2,
-      candidate_limit: 8,
-      probe_url: 'https://probe.example.invalid/204',
-      revision: 'c2',
-      health: healthyHealth(150),
-    },
-    {
-      id: CHAIN_IDS.node,
-      name: '节点优化链路',
-      enabled: true,
-      hops: [],
-      mode: 'node',
-      landing_node_key: NODE_KEYS.healthy,
-      managed: false,
-      filter: { countries: [], protocols: [], source_ids: [], tags: [] },
-      min_hops: 1,
-      max_hops: 2,
-      candidate_limit: 8,
-      candidates_updated_at: FIXTURE_TIME,
-      revision: 'c3',
-      health: healthyHealth(160),
-    },
-    {
-      // Managed chain: owned by the automatic path optimization, hidden from
-      // the default chain list (`include_managed=false`), shown only by the
-      // node detail access view.
       id: CHAIN_IDS.managed,
       name: 'node-access:nk_healthy',
       enabled: true,
@@ -374,149 +253,6 @@ export function chainsFixture(): Schemas['Chain'][] {
       health: healthyHealth(40),
     },
   ];
-}
-
-export function chainCandidatesFixture(): Map<number, ChainCandidateRecord[]> {
-  return new Map([
-    [CHAIN_IDS.fixed, []],
-    [
-      CHAIN_IDS.auto,
-      [
-        chainCandidateFixture(),
-        chainCandidateFixture({
-          id: 22,
-          slot: 1,
-          hops: [NODE_KEYS.unknown],
-          path_key: 'jp-direct',
-          health: unmeasuredCandidateHealth(),
-        }),
-        chainCandidateFixture({
-          id: 23,
-          slot: 2,
-          hops: ['nk_stale_a', 'nk_stale_b'],
-          path_key: 'stale-two-hop',
-          health: {
-            state: 'degraded',
-            latency_ms: 420,
-            ewma_ms: 410,
-            p95_ms: 480,
-            jitter_ms: 40,
-            success_count: 5,
-            failure_count: 1,
-            consecutive_failures: 1,
-            sample_count: 6,
-            last_error: 'timeout',
-            checked_at: FIXTURE_TIME,
-            stale: true,
-            source: 'probe',
-            cooldown_until: null,
-            updated_at: FIXTURE_TIME,
-            recent_samples: [
-              { at: '2026-12-18T04:30:00Z', latency_ms: 390, ok: true },
-              { at: '2026-12-18T04:40:00Z', latency_ms: 0, ok: false },
-              { at: '2026-12-18T04:50:00Z', latency_ms: 420, ok: true },
-            ],
-          },
-        }),
-      ],
-    ],
-    [
-      CHAIN_IDS.node,
-      [
-        chainCandidateFixture({
-          id: 31,
-          chain_id: CHAIN_IDS.node,
-          slot: 0,
-          hops: [NODE_KEYS.unknown, NODE_KEYS.healthy],
-          path_key: `node-${CHAIN_IDS.node}-0`,
-          health: {
-            state: 'healthy',
-            latency_ms: 190,
-            ewma_ms: 195,
-            p95_ms: 215,
-            jitter_ms: 8,
-            success_count: 4,
-            failure_count: 0,
-            consecutive_failures: 0,
-            sample_count: 4,
-            last_error: '',
-            checked_at: FIXTURE_TIME,
-            stale: false,
-            source: 'probe',
-            cooldown_until: null,
-            updated_at: FIXTURE_TIME,
-            recent_samples: [
-              { at: '2026-12-18T04:45:00Z', latency_ms: 188, ok: true },
-              { at: '2026-12-18T04:50:00Z', latency_ms: 196, ok: true },
-              { at: '2026-12-18T04:55:00Z', latency_ms: 190, ok: true },
-              { at: '2026-12-18T05:00:00Z', latency_ms: 190, ok: true },
-            ],
-          },
-        }),
-        chainCandidateFixture({
-          id: 32,
-          chain_id: CHAIN_IDS.node,
-          slot: 1,
-          hops: [NODE_KEYS.healthy],
-          path_key: `node-${CHAIN_IDS.node}-1`,
-          health: unmeasuredCandidateHealth(),
-        }),
-        chainCandidateFixture({
-          id: 33,
-          chain_id: CHAIN_IDS.node,
-          slot: 2,
-          hops: [NODE_KEYS.t3, NODE_KEYS.healthy],
-          path_key: `node-${CHAIN_IDS.node}-2`,
-          health: {
-            state: 'degraded',
-            latency_ms: 420,
-            ewma_ms: 410,
-            p95_ms: 480,
-            jitter_ms: 40,
-            success_count: 5,
-            failure_count: 1,
-            consecutive_failures: 1,
-            sample_count: 6,
-            last_error: 'timeout',
-            checked_at: FIXTURE_TIME,
-            stale: true,
-            source: 'probe',
-            cooldown_until: null,
-            updated_at: FIXTURE_TIME,
-            recent_samples: [
-              { at: '2026-12-18T04:40:00Z', latency_ms: 400, ok: true },
-              { at: '2026-12-18T04:50:00Z', latency_ms: 420, ok: true },
-            ],
-          },
-        }),
-        chainCandidateFixture({
-          id: 34,
-          chain_id: CHAIN_IDS.node,
-          slot: 3,
-          hops: [NODE_KEYS.unknown, NODE_KEYS.t3, NODE_KEYS.healthy],
-          path_key: `node-${CHAIN_IDS.node}-3`,
-          health: {
-            state: 'unknown',
-            latency_ms: null,
-            ewma_ms: 0,
-            p95_ms: 0,
-            jitter_ms: 0,
-            success_count: 0,
-            failure_count: 0,
-            consecutive_failures: 0,
-            sample_count: 0,
-            last_error: 'engine rebuilding',
-            checked_at: null,
-            stale: false,
-            source: '',
-            cooldown_until: null,
-            updated_at: FIXTURE_TIME,
-            recent_samples: [],
-          },
-        }),
-      ],
-    ],
-  ]);
 }
 
 export function zonesFixture(): Schemas['Zone'][] {

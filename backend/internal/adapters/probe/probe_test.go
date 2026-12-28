@@ -74,7 +74,7 @@ func TestProbeNodeSuccessAndExitProfile(t *testing.T) {
 	}
 
 	// Latency only (no IPURLs) leaves ExitProfile nil.
-	out, err = p.Probe(context.Background(), app.ProbeTarget{Kind: app.ProbeTargetChain, ChainID: 7}, app.ProbeOptions{
+	out, err = p.Probe(context.Background(), app.ProbeTarget{Kind: app.ProbeTargetNode, NodeKey: "nk_a"}, app.ProbeOptions{
 		LatencyURLs: []string{srv.URL + "/generate_204"}, TimeoutMS: 3000,
 	})
 	if err != nil || !out.OK || out.ExitProfile != nil {
@@ -437,7 +437,7 @@ func (f *fakeNodeDialer) DialNode(ctx context.Context, key domain.NodeKey, netwo
 	return d.DialContext(ctx, network, net.JoinHostPort(host, itoa(int(port))))
 }
 
-func TestRuntimeDialersNodeAndChain(t *testing.T) {
+func TestRuntimeDialersNode(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
@@ -459,9 +459,6 @@ func TestRuntimeDialersNodeAndChain(t *testing.T) {
 	}
 	if _, err := (&RuntimeDialers{}).DialerFor(context.Background(), app.ProbeTarget{Kind: app.ProbeTargetNode}); err == nil {
 		t.Fatalf("missing node dialer accepted")
-	}
-	if _, err := (&RuntimeDialers{}).DialerFor(context.Background(), app.ProbeTarget{Kind: app.ProbeTargetChain}); err == nil {
-		t.Fatalf("missing chain dialer accepted")
 	}
 }
 

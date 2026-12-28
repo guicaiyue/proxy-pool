@@ -66,7 +66,7 @@ func portPoolGuardFixture(t *testing.T) (*Store, domain.Entry, domain.Source, []
 	}
 	entry, err := st.CreateEntry(ctx, domain.Entry{
 		Name: "port-pool-guard", ListenHost: "127.0.0.1", Port: 23333, Enabled: true,
-		Mode: domain.EntryModeSpecify,
+		Strategy: domain.StrategyRotate,
 		Failover: &domain.EntryFailover{
 			RankBy: domain.FailoverRankLatency, MinimizeReuse: true,
 		},
@@ -308,7 +308,7 @@ func TestPortPoolAutoAssignSpreadTwelveAccountsAcrossThreeExits(t *testing.T) {
 	}
 	entry, err := st.CreateEntry(ctx, domain.Entry{
 		Name: "port-pool-spread", ListenHost: "127.0.0.1", Port: 23334, Enabled: true,
-		Mode: domain.EntryModeSpecify,
+		Strategy: domain.StrategyRotate,
 		Failover: &domain.EntryFailover{
 			RankBy: domain.FailoverRankLatency, MinimizeReuse: true,
 		},
@@ -353,7 +353,7 @@ func TestPortPoolAutoAssignSpreadTwelveAccountsAcrossThreeExits(t *testing.T) {
 	}
 	counts := map[domain.NodeKey]int{}
 	for _, row := range rows {
-		if row.Target == nil || row.Target.Kind != domain.TargetKindNode {
+		if row.Target == nil {
 			t.Fatalf("account %s target = %+v", row.Username, row.Target)
 		}
 		counts[row.Target.NodeKey]++

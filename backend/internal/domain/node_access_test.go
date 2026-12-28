@@ -93,11 +93,6 @@ func TestSelectNodeAccessCandidateRecoversLandingWithSample(t *testing.T) {
 		t.Fatalf("chosen=%s ok=%v, want transit recovery", chosen.PathKey, ok)
 	}
 
-	// Explicit node-chain selection keeps its landing-health gate.
-	if _, ok := SelectNodeChainCandidate([]ChainCandidate{via, direct}, health, routes, down, "nk_l", NodeChainSelection{}, now, 50, 0); ok {
-		t.Fatalf("explicit node-chain selector must not recover a down landing")
-	}
-
 	// No fresh sample at all: nothing selectable.
 	if _, ok := SelectNodeAccessCandidate([]ChainCandidate{via, direct}, PathHealthIndex{}, routes, down, "nk_l", NodeChainSelection{}, now, 50, 0); ok {
 		t.Fatalf("landing down with no sample must not be selectable")

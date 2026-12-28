@@ -89,65 +89,19 @@ describe('NodeGlobe', () => {
     );
   });
 
-  it('restores a stored origin and offers chain routes when a chain contains the node', async () => {
+  it('restores a stored origin and offers only the direct route', async () => {
     localStorage.setItem('mpool_origin', JSON.stringify([10, 20]));
-    render(
-      <NodeGlobe
-        nodes={nodes}
-        entries={[
-          {
-            id: 1,
-            name: 'chain-port',
-            listen_host: '127.0.0.1',
-            port: 20001,
-            enabled: true,
-            mode: 'chain',
-            strategy: 'rotate',
-            filter: { countries: [], protocols: [], source_ids: [], tags: [] },
-            system_slot: '',
-            category_id: null,
-            chain_id: 1,
-            listener: { state: 'running', error: '', since: null },
-            revision: 'r1',
-            created_at: '2026-12-18T04:00:00Z',
-            updated_at: '2026-12-18T05:00:00Z',
-          },
-        ]}
-        chains={[
-          {
-            id: 1,
-            name: '链 A',
-            enabled: true,
-            hops: ['nk_tokyo', 'nk_japan'],
-            managed: false,
-            revision: 'c1',
-            health: {
-              state: 'healthy',
-              latency_ms: 80,
-              checked_at: '2026-12-18T05:00:00Z',
-              success_streak: 1,
-              fail_streak: 0,
-              last_error: '',
-              stale: false,
-              source: 'probe',
-              cooldown_until: null,
-            },
-          },
-        ]}
-      />,
-    );
+    render(<NodeGlobe nodes={nodes} />);
 
     expect(screen.getByLabelText('机器纬度和经度')).toHaveValue('10, 20');
     expect(screen.getByTestId('globe-note')).toHaveTextContent('机器起点已设置');
-    const routeSelect = screen.getByLabelText('选择链路');
-    expect(within(routeSelect).getByText('链式端口 20001 · 链 A')).toBeInTheDocument();
-    expect(within(routeSelect).getByText('直连')).toBeInTheDocument();
+    // Only the direct path exists now, so the route selector is not shown.
+    expect(screen.queryByLabelText('选择链路')).not.toBeInTheDocument();
 
     const user = userEvent.setup();
     await user.selectOptions(screen.getByLabelText('选择节点'), 'nk_japan');
-    expect(within(routeSelect).getByText('链式端口 20001 · 链 A')).toBeInTheDocument();
     expect(screen.getByTestId('globe-route')).toHaveTextContent(
-      '机器 → Tokyo 01 → Japan 02（估） · 原路返回',
+      '机器 → Japan 02（估） · 原路返回',
     );
   });
 });

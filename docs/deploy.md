@@ -88,7 +88,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/v1/status
 - 日志：`journalctl -u proxy-pool -f`（JSON 行）。
 - 修改监听地址/日志级别：编辑 `/etc/proxy-pool/poold.env` 或 `ExecStart` 覆盖（注意 `EnvironmentFile` 中同名变量优先于单元里未写死的默认）。
 - 只想对局域网开放控制面：`--listen 0.0.0.0:8080` + 防火墙白名单/反向代理鉴权，但务必保留 Bearer token 且不要暴露到公网。
-- 升级：备份数据目录 → 替换 `/usr/local/bin/poold` → `systemctl restart proxy-pool`。迁移在启动时自动执行，不支持回退旧二进制。
+- 升级：备份数据目录 → 替换 `/usr/local/bin/poold` → `systemctl restart proxy-pool`。迁移在启动时自动执行；回滚旧二进制必须同时恢复升级前的数据备份（旧版本读迁移后的库可能静默改变行为）。
 
 ---
 
@@ -215,7 +215,7 @@ CI 合并为单文件 `.github/workflows/ci.yml`（旧 `backend.yml`/`web.yml` �
 - 构建参数：`VERSION`（`v*` tag 时为 tag 名；否则为完整 commit sha）、`COMMIT`（`git rev-parse HEAD` 完整 40 位）、`DATE`（`git show -s --format=%cI HEAD`）、`SOURCE_URL`（`${{ github.server_url }}/${{ github.repository }}`）；平台 `linux/amd64`；`CACHE_FROM=type=gha,scope=image`，非 PR 才写 `CACHE_TO=type=gha,mode=max,scope=image`。冒烟与构建使用同一组参数。
 - 权限：顶层 `contents: read`；`image` job 额外需要 `packages: write` 才能推 GHCR。
 - **无自动部署**：CI 只产出镜像；上线需人工执行（设置 `PROXY_POOL_IMAGE` / `PROXY_POOL_TAG` 后 `docker compose pull proxy-pool && docker compose up -d proxy-pool`），默认 `proxy-pool:dev` 不适用于 pull。
-- 回滚：把 `PROXY_POOL_TAG` 改回上一个完整的 40 位 sha，再 `docker compose pull proxy-pool && docker compose up -d proxy-pool`。
+- 回滚：把 `PROXY_POOL_TAG` 改回上一个完整的 40 位 sha，再 `docker compose pull proxy-pool && docker compose up -d proxy-pool`。若跨过数据库迁移，必须同时恢复升级前的数据备份；只换回旧镜像不够。
 - 分支保护 required checks：当前仓库未启用 branch protection；若以后启用，required checks 应设为 `check-build-config`、`check-go`、`check-web`、`image`（按需加 `e2e`），旧 `backend`/`web` workflow 的检查名称已不存在。
 
 ---
@@ -296,7 +296,7 @@ systemd 单元 `TimeoutStopSec=30s`、compose `stop_grace_period: 30s`，均大�
 
 ## 8. Agent skill（proxy-pool-ops）
 
-仓库内 skill：`.dsh/skills/proxy-pool-ops/SKILL.md`，唯一实现是 `scripts/pp`（Python 3 标准库 CLI，只通过 HTTP API 读写节点、端口条目、链路与 Operation）。回归测试：`make check-skill`（`scripts/ci/test_skill_pp.py`）。
+仓库内 skill：`.dsh/skills/proxy-pool-ops/SKILL.md`，唯一实现是 `scripts/pp`（Python 3 标准库 CLI，只通过 HTTP API 读写节点、端口条目、分类与 Operation）。回归测试：`make check-skill`（`scripts/ci/test_skill_pp.py`）。
 
 配置（不要把真实 token 写进仓库、文档或命令历史）：
 
@@ -313,8 +313,8 @@ systemd 单元 `TimeoutStopSec=30s`、compose `stop_grace_period: 30s`，均大�
 .dsh/skills/proxy-pool-ops/scripts/install-quick-commands.sh --dir /custom/bin --uninstall
 ```
 
-默认安装到 `$HOME/.local/bin`；命令：`pp`、`pp-status`、`pp-nodes`、`pp-node`、`pp-node-probe`、`pp-node-profile`、`pp-chains`、`pp-chain`、`pp-chain-add`、`pp-chain-probe`、`pp-chain-candidates`、`pp-ports`、`pp-port`、`pp-port-add`、`pp-port-probe`、`pp-operation`。
+默认安装到 `$HOME/.local/bin`；命令：`pp`、`pp-status`、`pp-nodes`、`pp-node`、`pp-node-probe`、`pp-node-profile`、`pp-ports`、`pp-port`、`pp-port-add`、`pp-port-probe`、`pp-port-candidates`、`pp-categories`、`pp-operation`。
 
 退出码：`0` 成功；`2` 用法/参数错误；`3` 配置错误；`4` HTTP 401；`5` HTTP 404；`6` HTTP 409/412；`7` 其他 4xx；`8` 网络/DNS/TLS/超时/重定向/5xx 或响应非 JSON；`9` `--wait` 的 Operation 为 failed/canceled 或等待超时；`130` SIGINT。
 
-仓库外使用 / 挂载：把 `.dsh/skills/proxy-pool-ops` 目录软链或只读挂载到 bot 的 skills 目录（保持 `scripts/pp` 可执行）；URL/token 放在 bot 自身环境或仓库外的配置文件（`chmod 600`，可用 `PROXY_POOL_CONFIG` 指向仓库外文件）；快捷命令安装到仓库外目录并加入 `PATH`。`pp ports add` 与 `pp chains add` 是写操作，只在明确要求新增时执行，可先加 `--dry-run` 核对请求体；自动链（`--mode auto`）为 opt-in，创建前确认用户接受自动选路可能改变出口 IP。
+仓库外使用 / 挂载：把 `.dsh/skills/proxy-pool-ops` 目录软链或只读挂载到 bot 的 skills 目录（保持 `scripts/pp` 可执行）；URL/token 放在 bot 自身环境或仓库外的配置文件（`chmod 600`，可用 `PROXY_POOL_CONFIG` 指向仓库外文件）；快捷命令安装到仓库外目录并加入 `PATH`。`pp ports add` 是写操作，只在明确要求新增时执行，可先加 `--dry-run` 核对请求体；端口没有模式与链路选择。

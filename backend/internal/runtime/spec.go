@@ -95,27 +95,11 @@ func (m *Manager) BuildSpec(input app.EngineInput) (domain.EngineSpec, error) {
 		outbounds = append(outbounds, ob)
 	}
 
-	// Collect chains referenced by entries (chain mode) or account targets.
+	// Entries and accounts no longer reference chains explicitly; enabled
+	// managed node-access chains are still built so transparent node access
+	// keeps working.
 	refs := make(map[int64]struct{})
-	for _, e := range input.Policy.Entries {
-		if e.ChainID != nil && *e.ChainID > 0 {
-			refs[*e.ChainID] = struct{}{}
-		}
-	}
-	for _, a := range input.Policy.Accounts {
-		if a.Target != nil && a.Target.Kind == domain.TargetKindChain && a.Target.ChainID != nil && *a.Target.ChainID > 0 {
-			refs[*a.Target.ChainID] = struct{}{}
-		}
-	}
-	// Auto chains need their candidate outbounds in the engine even before an
-	// entry or specify account references them, otherwise the chain page cannot
-	// probe candidates right after creation.
 	for _, c := range input.Policy.Chains {
-		if c.Mode == domain.ChainModeAuto && c.Enabled {
-			refs[c.ID] = struct{}{}
-		}
-		// Managed node-access chains serve ordinary entries implicitly, so
-		// they always need their candidate outbounds in the engine.
 		if c.Mode == domain.ChainModeNode && c.Enabled && c.Managed {
 			refs[c.ID] = struct{}{}
 		}
@@ -132,68 +116,20 @@ func (m *Manager) BuildSpec(input app.EngineInput) (domain.EngineSpec, error) {
 		if !ok || !chain.Enabled {
 			continue
 		}
-		switch chain.Mode {
-		case domain.ChainModeAuto:
-			for _, cand := range chain.Candidates {
-				if !cand.Active || len(cand.Hops) == 0 || cand.Slot < 0 {
-					continue
-				}
-				if err := domain.ValidateChainHops(cand.Hops); err != nil {
-					continue
-				}
-				if hops, ok := candidateOutbounds(cid, cand, valid, resolverTag, globalTag, spec.DNS); ok {
-					recordCandidatePath(candidatePaths, hops, cand.PathKey)
-					outbounds = append(outbounds, hops...)
-				}
-			}
+		if chain.Mode != domain.ChainModeNode || chain.LandingNodeKey == "" {
 			continue
-		case domain.ChainModeNode:
-			if chain.LandingNodeKey == "" {
+		}
+		for _, cand := range chain.Candidates {
+			if !cand.Active || len(cand.Hops) == 0 || cand.Slot < 0 {
 				continue
 			}
-			for _, cand := range chain.Candidates {
-				if !cand.Active || len(cand.Hops) == 0 || cand.Slot < 0 {
-					continue
-				}
-				if err := domain.ValidateNodeChainCandidate(cid, chain.LandingNodeKey, cand.Hops); err != nil {
-					continue
-				}
-				if hops, ok := candidateOutbounds(cid, cand, valid, resolverTag, globalTag, spec.DNS); ok {
-					recordCandidatePath(candidatePaths, hops, cand.PathKey)
-					outbounds = append(outbounds, hops...)
-				}
+			if err := domain.ValidateNodeChainCandidate(cid, chain.LandingNodeKey, cand.Hops); err != nil {
+				continue
 			}
-			continue
-		}
-		if err := domain.ValidateChainHops(chain.Hops); err != nil {
-			continue
-		}
-		hops := make([]domain.OutboundSpec, 0, len(chain.Hops))
-		viable := true
-		for i, hopKey := range chain.Hops {
-			n, ok := valid[hopKey]
-			if !ok {
-				viable = false
-				break
+			if hops, ok := candidateOutbounds(cid, cand, valid, resolverTag, globalTag, spec.DNS); ok {
+				recordCandidatePath(candidatePaths, hops, cand.PathKey)
+				outbounds = append(outbounds, hops...)
 			}
-			detour := ""
-			if i > 0 {
-				detour = domain.ChainTag(cid, i-1)
-			}
-			tag := resolverTag[hopKey]
-			if tag == "" {
-				tag = globalTag
-			}
-			ob, ok := nodeOutbound(n, domain.ChainTag(cid, i), detour, spec.DNS, tag)
-			if !ok {
-				viable = false
-				break
-			}
-			hops = append(hops, ob)
-		}
-		if viable {
-			recordCandidatePath(candidatePaths, hops, domain.FixedChainPathIdentity(cid, chain.Hops))
-			outbounds = append(outbounds, hops...)
 		}
 	}
 
@@ -234,13 +170,13 @@ func candidateOutbounds(chainID int64, cand domain.ChainCandidate, valid map[dom
 		}
 		detour := ""
 		if i > 0 {
-			detour = domain.AutoChainTag(chainID, cand.Slot, i-1)
+			detour = domain.ChainCandidateTag(chainID, cand.Slot, i-1)
 		}
 		resolver := resolverTag[hopKey]
 		if resolver == "" {
 			resolver = globalTag
 		}
-		ob, ok := nodeOutbound(n, domain.AutoChainTag(chainID, cand.Slot, i), detour, dns, resolver)
+		ob, ok := nodeOutbound(n, domain.ChainCandidateTag(chainID, cand.Slot, i), detour, dns, resolver)
 		if !ok {
 			return nil, false
 		}

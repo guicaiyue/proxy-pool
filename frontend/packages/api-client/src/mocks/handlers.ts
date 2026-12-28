@@ -23,12 +23,6 @@ export const handlers = [
   mockHttp.get('/api/v1/nodes', ({ response }) =>
     response(200).json({ items: [], next_cursor: null }),
   ),
-  mockHttp.get('/api/v1/chains', ({ response }) =>
-    response(200).json({ items: [], next_cursor: null }),
-  ),
-  mockHttp.get('/api/v1/chains/{id}/candidates', ({ response }) =>
-    response(200).json({ items: [], next_cursor: null }),
-  ),
   mockHttp.get('/api/v1/entries/{id}/candidates', ({ params, response }) =>
     response(200).json({
       ...entryCandidatesFixture,

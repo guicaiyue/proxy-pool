@@ -179,6 +179,7 @@ func TestPushNodeChainPathHealthIncrementalSingleChain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pauseNodeAccessWake(a)
 
 	if err := a.Catalog.PushNodeChainPathHealth(ctx, chainA.ID); err != nil {
 		t.Fatalf("PushNodeChainPathHealth: %v", err)
@@ -254,6 +255,7 @@ func TestPushNodeChainPathHealthNoTransitionNoEvent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pauseNodeAccessWake(a)
 	if err := a.Catalog.PushNodeChainPathHealth(ctx, chain.ID); err != nil {
 		t.Fatalf("PushNodeChainPathHealth: %v", err)
 	}
@@ -290,6 +292,7 @@ func TestPushNodeChainPathHealthPublishFailureIgnored(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pauseNodeAccessWake(a)
 	if err := a.Catalog.PushNodeChainPathHealth(ctx, chain.ID); err != nil {
 		t.Fatalf("publish failure must be ignored, got %v", err)
 	}
@@ -328,6 +331,7 @@ func TestPushNodeChainPathHealthFallbackWithoutUpdater(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pauseNodeAccessWake(a)
 	if err := a.Catalog.PushNodeChainPathHealth(ctx, chainA.ID); err != nil {
 		t.Fatalf("PushNodeChainPathHealth fallback: %v", err)
 	}
@@ -370,6 +374,7 @@ func TestPushNodeChainPathHealthMissingChain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pauseNodeAccessWake(a)
 	err = a.Catalog.PushNodeChainPathHealth(context.Background(), 999)
 	if code, _ := CodeOf(err); code != CodeNotFound {
 		t.Fatalf("missing chain err = %v, want code %s", err, CodeNotFound)
@@ -406,6 +411,7 @@ func TestPushPathHealthFullRegression(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pauseNodeAccessWake(a)
 	// Full push keeps its existing semantics: one SetPathHealth with every
 	// chain's health and evaluation of every node chain.
 	if err := a.Catalog.PushPathHealth(ctx); err != nil {

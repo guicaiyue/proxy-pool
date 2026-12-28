@@ -217,19 +217,18 @@ func TestNodeChainCandidateScoreExport(t *testing.T) {
 		{Slot: 1, Hops: []NodeKey{"nk_a", "nk_land"}, PathKey: "pa", Health: hA},
 	}
 	ph := PathHealthIndex{"pb": hB, "pa": hA}
-	chosen, ok := SelectNodeChainCandidate(cands, ph, routes, health, "nk_land", NodeChainSelection{}, time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC), 0, 0)
+	chosen, ok := SelectNodeAccessCandidate(cands, ph, routes, health, "nk_land", NodeChainSelection{}, time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC), 0, 0)
 	if !ok || chosen.PathKey != "pa" {
 		t.Fatalf("selection = %+v ok=%v, want pa (consistent with score export)", chosen, ok)
 	}
 }
 
 // TestNodeChainCandidateSampleTTLFollowsSchedule pins the sample-validity rule
-// to the actual tier probe cadence: T1 180s, T2 900s, explicit T3 2700s and a
-// managed T3 landing scheduled at T2 900s. The global probe interval setting
-// no longer changes this window.
+// to the actual tier probe cadence for managed node-access chains: T1 180s,
+// T2 900s and a managed T3 landing scheduled at T2 900s. The global probe
+// interval setting no longer changes this window.
 func TestNodeChainCandidateSampleTTLFollowsSchedule(t *testing.T) {
 	managed := Chain{Mode: ChainModeNode, Managed: true}
-	explicit := Chain{Mode: ChainModeNode}
 	cases := []struct {
 		name       string
 		chain      Chain
@@ -237,13 +236,10 @@ func TestNodeChainCandidateSampleTTLFollowsSchedule(t *testing.T) {
 		wantTier   NodeTier
 		wantWindow time.Duration
 	}{
-		{"explicit T1", explicit, NodeTierHigh, NodeTierHigh, 180 * time.Second},
-		{"explicit T2", explicit, NodeTierNormal, NodeTierNormal, 900 * time.Second},
-		{"explicit T3", explicit, NodeTierBad, NodeTierBad, 2700 * time.Second},
 		{"managed T1", managed, NodeTierHigh, NodeTierHigh, 180 * time.Second},
 		{"managed T2", managed, NodeTierNormal, NodeTierNormal, 900 * time.Second},
 		{"managed T3 scheduled T2", managed, NodeTierBad, NodeTierNormal, 900 * time.Second},
-		{"unknown tier falls back T2", explicit, NodeTier(0), NodeTierNormal, 900 * time.Second},
+		{"unknown tier falls back T2", managed, NodeTier(0), NodeTierNormal, 900 * time.Second},
 	}
 	for _, tc := range cases {
 		if got := NodeChainCandidateSampleTTL(tc.chain, tc.tier); got != tc.wantWindow {
@@ -269,8 +265,5 @@ func TestNodeChainOutboundCostReservesMaxHops(t *testing.T) {
 	}
 	if got := NodeChainOutboundCost(Chain{Mode: ChainModeNode, MaxHops: 2, CandidateLimit: 4}); got != 8 {
 		t.Fatalf("managed cost = %d, want 8", got)
-	}
-	if got := NodeChainOutboundCost(Chain{Mode: ChainModeFixed, MaxHops: 4, CandidateLimit: 16}); got != 0 {
-		t.Fatalf("fixed chain cost = %d, want 0", got)
 	}
 }

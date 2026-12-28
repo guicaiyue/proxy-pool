@@ -6,7 +6,6 @@ import {
   PORT_QUERY_KEYS,
   apiErrorMessage,
   categoriesQueryOptions,
-  chainsQueryOptions,
   createEntry,
   isPreconditionFailure,
   patchEntry,
@@ -17,21 +16,17 @@ import {
   type EntryCreate,
   type EntryFilter,
   type EntryFailover,
-  type EntryMode,
   type EntryPatch,
   type EntryStrategy,
   type FailoverRank,
   type RequiredService,
 } from './api';
 import {
-  ENTRY_MODE_HINTS,
-  ENTRY_MODE_OPTIONS,
+  ENTRY_BEHAVIOR_HINT,
   FAILOVER_RANK_OPTIONS,
   REQUIRED_SERVICE_LABELS,
   REQUIRED_SERVICE_OPTIONS,
   STRATEGY_OPTIONS,
-  chainOptionLabel,
-  groupChainsByMode,
 } from './labels';
 import { useEscapeKey } from './useEscapeKey';
 
@@ -44,9 +39,7 @@ interface EntryFormValues {
   listen_host: string;
   port: string;
   enabled: boolean;
-  mode: EntryMode;
   strategy: EntryStrategy;
-  chain_id: string;
   category_id: string;
   countries: string;
   exclude_countries: string;
@@ -61,8 +54,6 @@ interface EntryFormValues {
   failover_rank_by: FailoverRank;
   failover_minimize_reuse: boolean;
   failover_country_order: string;
-  /** True for a seeded system entry: failover never applies to those. */
-  system_entry: boolean;
 }
 
 type IPFamily = 'v4' | 'v6';
@@ -111,18 +102,8 @@ function isValidLatencyLimit(value: string): boolean {
   );
 }
 
-/**
- * The one mode rule: only these modes display, validate and send the filter.
- * Custom specify entries use the same filter to define their landing pool.
- */
-function usesFilter(mode: EntryMode): boolean {
-  return mode === 'random' || mode === 'sticky' || mode === 'specify';
-}
-
-// The form keeps every filter draft, including drafts hidden by the current
-// mode. Base constraints therefore keep the filter fields loose; the filter
-// sub-schema is the only place that rejects them, and only while the mode uses
-// the filter.
+// Base constraints keep the filter fields loose; the filter sub-schema is the
+// only place that rejects them.
 const entryFormBaseSchema = z.object({
   name: z.string().trim().min(1, '请输入条目名称'),
   listen_host: z.string().trim().min(1, '请输入监听地址'),
@@ -135,9 +116,7 @@ const entryFormBaseSchema = z.object({
       return Number.isInteger(port) && port >= 1 && port <= 65535;
     }, '端口必须是 1–65535 的整数'),
   enabled: z.boolean(),
-  mode: z.enum(['random', 'sticky', 'specify', 'chain']),
   strategy: z.enum(['rotate', 'random', 'least_conn']),
-  chain_id: z.string(),
   category_id: z.string(),
   countries: z.string(),
   exclude_countries: z.string(),
@@ -152,7 +131,6 @@ const entryFormBaseSchema = z.object({
   failover_rank_by: z.enum(['latency', 'country', 'quality']),
   failover_minimize_reuse: z.boolean(),
   failover_country_order: z.string(),
-  system_entry: z.boolean(),
 });
 
 const filterDraftSchema = entryFormBaseSchema
@@ -234,16 +212,6 @@ const filterDraftSchema = entryFormBaseSchema
   });
 
 const entryFormSchema = entryFormBaseSchema.superRefine((value, ctx) => {
-  // Chain selection is required on its own terms, so it is checked before the
-  // filter gate below can skip the rest of the validation.
-  if (value.mode === 'chain' && !value.chain_id) {
-    ctx.addIssue({
-      code: 'custom',
-      path: ['chain_id'],
-      message: 'chain 模式必须选择一条链路',
-    });
-  }
-  if (!usesFilter(value.mode)) return;
   const filter = filterDraftSchema.safeParse(value);
   if (!filter.success) {
     for (const issue of filter.error.issues) {
@@ -254,7 +222,7 @@ const entryFormSchema = entryFormBaseSchema.superRefine((value, ctx) => {
       });
     }
   }
-  if (value.mode === 'specify' && !value.system_entry && value.failover_enabled) {
+  if (value.failover_enabled) {
     const allowed = csvTokens(value.countries).map((code) => code.toUpperCase());
     const excluded = csvTokens(value.exclude_countries).map((code) =>
       code.toUpperCase(),
@@ -289,24 +257,13 @@ const entryFormSchema = entryFormBaseSchema.superRefine((value, ctx) => {
   }
 });
 
-export interface EntryFormPreset {
-  mode: EntryMode;
-  chainId?: string;
-  intent?: string;
-}
-
-function entryToFormValues(entry: Entry | null, preset?: EntryFormPreset): EntryFormValues {
+function entryToFormValues(entry: Entry | null): EntryFormValues {
   return {
     name: entry?.name ?? '',
     listen_host: entry?.listen_host ?? '127.0.0.1',
     port: entry ? String(entry.port) : '',
     enabled: entry?.enabled ?? true,
-    mode: entry?.mode ?? preset?.mode ?? 'random',
     strategy: entry?.strategy ?? 'rotate',
-    chain_id:
-      entry?.chain_id != null
-        ? String(entry.chain_id)
-        : (preset?.chainId ?? ''),
     category_id:
       entry?.category_id != null ? String(entry.category_id) : '',
     countries: entry?.filter.countries.join(', ') ?? '',
@@ -326,7 +283,6 @@ function entryToFormValues(entry: Entry | null, preset?: EntryFormPreset): Entry
     failover_rank_by: entry?.failover?.rank_by ?? 'latency',
     failover_minimize_reuse: entry?.failover?.minimize_reuse ?? false,
     failover_country_order: (entry?.failover?.country_order ?? []).join(', '),
-    system_entry: Boolean(entry?.system_slot),
   };
 }
 
@@ -360,33 +316,17 @@ function buildFailover(values: EntryFormValues): EntryFailover {
   };
 }
 
-/**
- * Failover only applies to a custom (non-system) specify entry. System slots
- * are seeded and never carry the policy; the server rejects it there too.
- */
-function failoverApplies(values: EntryFormValues): boolean {
-  return values.mode === 'specify' && !values.system_entry;
-}
-
 function buildCreate(values: EntryFormValues): EntryCreate {
   const payload: EntryCreate = {
     name: values.name.trim(),
     listen_host: values.listen_host.trim(),
     port: Number(values.port),
     enabled: values.enabled,
-    mode: values.mode,
+    strategy: values.strategy,
+    filter: buildFilter(values),
     category_id: values.category_id ? Number(values.category_id) : null,
   };
-  if (values.mode === 'random') {
-    payload.strategy = values.strategy;
-  }
-  if (usesFilter(values.mode)) {
-    payload.filter = buildFilter(values);
-  }
-  if (values.mode === 'chain') {
-    payload.chain_id = Number(values.chain_id);
-  }
-  if (failoverApplies(values) && values.failover_enabled) {
+  if (values.failover_enabled) {
     payload.failover = buildFailover(values);
   }
   return payload;
@@ -398,17 +338,15 @@ function buildPatch(values: EntryFormValues, entry: Entry): EntryPatch {
     listen_host: values.listen_host.trim(),
     port: Number(values.port),
     enabled: values.enabled,
-    mode: values.mode,
-    strategy: values.mode === 'random' ? values.strategy : entry.strategy,
-    filter: usesFilter(values.mode) ? buildFilter(values) : entry.filter,
-    chain_id: values.mode === 'chain' ? Number(values.chain_id) : null,
+    strategy: values.strategy,
+    filter: buildFilter(values),
     category_id: values.category_id ? Number(values.category_id) : null,
   };
-  if (failoverApplies(values) && values.failover_enabled) {
+  if (values.failover_enabled) {
     patch.failover = buildFailover(values);
   } else if (entry.failover != null) {
     // Omitted keeps the stored policy; an explicit null disables it. This
-    // covers unchecking the box and switching away from specify.
+    // covers unchecking the box.
     patch.failover = null;
   }
   return patch;
@@ -417,8 +355,6 @@ function buildPatch(values: EntryFormValues, entry: Entry): EntryPatch {
 export interface EntryFormDialogProps {
   /** null = create; entry = edit that exact revision. */
   entry: Entry | null;
-  /** Quick-create prefill from a chain row (`/ports?mode=chain&chain_id=...`). */
-  preset?: EntryFormPreset;
   onClose: () => void;
   onSaved: (message: string) => void;
   onConflict: () => void;
@@ -426,7 +362,6 @@ export interface EntryFormDialogProps {
 
 export function EntryFormDialog({
   entry,
-  preset,
   onClose,
   onSaved,
   onConflict,
@@ -435,13 +370,12 @@ export function EntryFormDialog({
   const idPrefix = useId();
   const titleId = `${idPrefix}-title`;
   const [values, setValues] = useState<EntryFormValues>(() =>
-    entryToFormValues(entry, preset),
+    entryToFormValues(entry),
   );
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [serverError, setServerError] = useState<string | null>(null);
   const [conflict, setConflict] = useState(false);
 
-  const chainsQuery = useQuery(chainsQueryOptions);
   const zonesQuery = useQuery(zonesQueryOptions);
   const categoriesQuery = useQuery(categoriesQueryOptions);
 
@@ -468,8 +402,6 @@ export function EntryFormDialog({
 
   const saving = saveMutation.isPending;
   const title = entry ? '编辑条目' : '新建条目';
-  const chains = chainsQuery.data ?? [];
-  const chainGroups = groupChainsByMode(chains);
   const zones = zonesQuery.data ?? [];
   const categories: EntryCategory[] = categoriesQuery.data ?? [];
   // The system category owns its port: the server refuses to move the entry
@@ -546,8 +478,6 @@ export function EntryFormDialog({
     saveMutation.mutate(parsed.data as EntryFormValues);
   }
 
-  const showFilter = usesFilter(values.mode);
-  const showFailover = failoverApplies(values);
   // A persisted tier this build does not know is still rendered as its own
   // checkbox, so the validation error below has a way out: the draft can be
   // corrected instead of the entry becoming unsavable.
@@ -749,129 +679,38 @@ export function EntryFormDialog({
           </fieldset>
 
           <fieldset className="space-y-3 rounded-md border border-border p-4">
-            <legend className="px-1 text-sm font-semibold">运行模式</legend>
+            <legend className="px-1 text-sm font-semibold">运行策略</legend>
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
-                <label htmlFor={`${idPrefix}-mode`} className={LABEL_CLASS}>
-                  模式
+                <label htmlFor={`${idPrefix}-strategy`} className={LABEL_CLASS}>
+                  策略
                 </label>
                 <select
-                  id={`${idPrefix}-mode`}
-                  name="mode"
-                  value={values.mode}
+                  id={`${idPrefix}-strategy`}
+                  name="strategy"
+                  value={values.strategy}
                   onChange={(event) =>
-                    update('mode', event.target.value as EntryMode)
+                    update('strategy', event.target.value as EntryStrategy)
                   }
                   className={`${INPUT_CLASS} mt-1`}
                 >
-                  {ENTRY_MODE_OPTIONS.map((option) => (
+                  {STRATEGY_OPTIONS.map((option) => (
                     <option key={option.value} value={option.value}>
-                      {option.value} — {option.label}
+                      {option.label}
                     </option>
                   ))}
                 </select>
               </div>
-              {values.mode === 'random' ? (
-                <div>
-                  <label
-                    htmlFor={`${idPrefix}-strategy`}
-                    className={LABEL_CLASS}
-                  >
-                    策略
-                  </label>
-                  <select
-                    id={`${idPrefix}-strategy`}
-                    name="strategy"
-                    value={values.strategy}
-                    onChange={(event) =>
-                      update('strategy', event.target.value as EntryStrategy)
-                    }
-                    className={`${INPUT_CLASS} mt-1`}
-                  >
-                    {STRATEGY_OPTIONS.map((option) => (
-                      <option key={option.value} value={option.value}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              ) : null}
-              {values.mode === 'chain' ? (
-                <div>
-                  <label htmlFor={`${idPrefix}-chain`} className={LABEL_CLASS}>
-                    链路
-                  </label>
-                  <select
-                    id={`${idPrefix}-chain`}
-                    name="chain_id"
-                    value={values.chain_id}
-                    onChange={(event) =>
-                      update('chain_id', event.target.value)
-                    }
-                    aria-invalid={fieldErrors.chain_id ? true : undefined}
-                    aria-describedby={
-                      fieldErrors.chain_id
-                        ? `${idPrefix}-chain-error`
-                        : undefined
-                    }
-                    className={`${INPUT_CLASS} mt-1`}
-                    disabled={chainsQuery.isPending}
-                  >
-                    <option value="">
-                      {chainsQuery.isPending ? '加载中…' : '请选择链路'}
-                    </option>
-                    {chainGroups.map((group) => (
-                      <optgroup key={group.mode} label={group.label}>
-                        {group.chains.map((chain) => (
-                          <option key={chain.id} value={String(chain.id)}>
-                            {chainOptionLabel(chain)}
-                          </option>
-                        ))}
-                      </optgroup>
-                    ))}
-                  </select>
-                  {fieldErrors.chain_id ? (
-                    <p
-                      id={`${idPrefix}-chain-error`}
-                      className="mt-1 text-xs text-danger"
-                    >
-                      {fieldErrors.chain_id}
-                    </p>
-                  ) : null}
-                  {chainsQuery.isError ? (
-                    <p className="mt-1 text-xs text-danger">
-                      链路列表加载失败：{apiErrorMessage(chainsQuery.error)}
-                    </p>
-                  ) : null}
-                  {chainsQuery.isSuccess && chains.length === 0 ? (
-                    <p className="mt-1 text-xs text-text-muted">
-                      暂无可选链路，请先创建链路。
-                    </p>
-                  ) : null}
-                  {preset?.mode === 'chain' && preset.chainId ? (
-                    <p role="status" className="mt-1 text-xs text-info">
-                      已从链路快捷流程预填链路 #{preset.chainId}
-                      {preset.intent === 'fastest'
-                        ? '（整路径自动 · 最快代理）'
-                        : preset.intent === 'landing'
-                          ? '（节点链路优化 · 落地固定）'
-                          : ''}
-                      ，请补充名称与端口；条目默认可匿名使用。
-                    </p>
-                  ) : null}
-                </div>
-              ) : null}
             </div>
             <p className="text-xs text-text-muted">
-              {ENTRY_MODE_HINTS[values.mode]}
+              {ENTRY_BEHAVIOR_HINT}
             </p>
           </fieldset>
 
-          {showFilter ? (
-            <fieldset className="space-y-3 rounded-md border border-border p-4">
+          <fieldset className="space-y-3 rounded-md border border-border p-4">
               <legend className="px-1 text-sm font-semibold">候选过滤</legend>
               <p className="text-xs text-text-muted">
-                留空表示不过滤；多个值用逗号分隔。specify 模式下这些条件同样决定合格落地池与自动换绑候选。
+                留空表示不过滤；多个值用逗号分隔。这些条件定义端口的合格节点池，也是自动挑选与自动换绑的候选来源。
               </p>
               <div className="grid gap-3 sm:grid-cols-2">
                 <div>
@@ -1187,10 +1026,8 @@ export function EntryFormDialog({
                 </p>
               ) : null}
             </fieldset>
-          ) : null}
 
-          {showFailover ? (
-            <fieldset className="space-y-3 rounded-md border border-border p-4">
+          <fieldset className="space-y-3 rounded-md border border-border p-4">
               <legend className="px-1 text-sm font-semibold">自动换绑</legend>
               <label className="flex items-center gap-2 text-sm">
                 <input
@@ -1204,7 +1041,7 @@ export function EntryFormDialog({
                 账号异常自动换绑
               </label>
               <p className="text-xs text-text-muted">
-                新绑定/替补需 ≤ max_latency_ms；已绑定延迟 ≥ 2× 阈值才换绑；未设置延迟门槛时不因延迟换绑；未启用时旧 specify 账号严格固定。
+                只作用于指定了节点的账号；未指定节点的账号按用户名固定，不需要换绑。新绑定/替补需 ≤ max_latency_ms；已绑定延迟 ≥ 2× 阈值才换绑；未设置延迟门槛时不因延迟换绑。
               </p>
               {values.failover_enabled ? (
                 <>
@@ -1307,11 +1144,10 @@ export function EntryFormDialog({
                 </>
               ) : (
                 <p className="text-xs text-text-muted">
-                  当前未启用：specify 账号严格固定；开启后可在此设置排序与分散策略。
+                  当前未启用：指定了节点的账号严格固定；开启后可在此设置排序与分散策略。
                 </p>
               )}
             </fieldset>
-          ) : null}
 
           {serverError ? (
             <div className="space-y-1">

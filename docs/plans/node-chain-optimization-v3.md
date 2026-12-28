@@ -1,5 +1,7 @@
 # 节点链路优化 v3：节点 sweep 降耗与观测收敛
 
+> 已被 [entry-mode-removal.md](entry-mode-removal.md) 取代（用户链路部分）：显式 `node` 链与 `/chains*` 接口已删除，只保留系统维护的 managed node 链；本文为历史记录。
+
 日期：2026-12-19  
 状态：Phase A + Phase B 已实现（Phase B 带完整超时兜底）  
 前置：`docs/plans/node-chain-optimization-v2.md`、`docs/plans/node-chain-loadtest.md`

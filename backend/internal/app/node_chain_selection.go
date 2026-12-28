@@ -109,8 +109,8 @@ func nodeChainSwitchedEventData(tr NodeChainSelectionTransition) map[string]any 
 		"chain_id":         tr.ChainID,
 		"managed":          tr.Managed,
 		"landing_node_key": string(tr.LandingNodeKey),
-		"old_hops":         autoChainHopsForEvent(tr.OldHops),
-		"new_hops":         autoChainHopsForEvent(tr.NewHops),
+		"old_hops":         nodeChainHopsForEvent(tr.OldHops),
+		"new_hops":         nodeChainHopsForEvent(tr.NewHops),
 		"old_prefix":       nodeChainPrefixForEvent(tr.OldHops),
 		"new_prefix":       nodeChainPrefixForEvent(tr.NewHops),
 		"old_path_key":     tr.OldPathKey,
@@ -130,5 +130,5 @@ func nodeChainPrefixForEvent(hops []domain.NodeKey) []string {
 	if len(hops) <= 1 {
 		return []string{}
 	}
-	return autoChainHopsForEvent(hops[:len(hops)-1])
+	return nodeChainHopsForEvent(hops[:len(hops)-1])
 }

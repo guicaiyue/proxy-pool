@@ -53,7 +53,7 @@ func TestPortPoolPublishFailureKeepsOldTargetBlockedUntilRecovery(t *testing.T) 
 	st, entry := portPoolPublishFixture(t)
 	acc, err := st.CreateAccount(ctx, domain.Account{
 		EntryID: entry.ID, Username: "alice", Enabled: true,
-		Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_old"},
+		Target: &domain.AccountTarget{NodeKey: "nk_old"},
 	}, "pw-alice")
 	if err != nil {
 		t.Fatalf("CreateAccount(alice): %v", err)
@@ -200,7 +200,7 @@ func portPoolPublishFixture(t *testing.T) (*store.Store, domain.Entry) {
 	}
 	entry, err := st.CreateEntry(ctx, domain.Entry{
 		Name: "port-pool-guard", ListenHost: "127.0.0.1", Port: 23333, Enabled: true,
-		Mode: domain.EntryModeSpecify,
+		Strategy: domain.StrategyRotate,
 		Failover: &domain.EntryFailover{
 			RankBy: domain.FailoverRankLatency, MinimizeReuse: true,
 		},

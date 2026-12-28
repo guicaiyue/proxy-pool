@@ -26,11 +26,11 @@ func TestNodeAccessExplorePriorityClasses(t *testing.T) {
 		{Key: "nk_bg", Name: "background", Protocol: "vless", Server: "bg.example", Port: 443, Country: "US", SourceIDs: []int64{1}},
 	}
 	store.entries = []domain.Entry{
-		{ID: 1, Name: "pinned", Enabled: true, Mode: domain.EntryModeSpecify, Filter: domain.Filter{Tags: []string{"pinned"}}},
-		{ID: 2, Name: "jp-limit", Enabled: true, Mode: domain.EntryModeRandom, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100)}},
+		{ID: 1, Name: "pinned", Enabled: true, Filter: domain.Filter{Tags: []string{"pinned"}}},
+		{ID: 2, Name: "jp-limit", Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100)}},
 	}
 	store.accounts[1] = []domain.Account{
-		{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_pin"}},
+		{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_pin"}},
 	}
 	health := func(ms int64) domain.Health {
 		return domain.Health{State: domain.HealthHealthy, LatencyMS: &ms}
@@ -82,9 +82,9 @@ func TestNodeAccessCapRotationKeepsPinnedBinding(t *testing.T) {
 		lat := int64(100)
 		store.health[key] = domain.Health{State: domain.HealthHealthy, LatencyMS: &lat}
 	}
-	store.entries = []domain.Entry{{ID: 1, Name: "pinned", Enabled: true, Mode: domain.EntryModeSpecify}}
+	store.entries = []domain.Entry{{ID: 1, Name: "pinned", Enabled: true}}
 	store.accounts[1] = []domain.Account{
-		{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_000"}},
+		{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_000"}},
 	}
 	engine := &nodeAccessDemandEngine{fakeEngine: &fakeEngine{}}
 	a, clock := newNodeProbeApp(t, store, newNodeFakeProber(), engine)
@@ -146,7 +146,7 @@ func TestNodeAccessCapRotationKeepsPinnedBinding(t *testing.T) {
 	if !foundPinned {
 		t.Fatalf("pinned managed chain %d was removed by cap rotation", pinnedChainID)
 	}
-	if got := store.entries[0]; got.ID != 1 || got.Mode != domain.EntryModeSpecify {
+	if got := store.entries[0]; got.ID != 1 || !got.Enabled {
 		t.Fatalf("pinned entry changed during rotation: %+v", got)
 	}
 	if acc := store.accounts[1][0]; acc.Target == nil || acc.Target.NodeKey != "nk_000" {
@@ -154,11 +154,11 @@ func TestNodeAccessCapRotationKeepsPinnedBinding(t *testing.T) {
 	}
 }
 
-// TestNodeAccessBudgetExhaustionAndRelease: with the shared outbound budget
-// nearly exhausted by explicit chains, only part of the eligible landings can
-// get a managed chain; the waiting ones report budget_exhausted and take the
-// slots as soon as a reference frees budget.
-func TestNodeAccessBudgetExhaustionAndRelease(t *testing.T) {
+// TestNodeAccessExplicitChainsNoLongerConsumeBudget pins the new model: an
+// explicit node chain is no longer referenced by an entry or account, so it no
+// longer reserves shared budget and every eligible landing gets its managed
+// chain; releasing an explicit chain therefore changes nothing.
+func TestNodeAccessExplicitChainsNoLongerConsumeBudget(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	store.configs = []domain.NodeConfig{
@@ -174,23 +174,18 @@ func TestNodeAccessBudgetExhaustionAndRelease(t *testing.T) {
 		lat := int64(100)
 		store.health[key] = domain.Health{State: domain.HealthHealthy, LatencyMS: &lat}
 	}
-	// 63 explicit chains of cost 64 (16 candidates x 4 hops) consume 4032 of
-	// the 4096 shared budget, leaving room for exactly eight managed chains
-	// (cost 8 each).
+	// 63 explicit chains of cost 64 (16 candidates x 4 hops) would have
+	// consumed 4032 of the 4096 shared budget when entries could reference
+	// them; they are unreferenced now and reserve nothing.
 	const explicitRefs = 63
 	for i := 0; i < explicitRefs; i++ {
-		chain, err := store.CreateChain(ctx, domain.Chain{
+		_, err := store.CreateChain(ctx, domain.Chain{
 			Name: fmt.Sprintf("explicit-%02d", i), Enabled: true, Mode: domain.ChainModeNode,
 			LandingNodeKey: "nk_exp", MinHops: 1, MaxHops: 4, CandidateLimit: 16,
 		})
 		if err != nil {
 			t.Fatalf("CreateChain %d: %v", i, err)
 		}
-		id := chain.ID
-		store.entries = append(store.entries, domain.Entry{
-			ID: int64(i + 1), Name: fmt.Sprintf("port-%02d", i), Port: 20000 + i,
-			Enabled: true, Mode: domain.EntryModeChain, ChainID: &id,
-		})
 	}
 	a, _ := newNodeProbeApp(t, store, newNodeFakeProber(), &fakeEngine{})
 
@@ -198,38 +193,40 @@ func TestNodeAccessBudgetExhaustionAndRelease(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first Reconcile: %v", err)
 	}
-	if first.Eligible != landings || first.Managed != 8 || len(first.Created) != 8 {
-		t.Fatalf("first reconcile = %+v, want 10 eligible, 8 managed", first)
+	if first.Eligible != landings || first.Managed != landings || len(first.Created) != landings {
+		t.Fatalf("first reconcile = %+v, want %d eligible and managed", first, landings)
 	}
-	if !nodeAccessKeySetEqual(first.Created, "nk_000", "nk_001", "nk_002", "nk_003", "nk_004", "nk_005", "nk_006", "nk_007") {
-		t.Fatalf("first created = %v, want first eight background landings by key", first.Created)
+	if !nodeAccessKeySetEqual(first.Created, "nk_000", "nk_001", "nk_002", "nk_003", "nk_004", "nk_005", "nk_006", "nk_007", "nk_008", "nk_009") {
+		t.Fatalf("first created = %v, want every background landing by key", first.Created)
 	}
-	if !nodeAccessKeySetEqual(first.OverBudget, "nk_008", "nk_009") {
-		t.Fatalf("first over_budget = %v, want nk_008 and nk_009", first.OverBudget)
+	if len(first.OverBudget) != 0 {
+		t.Fatalf("first over_budget = %v, want none: explicit chains reserve no budget", first.OverBudget)
 	}
 	view, err := a.NodeAccess.View(ctx, "nk_008")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view.Managed || view.ReasonCode != NodeAccessReasonBudgetExhausted || view.WaitingReason != NodeAccessWaitBudget {
-		t.Fatalf("nk_008 waiting view = %+v, want budget_exhausted/budget without chain", view)
+	if !view.Managed || view.WaitingReason == NodeAccessWaitBudget {
+		t.Fatalf("nk_008 view = %+v, want managed chain and no budget wait", view)
 	}
-	if view.QueuedCount != 2 || view.LastAttemptAt != nil {
-		t.Fatalf("nk_008 queued=%d last_attempt=%v, want queued 2 and no attempt yet", view.QueuedCount, view.LastAttemptAt)
+	if view.LastAttemptAt == nil {
+		t.Fatal("nk_008 created chain has no last_attempt_at")
 	}
 
-	// Release one explicit reference: the shared budget frees 64, so the two
-	// waiting landings fit and are created in the next pass.
-	store.entries = store.entries[:len(store.entries)-1]
+	// Releasing one explicit chain reserves no budget either way, so the next
+	// pass creates nothing and reports no over-budget landing.
+	for i := range store.chains {
+		if !store.chains[i].Managed {
+			store.chains = append(store.chains[:i], store.chains[i+1:]...)
+			break
+		}
+	}
 	second, err := a.NodeAccess.Reconcile(ctx)
 	if err != nil {
 		t.Fatalf("second Reconcile: %v", err)
 	}
-	if second.Managed != landings || len(second.OverBudget) != 0 {
-		t.Fatalf("second reconcile = %+v, want all %d landings managed and no over_budget", second, landings)
-	}
-	if !nodeAccessKeySetEqual(second.Created, "nk_008", "nk_009") {
-		t.Fatalf("second created = %v, want released landings nk_008/nk_009", second.Created)
+	if second.Managed != landings || len(second.OverBudget) != 0 || len(second.Created) != 0 {
+		t.Fatalf("second reconcile = %+v, want all %d landings already managed and nothing created", second, landings)
 	}
 	view, err = a.NodeAccess.View(ctx, "nk_008")
 	if err != nil {
@@ -237,9 +234,6 @@ func TestNodeAccessBudgetExhaustionAndRelease(t *testing.T) {
 	}
 	if !view.Managed || view.WaitingReason == NodeAccessWaitBudget {
 		t.Fatalf("nk_008 after release = %+v, want managed chain and no budget wait", view)
-	}
-	if view.LastAttemptAt == nil {
-		t.Fatal("nk_008 created chain has no last_attempt_at")
 	}
 }
 
@@ -428,9 +422,9 @@ func TestNodeAccessPinnedAndBoostPreemptDwell(t *testing.T) {
 
 	t.Run("pinned", func(t *testing.T) {
 		store, _, a, _ := newFixture(t)
-		store.entries = []domain.Entry{{ID: 1, Name: "pinned", Enabled: true, Mode: domain.EntryModeSpecify}}
+		store.entries = []domain.Entry{{ID: 1, Name: "pinned", Enabled: true}}
 		store.accounts[1] = []domain.Account{
-			{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_065"}},
+			{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_065"}},
 		}
 		// No clock advance: every existing chain is still inside its dwell.
 		res, err := a.NodeAccess.Reconcile(ctx)
@@ -489,8 +483,8 @@ func TestEntryCandidatesCountsPathTypesAndNegativeAdmission(t *testing.T) {
 		Key: "nk_p", Name: "pending", Protocol: "vless", Server: "p.example", Port: 443, Country: "JP", SourceIDs: []int64{1},
 	})
 	store.entries = []domain.Entry{
-		{ID: 1, Name: "jp", Enabled: true, Mode: domain.EntryModeRandom, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100)}},
-		{ID: 2, Name: "jp-service", Enabled: true, Mode: domain.EntryModeRandom, Filter: domain.Filter{
+		{ID: 1, Name: "jp", Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100)}},
+		{ID: 2, Name: "jp-service", Enabled: true, Filter: domain.Filter{
 			Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"openai"},
 		}},
 	}
@@ -648,6 +642,7 @@ func TestPushNodeChainPathHealthManagedPublishesMeasuredEvent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pauseFailoverWake(a)
 	// The event assertions are about the synchronous push path; the wake is
 	// exercised by TestNodeAccessMeasureNowAndWake above, so keep this test
 	// deterministic.

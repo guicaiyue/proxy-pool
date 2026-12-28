@@ -13,7 +13,6 @@ import { Route as AuthRouteImport } from './routes/_auth'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as AuthIndexRouteImport } from './routes/_auth.index'
 import { Route as AuthApiRouteImport } from './routes/_auth.api'
-import { Route as AuthChainsRouteImport } from './routes/_auth.chains'
 import { Route as AuthDiagnosticsRouteImport } from './routes/_auth.diagnostics'
 import { Route as AuthEventsRouteImport } from './routes/_auth.events'
 import { Route as AuthLogsRouteImport } from './routes/_auth.logs'
@@ -42,11 +41,6 @@ const AuthIndexRoute = AuthIndexRouteImport.update({
 const AuthApiRoute = AuthApiRouteImport.update({
   id: '/api',
   path: '/api',
-  getParentRoute: () => AuthRoute,
-} as any)
-const AuthChainsRoute = AuthChainsRouteImport.update({
-  id: '/chains',
-  path: '/chains',
   getParentRoute: () => AuthRoute,
 } as any)
 const AuthDiagnosticsRoute = AuthDiagnosticsRouteImport.update({
@@ -104,7 +98,6 @@ export interface FileRoutesByFullPath {
   '/': typeof AuthIndexRoute
   '/login': typeof LoginRoute
   '/api': typeof AuthApiRoute
-  '/chains': typeof AuthChainsRoute
   '/diagnostics': typeof AuthDiagnosticsRoute
   '/events': typeof AuthEventsRoute
   '/logs': typeof AuthLogsRoute
@@ -119,7 +112,6 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/login': typeof LoginRoute
   '/api': typeof AuthApiRoute
-  '/chains': typeof AuthChainsRoute
   '/diagnostics': typeof AuthDiagnosticsRoute
   '/events': typeof AuthEventsRoute
   '/logs': typeof AuthLogsRoute
@@ -136,7 +128,6 @@ export interface FileRoutesById {
   '/_auth': typeof AuthRouteWithChildren
   '/login': typeof LoginRoute
   '/_auth/api': typeof AuthApiRoute
-  '/_auth/chains': typeof AuthChainsRoute
   '/_auth/diagnostics': typeof AuthDiagnosticsRoute
   '/_auth/events': typeof AuthEventsRoute
   '/_auth/logs': typeof AuthLogsRoute
@@ -155,7 +146,6 @@ export interface FileRouteTypes {
     | '/'
     | '/login'
     | '/api'
-    | '/chains'
     | '/diagnostics'
     | '/events'
     | '/logs'
@@ -170,7 +160,6 @@ export interface FileRouteTypes {
   to:
     | '/login'
     | '/api'
-    | '/chains'
     | '/diagnostics'
     | '/events'
     | '/logs'
@@ -186,7 +175,6 @@ export interface FileRouteTypes {
     | '/_auth'
     | '/login'
     | '/_auth/api'
-    | '/_auth/chains'
     | '/_auth/diagnostics'
     | '/_auth/events'
     | '/_auth/logs'
@@ -233,13 +221,6 @@ declare module '@tanstack/react-router' {
       path: '/api'
       fullPath: '/api'
       preLoaderRoute: typeof AuthApiRouteImport
-      parentRoute: typeof AuthRoute
-    }
-    '/_auth/chains': {
-      id: '/_auth/chains'
-      path: '/chains'
-      fullPath: '/chains'
-      preLoaderRoute: typeof AuthChainsRouteImport
       parentRoute: typeof AuthRoute
     }
     '/_auth/diagnostics': {
@@ -331,7 +312,6 @@ const AuthSourcesRouteWithChildren = AuthSourcesRoute._addFileChildren(
 
 interface AuthRouteChildren {
   AuthApiRoute: typeof AuthApiRoute
-  AuthChainsRoute: typeof AuthChainsRoute
   AuthDiagnosticsRoute: typeof AuthDiagnosticsRoute
   AuthEventsRoute: typeof AuthEventsRoute
   AuthLogsRoute: typeof AuthLogsRoute
@@ -345,7 +325,6 @@ interface AuthRouteChildren {
 
 const AuthRouteChildren: AuthRouteChildren = {
   AuthApiRoute: AuthApiRoute,
-  AuthChainsRoute: AuthChainsRoute,
   AuthDiagnosticsRoute: AuthDiagnosticsRoute,
   AuthEventsRoute: AuthEventsRoute,
   AuthLogsRoute: AuthLogsRoute,

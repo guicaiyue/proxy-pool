@@ -204,7 +204,7 @@ func TestEnsureSystemEntriesCreatesOnePortPerSlot(t *testing.T) {
 		if entry.CategoryID == nil || *entry.CategoryID != 1 {
 			t.Fatalf("system entry %q category = %v, want 1", entry.SystemSlot, entry.CategoryID)
 		}
-		if entry.Mode != domain.EntryModeRandom || !entry.Enabled {
+		if !entry.Strategy.Valid() || !entry.Enabled {
 			t.Fatalf("system entry %q = %+v", entry.SystemSlot, entry)
 		}
 		if entry.ListenHost != SystemEntryListenHost {
@@ -307,7 +307,6 @@ func TestEnsureSystemEntriesSkipsUsedAndUnbindablePorts(t *testing.T) {
 		Name:       "manual",
 		ListenHost: "127.0.0.1",
 		Port:       SystemEntryPortStart,
-		Mode:       domain.EntryModeRandom,
 		Strategy:   domain.StrategyRotate,
 		Filter:     domain.Filter{MaxLatencyMS: &latency},
 		CategoryID: &other,
@@ -380,7 +379,6 @@ func TestEntryCanBeCategorizedAndSystemCategoryKeepsItsPort(t *testing.T) {
 		ListenHost: "127.0.0.1",
 		Port:       21000,
 		Enabled:    true,
-		Mode:       domain.EntryModeRandom,
 		Strategy:   domain.StrategyRotate,
 		CategoryID: &hk.ID,
 	})
@@ -420,7 +418,6 @@ func TestEntryCreateRejectsUnknownCategory(t *testing.T) {
 		ListenHost: "127.0.0.1",
 		Port:       21001,
 		Enabled:    true,
-		Mode:       domain.EntryModeRandom,
 		Strategy:   domain.StrategyRotate,
 		CategoryID: &missing,
 	}); err == nil {

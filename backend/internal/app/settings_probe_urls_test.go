@@ -439,12 +439,11 @@ func (p *targetRecordingProber) Probe(_ context.Context, target ProbeTarget, opt
 	return ProbeOutcome{Target: target, OK: true, LatencyMS: 12}, nil
 }
 
-// TestFixedChainAndEntryProbeUseSingleTarget proves that a fixed chain probe and
-// an entry probe hand the adapter exactly one heartbeat target and one profile
-// target (the first of each group) even when several candidates are configured, so
-// they issue one request per group instead of walking the fallback lists. Node
-// heartbeats keep the lists.
-func TestFixedChainAndEntryProbeUseSingleTarget(t *testing.T) {
+// TestEntryProbeUsesSingleTarget proves that an entry probe hands the adapter
+// exactly one heartbeat target and one profile target (the first of each group)
+// even when several candidates are configured, so it issues one request per
+// group instead of walking the fallback lists. Node heartbeats keep the lists.
+func TestEntryProbeUsesSingleTarget(t *testing.T) {
 	ctx := context.Background()
 	base := newMemStore()
 	base.settings = domain.DefaultSettings()
@@ -452,15 +451,11 @@ func TestFixedChainAndEntryProbeUseSingleTarget(t *testing.T) {
 	base.settings.ProbeLatencyURL = "https://hb1.example/204"
 	base.settings.ProbeIPURLs = []string{"https://ip1.example/json", "https://ip2.example/json"}
 	base.settings.ProbeIPURL = "https://ip1.example/json"
-	base.chains = []domain.Chain{{ID: 7, Name: "fixed", Mode: domain.ChainModeFixed, Hops: []domain.NodeKey{"nk_a"}}}
 	base.entries = []domain.Entry{{ID: 3, Name: "p", ListenHost: "127.0.0.1", Port: 18080}}
 	store := &fixedChainEntryStore{memStore: base}
 	prober := &targetRecordingProber{}
 	a := newProbeURLAppWithProber(t, store, prober)
 
-	if _, err := a.Probes.ProbeChain(ctx, 7); err != nil {
-		t.Fatalf("ProbeChain: %v", err)
-	}
 	if _, err := a.Probes.ProbeEntry(ctx, 3); err != nil {
 		t.Fatalf("ProbeEntry: %v", err)
 	}
@@ -469,10 +464,10 @@ func TestFixedChainAndEntryProbeUseSingleTarget(t *testing.T) {
 	calls := append([]ProbeOptions(nil), prober.opts...)
 	targets := append([]ProbeTarget(nil), prober.targets...)
 	prober.mu.Unlock()
-	if len(calls) != 2 {
-		t.Fatalf("probe calls = %d, want exactly one per probe", len(calls))
+	if len(calls) != 1 {
+		t.Fatalf("probe calls = %d, want exactly one", len(calls))
 	}
-	if targets[0].Kind != ProbeTargetChain || targets[1].Kind != ProbeTargetEntry {
+	if targets[0].Kind != ProbeTargetEntry {
 		t.Fatalf("probe targets = %+v", targets)
 	}
 	for i, opts := range calls {

@@ -24,7 +24,6 @@ import {
   accountsQueryOptions,
   apiErrorMessage,
   candidatesQueryOptions,
-  chainsQueryOptions,
   createAccount,
   deleteAccount,
   isPreconditionFailure,
@@ -45,8 +44,7 @@ import {
   type NodeDetail,
 } from './api';
 import {
-  ENTRY_ACCOUNT_HINTS,
-  ENTRY_MODE_LABELS,
+  ENTRY_ACCOUNT_HINT,
   failoverRankLabel,
   failoverReasonLabel,
   failoverStatusLabel,
@@ -84,7 +82,7 @@ function invalidateEntryAccountQueries(
  * Project an admitted candidate row onto the picker option shape. The row
  * already carries the name and country the admission decision used; snapshot
  * nodes are deliberately not consulted, so a node outside the port's pool can
- * never appear as a selectable target for a custom specify port.
+ * never appear as a selectable target.
  */
 function candidatePickerNode(row: EntryCandidate): PickerNode {
   return {
@@ -95,7 +93,7 @@ function candidatePickerNode(row: EntryCandidate): PickerNode {
 }
 
 /**
- * Target node card for one specify account. The node detail carries the exit
+ * Target node card for one node-bound account. The node detail carries the exit
  * IP/country, health latency and quality tier; the snapshot only has the name,
  * so the caller fetches one detail per distinct target node key.
  */
@@ -233,7 +231,7 @@ interface AccountSubmit {
 }
 
 /**
- * Server-computed failover evidence for one specify account. Every field is
+ * Server-computed failover evidence for one node-bound account. Every field is
  * shown as the server returned it; the UI never recomputes admission or the
  * replacement decision. A disabled account keeps its last known state.
  */
@@ -377,15 +375,14 @@ function AccountForm({
   const [username, setUsername] = useState(account?.username ?? '');
   const [enabled, setEnabled] = useState(account?.enabled ?? true);
   const [nodeKey, setNodeKey] = useState(
-    account?.target?.kind === 'node' ? account.target.node_key ?? '' : '',
+    account?.target?.node_key ?? '',
   );
   const [fieldError, setFieldError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const initial = useRef({
     username: account?.username ?? '',
     enabled: account?.enabled ?? true,
-    nodeKey:
-      account?.target?.kind === 'node' ? account.target.node_key ?? '' : '',
+    nodeKey: account?.target?.node_key ?? '',
   });
   const baseRevision = useRef(account?.revision ?? '');
 
@@ -407,11 +404,13 @@ function AccountForm({
         const patch: AccountPatch = {
           username: payload.username,
           enabled: payload.enabled,
-          ...(payload.autoAssign
-            ? { auto_assign: true }
-            : payload.target
-              ? { target: payload.target }
-              : {}),
+          ...(payload.autoAssign ? { auto_assign: true } : {}),
+          ...(payload.target ? { target: payload.target } : {}),
+          ...(!payload.autoAssign &&
+          !payload.target &&
+          account.target != null
+            ? { clear_target: true }
+            : {}),
         };
         return patchAccount(entry.id, account.id, baseRevision.current, patch);
       }
@@ -442,23 +441,11 @@ function AccountForm({
 
   const saving = mutation.isPending;
   const title = account ? `编辑账号 ${account.username}` : '新建账号';
-  // Account targets are nodes only: a specify account pins one exit node. An
-  // account saved by an older build with a chain target is called out here so
-  // saving it as a node target is a deliberate choice, never a silent swap.
-  const legacyChainId =
-    account?.target?.kind === 'chain'
-      ? (account.target.chain_id ?? null)
-      : null;
-  const isSpecify = entry.mode === 'specify';
-  const nodeIndexQuery = useQuery({
-    ...nodeIndexQueryOptions,
-    enabled: entry.mode === 'specify',
-  });
+  const nodeIndexQuery = useQuery(nodeIndexQueryOptions);
   const nodeDetails = new Map(
     (nodeIndexQuery.data ?? []).map((node) => [node.key, node]),
   );
-  const currentTargetKey =
-    account?.target?.kind === 'node' ? (account.target.node_key ?? '') : '';
+  const currentTargetKey = account?.target?.node_key ?? '';
   const currentTargetDetail = currentTargetKey
     ? nodeDetails.get(currentTargetKey)
     : undefined;
@@ -474,12 +461,10 @@ function AccountForm({
   // rebind: the form submits the unchanged node key, and the server skips
   // admission for an unchanged target. Only changing the target is re-checked.
   const currentTargetOutsideCandidates =
-    isSpecify &&
     currentTargetKey !== '' &&
     admittedCandidates != null &&
     !admittedCandidates.has(currentTargetKey);
   const noAdmittedCandidates =
-    isSpecify &&
     admittedCandidates != null &&
     admittedCandidates.size === 0;
 
@@ -492,14 +477,11 @@ function AccountForm({
       setFieldError('请输入用户名');
       return;
     }
-    let target: AccountTarget | undefined;
-    if (entry.mode === 'specify') {
-      if (!nodeKey) {
-        setFieldError('请选择目标节点');
-        return;
-      }
-      target = { kind: 'node', node_key: nodeKey };
-    }
+    // An empty node leaves the account without a target: it is then pinned by
+    // the "port + username" hash instead of a node binding.
+    const target: AccountTarget | undefined = nodeKey
+      ? { node_key: nodeKey }
+      : undefined;
     mutation.mutate({
       username: trimmed,
       enabled,
@@ -528,12 +510,11 @@ function AccountForm({
     selectedCandidate?.exit_ip ||
     nodeDetails.get(nodeKey)?.profile?.exit_ip ||
     '';
-  const selfCurrentExitIp =
-    account?.target?.kind === 'node'
-      ? (candidateByNode.get(account.target.node_key ?? '')?.exit_ip ||
-        account?.failover?.exit_ip ||
-        '')
-      : (account?.failover?.exit_ip ?? '');
+  const selfCurrentExitIp = account?.target
+    ? candidateByNode.get(account.target.node_key)?.exit_ip ||
+      account.failover?.exit_ip ||
+      ''
+    : (account?.failover?.exit_ip ?? '');
   let othersOnExit: number | null = null;
   if (selectedExitIp) {
     if (selectedCandidate?.occupancy != null) {
@@ -613,70 +594,76 @@ function AccountForm({
         </label>
       </div>
 
-      {entry.mode === 'specify' ? (
-        // min-w-0: a fieldset defaults to min-width: min-content, so a long
-        // node name in the picker would widen the whole form past the drawer
-        // and push the latency/quality badges off-screen on a phone.
-        <fieldset className="min-w-0 space-y-2">
-          <legend className="text-xs font-medium text-text-muted">
-            目标节点（specify 模式必选；或点「自动挑选」由服务端选）
-          </legend>
-          {legacyChainId != null ? (
-            <p className="text-xs text-warning">
-              当前目标是链路 #{legacyChainId}
-              ；保存本表单会把目标改为下面所选节点。
-            </p>
+      {/* min-w-0: a fieldset defaults to min-width: min-content, so a long
+          node name in the picker would widen the whole form past the drawer
+          and push the latency/quality badges off-screen on a phone. */}
+      <fieldset className="min-w-0 space-y-2">
+        <legend className="text-xs font-medium text-text-muted">
+          目标节点（可选：留空按用户名固定节点；或点「自动挑选」由服务端选）
+        </legend>
+        {currentTargetOutsideCandidates ? (
+          <p role="status" className="text-xs text-warning">
+            当前绑定 {currentTargetDisplay}{' '}
+            不在本端口准入候选中；不更换目标时仍可保存其他字段并保留该绑定，改选会按准入候选重新校验。
+          </p>
+        ) : null}
+        <div className="flex items-start gap-2">
+          <div className="min-w-0 flex-1">
+            <NodePicker
+              nodes={nodes}
+              details={nodeDetails}
+              candidates={admittedCandidates}
+              value={nodeKey}
+              onChange={setNodeKey}
+              nodesLoading={nodesLoading}
+              loadingLabel="候选节点加载中…"
+              emptyLabel="本端口暂无准入候选节点"
+              disabled={nodesError != null}
+              disabledLabel="候选节点不可用"
+              emptySelectionLabel="留空：按用户名固定节点"
+              fallbackSelectedLabel={
+                currentTargetFallbackLabel && nodeKey === currentTargetKey
+                  ? currentTargetFallbackLabel
+                  : undefined
+              }
+              detailsLoading={nodeIndexQuery.isPending}
+              detailsError={
+                nodeIndexQuery.isError
+                  ? apiErrorMessage(nodeIndexQuery.error)
+                  : null
+              }
+            />
+          </div>
+          {nodeKey ? (
+            <Button
+              type="button"
+              onClick={() => setNodeKey('')}
+              disabled={saving}
+              aria-label="清除目标节点"
+            >
+              清除
+            </Button>
           ) : null}
-          {currentTargetOutsideCandidates ? (
-            <p role="status" className="text-xs text-warning">
-              当前绑定 {currentTargetDisplay}{' '}
-              不在本端口准入候选中；不更换目标时仍可保存其他字段并保留该绑定，改选会按准入候选重新校验。
-            </p>
-          ) : null}
-          <NodePicker
-            nodes={nodes}
-            details={nodeDetails}
-            candidates={admittedCandidates}
-            value={nodeKey}
-            onChange={setNodeKey}
-            nodesLoading={nodesLoading}
-            loadingLabel={isSpecify ? '候选节点加载中…' : undefined}
-            emptyLabel={isSpecify ? '本端口暂无准入候选节点' : undefined}
-            disabled={isSpecify && nodesError != null}
-            disabledLabel={isSpecify ? '候选节点不可用' : undefined}
-            fallbackSelectedLabel={
-              currentTargetFallbackLabel && nodeKey === currentTargetKey
-                ? currentTargetFallbackLabel
-                : undefined
-            }
-            detailsLoading={nodeIndexQuery.isPending}
-            detailsError={
-              nodeIndexQuery.isError
-                ? apiErrorMessage(nodeIndexQuery.error)
-                : null
-            }
-          />
-          {noAdmittedCandidates ? (
-            <p className="text-xs text-text-muted">
-              本端口当前没有准入候选节点，请调整端口筛选或稍后重试；自动挑选也按相同准入规则选择。
-            </p>
-          ) : null}
-          {othersOnExit != null && othersOnExit > 0 ? (
-            <p role="status" className="text-xs text-warning">
-              该出口已有 {othersOnExit} 个账号占用，仍可保存
-            </p>
-          ) : null}
-          {nodesError ? (
-            <p className="text-xs text-danger">
-              {isSpecify ? '准入候选加载失败' : '节点列表加载失败'}：{nodesError}
-            </p>
-          ) : null}
-        </fieldset>
-      ) : (
+        </div>
         <p className="text-xs text-text-muted">
-          {ENTRY_MODE_LABELS[entry.mode]} 模式无需为账号设置 target。
+          留空表示不指定节点：同一用户名按「端口 + 用户名」固定节点，连接始终可用。指定节点后走该节点；端口开启自动换绑时节点异常才换绑。
         </p>
-      )}
+        {noAdmittedCandidates ? (
+          <p className="text-xs text-text-muted">
+            本端口当前没有准入候选节点，请调整端口筛选或稍后重试；自动挑选也按相同准入规则选择。
+          </p>
+        ) : null}
+        {othersOnExit != null && othersOnExit > 0 ? (
+          <p role="status" className="text-xs text-warning">
+            该出口已有 {othersOnExit} 个账号占用，仍可保存
+          </p>
+        ) : null}
+        {nodesError ? (
+          <p className="text-xs text-danger">
+            准入候选加载失败：{nodesError}
+          </p>
+        ) : null}
+      </fieldset>
 
       {fieldError ? (
         <p role="alert" className="text-xs text-danger">
@@ -685,23 +672,19 @@ function AccountForm({
       ) : null}
       {error ? <ErrorBanner message={error} /> : null}
 
-      {entry.mode === 'specify' ? (
-        <p className="text-xs text-text-muted">
-          自动挑选：不填目标节点，由服务端按端口准入与排序规则选当前最优候选；手动选择已有出口仍可保存，且优先于最低重复率。
-        </p>
-      ) : null}
+      <p className="text-xs text-text-muted">
+        自动挑选：不填目标节点，由服务端按端口准入与排序规则选当前最优候选；手动选择已有出口仍可保存，且优先于最低重复率。
+      </p>
 
       <div className="flex justify-end gap-2">
-        {entry.mode === 'specify' ? (
-          <Button
-            type="button"
-            onClick={handleAutoAssign}
-            disabled={saving}
-            aria-label="自动挑选节点"
-          >
-            自动挑选
-          </Button>
-        ) : null}
+        <Button
+          type="button"
+          onClick={handleAutoAssign}
+          disabled={saving}
+          aria-label="自动挑选节点"
+        >
+          自动挑选
+        </Button>
         <Button onClick={onCancel} disabled={saving}>
           取消
         </Button>
@@ -885,15 +868,8 @@ export function AccountsDrawer({
   const [notice, setNotice] = useState<string | null>(null);
 
   const accountsQuery = useQuery(accountsQueryOptions(entry.id));
-  const chainsQuery = useQuery(chainsQueryOptions);
-  const candidatesQuery = useQuery({
-    ...candidatesQueryOptions(entry.id),
-    enabled: entry.mode === 'specify',
-  });
-  const snapshotQuery = useQuery({
-    ...snapshotQueryOptions,
-    enabled: entry.mode === 'specify',
-  });
+  const candidatesQuery = useQuery(candidatesQueryOptions(entry.id));
+  const snapshotQuery = useQuery(snapshotQueryOptions);
   // Opening and closing the drawer must not leave a first read in flight that
   // a later mount would join after an off-page failover switch (the candidate
   // query is shared with the candidates drawer and stays alive for it).
@@ -901,19 +877,20 @@ export function AccountsDrawer({
   useCancelAbandonedRead(PORT_QUERY_KEYS.candidates(entry.id));
 
   const accounts = accountsQuery.data ?? [];
-  const chains = chainsQuery.data ?? [];
   const snapshotNodes = snapshotQuery.data?.nodes ?? [];
   const candidateByNode = new Map(
     (candidatesQuery.data?.items ?? []).map((row) => [row.node_key, row]),
   );
-  const isSpecify = entry.mode === 'specify';
-  const admittedCandidates =
-    isSpecify && candidatesQuery.isSuccess ? candidateByNode : undefined;
-  // Both custom and system specify ports pick targets from the preview pool
-  // (GET /entries/{id}/candidates), never from the global /snapshot list: only
-  // genuinely available targets may be offered.
+  const admittedCandidates = candidatesQuery.isSuccess
+    ? candidateByNode
+    : undefined;
+  // Targets come from the port's candidate pool (GET /entries/{id}/candidates),
+  // never from the global /snapshot list: only genuinely available targets may
+  // be offered.
   const nodes: PickerNode[] = candidatesQuery.isSuccess
-    ? (candidatesQuery.data?.items ?? []).map(candidatePickerNode)
+    ? (candidatesQuery.data?.items ?? [])
+        .filter((row) => !row.source_missing)
+        .map(candidatePickerNode)
     : [];
   const pickerLoading = candidatesQuery.isPending;
   const pickerError = candidatesQuery.isError
@@ -922,29 +899,17 @@ export function AccountsDrawer({
   const nodeNames = new Map(
     snapshotNodes.map((node) => [node.key, node.name]),
   );
-  const chainById = new Map(chains.map((chain) => [chain.id, chain]));
 
-  // One detail request per distinct specify target node: the snapshot only has
+  // One detail request per distinct target node: the snapshot only has
   // the name, while the exit IP/country, latency and quality live on the node
   // resource.
   const targetNodeKeys: string[] = [];
-  if (entry.mode === 'specify') {
-    const seen = new Set<string>();
-    for (const account of accounts) {
-      let key = '';
-      const target = account.target;
-      if (target?.kind === 'node') {
-        key = target.node_key ?? '';
-      } else if (target?.kind === 'chain' && target.chain_id != null) {
-        const chain = chainById.get(target.chain_id);
-        if (chain && (chain.mode ?? 'fixed') === 'node') {
-          key = chain.landing_node_key ?? '';
-        }
-      }
-      if (key && !seen.has(key)) {
-        seen.add(key);
-        targetNodeKeys.push(key);
-      }
+  const seenTargets = new Set<string>();
+  for (const account of accounts) {
+    const key = account.target?.node_key ?? '';
+    if (key && !seenTargets.has(key)) {
+      seenTargets.add(key);
+      targetNodeKeys.push(key);
     }
   }
   const targetNodeQueries = useQueries({
@@ -986,21 +951,10 @@ export function AccountsDrawer({
   }
 
   function formatTarget(target: AccountTarget | null): string {
-    if (!target) return '未指定';
-    if (target.kind === 'node') {
-      const key = target.node_key ?? '';
-      const name = nodeNames.get(key);
-      return name ? `${name}（${key}）` : key || '节点';
-    }
-    const chainId = target.chain_id;
-    if (chainId == null) return '链路';
-    const chain = chainById.get(chainId);
-    if (!chain) return `链 #${chainId}`;
-    const landing =
-      (chain.mode ?? 'fixed') === 'node'
-        ? ` · 落地固定：${chain.landing_node_key || '—'}`
-        : '';
-    return `${chain.name}（#${chainId}${landing}）`;
+    if (!target) return '未指定（按用户名固定节点）';
+    const key = target.node_key;
+    const name = nodeNames.get(key);
+    return name ? `${name}（${key}）` : key || '节点';
   }
 
   async function handleSecret(
@@ -1078,7 +1032,7 @@ export function AccountsDrawer({
               账号管理 · {entry.name}
             </h2>
             <p className="mt-1 truncate font-mono text-xs text-text-muted">
-              {entry.listen_host}:{entry.port} · 模式 {entry.mode}
+              {entry.listen_host}:{entry.port}
             </p>
           </div>
           <Button variant="ghost" onClick={onClose} aria-label="关闭账号面板">
@@ -1088,7 +1042,7 @@ export function AccountsDrawer({
 
         <div className="flex-1 space-y-4 overflow-y-auto p-5">
           <p className="rounded-md border border-border bg-surface-muted/50 p-3 text-xs text-text-muted">
-            {ENTRY_ACCOUNT_HINTS[entry.mode]}
+            {ENTRY_ACCOUNT_HINT}
           </p>
 
           {actionError ? (
@@ -1166,10 +1120,7 @@ export function AccountsDrawer({
 
           {accountsQuery.isSuccess && accounts.length === 0 ? (
             <p className="rounded-md border border-dashed border-border p-4 text-sm text-text-muted">
-              还没有账号。
-              {entry.mode === 'specify'
-                ? 'specify 模式需要为每个账号绑定目标节点，或点「自动挑选」由服务端从合格落地池分配。'
-                : '可点击「新建账号」添加。'}
+              还没有账号。可点击「新建账号」添加；账号为可选认证，不指定节点时按用户名固定节点。
             </p>
           ) : null}
 
@@ -1203,26 +1154,9 @@ export function AccountsDrawer({
                 );
               }
               const rowBusy = secretBusyId === account.id;
-              const targetNodeKey =
-                account.target?.kind === 'node'
-                  ? (account.target.node_key ?? '')
-                  : '';
+              const targetNodeKey = account.target?.node_key ?? '';
               const targetNode = targetNodeKey
                 ? targetNodeState.get(targetNodeKey)
-                : undefined;
-              const chainTarget =
-                account.target?.kind === 'chain' &&
-                account.target.chain_id != null
-                  ? chainById.get(account.target.chain_id)
-                  : undefined;
-              const landingNodeKey =
-                !targetNodeKey &&
-                chainTarget &&
-                (chainTarget.mode ?? 'fixed') === 'node'
-                  ? (chainTarget.landing_node_key ?? '')
-                  : '';
-              const landingNode = landingNodeKey
-                ? targetNodeState.get(landingNodeKey)
                 : undefined;
               return (
                 <li
@@ -1238,9 +1172,6 @@ export function AccountsDrawer({
                         <Badge tone={account.enabled ? 'success' : 'neutral'}>
                           {account.enabled ? '启用' : '停用'}
                         </Badge>
-                        {entry.mode === 'specify' && !account.target ? (
-                          <Badge tone="warning">缺少 target</Badge>
-                        ) : null}
                       </div>
                       {targetNodeKey ? (
                         <NodeTargetSummary
@@ -1251,24 +1182,9 @@ export function AccountsDrawer({
                           failed={targetNode?.failed ?? false}
                         />
                       ) : (
-                        <>
-                          <p className="mt-1 break-words text-xs text-text-muted">
-                            目标：{formatTarget(account.target)}
-                            {entry.mode === 'specify' && !account.target
-                              ? '（specify 模式缺少 target，账号不可用）'
-                              : ''}
-                          </p>
-                          {landingNodeKey ? (
-                            <NodeTargetSummary
-                              label="落地节点"
-                              nodeKey={landingNodeKey}
-                              fallbackName={nodeNames.get(landingNodeKey)}
-                              node={landingNode?.node}
-                              pending={landingNode?.pending ?? false}
-                              failed={landingNode?.failed ?? false}
-                            />
-                          ) : null}
-                        </>
+                        <p className="mt-1 break-words text-xs text-text-muted">
+                          目标：{formatTarget(account.target)}
+                        </p>
                       )}
                     </div>
                     <div className="flex flex-wrap gap-1.5">
@@ -1306,13 +1222,12 @@ export function AccountsDrawer({
                     </div>
                   </div>
 
-                  {entry.mode === 'specify' ? (
-                    account.failover ? (
+                  {account.failover ? (
                       <AccountFailoverEvidence
                         account={account}
                         failover={account.failover}
                       />
-                    ) : (
+                    ) : account.target ? (
                       <p className="mt-2 flex flex-wrap items-center gap-1.5 rounded-md border border-border bg-surface-muted/40 p-2 text-xs text-text-muted">
                         <span>自动换绑：</span>
                         <Badge tone={entry.failover ? 'info' : 'neutral'}>
@@ -1324,8 +1239,7 @@ export function AccountsDrawer({
                             : '该端口未启用自动换绑，账号严格固定。'}
                         </span>
                       </p>
-                    )
-                  ) : null}
+                    ) : null}
 
                   {secret && secret.accountId === account.id ? (
                     <div className="mt-3">

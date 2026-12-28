@@ -39,11 +39,6 @@ SHORTCUTS = {
     "pp-node": ["nodes", "get"],
     "pp-node-probe": ["nodes", "probe"],
     "pp-node-profile": ["nodes", "profile"],
-    "pp-chains": ["chains", "list"],
-    "pp-chain": ["chains", "get"],
-    "pp-chain-add": ["chains", "add"],
-    "pp-chain-probe": ["chains", "probe"],
-    "pp-chain-candidates": ["chains", "candidates"],
     "pp-ports": ["ports", "list"],
     "pp-port": ["ports", "get"],
     "pp-port-add": ["ports", "add"],
@@ -836,9 +831,7 @@ def human_entry(entry):
         "listen_host",
         "port",
         "enabled",
-        "mode",
         "strategy",
-        "chain_id",
         "category_id",
     ):
         if key in entry:
@@ -868,54 +861,6 @@ def human_entry(entry):
             add_kv(lines, key, entry.get(key))
     if not lines:
         human_fallback(entry)
-        return
-    write_stdout("\n".join(lines) + "\n")
-
-
-def _format_hops(hops):
-    if not isinstance(hops, list) or not hops:
-        return "-"
-    return " -> ".join(format_value(h) for h in hops)
-
-
-def human_chain(chain):
-    if not isinstance(chain, dict):
-        human_fallback(chain)
-        return
-    lines = []
-    for key in (
-        "id",
-        "name",
-        "enabled",
-        "mode",
-        "hops",
-        "min_hops",
-        "max_hops",
-        "candidate_limit",
-        "probe_url",
-    ):
-        if key in chain:
-            value = chain.get(key)
-            if key == "hops" and isinstance(value, list):
-                value = _format_hops(value)
-            add_kv(lines, key, value)
-    flt = chain.get("filter")
-    if isinstance(flt, dict):
-        for key in ("countries", "protocols", "source_ids", "tags"):
-            if key in flt:
-                add_kv(lines, "filter." + key, flt.get(key))
-    elif "filter" in chain:
-        add_kv(lines, "filter", chain.get("filter"))
-    health = chain.get("health")
-    if isinstance(health, dict):
-        for key in ("state", "latency_ms", "last_error", "stale", "checked_at"):
-            if key in health:
-                add_kv(lines, "health." + key, health.get(key))
-    for key in ("revision", "created_at", "updated_at"):
-        if key in chain:
-            add_kv(lines, key, chain.get(key))
-    if not lines:
-        human_fallback(chain)
         return
     write_stdout("\n".join(lines) + "\n")
 
@@ -984,7 +929,6 @@ def human_ports_list(data):
             "NAME",
             "LISTEN_HOST",
             "PORT",
-            "MODE",
             "STRATEGY",
             "ENABLED",
             "LISTENER",
@@ -1002,92 +946,9 @@ def human_ports_list(data):
                     cell(item.get("name"), 40),
                     cell(item.get("listen_host"), 24),
                     cell(item.get("port"), 8),
-                    cell(item.get("mode"), 12),
                     cell(item.get("strategy"), 12),
                     cell(item.get("enabled"), 8),
                     cell(listener.get("state"), 16),
-                ]
-            )
-        print_table(headers, rows)
-    nxt = data.get("next_cursor")
-    if isinstance(nxt, str) and nxt:
-        write_stdout("next_cursor: %s\n" % sanitize_text(nxt, 200))
-
-
-def human_chains_list(data):
-    items = _list_items(data)
-    if items is None:
-        human_fallback(data)
-        return
-    if not items:
-        write_stdout("no chains\n")
-    else:
-        headers = [
-            "ID",
-            "NAME",
-            "MODE",
-            "ENABLED",
-            "HOPS",
-            "HEALTH",
-            "LATENCY_MS",
-        ]
-        rows = []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            health = item.get("health") if isinstance(item.get("health"), dict) else {}
-            rows.append(
-                [
-                    cell(item.get("id"), 10),
-                    cell(item.get("name"), 40),
-                    cell(item.get("mode"), 12),
-                    cell(item.get("enabled"), 8),
-                    cell(_format_hops(item.get("hops")), 80),
-                    cell(health.get("state"), 16),
-                    cell(health.get("latency_ms"), 12),
-                ]
-            )
-        print_table(headers, rows)
-    nxt = data.get("next_cursor")
-    if isinstance(nxt, str) and nxt:
-        write_stdout("next_cursor: %s\n" % sanitize_text(nxt, 200))
-
-
-def human_chain_candidates(data):
-    items = _list_items(data)
-    if items is None:
-        human_fallback(data)
-        return
-    if not items:
-        write_stdout("no candidates\n")
-    else:
-        headers = [
-            "SLOT",
-            "HOPS",
-            "STATE",
-            "LATENCY_MS",
-            "EWMA_MS",
-            "P95_MS",
-            "SAMPLES",
-            "OK",
-            "FAIL",
-        ]
-        rows = []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            health = item.get("health") if isinstance(item.get("health"), dict) else {}
-            rows.append(
-                [
-                    cell(item.get("slot"), 6),
-                    cell(_format_hops(item.get("hops")), 80),
-                    cell(health.get("state"), 16),
-                    cell(health.get("latency_ms"), 12),
-                    cell(health.get("ewma_ms"), 12),
-                    cell(health.get("p95_ms"), 12),
-                    cell(health.get("sample_count"), 8),
-                    cell(health.get("success_count"), 8),
-                    cell(health.get("failure_count"), 8),
                 ]
             )
         print_table(headers, rows)
@@ -1102,7 +963,7 @@ def human_entry_candidates(data):
         human_fallback(data)
         return
     lines = []
-    for key in ("entry_id", "mode", "engine_checked"):
+    for key in ("entry_id", "engine_checked"):
         if key in data:
             add_kv(lines, key, data.get(key))
     if "generated_at" in data:
@@ -1290,10 +1151,6 @@ def output_list(data, kind):
         write_json_stdout(data)
     elif kind == "nodes":
         human_nodes_list(data)
-    elif kind == "chains":
-        human_chains_list(data)
-    elif kind == "chain-candidates":
-        human_chain_candidates(data)
     elif kind == "entry-categories":
         human_categories_list(data)
     else:
@@ -1583,7 +1440,6 @@ def build_entry_create_body(ns):
         raise UsageError("--name must not be empty")
     port = validate_range(ns.port, "--port", 1, 65535)
     validate_non_empty(ns.listen_host, "--listen-host")
-    validate_range(ns.chain_id, "--chain-id", 1, None)
     for label, values in (
         ("--country", ns.country),
         ("--protocol", ns.protocol),
@@ -1606,7 +1462,6 @@ def build_entry_create_body(ns):
     body["port"] = port
     if ns.enabled is not None:
         body["enabled"] = ns.enabled
-    body["mode"] = ns.mode
     if ns.strategy is not None:
         body["strategy"] = ns.strategy
     if ns.category_id is not None:
@@ -1631,15 +1486,11 @@ def build_entry_create_body(ns):
         }
         if ns.max_latency_ms is not None:
             body["filter"]["max_latency_ms"] = ns.max_latency_ms
-    if ns.chain_id is not None:
-        body["chain_id"] = ns.chain_id
     return body
 
 
 def cmd_ports_add(ns, opts):
     body = build_entry_create_body(ns)
-    if ns.mode == "chain" and ns.chain_id is None:
-        warn("--mode chain without --chain-id; the server may reject the request")
     if ns.dry_run:
         print_dry_run("POST", API_PREFIX + "/entries", body)
         return 0
@@ -1774,192 +1625,6 @@ def cmd_categories_delete(ns, opts):
     return 0
 
 
-def cmd_chains_list(ns, opts):
-    limit = _validate_list_common(ns)
-    client = build_client(opts)
-    data = fetch_paginated(
-        client, API_PREFIX + "/chains", [], limit, ns.cursor, ns.all
-    )
-    output_list(data, "chains")
-    return 0
-
-
-def cmd_chains_get(ns, opts):
-    chain_id = parse_positive_id(ns.id, "id")
-    client = build_client(opts)
-    _status, data, _headers = api_request(
-        client, "GET", API_PREFIX + "/chains/%d" % chain_id
-    )
-    output_single(data, human_chain)
-    return 0
-
-
-def cmd_chains_candidates(ns, opts):
-    chain_id = parse_positive_id(ns.id, "id")
-    limit = _validate_list_common(ns)
-    client = build_client(opts)
-    data = fetch_paginated(
-        client,
-        API_PREFIX + "/chains/%d/candidates" % chain_id,
-        [],
-        limit,
-        ns.cursor,
-        ns.all,
-    )
-    output_list(data, "chain-candidates")
-    return 0
-
-
-def _parse_hops(raw):
-    if raw is None:
-        return None
-    parts = [part.strip() for part in raw.split(",")]
-    if not parts or any(not part for part in parts):
-        raise UsageError("--hops must be a comma-separated list of node keys")
-    for part in parts:
-        validate_node_key(part, "--hops")
-    if len(parts) > 4:
-        raise UsageError("--hops supports at most 4 node keys")
-    if len(set(parts)) != len(parts):
-        raise UsageError("--hops must not contain duplicate node keys")
-    return parts
-
-
-def _validate_chain_filter(ns):
-    for label, values in (
-        ("--filter-countries", ns.filter_countries),
-        ("--filter-protocols", ns.filter_protocols),
-        ("--filter-tags", ns.filter_tags),
-    ):
-        if values is not None:
-            for value in values:
-                validate_non_empty(value, label)
-    if ns.filter_source_ids is not None:
-        for value in ns.filter_source_ids:
-            validate_range(value, "--filter-source-ids", 1, None)
-    requested = any(
-        value is not None
-        for value in (
-            ns.filter_countries,
-            ns.filter_protocols,
-            ns.filter_source_ids,
-            ns.filter_tags,
-        )
-    )
-    if not requested:
-        return None
-    return {
-        "countries": list(ns.filter_countries) if ns.filter_countries is not None else [],
-        "protocols": list(ns.filter_protocols) if ns.filter_protocols is not None else [],
-        "source_ids": list(ns.filter_source_ids)
-        if ns.filter_source_ids is not None
-        else [],
-        "tags": list(ns.filter_tags) if ns.filter_tags is not None else [],
-    }
-
-
-def _validate_probe_url(value):
-    if value is None:
-        return None
-    validate_non_empty(value, "--probe-url")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
-        raise UsageError("--probe-url must not contain control characters")
-    parsed = urllib.parse.urlsplit(value)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise UsageError("--probe-url must be an http or https URL")
-    return value
-
-
-def build_chain_create_body(ns):
-    if ns.name is None or ns.name.strip() == "":
-        raise UsageError("--name must not be empty")
-    if ns.mode not in ("fixed", "auto", "node"):
-        raise UsageError("--mode must be fixed, auto or node")
-    hops = _parse_hops(ns.hops)
-    flt = _validate_chain_filter(ns)
-    probe_url = _validate_probe_url(ns.probe_url)
-    auto_fields = any(
-        value is not None
-        for value in (
-            ns.min_hops,
-            ns.max_hops,
-            ns.candidate_limit,
-            ns.filter_countries,
-            ns.filter_protocols,
-            ns.filter_source_ids,
-            ns.filter_tags,
-        )
-    )
-
-    body = {"name": ns.name, "mode": ns.mode}
-    if ns.enabled is not None:
-        body["enabled"] = ns.enabled
-
-    if ns.mode == "fixed":
-        if hops is None:
-            raise UsageError("--hops is required when --mode fixed")
-        if ns.landing_node_key is not None:
-            raise UsageError("--landing-node-key is only valid with --mode node")
-        if auto_fields:
-            raise UsageError(
-                "--filter-*/--min-hops/--max-hops/--candidate-limit "
-                "are only valid with --mode auto or node"
-            )
-        body["hops"] = hops
-    else:
-        if hops is not None:
-            raise UsageError("--hops is not valid with --mode auto or node")
-        if ns.mode == "node":
-            if ns.landing_node_key is None or ns.landing_node_key.strip() == "":
-                raise UsageError("--landing-node-key is required when --mode node")
-            body["landing_node_key"] = validate_node_key(
-                ns.landing_node_key, "--landing-node-key"
-            )
-        elif ns.landing_node_key is not None:
-            raise UsageError("--landing-node-key is only valid with --mode node")
-        min_hops = validate_range(ns.min_hops, "--min-hops", 1, 4)
-        max_hops = validate_range(ns.max_hops, "--max-hops", 1, 4)
-        candidate_max = 16 if ns.mode == "node" else 32
-        candidate_limit = validate_range(
-            ns.candidate_limit, "--candidate-limit", 2, candidate_max
-        )
-        effective_min = min_hops if min_hops is not None else 1
-        effective_max = max_hops if max_hops is not None else 2
-        if effective_min > effective_max:
-            raise UsageError("--min-hops must be <= --max-hops")
-        if flt is not None:
-            body["filter"] = flt
-        if min_hops is not None:
-            body["min_hops"] = min_hops
-        if max_hops is not None:
-            body["max_hops"] = max_hops
-        if candidate_limit is not None:
-            body["candidate_limit"] = candidate_limit
-
-    if probe_url is not None:
-        body["probe_url"] = probe_url
-    return body
-
-
-def cmd_chains_add(ns, opts):
-    body = build_chain_create_body(ns)
-    if ns.dry_run:
-        print_dry_run("POST", API_PREFIX + "/chains", body)
-        return 0
-    client = build_client(opts)
-    _status, data, _headers = api_request(
-        client, "POST", API_PREFIX + "/chains", body=body
-    )
-    output_single(data, human_chain)
-    return 0
-
-
-def cmd_chains_probe(ns, opts):
-    chain_id = parse_positive_id(ns.id, "id")
-    path = API_PREFIX + "/chains/%d/probe" % chain_id
-    return _probe_command(ns, opts, path)
-
-
 def cmd_operations_get(ns, opts):
     op_id = validate_node_key(ns.id, "id")
     client = build_client(opts)
@@ -1975,14 +1640,12 @@ def apply_command_aliases(rest):
     pp port ID        -> pp ports get ID
     pp port add ...   -> pp ports add ...
     pp node KEY       -> pp nodes get KEY
-    pp chain ID       -> pp chains get ID
     """
     if not rest:
         return rest
     aliases = {
         "port": ("ports", ("list", "get", "add", "probe")),
         "node": ("nodes", ("list", "get", "probe", "profile")),
-        "chain": ("chains", ("list", "get", "add", "probe", "candidates")),
     }
     if rest[0] in aliases:
         plural, subcommands = aliases[rest[0]]
@@ -2031,18 +1694,6 @@ def dispatch(ns, opts):
             return cmd_categories_rename(ns, opts)
         if sub == "delete":
             return cmd_categories_delete(ns, opts)
-    elif command == "chains":
-        sub = ns.chains_command
-        if sub == "list":
-            return cmd_chains_list(ns, opts)
-        if sub == "get":
-            return cmd_chains_get(ns, opts)
-        if sub == "add":
-            return cmd_chains_add(ns, opts)
-        if sub == "probe":
-            return cmd_chains_probe(ns, opts)
-        if sub == "candidates":
-            return cmd_chains_candidates(ns, opts)
     elif command == "operations":
         sub = ns.operations_command
         if sub == "get":
@@ -2114,10 +1765,9 @@ def build_parser():
         "Exit codes: 0 ok, 2 usage, 3 config, 4 401, 5 404, 6 409/412,\n"
         "7 other 4xx, 8 network/protocol/5xx, 9 operation failed/timeout, 130 SIGINT.\n"
         "Shortcuts: pp-status pp-nodes pp-node pp-node-probe pp-node-profile\n"
-        "pp-chains pp-chain pp-chain-add pp-chain-probe pp-chain-candidates\n"
         "pp-ports pp-port pp-port-add pp-port-probe pp-operation\n"
         "Aliases: pp port ID (= ports get), pp port add (= ports add),\n"
-        "         pp node KEY (= nodes get), pp chain ID (= chains get).\n"
+        "         pp node KEY (= nodes get).\n"
     )
     parser = _Parser(
         prog=PROG,
@@ -2210,164 +1860,6 @@ def build_parser():
     )
     p.add_argument("key", metavar="KEY", help="node key")
 
-    chains = sub.add_parser(
-        "chains",
-        parents=[g],
-        allow_abbrev=False,
-        help="query or create chains",
-        description="Chain commands: GET/POST /api/v1/chains, probe and candidates",
-    )
-    chains_sub = chains.add_subparsers(
-        dest="chains_command", metavar="SUBCOMMAND", required=True
-    )
-
-    p = chains_sub.add_parser(
-        "list",
-        parents=[g],
-        allow_abbrev=False,
-        help="list chains",
-        description="GET /api/v1/chains. The API supports only limit and cursor.",
-    )
-    p.add_argument("--limit", metavar="N", type=int_type, help="page size (1..200)")
-    p.add_argument("--cursor", metavar="CURSOR", help="pagination cursor")
-    p.add_argument(
-        "--all",
-        action="store_true",
-        help="follow next_cursor across pages (max 100 pages)",
-    )
-
-    p = chains_sub.add_parser(
-        "get",
-        parents=[g],
-        allow_abbrev=False,
-        help="show one chain",
-        description="GET /api/v1/chains/{id}",
-    )
-    p.add_argument("id", metavar="ID", help="chain id (positive integer)")
-
-    p = chains_sub.add_parser(
-        "add",
-        parents=[g],
-        allow_abbrev=False,
-        help="create a chain (write operation)",
-        description=(
-            "POST /api/v1/chains. Fixed chains require --hops. Auto chains are "
-            "opt-in and compose candidate paths from --filter-* and hop bounds. "
-            "Node chains fix --landing-node-key as the last hop and optimize "
-            "only relay prefixes. "
-            "Only run this when the user explicitly asks to add a chain; use "
-            "--dry-run to inspect the request without contacting the server."
-        ),
-    )
-    p.add_argument("--name", metavar="NAME", required=True, help="chain name")
-    p.add_argument(
-        "--mode",
-        choices=("fixed", "auto", "node"),
-        required=True,
-        help="chain mode: fixed explicit hops, auto composed candidates, or node fixed landing + relay prefix",
-    )
-    p.add_argument(
-        "--hops",
-        metavar="KEY,KEY",
-        help="fixed mode: ordered comma-separated node keys (1..4, no duplicates)",
-    )
-    p.add_argument(
-        "--landing-node-key",
-        dest="landing_node_key",
-        metavar="KEY",
-        help="node mode: fixed landing node key (last hop; required)",
-    )
-    p.add_argument(
-        "--enabled",
-        metavar="BOOL",
-        type=parse_bool,
-        help="enabled state (true/false; --enabled=false also works)",
-    )
-    p.add_argument(
-        "--filter-countries",
-        action="append",
-        metavar="CC",
-        help="auto filter country; repeatable (values are not comma-split)",
-    )
-    p.add_argument(
-        "--filter-protocols",
-        action="append",
-        metavar="PROTO",
-        help="auto filter protocol; repeatable (values are not comma-split)",
-    )
-    p.add_argument(
-        "--filter-source-ids",
-        action="append",
-        type=int_type,
-        dest="filter_source_ids",
-        metavar="ID",
-        help="auto filter source id; repeatable",
-    )
-    p.add_argument(
-        "--filter-tags",
-        action="append",
-        metavar="TAG",
-        help="auto filter tag; repeatable (values are not comma-split)",
-    )
-    p.add_argument(
-        "--min-hops",
-        metavar="N",
-        type=int_type,
-        help="auto minimum hops (1..4; server default 1)",
-    )
-    p.add_argument(
-        "--max-hops",
-        metavar="N",
-        type=int_type,
-        help="auto maximum hops (1..4; server default 2)",
-    )
-    p.add_argument(
-        "--candidate-limit",
-        metavar="N",
-        type=int_type,
-        help="candidate path limit (auto 2..32, node 2..16; server default 8)",
-    )
-    p.add_argument(
-        "--probe-url",
-        metavar="URL",
-        help="optional per-chain probe URL (http/https)",
-    )
-    p.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="validate and print method/path/JSON body without sending a request",
-    )
-
-    p = chains_sub.add_parser(
-        "probe",
-        parents=[g],
-        allow_abbrev=False,
-        help="probe a chain or all auto-chain candidates (202 Operation)",
-        description=(
-            "POST /api/v1/chains/{id}/probe. Fixed chains probe the chain as a "
-            "whole; auto chains probe every active candidate path end to end. "
-            "The operation result summarizes the probe outcome."
-        ),
-    )
-    p.add_argument("id", metavar="ID", help="chain id (positive integer)")
-    _add_wait_args(p)
-
-    p = chains_sub.add_parser(
-        "candidates",
-        parents=[g],
-        allow_abbrev=False,
-        help="list auto-chain candidate paths and measured health",
-        description="GET /api/v1/chains/{id}/candidates",
-    )
-    p.add_argument("id", metavar="ID", help="chain id (positive integer)")
-    p.add_argument("--limit", metavar="N", type=int_type, help="page size (1..200)")
-    p.add_argument("--cursor", metavar="CURSOR", help="pagination cursor")
-    p.add_argument(
-        "--all",
-        action="store_true",
-        help="follow next_cursor across pages (max 100 pages)",
-    )
-
     ports = sub.add_parser(
         "ports",
         parents=[g],
@@ -2423,12 +1915,6 @@ def build_parser():
         help="listen port (1..65535)",
     )
     p.add_argument(
-        "--mode",
-        choices=("random", "sticky", "specify", "chain"),
-        required=True,
-        help="entry mode",
-    )
-    p.add_argument(
         "--listen-host",
         metavar="HOST",
         help="listen host (omit to use the server default)",
@@ -2442,9 +1928,8 @@ def build_parser():
     p.add_argument(
         "--strategy",
         choices=("rotate", "random", "least_conn"),
-        help="node selection strategy",
+        help="node selection strategy (default rotate)",
     )
-    p.add_argument("--chain-id", metavar="ID", type=int_type, help="chain id (mode=chain)")
     p.add_argument(
         "--category-id",
         metavar="ID",
@@ -2516,8 +2001,8 @@ def build_parser():
         description=(
             "GET /api/v1/entries/{id}/candidates. Computed per request from the "
             "filter, the health index and the active engine outbounds; nothing "
-            "is cached. specify and chain entries return an empty list because "
-            "they do not draw from the filter."
+            "is cached. Every port returns its filtered node pool; a port with "
+            "failover enabled also returns the account-impact preview."
         ),
     )
     p.add_argument("id", metavar="ID", help="port entry id (positive integer)")

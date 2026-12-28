@@ -585,8 +585,6 @@ export function OverviewPage() {
 
       <NodeGlobe
         nodes={globeNodes}
-        entries={snapshotQuery.data?.entries}
-        chains={snapshotQuery.data?.chains}
         loading={snapshotQuery.isPending || nodeStatusQuery.isPending}
         unavailable={snapshotQuery.isError}
       />

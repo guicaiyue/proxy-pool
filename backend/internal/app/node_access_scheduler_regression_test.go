@@ -173,17 +173,17 @@ func TestNodeAccessEmptyPoolsShareOneReleasableSlot(t *testing.T) {
 		}
 		rt.view.Nodes = nodeRoutesFromConfigs(st.configs)
 		entries := []domain.Entry{
-			{ID: 100, Name: "pinned", Enabled: true, Mode: domain.EntryModeSpecify},
-			{ID: 1, Name: "kr", Enabled: true, Mode: domain.EntryModeRandom, Filter: domain.Filter{Countries: []string{"KR"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"openai"}}},
-			{ID: 2, Name: "jp", Enabled: true, Mode: domain.EntryModeRandom, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"openai"}}},
-			{ID: 3, Name: "us", Enabled: true, Mode: domain.EntryModeRandom, Filter: domain.Filter{Countries: []string{"US"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"claude"}}},
-			{ID: 4, Name: "sg", Enabled: true, Mode: domain.EntryModeRandom, Filter: domain.Filter{Countries: []string{"SG"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"gemini"}}},
+			{ID: 100, Name: "pinned", Enabled: true, Failover: &domain.EntryFailover{}},
+			{ID: 1, Name: "kr", Enabled: true, Filter: domain.Filter{Countries: []string{"KR"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"openai"}}},
+			{ID: 2, Name: "jp", Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"openai"}}},
+			{ID: 3, Name: "us", Enabled: true, Filter: domain.Filter{Countries: []string{"US"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"claude"}}},
+			{ID: 4, Name: "sg", Enabled: true, Filter: domain.Filter{Countries: []string{"SG"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"gemini"}}},
 		}
 		accounts := make([]domain.Account, 0, pinned)
 		for i := 0; i < pinned; i++ {
 			accounts = append(accounts, domain.Account{
 				ID: int64(i + 1), EntryID: 100, Username: fmt.Sprintf("u%d", i), Enabled: true,
-				Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: domain.NodeKey(fmt.Sprintf("nk_%03d", i))},
+				Target: &domain.AccountTarget{NodeKey: domain.NodeKey(fmt.Sprintf("nk_%03d", i))},
 			})
 		}
 		if reverse {
@@ -325,13 +325,13 @@ func TestNodeAccessEmptyPoolsShareOneReleasableSlot(t *testing.T) {
 		}
 		rt.view.Nodes = nodeRoutesFromConfigs(st.configs)
 		st.entries = []domain.Entry{
-			{ID: 100, Name: "pinned", Enabled: true, Mode: domain.EntryModeSpecify},
-			{ID: 1, Name: "kr", Enabled: true, Mode: domain.EntryModeRandom, Filter: domain.Filter{Countries: []string{"KR"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"openai"}}},
-			{ID: 2, Name: "jp-a", Enabled: true, Mode: domain.EntryModeRandom, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"openai"}}},
-			{ID: 3, Name: "jp-b", Enabled: true, Mode: domain.EntryModeRandom, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"openai"}}},
+			{ID: 100, Name: "pinned", Enabled: true, Failover: &domain.EntryFailover{}},
+			{ID: 1, Name: "kr", Enabled: true, Filter: domain.Filter{Countries: []string{"KR"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"openai"}}},
+			{ID: 2, Name: "jp-a", Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"openai"}}},
+			{ID: 3, Name: "jp-b", Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"openai"}}},
 		}
 		for i := 0; i < pinned; i++ {
-			st.accounts[100] = append(st.accounts[100], domain.Account{ID: int64(i + 1), EntryID: 100, Username: fmt.Sprintf("u%d", i), Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: domain.NodeKey(fmt.Sprintf("nk_%03d", i))}})
+			st.accounts[100] = append(st.accounts[100], domain.Account{ID: int64(i + 1), EntryID: 100, Username: fmt.Sprintf("u%d", i), Enabled: true, Target: &domain.AccountTarget{NodeKey: domain.NodeKey(fmt.Sprintf("nk_%03d", i))}})
 		}
 		donor := domain.NodeKey(fmt.Sprintf("nk_%03d", pinned))
 		if _, err := st.CreateChainWithCandidates(ctx, nodeAccessManagedChain(donor), now, func(c domain.Chain) []domain.ChainCandidate {
@@ -389,8 +389,8 @@ func TestNodeAccessServiceEvidenceIsolationAndExitChange(t *testing.T) {
 		Direct:    map[domain.NodeKey]domain.EffectivePathObservation{"nk_0": schedulerObs(90, now, false, "")},
 	}
 	st.entries = []domain.Entry{
-		{ID: 1, Name: "openai", Enabled: true, Mode: domain.EntryModeRandom, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"openai"}}},
-		{ID: 2, Name: "claude", Enabled: true, Mode: domain.EntryModeRandom, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"claude"}}},
+		{ID: 1, Name: "openai", Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"openai"}}},
+		{ID: 2, Name: "claude", Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"claude"}}},
 	}
 	schedulerSetService(rt, cfg, now, map[string]domain.ReachabilityStatus{
 		"openai": domain.ReachabilityPass, "claude": domain.ReachabilityFail,
@@ -667,13 +667,13 @@ func TestNodeAccessHardProtectedCapRecoversSlot(t *testing.T) {
 	}
 	engine := &nodeAccessDemandEngine{fakeEngine: &fakeEngine{}}
 	a, _ := newNodeProbeApp(t, st, newNodeFakeProber(), engine)
-	st.entries = []domain.Entry{{ID: 1, Name: "pinned", Enabled: true, Mode: domain.EntryModeSpecify}}
+	st.entries = []domain.Entry{{ID: 1, Name: "pinned", Enabled: true, Failover: &domain.EntryFailover{}}}
 	addPinned := func(n int) {
 		st.accounts[1] = nil
 		for i := 0; i < n; i++ {
 			st.accounts[1] = append(st.accounts[1], domain.Account{
 				ID: int64(i + 1), EntryID: 1, Username: fmt.Sprintf("u%d", i), Enabled: true,
-				Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: domain.NodeKey(fmt.Sprintf("nk_%03d", i))},
+				Target: &domain.AccountTarget{NodeKey: domain.NodeKey(fmt.Sprintf("nk_%03d", i))},
 			})
 		}
 	}
@@ -938,8 +938,9 @@ func TestNodeAccessDeleteFailureAndCreateConflictNoDrift(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		pauseFailoverWake(a)
 		pauseNodeAccessWake(a)
-		st.entries = []domain.Entry{{ID: 1, Name: "pinned", Enabled: true, Mode: domain.EntryModeSpecify}}
+		st.entries = []domain.Entry{{ID: 1, Name: "pinned", Enabled: true, Failover: &domain.EntryFailover{}}}
 		seed, err := a.NodeAccess.Reconcile(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -947,7 +948,7 @@ func TestNodeAccessDeleteFailureAndCreateConflictNoDrift(t *testing.T) {
 		if len(seed.Created) != NodeAccessMaxLandings {
 			t.Fatalf("seed created=%d, want %d", len(seed.Created), NodeAccessMaxLandings)
 		}
-		st.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_064"}}}
+		st.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_064"}}}
 		store.mu.Lock()
 		store.failLanding = "nk_063"
 		store.fail = true
@@ -992,12 +993,13 @@ func TestNodeAccessDeleteFailureAndCreateConflictNoDrift(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		pauseFailoverWake(a)
 		pauseNodeAccessWake(a)
-		st.entries = []domain.Entry{{ID: 1, Name: "pinned", Enabled: true, Mode: domain.EntryModeSpecify}}
+		st.entries = []domain.Entry{{ID: 1, Name: "pinned", Enabled: true, Failover: &domain.EntryFailover{}}}
 		if _, err := a.NodeAccess.Reconcile(ctx); err != nil {
 			t.Fatal(err)
 		}
-		st.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_064"}}}
+		st.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_064"}}}
 		res, err := a.NodeAccess.Reconcile(ctx)
 		if err != nil {
 			t.Fatalf("reconcile with create conflict: %v", err)
@@ -1060,7 +1062,7 @@ func TestNodeAccessTransitAdmissionAndRevocation(t *testing.T) {
 			"nk_1": schedulerObs(90, now, false, ""),
 		},
 	}
-	st.entries = []domain.Entry{{ID: 1, Name: "jp", Enabled: true, Mode: domain.EntryModeRandom, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"openai"}}}}
+	st.entries = []domain.Entry{{ID: 1, Name: "jp", Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"openai"}}}}
 	schedulerSetService(rt, cfg, now, map[string]domain.ReachabilityStatus{"openai": domain.ReachabilityPass})
 	if _, err := a.NodeAccess.Reconcile(ctx); err != nil {
 		t.Fatal(err)
@@ -1176,12 +1178,12 @@ func TestNodeAccessExplicitNodeChainNotManagedOrMutated(t *testing.T) {
 		t.Fatal(err)
 	}
 	st.entries = []domain.Entry{
-		{ID: 100, Name: "pinned", Enabled: true, Mode: domain.EntryModeSpecify},
-		{ID: 1, Name: "jp", Enabled: true, Mode: domain.EntryModeRandom, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"openai"}}},
-		{ID: 200, Name: "explicit-port", Port: 20000, Enabled: true, Mode: domain.EntryModeChain, ChainID: &explicit.ID, ListenHost: "127.0.0.1", Listener: domain.ListenerStatus{State: domain.ListenerStopped}},
+		{ID: 100, Name: "pinned", Enabled: true, Failover: &domain.EntryFailover{}},
+		{ID: 1, Name: "jp", Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"openai"}}},
+		{ID: 200, Name: "explicit-port", Port: 20000, Enabled: true, Strategy: domain.StrategyRotate, ListenHost: "127.0.0.1", Listener: domain.ListenerStatus{State: domain.ListenerStopped}},
 	}
 	st.accounts[100] = []domain.Account{
-		{ID: 1, EntryID: 100, Username: "u", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_064"}},
+		{ID: 1, EntryID: 100, Username: "u", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_064"}},
 	}
 	res, err := a.NodeAccess.Reconcile(ctx)
 	if err != nil {

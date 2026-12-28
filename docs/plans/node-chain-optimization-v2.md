@@ -1,5 +1,7 @@
 # 节点链路优化 v2：探测去重、到期调度与选择性探测
 
+> 已被 [entry-mode-removal.md](entry-mode-removal.md) 取代（用户链路部分）：显式 `node` 链与 `/chains*` 接口已删除，只保留系统维护的 managed node 链；本文为历史记录。
+
 日期：2026-12-19  
 状态：已实现并复测（经 monorepo 两 skill 评估、架构开发方案、需求复审与 lead 确认）  
 相关文档：

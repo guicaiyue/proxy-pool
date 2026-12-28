@@ -201,7 +201,7 @@ func (c *CatalogService) buildPolicyRound(ctx context.Context) (domain.PolicySna
 	}
 	sort.Slice(chains, func(i, j int) bool { return chains[i].ID < chains[j].ID })
 	for i := range chains {
-		if chains[i].Mode != domain.ChainModeAuto && chains[i].Mode != domain.ChainModeNode {
+		if chains[i].Mode != domain.ChainModeNode {
 			continue
 		}
 		candidates, err := c.store.ListChainCandidates(ctx, chains[i].ID)
@@ -258,7 +258,7 @@ func (c *CatalogService) Snapshot(ctx context.Context) (CatalogView, error) {
 	if err != nil {
 		return CatalogView{}, err
 	}
-	if err := c.populateAutoChainView(ctx, snap.Chains, snap.Nodes); err != nil {
+	if err := c.populateNodeChainView(ctx, snap.Chains, snap.Nodes); err != nil {
 		return CatalogView{}, err
 	}
 	nodes, err := listAllNodes(ctx, c.store)
@@ -295,12 +295,13 @@ func (c *CatalogService) Snapshot(ctx context.Context) (CatalogView, error) {
 	}, nil
 }
 
-// populateAutoChainView fills the read-only Hops view for auto and node chains
-// in snapshot responses. It uses the same selection rule as the runtime.
-func (c *CatalogService) populateAutoChainView(ctx context.Context, chains []domain.Chain, routes []domain.NodeRoute) error {
+// populateNodeChainView fills the read-only selected Hops view of managed
+// node chains in snapshot responses. It uses the same selection rule as the
+// runtime.
+func (c *CatalogService) populateNodeChainView(ctx context.Context, chains []domain.Chain, routes []domain.NodeRoute) error {
 	needsSelection := false
 	for _, ch := range chains {
-		if ch.Mode == domain.ChainModeAuto || ch.Mode == domain.ChainModeNode {
+		if ch.Mode == domain.ChainModeNode {
 			needsSelection = true
 			break
 		}
@@ -317,22 +318,13 @@ func (c *CatalogService) populateAutoChainView(ctx context.Context, chains []dom
 		return mapStoreErr(err)
 	}
 	now := c.clock.Now()
-	autoStaleAfter := 3 * nodeChainProbeInterval(settings)
 	nodeStaleAfter := nodeChainSampleTTLs(ctx, c.store, chains)
 	for i := range chains {
-		switch chains[i].Mode {
-		case domain.ChainModeAuto:
-			chains[i].Hops = selectAutoChainHopsAt(chains[i].Candidates, pathHealthFromCandidates(chains[i].Candidates), routes, health, now, settings.AutoChainToleranceMS, autoStaleAfter)
-		case domain.ChainModeNode:
-			staleAfter := nodeStaleAfter[chains[i].ID]
-			if chains[i].Managed {
-				chains[i].Hops = selectNodeAccessHopsAt(chains[i].Candidates, pathHealthFromCandidates(chains[i].Candidates), routes, health, now, settings.AutoChainToleranceMS, staleAfter)
-			} else {
-				chains[i].Hops = selectNodeChainHopsAt(chains[i].Candidates, pathHealthFromCandidates(chains[i].Candidates), routes, health, now, settings.AutoChainToleranceMS, staleAfter)
-			}
-		default:
+		if chains[i].Mode != domain.ChainModeNode {
 			continue
 		}
+		staleAfter := nodeStaleAfter[chains[i].ID]
+		chains[i].Hops = selectNodeAccessHopsAt(chains[i].Candidates, pathHealthFromCandidates(chains[i].Candidates), routes, health, now, settings.AutoChainToleranceMS, staleAfter)
 	}
 	return nil
 }
@@ -678,7 +670,7 @@ func (c *CatalogService) publishCurrentPolicy(ctx context.Context) error {
 	c.recordExitSnapshot(snap)
 	relevant := false
 	for _, e := range snap.Entries {
-		if e.Enabled && e.Mode == domain.EntryModeSpecify && e.SystemSlot == "" && e.ChainID == nil && e.Failover != nil {
+		if e.Enabled && e.Failover != nil {
 			relevant = true
 			break
 		}
@@ -892,12 +884,12 @@ func (c *CatalogService) pushAutoChainRuntimeState(ctx context.Context) error {
 	return c.pushAutoChainRuntimeStateWithEval(ctx, true)
 }
 
-// collectPathHealth gathers the candidate health of every auto and node chain
-// into one flat index. Other chain modes carry no candidate health.
+// collectPathHealth gathers the candidate health of every node chain into one
+// flat index. Other chain modes carry no candidate health.
 func (c *CatalogService) collectPathHealth(ctx context.Context, chains []domain.Chain) (domain.PathHealthIndex, error) {
 	index := domain.PathHealthIndex{}
 	for _, ch := range chains {
-		if ch.Mode != domain.ChainModeAuto && ch.Mode != domain.ChainModeNode {
+		if ch.Mode != domain.ChainModeNode {
 			continue
 		}
 		health, err := c.store.GetChainCandidateHealth(ctx, ch.ID)
@@ -983,11 +975,7 @@ func (c *CatalogService) NodeChainHops(ctx context.Context, chainID int64) ([]do
 	var hops []domain.NodeKey
 	now := c.clock.Now()
 	staleAfter := nodeChainSampleTTLs(ctx, c.store, []domain.Chain{chain})[chain.ID]
-	if chain.Managed {
-		hops = selectNodeAccessHopsAt(candidates, pathHealthFromCandidates(candidates), nodeRoutesFromConfigs(configs), health, now, settings.AutoChainToleranceMS, staleAfter)
-	} else {
-		hops = selectNodeChainHopsAt(candidates, pathHealthFromCandidates(candidates), nodeRoutesFromConfigs(configs), health, now, settings.AutoChainToleranceMS, staleAfter)
-	}
+	hops = selectNodeAccessHopsAt(candidates, pathHealthFromCandidates(candidates), nodeRoutesFromConfigs(configs), health, now, settings.AutoChainToleranceMS, staleAfter)
 	return hops, true
 }
 

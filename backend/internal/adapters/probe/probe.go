@@ -70,7 +70,7 @@ func (p *Prober) now() time.Time {
 
 func (p *Prober) dialerFor(ctx context.Context, target app.ProbeTarget) (DialFunc, error) {
 	switch target.Kind {
-	case app.ProbeTargetNode, app.ProbeTargetNodeAccess, app.ProbeTargetChain, app.ProbeTargetChainCandidate:
+	case app.ProbeTargetNode, app.ProbeTargetNodeAccess, app.ProbeTargetChainCandidate:
 		if p == nil || p.Dialers == nil {
 			return nil, errors.New("probe: dialer provider is not configured")
 		}
@@ -134,7 +134,7 @@ func (p *Prober) Probe(ctx context.Context, target app.ProbeTarget, opts app.Pro
 	}
 
 	switch target.Kind {
-	case app.ProbeTargetNode, app.ProbeTargetChain, app.ProbeTargetChainCandidate, app.ProbeTargetEntry:
+	case app.ProbeTargetNode, app.ProbeTargetChainCandidate, app.ProbeTargetEntry:
 	default:
 		return app.ProbeOutcome{}, fmt.Errorf("probe: unknown target kind %q", target.Kind)
 	}

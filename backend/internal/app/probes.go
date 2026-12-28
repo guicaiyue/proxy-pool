@@ -34,8 +34,6 @@ type ProbeService struct {
 	nodeFlights *nodeChainProbeCoordinator
 	logger      *slog.Logger
 
-	autoMu sync.Mutex
-
 	tierMu      sync.Mutex
 	tierStreaks map[domain.NodeKey]nodeTierStreak
 
@@ -746,9 +744,6 @@ func (s *ProbeService) Sweep(ctx context.Context, keys ...domain.NodeKey) (resul
 		result.FinishedAt = s.clock.Now()
 		result.Applied = true
 		advance(phaseAuto)
-		if err := s.probeAutoChainsOnSweep(ctx, settings); err != nil {
-			return result, err
-		}
 		publish(ctx, s.bus, s.clock, domain.EventProbeSweepFinished, map[string]any{
 			"total": 0, "failed": 0, "suspect": false, "applied": true,
 		})
@@ -899,9 +894,6 @@ func (s *ProbeService) Sweep(ctx context.Context, keys ...domain.NodeKey) (resul
 		result.Applied = false
 		result.FinishedAt = s.clock.Now()
 		advance(phaseAuto)
-		if err := s.probeAutoChainsOnSweep(ctx, settings); err != nil {
-			return result, err
-		}
 		publish(ctx, s.bus, s.clock, domain.EventProbeSweepFinished, map[string]any{
 			"total": result.Total, "failed": result.Failed, "suspect": true, "applied": false,
 		})
@@ -954,64 +946,10 @@ func (s *ProbeService) Sweep(ctx context.Context, keys ...domain.NodeKey) (resul
 		}
 	}
 	advance(phaseAuto)
-	if err := s.probeAutoChainsOnSweep(ctx, settings); err != nil {
-		return result, err
-	}
 	publish(ctx, s.bus, s.clock, domain.EventProbeSweepFinished, map[string]any{
 		"total": result.Total, "failed": result.Failed, "suspect": false, "applied": true,
 	})
 	return result, nil
-}
-
-// probeAutoChainsOnSweep runs the auto-chain phase as part of a node sweep
-// only when no independent auto-chain probe interval is configured. When
-// auto_chain_probe_interval_s is positive the dedicated scheduler job owns
-// auto-chain probing, so the sweep leaves auto chains untouched to avoid
-// double probing.
-func (s *ProbeService) probeAutoChainsOnSweep(ctx context.Context, settings domain.Settings) error {
-	if settings.AutoChainProbeIntervalS > 0 {
-		return nil
-	}
-	return s.probeAutoChains(ctx, settings)
-}
-
-// ProbeChain probes a chain as a whole and stores the chain health.
-func (s *ProbeService) ProbeChain(ctx context.Context, chainID int64) (domain.Health, error) {
-	if s.prober == nil {
-		return domain.Health{}, InternalError("prober is not configured", nil)
-	}
-	chain, err := s.store.GetChain(ctx, chainID)
-	if err != nil {
-		return domain.Health{}, mapStoreErr(err)
-	}
-	if chain.Mode == domain.ChainModeAuto {
-		return s.probeAutoChain(ctx, chain)
-	}
-	if chain.Mode == domain.ChainModeNode {
-		return s.probeNodeChain(ctx, chain)
-	}
-	settings, err := s.store.GetSettings(ctx)
-	if err != nil {
-		return domain.Health{}, mapStoreErr(err)
-	}
-	s.applyProbeConcurrency(settings)
-	// A fixed chain keeps the existing single-target probe: no fallback list.
-	opts := singleTargetOptions(s.probeOptions(settings))
-	outcome, err := s.probeLimited(ctx, probePriorityHigh, ProbeTarget{Kind: ProbeTargetChain, ChainID: chainID}, opts)
-	if err != nil {
-		return domain.Health{}, InternalError("probe failed", err)
-	}
-	at := outcome.At
-	if at.IsZero() {
-		at = s.clock.Now()
-	}
-	next := domain.ApplyProbe(chain.Health, domain.ProbeResult{
-		OK: outcome.OK, LatencyMS: outcome.LatencyMS, Error: outcome.Error, At: at, Source: "probe",
-	}, probePolicy(settings))
-	if err := s.store.SetChainHealth(ctx, chainID, next); err != nil {
-		return domain.Health{}, mapStoreErr(err)
-	}
-	return next, nil
 }
 
 // ProbeEntry dials through an entry listener to verify connectivity. It does

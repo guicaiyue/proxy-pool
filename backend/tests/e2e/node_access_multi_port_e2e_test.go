@@ -119,14 +119,14 @@ func TestNodeAccessEnginePublishKeepsLooserPortDialable(t *testing.T) {
 
 	port200 := freePort(t)
 	entry200 := e.doOK(http.MethodPost, "/api/v1/entries", map[string]any{
-		"name": "e2e-mp-200", "port": port200, "mode": "specify",
+		"name": "e2e-mp-200", "port": port200,
 		"filter":   map[string]any{"countries": []string{"jp"}, "max_latency_ms": 200},
 		"failover": map[string]any{"rank_by": "latency"},
 	}, nil, http.StatusCreated)
 	entry200ID := int64(mustNumber(t, entry200["id"], "entry200.id"))
 	port100 := freePort(t)
 	entry100 := e.doOK(http.MethodPost, "/api/v1/entries", map[string]any{
-		"name": "e2e-mp-100", "port": port100, "mode": "specify",
+		"name": "e2e-mp-100", "port": port100,
 		"filter":   map[string]any{"countries": []string{"jp"}, "max_latency_ms": 100},
 		"failover": map[string]any{"rank_by": "latency"},
 	}, nil, http.StatusCreated)
@@ -187,7 +187,7 @@ func TestNodeAccessEnginePublishKeepsLooserPortDialable(t *testing.T) {
 	}
 	acc200 := e.doOK(http.MethodPost, fmt.Sprintf("/api/v1/entries/%d/accounts", entry200ID), map[string]any{
 		"username": "alice", "enabled": true,
-		"target": map[string]any{"kind": "node", "node_key": keyL},
+		"target": map[string]any{"node_key": keyL},
 	}, nil, http.StatusCreated)
 	acc200ID := int64(mustNumber(t, acc200["id"], "acc200.id"))
 	_, pass200 := nodeAccessReveal(t, e, entry200ID, acc200ID)
@@ -203,7 +203,7 @@ func TestNodeAccessEnginePublishKeepsLooserPortDialable(t *testing.T) {
 	// so the over-limit landing cannot be dialed through this port at all.
 	resp100, data100 := e.do(http.MethodPost, fmt.Sprintf("/api/v1/entries/%d/accounts", entry100ID), map[string]any{
 		"username": "bob", "enabled": true,
-		"target": map[string]any{"kind": "node", "node_key": keyL},
+		"target": map[string]any{"node_key": keyL},
 	}, nil)
 	if resp100.StatusCode != http.StatusBadRequest {
 		t.Fatalf("100ms port accepted over-limit landing target: status=%d body=%s", resp100.StatusCode, data100)

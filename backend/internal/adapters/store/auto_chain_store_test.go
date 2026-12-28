@@ -15,58 +15,38 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
-func storeAutoCandidate(chainID int64, slot int, pathKey string, hops ...domain.NodeKey) domain.ChainCandidate {
+func storeNodeCandidate(chainID int64, slot int, landing domain.NodeKey, hops ...domain.NodeKey) domain.ChainCandidate {
+	if len(hops) == 0 {
+		hops = []domain.NodeKey{landing}
+	}
 	return domain.ChainCandidate{
-		ChainID: chainID, Slot: slot, Hops: hops, PathKey: pathKey, Active: true,
+		ChainID: chainID, Slot: slot, Hops: hops,
+		PathKey: domain.NodeChainPathKey(chainID, landing, hops), Active: true,
 	}
 }
 
-func TestAutoChainCRUDAndCandidates(t *testing.T) {
+func TestManagedChainCandidatesAndHealth(t *testing.T) {
 	st, _ := openTestStore(t)
 	ctx := context.Background()
+	landing := domain.NodeKey("nk_b")
 
 	chain, err := st.CreateChain(ctx, domain.Chain{
-		Name: "auto", Enabled: true, Mode: domain.ChainModeAuto,
-		Filter: domain.Filter{Countries: []string{"JP"}, Tags: []string{"b", "a"}},
+		Name: "node-access:nk_b", Enabled: true, Mode: domain.ChainModeNode, LandingNodeKey: landing,
+		Managed: true,
 	})
 	if err != nil {
-		t.Fatalf("CreateChain auto: %v", err)
+		t.Fatalf("CreateChain node: %v", err)
 	}
-	if chain.Mode != domain.ChainModeAuto || chain.MinHops != 1 || chain.MaxHops != 2 || chain.CandidateLimit != 8 {
-		t.Fatalf("auto chain defaults = %+v", chain)
+	if chain.Mode != domain.ChainModeNode || chain.LandingNodeKey != landing || !chain.Managed ||
+		chain.MinHops != 1 || chain.MaxHops != 2 || chain.CandidateLimit != 8 {
+		t.Fatalf("node chain defaults = %+v", chain)
 	}
 	if len(chain.Hops) != 0 {
-		t.Fatalf("auto chain hops = %v, want empty", chain.Hops)
-	}
-	if len(chain.Filter.Countries) != 1 || chain.Filter.Countries[0] != "jp" ||
-		!reflect.DeepEqual(chain.Filter.Tags, []string{"a", "b"}) {
-		t.Fatalf("auto chain filter = %+v", chain.Filter)
-	}
-	fixed, err := st.CreateChain(ctx, domain.Chain{Name: "fixed", Enabled: true, Hops: []domain.NodeKey{"nk_a"}})
-	if err != nil {
-		t.Fatalf("CreateChain fixed: %v", err)
-	}
-	if fixed.Mode != domain.ChainModeFixed || len(fixed.Hops) != 1 {
-		t.Fatalf("fixed chain = %+v", fixed)
+		t.Fatalf("new chain hops = %v, want empty", chain.Hops)
 	}
 
-	updated, err := st.UpdateChain(ctx, chain.ID, chain.Revision, func(c *domain.Chain) error {
-		c.MinHops = 2
-		c.MaxHops = 3
-		c.CandidateLimit = 16
-		c.ProbeURL = "  https://probe.example/204  "
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("UpdateChain auto: %v", err)
-	}
-	if updated.Revision != "2" || updated.MinHops != 2 || updated.MaxHops != 3 ||
-		updated.CandidateLimit != 16 || updated.ProbeURL != "https://probe.example/204" {
-		t.Fatalf("updated auto chain = %+v", updated)
-	}
-
-	candA := storeAutoCandidate(chain.ID, 0, "pa", "nk_a")
-	candB := storeAutoCandidate(chain.ID, 1, "pb", "nk_a", "nk_b")
+	candA := storeNodeCandidate(chain.ID, 0, landing, landing)
+	candB := storeNodeCandidate(chain.ID, 1, landing, "nk_a", landing)
 	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{candA, candB}, nil); err != nil {
 		t.Fatalf("ReplaceChainCandidates: %v", err)
 	}
@@ -74,7 +54,7 @@ func TestAutoChainCRUDAndCandidates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListChainCandidates: %v", err)
 	}
-	if len(list) != 2 || list[0].PathKey != "pa" || list[1].PathKey != "pb" {
+	if len(list) != 2 || list[0].PathKey != candA.PathKey || list[1].PathKey != candB.PathKey {
 		t.Fatalf("candidate list = %+v", list)
 	}
 	if list[0].Health.State != domain.HealthUnknown || !list[0].Active || list[0].ID == 0 {
@@ -91,32 +71,32 @@ func TestAutoChainCRUDAndCandidates(t *testing.T) {
 		SampleCount: 9, LastError: "", CheckedAt: &checked, Stale: false,
 		Source: "probe", UpdatedAt: updatedAt,
 	}
-	if err := st.SetChainCandidateHealth(ctx, chain.ID, "pa", healthA); err != nil {
+	if err := st.SetChainCandidateHealth(ctx, chain.ID, candA.PathKey, healthA); err != nil {
 		t.Fatalf("SetChainCandidateHealth: %v", err)
 	}
 	healthB := domain.ChainCandidateHealth{
 		State: domain.HealthDegraded, EWMAms: 250, P95ms: 300, SuccessCount: 1, FailureCount: 2,
 		ConsecutiveFailures: 2, SampleCount: 3, LastError: "timeout", Source: "probe", UpdatedAt: updatedAt,
 	}
-	if err := st.SetChainCandidateHealth(ctx, chain.ID, "pb", healthB); err != nil {
+	if err := st.SetChainCandidateHealth(ctx, chain.ID, candB.PathKey, healthB); err != nil {
 		t.Fatalf("SetChainCandidateHealth pb: %v", err)
 	}
 	idx, err := st.GetChainCandidateHealth(ctx, chain.ID)
 	if err != nil {
 		t.Fatalf("GetChainCandidateHealth: %v", err)
 	}
-	if got := idx["pa"]; !reflect.DeepEqual(got, healthA) {
+	if got := idx[candA.PathKey]; !reflect.DeepEqual(got, healthA) {
 		t.Fatalf("health pa = %+v, want %+v", got, healthA)
 	}
-	if got := idx["pb"]; !reflect.DeepEqual(got, healthB) {
+	if got := idx[candB.PathKey]; !reflect.DeepEqual(got, healthB) {
 		t.Fatalf("health pb = %+v, want %+v", got, healthB)
 	}
 
 	// Replace: pa stays (slot moves), pb is removed, pc is new. Health for pa
 	// must survive; pb's health is retained for a later re-add but is not
 	// returned while pb is inactive.
-	candA2 := storeAutoCandidate(chain.ID, 2, "pa", "nk_a")
-	candC := storeAutoCandidate(chain.ID, 0, "pc", "nk_b")
+	candA2 := storeNodeCandidate(chain.ID, 2, landing, landing)
+	candC := storeNodeCandidate(chain.ID, 0, landing, "nk_c", landing)
 	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{candC, candA2}, nil); err != nil {
 		t.Fatalf("ReplaceChainCandidates second: %v", err)
 	}
@@ -124,7 +104,7 @@ func TestAutoChainCRUDAndCandidates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListChainCandidates second: %v", err)
 	}
-	if len(list) != 2 || list[0].PathKey != "pc" || list[1].PathKey != "pa" || list[1].Slot != 2 {
+	if len(list) != 2 || list[0].PathKey != candC.PathKey || list[1].PathKey != candA.PathKey || list[1].Slot != 2 {
 		t.Fatalf("candidate list after replace = %+v", list)
 	}
 	if list[1].ID != originalAID {
@@ -137,10 +117,10 @@ func TestAutoChainCRUDAndCandidates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetChainCandidateHealth second: %v", err)
 	}
-	if _, ok := idx["pb"]; ok {
+	if _, ok := idx[candB.PathKey]; ok {
 		t.Fatalf("removed candidate pb still returned")
 	}
-	if _, ok := idx["pc"]; ok {
+	if _, ok := idx[candC.PathKey]; ok {
 		t.Fatalf("unmeasured candidate pc returned health")
 	}
 
@@ -152,24 +132,24 @@ func TestAutoChainCRUDAndCandidates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetChainCandidateHealth re-add: %v", err)
 	}
-	if got := idx["pb"]; !reflect.DeepEqual(got, healthB) {
+	if got := idx[candB.PathKey]; !reflect.DeepEqual(got, healthB) {
 		t.Fatalf("re-added health pb = %+v, want %+v", got, healthB)
 	}
 
 	// Invalid candidate sets.
 	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{
-		storeAutoCandidate(chain.ID, 0, "dup", "nk_a"),
-		storeAutoCandidate(chain.ID, 0, "dup2", "nk_b"),
+		storeNodeCandidate(chain.ID, 0, landing, landing),
+		storeNodeCandidate(chain.ID, 0, landing, "nk_a", landing),
 	}, nil); !errors.Is(err, domain.ErrInvalid) {
 		t.Fatalf("duplicate slot err = %v", err)
 	}
-	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{
-		storeAutoCandidate(chain.ID, 0, "", "nk_a"),
-	}, nil); !errors.Is(err, domain.ErrInvalid) {
+	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{{
+		ChainID: chain.ID, Slot: 0, Hops: []domain.NodeKey{landing}, PathKey: "", Active: true,
+	}}, nil); !errors.Is(err, domain.ErrInvalid) {
 		t.Fatalf("missing path key err = %v", err)
 	}
 	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{
-		storeAutoCandidate(chain.ID, 0, "bad-hops", "nk_a", "nk_a"),
+		storeNodeCandidate(chain.ID, 0, landing, "nk_a", "nk_a", landing),
 	}, nil); !errors.Is(err, domain.ErrInvalid) {
 		t.Fatalf("invalid hops err = %v", err)
 	}
@@ -184,7 +164,7 @@ func TestAutoChainCRUDAndCandidates(t *testing.T) {
 	}
 
 	// Deleting the chain cascades candidates and candidate health.
-	if err := st.DeleteChain(ctx, chain.ID, updated.Revision); err != nil {
+	if err := st.DeleteChain(ctx, chain.ID, chain.Revision); err != nil {
 		t.Fatalf("DeleteChain: %v", err)
 	}
 	var candidates, healthCount int
@@ -202,7 +182,7 @@ func TestAutoChainCRUDAndCandidates(t *testing.T) {
 	}
 }
 
-func TestAutoChainMigrationFromOldSchema(t *testing.T) {
+func TestOldDatabaseMigrationRemovesManualChain(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -243,15 +223,8 @@ func TestAutoChainMigrationFromOldSchema(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 	ctx := context.Background()
-	old, err := st.GetChain(ctx, 1)
-	if err != nil {
-		t.Fatalf("GetChain old: %v", err)
-	}
-	if old.Name != "old" || old.Mode != domain.ChainModeFixed || len(old.Hops) != 1 || old.Hops[0] != "nk_old" {
-		t.Fatalf("old chain not preserved: %+v", old)
-	}
-	if old.Filter.Countries == nil || old.Filter.Protocols == nil {
-		t.Fatalf("old chain filter not normalized: %+v", old.Filter)
+	if _, err := st.GetChain(ctx, 1); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("legacy manual chain not removed: %v", err)
 	}
 	var version int
 	if err := st.writeDB.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != schemaVersion(t) {
@@ -259,10 +232,18 @@ func TestAutoChainMigrationFromOldSchema(t *testing.T) {
 	}
 	var tables int
 	if err := st.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('chain_candidates','chain_candidate_health','node_quality_state')`).Scan(&tables); err != nil || tables != 3 {
-		t.Fatalf("auto chain tables = %d, %v", tables, err)
+		t.Fatalf("chain tables = %d, %v", tables, err)
 	}
-	if err := st.ReplaceChainCandidates(ctx, old.ID, []domain.ChainCandidate{
-		storeAutoCandidate(old.ID, 0, "p1", "nk_old"),
+	// A managed chain can still be created and given candidates after upgrade.
+	managed, err := st.CreateChain(ctx, domain.Chain{
+		Name: "node-access:nk_old", Enabled: true, Mode: domain.ChainModeNode,
+		LandingNodeKey: "nk_old", Managed: true,
+	})
+	if err != nil {
+		t.Fatalf("create managed chain on upgraded DB: %v", err)
+	}
+	if err := st.ReplaceChainCandidates(ctx, managed.ID, []domain.ChainCandidate{
+		storeNodeCandidate(managed.ID, 0, "nk_old", "nk_old"),
 	}, nil); err != nil {
 		t.Fatalf("ReplaceChainCandidates on upgraded DB: %v", err)
 	}
@@ -346,13 +327,15 @@ func sameCandidateSamples(a, b []domain.ChainCandidateSample) bool {
 func TestChainCandidateRecentSamplesPersistenceAndTruncation(t *testing.T) {
 	st, _ := openTestStore(t)
 	ctx := context.Background()
-	chain, err := st.CreateChain(ctx, domain.Chain{Name: "auto-samples", Enabled: true, Mode: domain.ChainModeAuto})
+	chain, err := st.CreateChain(ctx, domain.Chain{
+		Name: "node-access:nk_b", Enabled: true, Mode: domain.ChainModeNode,
+		LandingNodeKey: "nk_b", Managed: true,
+	})
 	if err != nil {
 		t.Fatalf("CreateChain: %v", err)
 	}
-	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{
-		storeAutoCandidate(chain.ID, 0, "pa", "nk_a"),
-	}, nil); err != nil {
+	cand := storeNodeCandidate(chain.ID, 0, "nk_b", "nk_b")
+	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{cand}, nil); err != nil {
 		t.Fatalf("ReplaceChainCandidates: %v", err)
 	}
 
@@ -371,7 +354,7 @@ func TestChainCandidateRecentSamplesPersistenceAndTruncation(t *testing.T) {
 		Source: "active", UpdatedAt: base.Add(25 * time.Second),
 		RecentSamples: samples,
 	}
-	if err := st.SetChainCandidateHealth(ctx, chain.ID, "pa", health); err != nil {
+	if err := st.SetChainCandidateHealth(ctx, chain.ID, cand.PathKey, health); err != nil {
 		t.Fatalf("SetChainCandidateHealth: %v", err)
 	}
 	want := samples[len(samples)-domain.ChainCandidateSampleWindow:]
@@ -379,7 +362,7 @@ func TestChainCandidateRecentSamplesPersistenceAndTruncation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetChainCandidateHealth: %v", err)
 	}
-	if got := idx["pa"]; !sameCandidateSamples(got.RecentSamples, want) {
+	if got := idx[cand.PathKey]; !sameCandidateSamples(got.RecentSamples, want) {
 		t.Fatalf("recent samples = %+v, want last 20 of %+v", got.RecentSamples, samples)
 	}
 	list, err := st.ListChainCandidates(ctx, chain.ID)
@@ -390,7 +373,7 @@ func TestChainCandidateRecentSamplesPersistenceAndTruncation(t *testing.T) {
 	var raw string
 	if err := st.writeDB.QueryRowContext(ctx,
 		`SELECT recent_samples FROM chain_candidate_health WHERE chain_id = ? AND path_key = ?`,
-		chain.ID, "pa").Scan(&raw); err != nil {
+		chain.ID, cand.PathKey).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
 	var decoded []domain.ChainCandidateSample
@@ -400,26 +383,26 @@ func TestChainCandidateRecentSamplesPersistenceAndTruncation(t *testing.T) {
 
 	// Empty samples persist as an empty JSON array and read back as empty.
 	health.RecentSamples = nil
-	if err := st.SetChainCandidateHealth(ctx, chain.ID, "pa", health); err != nil {
+	if err := st.SetChainCandidateHealth(ctx, chain.ID, cand.PathKey, health); err != nil {
 		t.Fatalf("SetChainCandidateHealth empty: %v", err)
 	}
 	idx, err = st.GetChainCandidateHealth(ctx, chain.ID)
 	if err != nil {
 		t.Fatalf("GetChainCandidateHealth empty: %v", err)
 	}
-	if got := idx["pa"]; len(got.RecentSamples) != 0 {
+	if got := idx[cand.PathKey]; len(got.RecentSamples) != 0 {
 		t.Fatalf("cleared recent samples = %+v", got.RecentSamples)
 	}
 	if err := st.writeDB.QueryRowContext(ctx,
 		`SELECT recent_samples FROM chain_candidate_health WHERE chain_id = ? AND path_key = ?`,
-		chain.ID, "pa").Scan(&raw); err != nil || raw != "[]" {
+		chain.ID, cand.PathKey).Scan(&raw); err != nil || raw != "[]" {
 		t.Fatalf("stored empty recent_samples = %q, %v", raw, err)
 	}
 
 	// Malformed persisted JSON must surface an explicit error.
 	if _, err := st.writeDB.ExecContext(ctx,
 		`UPDATE chain_candidate_health SET recent_samples = 'not-json' WHERE chain_id = ? AND path_key = ?`,
-		chain.ID, "pa"); err != nil {
+		chain.ID, cand.PathKey); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.GetChainCandidateHealth(ctx, chain.ID); err == nil || !strings.Contains(err.Error(), "recent_samples") {
@@ -455,7 +438,12 @@ func TestChainCandidateHealthRecentSamplesMigration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := db.Exec(`INSERT INTO chains (id, name, enabled, hops, created_at, updated_at, revision) VALUES (1, 'legacy-auto', 1, '[]', ?, ?, 1)`, now, now); err != nil {
+	// Simulate a database already upgraded with the managed column: the
+	// legacy chain is managed so migration 0009 keeps it and its health rows.
+	if _, err := db.Exec(`ALTER TABLE chains ADD COLUMN managed INTEGER NOT NULL DEFAULT 0`); err != nil {
+		t.Fatalf("add managed column: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO chains (id, name, enabled, hops, managed, created_at, updated_at, revision) VALUES (1, 'legacy-auto', 1, '[]', 1, ?, ?, 1)`, now, now); err != nil {
 		t.Fatalf("insert legacy chain: %v", err)
 	}
 	if _, err := db.Exec(`INSERT INTO chain_candidates (chain_id, slot, hops, path_key, active, created_at, updated_at) VALUES (1, 0, '["nk_a"]', 'pa', 1, ?, ?)`, now, now); err != nil {

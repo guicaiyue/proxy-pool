@@ -237,33 +237,12 @@ export interface RoutePath {
 }
 
 /**
- * Route options shown for the selected node: enabled chain entries whose chain
- * includes the node, then the direct path. Matches the legacy globe's
- * "链式端口 → 直连" selector.
+ * Route options shown for the selected node. Ports no longer route through
+ * chains, so the only path is the direct one.
  */
-export function buildRoutePaths(
-  selectedKey: string | null,
-  entries: readonly CatalogSnapshot['entries'][number][] = [],
-  chains: readonly CatalogSnapshot['chains'][number][] = [],
-): RoutePath[] {
+export function buildRoutePaths(selectedKey: string | null): RoutePath[] {
   if (!selectedKey) return [];
-  const paths: RoutePath[] = [];
-  for (const entry of entries) {
-    if (!entry.enabled || entry.mode !== 'chain' || entry.chain_id == null) continue;
-    const chain = chains.find(
-      (candidate) => candidate.id === entry.chain_id && candidate.enabled,
-    );
-    if (!chain) continue;
-    const index = chain.hops.indexOf(selectedKey);
-    if (index < 0) continue;
-    paths.push({
-      id: `entry-${entry.id}`,
-      label: `链式端口 ${entry.port} · ${chain.name}`,
-      keys: chain.hops.slice(0, index + 1),
-    });
-  }
-  paths.push({ id: 'direct', label: '直连', keys: [selectedKey] });
-  return paths;
+  return [{ id: 'direct', label: '直连', keys: [selectedKey] }];
 }
 
 export interface ListenerRow {

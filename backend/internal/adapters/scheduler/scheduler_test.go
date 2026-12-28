@@ -144,41 +144,6 @@ func (f *fakeSweeper) count() int {
 	return f.calls
 }
 
-type fakeAutoChainProber struct {
-	mu      sync.Mutex
-	calls   int
-	started chan struct{}
-	block   chan struct{}
-	err     error
-}
-
-func (f *fakeAutoChainProber) ProbeAllAutoChains(ctx context.Context) error {
-	f.mu.Lock()
-	f.calls++
-	block := f.block
-	f.mu.Unlock()
-	if f.started != nil {
-		select {
-		case f.started <- struct{}{}:
-		default:
-		}
-	}
-	if block != nil {
-		select {
-		case <-block:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	return f.err
-}
-
-func (f *fakeAutoChainProber) count() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.calls
-}
-
 type fakeTierProber struct {
 	mu      sync.Mutex
 	calls   map[domain.NodeTier]int
@@ -410,57 +375,6 @@ func TestTriggerProbeSingleFlight(t *testing.T) {
 	case <-sw.started:
 	case <-time.After(2 * time.Second):
 		t.Fatal("second sweep did not start")
-	}
-}
-
-func TestTriggerAutoChainProbeSingleFlight(t *testing.T) {
-	clock := &fakeClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
-	store := &fakeStore{}
-	s := newTestScheduler(t, store, clock, time.Hour)
-	prober := &fakeAutoChainProber{started: make(chan struct{}, 4), block: make(chan struct{})}
-	s.BindAutoChainProber(prober)
-	if !s.TriggerAutoChainProbe() {
-		t.Fatal("first TriggerAutoChainProbe should start")
-	}
-	select {
-	case <-prober.started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("auto-chain probe did not start")
-	}
-	if s.TriggerAutoChainProbe() {
-		t.Fatal("overlapping auto-chain probe must be rejected")
-	}
-	if s.Trigger("auto_chain_probe", 0) {
-		t.Fatal("overlapping auto-chain probe must be rejected through Trigger")
-	}
-	if got := prober.count(); got != 1 {
-		t.Fatalf("expected 1 auto-chain probe, got %d", got)
-	}
-	close(prober.block)
-	waitFor(t, "auto-chain probe completion", func() bool { return !s.singleBusy("auto_chain_probe") })
-	if !s.TriggerAutoChainProbe() {
-		t.Fatal("auto-chain probe should be triggerable again")
-	}
-	select {
-	case <-prober.started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("second auto-chain probe did not start")
-	}
-	waitFor(t, "second auto-chain probe", func() bool { return prober.count() == 2 })
-	if err := s.Stop(context.Background()); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-}
-
-func TestTriggerAutoChainProbeWithoutProberIsRejected(t *testing.T) {
-	clock := &fakeClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
-	store := &fakeStore{}
-	s := newTestScheduler(t, store, clock, time.Hour)
-	if s.TriggerAutoChainProbe() {
-		t.Fatal("auto-chain probe without a bound prober must return false")
-	}
-	if err := s.Stop(context.Background()); err != nil {
-		t.Fatalf("Stop: %v", err)
 	}
 }
 
@@ -842,69 +756,6 @@ func TestStopBeforeStartCleansTierJobs(t *testing.T) {
 	}
 }
 
-func TestAutoChainProbeScheduleFromSettingsAndEnsure(t *testing.T) {
-	clock := &fakeClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
-	store := &fakeStore{settings: domain.Settings{AutoChainProbeIntervalS: 3600}}
-	s := newTestScheduler(t, store, clock, time.Hour)
-	prober := &fakeAutoChainProber{started: make(chan struct{}, 16)}
-	s.BindAutoChainProber(prober)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := s.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	if !s.hasJob("auto_chain.probe") {
-		t.Fatal("Start did not seed the auto-chain probe schedule from settings")
-	}
-	// Replace the long seeded cadence with a short one; EnsureAutoChainProbe
-	// must remove the old job and register the new one.
-	if err := s.EnsureAutoChainProbe(10 * time.Millisecond); err != nil {
-		t.Fatalf("EnsureAutoChainProbe: %v", err)
-	}
-	waitFor(t, "scheduled auto-chain probe", func() bool { return prober.count() >= 2 })
-	if err := s.EnsureAutoChainProbe(0); err != nil {
-		t.Fatalf("EnsureAutoChainProbe(0): %v", err)
-	}
-	if s.hasJob("auto_chain.probe") {
-		t.Fatal("auto-chain probe job still registered after EnsureAutoChainProbe(0)")
-	}
-	time.Sleep(30 * time.Millisecond)
-	after := prober.count()
-	time.Sleep(40 * time.Millisecond)
-	if got := prober.count(); got != after {
-		t.Fatalf("auto-chain probe schedule still firing after removal: %d -> %d", after, got)
-	}
-	if err := s.Stop(context.Background()); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-}
-
-func TestStartDoesNotSeedAutoChainProbeWhenIntervalZero(t *testing.T) {
-	clock := &fakeClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
-	store := &fakeStore{settings: domain.Settings{ProbeIntervalS: 3600, AutoChainProbeIntervalS: 0}}
-	s := newTestScheduler(t, store, clock, time.Hour)
-	prober := &fakeAutoChainProber{started: make(chan struct{}, 4)}
-	s.BindAutoChainProber(prober)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := s.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	if s.hasJob("auto_chain.probe") {
-		t.Fatal("auto-chain probe job must not be registered when the interval is 0")
-	}
-	if !s.hasJob("probe.sweep") {
-		t.Fatal("probe sweep job should still be seeded independently")
-	}
-	time.Sleep(30 * time.Millisecond)
-	if got := prober.count(); got != 0 {
-		t.Fatalf("auto-chain probe ran with interval 0: %d calls", got)
-	}
-	if err := s.Stop(context.Background()); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-}
-
 func TestProbeScheduleFromSettingsAndEnsureProbe(t *testing.T) {
 	clock := &fakeClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
 	store := &fakeStore{settings: domain.Settings{ProbeIntervalS: 3600}}
@@ -967,9 +818,6 @@ func TestStartStopLifecycle(t *testing.T) {
 	}
 	if err := s.EnsureProbe(time.Second); err == nil {
 		t.Fatal("EnsureProbe after Stop must fail")
-	}
-	if err := s.EnsureAutoChainProbe(time.Second); err == nil {
-		t.Fatal("EnsureAutoChainProbe after Stop must fail")
 	}
 }
 

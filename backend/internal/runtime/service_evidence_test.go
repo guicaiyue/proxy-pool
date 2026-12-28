@@ -23,14 +23,15 @@ func TestServiceEvidenceRevalidatedForRandomStickyAndSpecify(t *testing.T) {
 			{Key: "nk_b", Protocol: "socks", ExitIP: "203.0.113.2", ExitCountry: "jp"},
 		},
 		Entries: []domain.Entry{
-			{ID: 1, Enabled: true, Mode: domain.EntryModeRandom, Strategy: domain.StrategyRotate, Filter: required},
-			{ID: 2, Enabled: true, Mode: domain.EntryModeSticky, Filter: required},
-			{ID: 5, Enabled: true, Mode: domain.EntryModeSpecify, Filter: required, Failover: &domain.EntryFailover{}},
+			{ID: 1, Enabled: true, Strategy: domain.StrategyRotate, Filter: required},
+			{ID: 2, Enabled: true, Filter: required},
+			{ID: 5, Enabled: true, Filter: required, Failover: &domain.EntryFailover{}},
 		},
-		Accounts: []domain.Account{{
-			ID: 1, EntryID: 5, Username: "alice", Enabled: true,
-			Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_a"},
-		}},
+		Accounts: []domain.Account{
+			{ID: 1, EntryID: 5, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_a"}},
+			// The sticky entry is an account without a target node now.
+			{ID: 2, EntryID: 2, Username: "bob", Enabled: true},
+		},
 	}
 	m, _ := setupNodeChainRuntime(t, policy, failoverNodeConfigs(), Options{Now: clock.Now})
 	m.SetHealth(domain.HealthIndex{

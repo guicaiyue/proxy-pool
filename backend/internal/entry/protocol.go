@@ -53,11 +53,11 @@ func newConnReader(conn net.Conn) *bufio.Reader {
 	return bufio.NewReaderSize(conn, 4096)
 }
 
-func entryAuthInfo(policy PolicyView, entryID int64) (exists, required bool) {
+func entryAuthInfo(policy PolicyView, entryID int64) (exists, hasAccounts bool) {
 	if policy == nil {
 		return false, false
 	}
-	return policy.EntryRequiresAuth(entryID)
+	return policy.EntryAuth(entryID)
 }
 
 // verifyPassword compares the supplied password against the expected one in
@@ -80,7 +80,7 @@ func verifyPassword(policy PolicyView, entryID int64, username, password string)
 // ---------------------------------------------------------------------------
 
 func (m *Manager) serveSOCKS5(ctx context.Context, entryID int64, conn net.Conn, br *bufio.Reader) {
-	exists, required := entryAuthInfo(m.policy, entryID)
+	exists, hasAccounts := entryAuthInfo(m.policy, entryID)
 	if !exists {
 		return
 	}
@@ -100,45 +100,52 @@ func (m *Manager) serveSOCKS5(ctx context.Context, entryID int64, conn net.Conn,
 	hasUserPass := bytes.IndexByte(methods, socks5MethodUserPass) >= 0
 
 	username := ""
-	if required {
-		if !hasUserPass {
+	if hasAccounts {
+		// An entry with accounts prefers the username/password method when
+		// the client offers it, so a client configured with credentials is
+		// authenticated even when it also offers no-auth. A client that only
+		// offers no-auth is accepted anonymously.
+		switch {
+		case hasUserPass:
+			if err := writeAll(conn, []byte{socks5Version, socks5MethodUserPass}); err != nil {
+				return
+			}
+			user, pass, err := readUserPassAuth(br)
+			if err != nil {
+				return
+			}
+			username = user
+			if !verifyPassword(m.policy, entryID, username, pass) {
+				_ = writeAll(conn, []byte{socks5AuthVersion, 0x01})
+				m.notifyError(entryID, errors.New("socks5 authentication failed"))
+				return
+			}
+			if err := writeAll(conn, []byte{socks5AuthVersion, 0x00}); err != nil {
+				return
+			}
+		case hasNoAuth:
+			if err := writeAll(conn, []byte{socks5Version, socks5MethodNoAuth}); err != nil {
+				return
+			}
+		default:
 			_ = writeAll(conn, []byte{socks5Version, socks5MethodNoAcceptable})
 			return
 		}
-		if err := writeAll(conn, []byte{socks5Version, socks5MethodUserPass}); err != nil {
-			return
-		}
-		user, pass, err := readUserPassAuth(br)
-		if err != nil {
-			return
-		}
-		username = user
-		if !verifyPassword(m.policy, entryID, username, pass) {
-			_ = writeAll(conn, []byte{socks5AuthVersion, 0x01})
-			m.notifyError(entryID, errors.New("socks5 authentication failed"))
-			return
-		}
-		if err := writeAll(conn, []byte{socks5AuthVersion, 0x00}); err != nil {
-			return
-		}
 	} else {
+		// No accounts: anonymous access, credentials are ignored. The client
+		// may offer either method; no-auth is preferred when both are offered.
 		switch {
 		case hasNoAuth:
 			if err := writeAll(conn, []byte{socks5Version, socks5MethodNoAuth}); err != nil {
 				return
 			}
 		case hasUserPass:
-			// Anonymous entry but the client offered credentials: accept the
-			// method and ignore the credentials (username is kept as routing
-			// key only for forms that use it; random/chain ignore it).
 			if err := writeAll(conn, []byte{socks5Version, socks5MethodUserPass}); err != nil {
 				return
 			}
-			user, _, err := readUserPassAuth(br)
-			if err != nil {
+			if _, _, err := readUserPassAuth(br); err != nil {
 				return
 			}
-			username = user
 			if err := writeAll(conn, []byte{socks5AuthVersion, 0x00}); err != nil {
 				return
 			}
@@ -291,7 +298,7 @@ func writeAll(conn net.Conn, b []byte) error {
 // ---------------------------------------------------------------------------
 
 func (m *Manager) serveHTTP(ctx context.Context, entryID int64, conn net.Conn, br *bufio.Reader) {
-	exists, required := entryAuthInfo(m.policy, entryID)
+	exists, hasAccounts := entryAuthInfo(m.policy, entryID)
 	if !exists {
 		return
 	}
@@ -308,8 +315,11 @@ func (m *Manager) serveHTTP(ctx context.Context, entryID int64, conn net.Conn, b
 		return
 	}
 	username := ""
-	if required {
-		user, pass, ok := parseProxyBasicAuth(req.Header.Get("Proxy-Authorization"))
+	// HTTP CONNECT: credentials are checked only when the client sends
+	// Proxy-Authorization; a request without it is anonymous. An entry with no
+	// accounts ignores supplied credentials entirely.
+	if authValues := req.Header.Values("Proxy-Authorization"); hasAccounts && len(authValues) > 0 {
+		user, pass, ok := parseProxyBasicAuth(authValues[0])
 		if !ok || !verifyPassword(m.policy, entryID, user, pass) {
 			writeHTTPStatus(conn, http.StatusProxyAuthRequired, "Proxy Authentication Required", "authentication required",
 				map[string]string{"Proxy-Authenticate": `Basic realm="proxy-pool"`})

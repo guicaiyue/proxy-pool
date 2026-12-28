@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -175,7 +176,7 @@ func TestMigrationIdempotentAndSeedSettings(t *testing.T) {
 	if err := st2.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&n); err != nil || n != schemaVersion(t) {
 		t.Fatalf("schema_migrations count = %d, %v", n, err)
 	}
-	if err := migrate(ctx, st2.writeDB); err != nil {
+	if err := migrate(ctx, st2.writeDB, 0); err != nil {
 		t.Fatalf("re-migrate: %v", err)
 	}
 	if err := st2.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&n); err != nil || n != schemaVersion(t) {
@@ -387,9 +388,10 @@ func TestApplySourceRunDiffMergeAndProtection(t *testing.T) {
 		t.Fatalf("NodeConfig sources = %+v", cfgs[0])
 	}
 
-	// Create references to nk_b (account) and nk_c (chain) to test protection.
+	// Create an account reference to nk_b to test protection. Managed
+	// node-access chains never pin nodes, so nk_c is unprotected.
 	entry, err := st.CreateEntry(ctx, domain.Entry{
-		Name: "e", ListenHost: "127.0.0.1", Port: 8080, Enabled: true, Mode: domain.EntryModeSpecify,
+		Name: "e", ListenHost: "127.0.0.1", Port: 8080, Enabled: true, Strategy: domain.StrategyRotate,
 		Filter: domain.Filter{}, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
 	})
 	if err != nil {
@@ -397,19 +399,22 @@ func TestApplySourceRunDiffMergeAndProtection(t *testing.T) {
 	}
 	acc, err := st.CreateAccount(ctx, domain.Account{
 		EntryID: entry.ID, Username: "u1", Enabled: true,
-		Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_b"},
+		Target: &domain.AccountTarget{NodeKey: "nk_b"},
 	}, "pass1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = acc
-	chain, err := st.CreateChain(ctx, domain.Chain{Name: "ch", Enabled: true, Hops: []domain.NodeKey{"nk_c"}})
+	managed, err := st.CreateChain(ctx, domain.Chain{
+		Name: "node-access:nk_c", Enabled: true, Mode: domain.ChainModeNode,
+		LandingNodeKey: "nk_c", Managed: true,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = chain
 
-	// Second snapshot: change nk_a, drop nk_b and nk_c (both referenced), add nk_d.
+	// Second snapshot: change nk_a, drop nk_b (account-referenced) and nk_c
+	// (only referenced by a managed chain), add nk_d.
 	next := []domain.NodeRecord{
 		trec("nk_a", "A2", "a2.example", 444, "pa2"),
 		trec("nk_d", "D", "d.example", 443, "pd"),
@@ -420,8 +425,11 @@ func TestApplySourceRunDiffMergeAndProtection(t *testing.T) {
 		len(res2.Diff.Removed) != 2 || len(res2.Diff.Unchanged) != 0 {
 		t.Fatalf("second diff = %+v", res2.Diff)
 	}
-	if len(res2.Protected) != 2 || res2.Protected[0] != "nk_b" || res2.Protected[1] != "nk_c" {
-		t.Fatalf("protected = %+v", res2.Protected)
+	if len(res2.Protected) != 1 || res2.Protected[0] != "nk_b" {
+		t.Fatalf("protected = %+v, want [nk_b]", res2.Protected)
+	}
+	if _, err := st.GetNode(ctx, "nk_c"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("managed chain pinned nk_c: %v", err)
 	}
 	if _, err := st.GetNode(ctx, "nk_b"); err != nil {
 		t.Fatalf("referenced node nk_b deleted: %v", err)
@@ -440,13 +448,11 @@ func TestApplySourceRunDiffMergeAndProtection(t *testing.T) {
 	}
 	_ = run2
 
-	// Remove the account and chain references, then apply again: orphans go.
+	// Remove the account reference, then apply again: orphans go.
 	if err := st.DeleteAccount(ctx, entry.ID, acc.ID, "1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.DeleteChain(ctx, chain.ID, chain.Revision); err != nil {
-		t.Fatal(err)
-	}
+	_ = managed
 	_, res3 := applySnapshot(t, st, src.ID, next, domain.SourceRunApplied)
 	if len(res3.Protected) != 0 {
 		t.Fatalf("unexpected protected after refs removed: %+v", res3.Protected)
@@ -720,7 +726,10 @@ func TestHealthProfilesAndChainHealth(t *testing.T) {
 	}
 
 	// Chain health.
-	chain, err := st.CreateChain(ctx, domain.Chain{Name: "c", Enabled: true, Hops: []domain.NodeKey{"nk_h"}})
+	chain, err := st.CreateChain(ctx, domain.Chain{
+		Name: "node-access:nk_h", Enabled: true, Mode: domain.ChainModeNode,
+		LandingNodeKey: "nk_h", Managed: true,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -760,41 +769,46 @@ func TestEntriesAccountsChainsAndZones(t *testing.T) {
 	// the fixture nodes an account is later moved onto must exist with a
 	// present source.
 	ensureFailoverTestNodes(t, st)
-	chain, err := st.CreateChain(ctx, domain.Chain{Name: "chain1", Enabled: true, Hops: []domain.NodeKey{"nk_a", "nk_b"}})
-	if err != nil || chain.Revision != "1" || len(chain.Hops) != 2 {
+	chain, err := st.CreateChain(ctx, domain.Chain{
+		Name: "node-access:nk_b", Enabled: true, Mode: domain.ChainModeNode,
+		LandingNodeKey: "nk_b", Managed: true,
+	})
+	if err != nil || chain.Revision != "1" || !chain.Managed || chain.LandingNodeKey != "nk_b" {
 		t.Fatalf("CreateChain = %+v, %v", chain, err)
 	}
-	if _, err := st.CreateChain(ctx, domain.Chain{Name: "chain1", Enabled: true, Hops: []domain.NodeKey{"nk_a"}}); !errors.Is(err, domain.ErrConflict) {
-		t.Fatalf("duplicate chain err = %v", err)
+	if _, err := st.CreateChain(ctx, domain.Chain{
+		Name: "node-access:nk_b-dup", Enabled: true, Mode: domain.ChainModeNode,
+		LandingNodeKey: "nk_b", Managed: true,
+	}); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("duplicate managed landing err = %v", err)
 	}
-	if _, err := st.CreateChain(ctx, domain.Chain{Name: "bad", Enabled: true, Hops: []domain.NodeKey{"nk_a", "nk_a"}}); !errors.Is(err, domain.ErrInvalid) {
+	if _, err := st.CreateChain(ctx, domain.Chain{
+		Name: "bad", Enabled: true, Mode: domain.ChainModeNode, LandingNodeKey: "nk_a",
+		Hops: []domain.NodeKey{"nk_a", "nk_a"}, Managed: true,
+	}); !errors.Is(err, domain.ErrInvalid) {
 		t.Fatalf("dup hops err = %v", err)
-	}
-	if _, err := st.UpdateChain(ctx, chain.ID, "wrong", func(c *domain.Chain) error { c.Name = "x"; return nil }); !errors.Is(err, domain.ErrPrecondition) {
-		t.Fatalf("chain stale update err = %v", err)
-	}
-	chain, err = st.UpdateChain(ctx, chain.ID, chain.Revision, func(c *domain.Chain) error { c.Name = "chain1b"; c.Enabled = false; return nil })
-	if err != nil || chain.Name != "chain1b" || chain.Enabled || chain.Revision != "2" {
-		t.Fatalf("UpdateChain = %+v, %v", chain, err)
-	}
-	// Account creation validates the chain target inside the write
-	// transaction (the chain must be enabled), so re-enable it before binding
-	// an account to it below.
-	chain, err = st.UpdateChain(ctx, chain.ID, chain.Revision, func(c *domain.Chain) error { c.Enabled = true; return nil })
-	if err != nil || !chain.Enabled || chain.Revision != "3" {
-		t.Fatalf("re-enable chain = %+v, %v", chain, err)
 	}
 
 	entry, err := st.CreateEntry(ctx, domain.Entry{
-		Name: "entry1", ListenHost: "127.0.0.1", Port: 1080, Enabled: true, Mode: domain.EntryModeChain,
-		ChainID: &chain.ID, Strategy: "", Filter: domain.Filter{Tags: []string{"b", "a", "a"}, Countries: []string{"us"}},
+		Name: "entry1", ListenHost: "127.0.0.1", Port: 1080, Enabled: true, Strategy: domain.StrategyRotate,
+		Filter:   domain.Filter{Tags: []string{"b", "a", "a"}, Countries: []string{"us"}},
 		Listener: domain.ListenerStatus{State: domain.ListenerStopped}, CreatedAt: now, UpdatedAt: now,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if entry.ChainID == nil || *entry.ChainID != chain.ID || entry.Revision != "1" || entry.Listener.State != domain.ListenerStopped {
+	if entry.Strategy != domain.StrategyRotate || entry.Revision != "1" || entry.Listener.State != domain.ListenerStopped {
 		t.Fatalf("created entry = %+v", entry)
+	}
+	// The deprecated mode/chain_id columns stay at the only values the new
+	// model allows.
+	var entryMode string
+	var entryChainID sql.NullInt64
+	if err := st.writeDB.QueryRowContext(ctx, `SELECT mode, chain_id FROM entries WHERE id = ?`, entry.ID).Scan(&entryMode, &entryChainID); err != nil {
+		t.Fatalf("read deprecated entry columns: %v", err)
+	}
+	if entryMode != "random" || entryChainID.Valid {
+		t.Fatalf("deprecated entry columns = mode %q chain_id %v, want random/NULL", entryMode, entryChainID)
 	}
 	if !reflect.DeepEqual(entry.Filter.Tags, []string{"a", "b"}) || !reflect.DeepEqual(entry.Filter.Countries, []string{"us"}) {
 		t.Fatalf("filter not normalized: %+v", entry.Filter)
@@ -825,9 +839,9 @@ func TestEntriesAccountsChainsAndZones(t *testing.T) {
 
 	acc, err := st.CreateAccount(ctx, domain.Account{
 		EntryID: entry.ID, Username: "alice", Enabled: true,
-		Target: &domain.AccountTarget{Kind: domain.TargetKindChain, ChainID: &chain.ID},
+		Target: &domain.AccountTarget{NodeKey: "nk_a"},
 	}, "s3cret")
-	if err != nil || acc.Revision != "1" || acc.Target == nil || acc.Target.ChainID == nil {
+	if err != nil || acc.Revision != "1" || acc.Target == nil || acc.Target.NodeKey != "nk_a" {
 		t.Fatalf("CreateAccount = %+v, %v", acc, err)
 	}
 	if _, err := st.CreateAccount(ctx, domain.Account{EntryID: entry.ID, Username: "alice", Enabled: true}, "x"); !errors.Is(err, domain.ErrConflict) {
@@ -856,10 +870,10 @@ func TestEntriesAccountsChainsAndZones(t *testing.T) {
 	acc2, err := st.UpdateAccount(ctx, entry.ID, acc.ID, acc.Revision, func(a *domain.Account) error {
 		a.Username = "alice2"
 		a.Enabled = false
-		a.Target = &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_a"}
+		a.Target = &domain.AccountTarget{NodeKey: "nk_a"}
 		return nil
 	})
-	if err != nil || acc2.Username != "alice2" || acc2.Enabled || acc2.Target == nil || acc2.Target.Kind != domain.TargetKindNode || acc2.Revision != "2" {
+	if err != nil || acc2.Username != "alice2" || acc2.Enabled || acc2.Target == nil || acc2.Target.NodeKey != "nk_a" || acc2.Revision != "2" {
 		t.Fatalf("UpdateAccount = %+v, %v", acc2, err)
 	}
 	accounts, err := st.ListAccounts(ctx, entry.ID)
@@ -869,7 +883,9 @@ func TestEntriesAccountsChainsAndZones(t *testing.T) {
 	if _, err := st.ListAccounts(ctx, 9999); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("ListAccounts missing entry err = %v", err)
 	}
-	// Chain delete clears account target references and entry chain_id.
+	// Chain delete leaves entries and accounts untouched: entries no longer
+	// reference chains (the deprecated chain_id stays NULL) and accounts target
+	// landing nodes only.
 	if err := st.DeleteChain(ctx, chain.ID, "bad"); !errors.Is(err, domain.ErrPrecondition) {
 		t.Fatalf("chain delete stale err = %v", err)
 	}
@@ -877,15 +893,22 @@ func TestEntriesAccountsChainsAndZones(t *testing.T) {
 	if err := st.DeleteChain(ctx, chain.ID, chainCur.Revision); err != nil {
 		t.Fatal(err)
 	}
-	entryCur, _ := st.GetEntry(ctx, entry.ID)
-	if entryCur.ChainID != nil {
-		t.Fatalf("entry chain_id not cleared: %+v", entryCur.ChainID)
+	if err := st.writeDB.QueryRowContext(ctx, `SELECT mode, chain_id FROM entries WHERE id = ?`, entry.ID).Scan(&entryMode, &entryChainID); err != nil {
+		t.Fatalf("read deprecated entry columns after chain delete: %v", err)
 	}
-	// Re-point account to the chain before testing clear? The account targeted
-	// nk_a, so create a second account targeting the chain and delete a new chain.
-	chainB, _ := st.CreateChain(ctx, domain.Chain{Name: "chainB", Enabled: true, Hops: []domain.NodeKey{"nk_b"}})
+	if entryMode != "random" || entryChainID.Valid {
+		t.Fatalf("deprecated entry columns after chain delete = mode %q chain_id %v, want random/NULL", entryMode, entryChainID)
+	}
+	// A second chain and a node-target account survive a chain delete unchanged.
+	chainB, err := st.CreateChain(ctx, domain.Chain{
+		Name: "node-access:nk_b", Enabled: true, Mode: domain.ChainModeNode,
+		LandingNodeKey: "nk_b", Managed: true,
+	})
+	if err != nil {
+		t.Fatalf("create second managed chain: %v", err)
+	}
 	accB, err := st.CreateAccount(ctx, domain.Account{EntryID: entry.ID, Username: "bob", Enabled: true,
-		Target: &domain.AccountTarget{Kind: domain.TargetKindChain, ChainID: &chainB.ID}}, "pw")
+		Target: &domain.AccountTarget{NodeKey: "nk_b"}}, "pw")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -893,8 +916,8 @@ func TestEntriesAccountsChainsAndZones(t *testing.T) {
 		t.Fatal(err)
 	}
 	accLoaded, _ := st.GetAccount(ctx, entry.ID, accB.ID)
-	if accLoaded.Target != nil {
-		t.Fatalf("account target not cleared on chain delete: %+v", accLoaded.Target)
+	if accLoaded.Target == nil || accLoaded.Target.NodeKey != "nk_b" {
+		t.Fatalf("account target changed on chain delete: %+v", accLoaded.Target)
 	}
 	accBLatest, _ := st.GetAccount(ctx, entry.ID, accB.ID)
 	if err := st.DeleteAccount(ctx, entry.ID, accB.ID, accBLatest.Revision); err != nil {
@@ -909,7 +932,7 @@ func TestEntriesAccountsChainsAndZones(t *testing.T) {
 	if err := st.DeleteEntry(ctx, entry.ID, "bad"); !errors.Is(err, domain.ErrPrecondition) {
 		t.Fatalf("entry delete stale err = %v", err)
 	}
-	entryCur, _ = st.GetEntry(ctx, entry.ID)
+	entryCur, _ := st.GetEntry(ctx, entry.ID)
 	if err := st.DeleteEntry(ctx, entry.ID, entryCur.Revision); err != nil {
 		t.Fatal(err)
 	}

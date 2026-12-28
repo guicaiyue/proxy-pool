@@ -90,7 +90,7 @@ func (s *Store) ApplyAccountFailoverSwitches(ctx context.Context, batch domain.F
 			if !acc.Enabled {
 				return fmt.Errorf("%w: account %d is disabled", domain.ErrConflict, req.AccountID)
 			}
-			if acc.Target == nil || acc.Target.Kind != domain.TargetKindNode || acc.Target.NodeKey != req.OldNodeKey {
+			if acc.Target == nil || acc.Target.NodeKey != req.OldNodeKey {
 				return fmt.Errorf("%w: account %d target changed", domain.ErrConflict, req.AccountID)
 			}
 			// The decision was computed from an earlier snapshot. The durable

@@ -79,7 +79,6 @@ func TestPatchEntryCategoryPresence(t *testing.T) {
 	resp, body = env.do(http.MethodPost, "/api/v1/entries", map[string]any{
 		"name":        "香港入口",
 		"port":        21000,
-		"mode":        "random",
 		"filter":      map[string]any{"max_latency_ms": 500},
 		"category_id": categoryID,
 	}, nil)
@@ -121,7 +120,6 @@ func TestPatchEntryCannotLeaveSystemCategory(t *testing.T) {
 	resp, body := env.do(http.MethodPost, "/api/v1/entries", map[string]any{
 		"name":        "系统端口",
 		"port":        21001,
-		"mode":        "random",
 		"category_id": 1,
 	}, nil)
 	if resp.StatusCode != http.StatusCreated {

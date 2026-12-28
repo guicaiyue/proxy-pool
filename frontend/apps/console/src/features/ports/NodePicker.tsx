@@ -50,6 +50,8 @@ interface NodePickerProps {
   nodesLoading?: boolean;
   loadingLabel?: string;
   emptyLabel?: string;
+  /** Trigger label when no node is selected and nothing is loading. */
+  emptySelectionLabel?: string;
   disabled?: boolean;
   disabledLabel?: string;
   detailsLoading?: boolean;
@@ -131,7 +133,7 @@ function compareNodes(
 }
 
 /**
- * Searchable node picker for specify-account targets. Every option carries the
+ * Searchable node picker for optional account targets. Every option carries the
  * node's current latency and quality so a fast/healthy node is recognizable
  * without opening the node page; hovering an option opens the full detail card
  * (exit IP/country/network/ASN, health, quality reason, purity).
@@ -145,6 +147,7 @@ export function NodePicker({
   nodesLoading = false,
   loadingLabel = '节点加载中…',
   emptyLabel = '没有匹配的节点',
+  emptySelectionLabel = '请选择节点',
   disabled = false,
   disabledLabel = '请选择节点',
   detailsLoading = false,
@@ -260,7 +263,7 @@ export function NodePicker({
           ? loadingLabel
           : disabled
             ? disabledLabel
-            : '请选择节点');
+            : emptySelectionLabel);
   const selectedCountry = nodeCountry(selectedNode, selectedDetail);
   const selectedLatency = selectedCandidate
     ? selectedCandidate.latency_ms

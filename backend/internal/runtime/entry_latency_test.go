@@ -19,7 +19,6 @@ func TestDecideHonoursEntryLatencyGate(t *testing.T) {
 		Entries: []domain.Entry{{
 			ID:       1,
 			Enabled:  true,
-			Mode:     domain.EntryModeRandom,
 			Strategy: domain.StrategyRotate,
 			Filter:   domain.Filter{MaxLatencyMS: &limit},
 		}},

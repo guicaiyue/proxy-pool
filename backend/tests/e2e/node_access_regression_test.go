@@ -41,8 +41,8 @@ func TestNodeAccessPendingSlotSwapRealEngine(t *testing.T) {
 	direct := cand(0, "nk_l")
 	input := func(transit domain.NodeKey) app.EngineInput {
 		p := domain.PolicySnapshot{
-			Entries:  []domain.Entry{{ID: 2, Enabled: true, Mode: domain.EntryModeSpecify}},
-			Accounts: []domain.Account{{ID: 1, EntryID: 2, Username: "alice", Enabled: true, Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: "nk_l"}}},
+			Entries:  []domain.Entry{{ID: 2, Enabled: true, Strategy: domain.StrategyRotate}},
+			Accounts: []domain.Account{{ID: 1, EntryID: 2, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}}},
 			Chains:   []domain.Chain{{ID: 40, Enabled: true, Managed: true, Mode: domain.ChainModeNode, LandingNodeKey: "nk_l", MinHops: 1, MaxHops: 2, CandidateLimit: 4, Candidates: []domain.ChainCandidate{direct, cand(1, transit, "nk_l")}}},
 		}
 		var configs []domain.NodeConfig
@@ -112,14 +112,25 @@ func TestNodeAccessPendingSlotSwapRealEngine(t *testing.T) {
 }
 
 // TestNodeAccessColdStartExplorationTransitSuccess is the project e2e
-// regression for an ordinary random/sticky entry whose only filter-matching
-// landing fails direct probing and has no specify account (no demand source
-// besides traffic). The first dial is refused, exploration demand is recorded,
+// regression for an ordinary entry whose only filter-matching landing fails
+// direct probing and has no node-bound account (no demand source besides
+// traffic). The first dial is refused, exploration demand is recorded,
 // Reconcile creates the managed chain, automatic T2 probing finds the transit
 // path, and a subsequent real connection succeeds through A -> landing.
+//
+// The two subtests cover the two anonymous routing paths of the new model:
+// "anonymous" has no accounts and routes by strategy; "hashed" has an account
+// without a target node and routes by the (entry, username) hash. Both are
+// ordinary entries whose landing still comes from the filter.
 func TestNodeAccessColdStartExplorationTransitSuccess(t *testing.T) {
-	for _, mode := range []string{"random", "sticky"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		withAccount bool
+	}{
+		{name: "anonymous"},
+		{name: "hashed", withAccount: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			reject := newRejectTCPServer(t)
 			upL := newRewriteSOCKSServer(t, nil, 0)
@@ -160,10 +171,10 @@ func TestNodeAccessColdStartExplorationTransitSuccess(t *testing.T) {
 			}
 			e.patchNode(keyLanding, map[string]any{"tags": []string{"only"}})
 			port := freePort(t)
-			ent := e.doOK(http.MethodPost, "/api/v1/entries", map[string]any{"name": "cold-" + mode, "port": port, "mode": mode, "filter": map[string]any{"tags": []string{"only"}}}, nil, http.StatusCreated)
+			ent := e.doOK(http.MethodPost, "/api/v1/entries", map[string]any{"name": "cold-" + tc.name, "port": port, "filter": map[string]any{"tags": []string{"only"}}}, nil, http.StatusCreated)
 			entryID := int64(mustNumber(t, ent["id"], "entry"))
 			var pass string
-			if mode == "sticky" {
+			if tc.withAccount {
 				acc := e.doOK(http.MethodPost, fmt.Sprintf("/api/v1/entries/%d/accounts", entryID), map[string]any{"username": "alice"}, nil, http.StatusCreated)
 				_, pass = nodeAccessReveal(t, e, entryID, int64(mustNumber(t, acc["id"], "account")))
 			}
@@ -242,7 +253,7 @@ func TestNodeAccessColdStartExplorationTransitSuccess(t *testing.T) {
 			aBefore := upA.connects.Load()
 			lBefore := upL.connects.Load()
 			var body string
-			if mode == "sticky" {
+			if tc.withAccount {
 				body = httpConnectGetBasicAuth(t, proxyAddr, "127.0.0.1", targetPort, "alice", pass)
 			} else {
 				body = httpConnectGet(t, proxyAddr, "127.0.0.1", targetPort)

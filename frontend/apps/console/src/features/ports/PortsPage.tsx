@@ -5,7 +5,6 @@ import {
   PORT_QUERY_KEYS,
   apiErrorMessage,
   categoriesQueryOptions,
-  chainsQueryOptions,
   createEntryCategory,
   deleteEntryCategory,
   deleteEntry,
@@ -20,14 +19,11 @@ import {
   type ListenerState,
 } from './api';
 import {
-  ENTRY_MODE_LABELS,
   STRATEGY_LABELS,
-  chainModeLabel,
-  chainModeOf,
   failoverRankLabel,
   requiredServiceLabel,
 } from './labels';
-import { EntryFormDialog, type EntryFormPreset } from './EntryFormDialog';
+import { EntryFormDialog } from './EntryFormDialog';
 import { AccountsDrawer } from './AccountsDrawer';
 import { CategoryDialog } from './CategoryDialog';
 import { EntryCandidatesDrawer } from './EntryCandidatesDrawer';
@@ -90,27 +86,13 @@ function formatFilterSummary(filter: EntryFilter): string {
   return parts.length > 0 ? parts.join(' · ') : '未过滤（全部候选）';
 }
 
-function readPortsPreset(): EntryFormPreset | null {
-  if (typeof window === 'undefined') return null;
-  const params = new URLSearchParams(window.location.search);
-  if (params.get('mode') !== 'chain') return null;
-  const chainId = params.get('chain_id')?.trim();
-  if (!chainId || !/^\d+$/.test(chainId)) return null;
-  const intent = params.get('intent')?.trim();
-  return { mode: 'chain', chainId, ...(intent ? { intent } : {}) };
-}
-
 export function PortsPage() {
   const queryClient = useQueryClient();
-  const [initialPreset] = useState<EntryFormPreset | null>(() => readPortsPreset());
   const [pageError, setPageError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [formState, setFormState] = useState<{
     entry: Entry | null;
-    preset?: EntryFormPreset;
-  } | null>(() =>
-    initialPreset ? { entry: null, preset: initialPreset } : null,
-  );
+  } | null>(null);
   const [accountsEntryId, setAccountsEntryId] = useState<number | null>(null);
   const [candidatesEntryId, setCandidatesEntryId] = useState<number | null>(
     null,
@@ -124,29 +106,11 @@ export function PortsPage() {
     useState<EntryCategory | null>(null);
 
   const entriesQuery = useQuery(entriesQueryOptions);
-  const chainsQuery = useQuery(chainsQueryOptions);
   const categoriesQuery = useQuery(categoriesQueryOptions);
 
   const entries = entriesQuery.data ?? [];
   const categories = categoriesQuery.data ?? [];
   const groups = groupEntriesByCategory(entries, categories);
-  const chains = chainsQuery.data ?? [];
-  const chainNames = new Map(chains.map((chain) => [chain.id, chain.name]));
-  const chainById = new Map(chains.map((chain) => [chain.id, chain]));
-
-  useEffect(() => {
-    if (!initialPreset) return;
-    const params = new URLSearchParams(window.location.search);
-    params.delete('mode');
-    params.delete('chain_id');
-    params.delete('intent');
-    const query = params.toString();
-    window.history.replaceState(
-      null,
-      '',
-      `${window.location.pathname}${query ? `?${query}` : ''}`,
-    );
-  }, [initialPreset]);
 
   const accountsEntry =
     accountsEntryId == null
@@ -470,19 +434,13 @@ export function PortsPage() {
     setFormState({ entry });
   }
 
-  function chainNameFor(entry: Entry): string {
-    if (entry.chain_id == null) return '—';
-    const name = chainNames.get(entry.chain_id);
-    return name ? `${name}（#${entry.chain_id}）` : `#${entry.chain_id}`;
-  }
-
   return (
     <div className="space-y-5">
       <header className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-2xl font-semibold">端口条目</h1>
           <p className="mt-1 text-sm text-text-muted">
-            每个条目是一个带用户名密码认证的本地混合代理监听（SOCKS5 / HTTP）。
+            每个条目是一个本地混合代理监听（SOCKS5 / HTTP）；不带账号也能连接，账号为可选认证，不限制访问。
           </p>
           {entriesQuery.data ? (
             <p
@@ -554,13 +512,10 @@ export function PortsPage() {
                     监听地址
                   </th>
                   <th scope="col" className="px-4 py-2.5 font-medium">
-                    模式
+                    策略
                   </th>
                   <th scope="col" className="px-4 py-2.5 font-medium">
                     过滤
-                  </th>
-                  <th scope="col" className="px-4 py-2.5 font-medium">
-                    链
                   </th>
                   <th scope="col" className="px-4 py-2.5 font-medium">
                     监听状态
@@ -578,7 +533,7 @@ export function PortsPage() {
                   <tr className="bg-surface-muted/70">
                     <th
                       scope="colgroup"
-                      colSpan={8}
+                      colSpan={7}
                       className="px-4 py-2 text-left"
                     >
                       <div className="flex flex-wrap items-center gap-2">
@@ -657,74 +612,25 @@ export function PortsPage() {
                       </td>
                       <td className="px-4 py-3">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <Badge tone="info">{entry.mode}</Badge>
+                          <Badge tone="info">{entry.strategy}</Badge>
                           <span className="text-xs text-text-muted">
-                            {ENTRY_MODE_LABELS[entry.mode]}
+                            {STRATEGY_LABELS[entry.strategy]}
                           </span>
                         </div>
-                        {entry.mode === 'random' ? (
-                          <div className="mt-1 text-xs text-text-muted">
-                            {STRATEGY_LABELS[entry.strategy]}
-                          </div>
-                        ) : null}
-                        {entry.mode === 'specify' ? (
-                          <div className="mt-1 text-xs text-text-muted">
-                            {entry.failover
-                              ? `自动换绑：${failoverRankLabel(entry.failover.rank_by)}${
-                                  entry.failover.minimize_reuse
-                                    ? ' · 分散出口'
-                                    : ''
-                                }${
-                                  (entry.failover.country_order ?? []).length > 0
-                                    ? ` · 国家顺序 ${(entry.failover.country_order ?? []).join('>')}`
-                                    : ''
-                                }`
-                              : '自动换绑：未启用（严格固定）'}
-                          </div>
-                        ) : null}
+                        <div className="mt-1 text-xs text-text-muted">
+                          {entry.failover
+                            ? `自动换绑：${failoverRankLabel(entry.failover.rank_by)}${
+                                entry.failover.minimize_reuse ? ' · 分散出口' : ''
+                              }${
+                                (entry.failover.country_order ?? []).length > 0
+                                  ? ` · 国家顺序 ${(entry.failover.country_order ?? []).join('>')}`
+                                  : ''
+                              }`
+                            : '自动换绑：未启用'}
+                        </div>
                       </td>
                       <td className="max-w-[16rem] px-4 py-3 text-xs text-text-muted">
-                        {entry.mode === 'random' ||
-                        entry.mode === 'sticky' ||
-                        entry.mode === 'specify'
-                          ? formatFilterSummary(entry.filter)
-                          : '—'}
-                      </td>
-                      <td className="px-4 py-3 text-xs">
-                        {(() => {
-                          const chain =
-                            entry.chain_id != null
-                              ? chainById.get(entry.chain_id)
-                              : undefined;
-                          if (!chain) return chainNameFor(entry);
-                          const mode = chainModeOf(chain);
-                          return (
-                            <div className="space-y-1">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span>{`${chain.name}（#${chain.id}）`}</span>
-                                <Badge
-                                  tone={
-                                    mode === 'node'
-                                      ? 'success'
-                                      : mode === 'auto'
-                                        ? 'info'
-                                        : 'neutral'
-                                  }
-                                >
-                                  {chainModeLabel(chain)}
-                                </Badge>
-                              </div>
-                              {mode === 'node' ? (
-                                <div className="text-text-muted">
-                                  落地固定：
-                                  <code className="font-mono">
-                                    {chain.landing_node_key || '—'}
-                                  </code>
-                                </div>
-                              ) : null}
-                            </div>
-                          );
-                        })()}
+                        {formatFilterSummary(entry.filter)}
                       </td>
                       <td className="px-4 py-3">
                         <Badge tone={LISTENER_TONES[entry.listener.state]}>
@@ -809,7 +715,7 @@ export function PortsPage() {
                 <tbody>
                   <tr>
                     <td
-                      colSpan={8}
+                      colSpan={7}
                       className="px-4 py-8 text-center text-sm text-text-muted"
                     >
                       <div className="flex flex-col items-center gap-3">
@@ -827,16 +733,9 @@ export function PortsPage() {
         ) : null}
       </section>
 
-      {chainsQuery.isError ? (
-        <p className="text-xs text-text-muted">
-          链路列表加载失败，条目仍可管理；链名称暂以 #id 显示。
-        </p>
-      ) : null}
-
       {formState ? (
         <EntryFormDialog
           entry={formState.entry}
-          preset={formState.preset}
           onClose={() => setFormState(null)}
           onSaved={(message) => {
             setPageError(null);

@@ -46,10 +46,11 @@ const (
 // methods must read the current policy snapshot; runtime.Manager implements
 // this interface.
 type PolicyView interface {
-	// EntryRequiresAuth reports whether the entry exists/enabled and whether
-	// its mode requires credentials (sticky/specify require; random/chain do
-	// not).
-	EntryRequiresAuth(entryID int64) (exists bool, required bool)
+	// EntryAuth reports whether the entry exists/enabled and whether it has
+	// any account at all. Anonymous access is always allowed; hasAccounts only
+	// decides whether supplied credentials are verified and whether SOCKS5
+	// prefers the username/password method.
+	EntryAuth(entryID int64) (exists bool, hasAccounts bool)
 	// AccountPassword returns the expected password of an enabled account of
 	// the entry. ok=false means unknown/disabled.
 	AccountPassword(entryID int64, username string) (password string, ok bool)

@@ -31,10 +31,6 @@ func TestNodeAccessEndpointAndManagedChainAPI(t *testing.T) {
 		"nk_l":      measuredHealth(280, now),
 		"nk_a>nk_l": measuredHealth(40, now),
 	}
-	env.store.chains[2] = &fakeChain{chain: domain.Chain{
-		ID: 2, Name: "explicit-fixed", Enabled: true, Mode: domain.ChainModeFixed,
-		Hops: []domain.NodeKey{"nk_a"},
-	}, rev: 1}
 	env.store.mu.Unlock()
 
 	// --- access view ------------------------------------------------------
@@ -112,77 +108,50 @@ func TestNodeAccessEndpointAndManagedChainAPI(t *testing.T) {
 		t.Fatal("access view created a chain")
 	}
 
-	// --- chain listing hides managed unless include_managed=true ----------
+	// --- chain management API is gone --------------------------------------
 	resp, body = env.do(http.MethodGet, "/api/v1/chains", nil, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET chains = %d %s", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET /api/v1/chains = %d %s, want 404 after chain API removal", resp.StatusCode, body)
 	}
-	list := decodeMap(t, body)
-	items, _ := list["items"].([]any)
-	if len(items) != 1 {
-		t.Fatalf("default chain list = %v, want only the explicit chain", items)
-	}
-	first := mustMap(t, items[0], "chain")
-	if first["id"] != float64(2) || first["managed"] != false {
-		t.Fatalf("default chain item = %v", first)
-	}
-	resp, body = env.do(http.MethodGet, "/api/v1/chains?include_managed=true", nil, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET chains include_managed = %d %s", resp.StatusCode, body)
-	}
-	items, _ = decodeMap(t, body)["items"].([]any)
-	if len(items) != 2 {
-		t.Fatalf("include_managed chain list = %d, want 2", len(items))
-	}
-	byID := map[float64]map[string]any{}
-	for _, raw := range items {
-		c := mustMap(t, raw, "chain")
-		byID[c["id"].(float64)] = c
-	}
-	if byID[1]["managed"] != true || byID[2]["managed"] != false {
-		t.Fatalf("chain managed flags = %v / %v", byID[1]["managed"], byID[2]["managed"])
-	}
-	if byID[2]["name"] != "explicit-fixed" {
-		t.Fatalf("include_managed leaked managed chain under explicit id: %v", byID[2])
-	}
-
-	// --- managed chains cannot be patched/deleted -------------------------
 	resp, body = env.do(http.MethodPatch, "/api/v1/chains/1", map[string]any{"name": "renamed"}, map[string]string{"If-Match": "chn1"})
-	if resp.StatusCode != http.StatusConflict {
-		t.Fatalf("PATCH managed chain = %d %s, want 409", resp.StatusCode, body)
-	}
-	resp, body = env.do(http.MethodDelete, "/api/v1/chains/1", nil, map[string]string{"If-Match": "chn1"})
-	if resp.StatusCode != http.StatusConflict {
-		t.Fatalf("DELETE managed chain = %d %s, want 409", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("PATCH /api/v1/chains/1 = %d %s, want 404 after chain API removal", resp.StatusCode, body)
 	}
 
 	// --- managed chains cannot be referenced by entries or accounts -------
+	// The entry and account contracts have no chain reference anymore, so a
+	// managed node-access chain can never be selected explicitly: a legacy body
+	// carrying mode/chain_id is accepted as a plain entry that exposes no chain.
 	resp, body = env.do(http.MethodPost, "/api/v1/entries", map[string]any{
 		"name": "via-managed", "port": 18099, "mode": "chain", "chain_id": 1,
 	}, nil)
-	if resp.StatusCode != http.StatusConflict {
-		t.Fatalf("POST entry referencing managed chain = %d %s, want 409", resp.StatusCode, body)
-	}
-	resp, body = env.do(http.MethodPost, "/api/v1/entries", map[string]any{
-		"name": "random-port", "port": 18100, "mode": "random",
-	}, nil)
 	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("POST random entry = %d %s", resp.StatusCode, body)
+		t.Fatalf("POST entry with legacy chain body = %d %s", resp.StatusCode, body)
 	}
 	entry := decodeMap(t, body)
+	if _, has := entry["chain_id"]; has {
+		t.Fatalf("entry response still exposes chain_id: %v", entry)
+	}
+	if _, has := entry["mode"]; has {
+		t.Fatalf("entry response still exposes mode: %v", entry)
+	}
+	if entry["strategy"] != "rotate" {
+		t.Fatalf("entry strategy = %v, want the rotate default", entry["strategy"])
+	}
 	entryID := int64(mustNumber(t, entry["id"], "entry id"))
+	// A chain target is gone from the account contract too: only node_key is a
+	// valid target, so the legacy chain reference is rejected instead of silently
+	// resolving to a managed chain.
 	resp, body = env.do(http.MethodPost, "/api/v1/entries/"+itoa(entryID)+"/accounts", map[string]any{
 		"username": "alice", "enabled": true, "target": map[string]any{"kind": "chain", "chain_id": 1},
 	}, nil)
-	if resp.StatusCode != http.StatusConflict {
-		t.Fatalf("POST account targeting managed chain = %d %s, want 409", resp.StatusCode, body)
-	}
-	// The explicit chain on the same landing remains a valid reference.
+	requireProblem(t, resp, body, http.StatusBadRequest, "validation_failed")
+	// A plain port keeps working without any mode field.
 	resp, body = env.do(http.MethodPost, "/api/v1/entries", map[string]any{
-		"name": "via-explicit", "port": 18098, "mode": "chain", "chain_id": 2,
+		"name": "random-port", "port": 18100,
 	}, nil)
 	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("POST entry referencing explicit chain = %d %s", resp.StatusCode, body)
+		t.Fatalf("POST plain entry = %d %s", resp.StatusCode, body)
 	}
 }
 

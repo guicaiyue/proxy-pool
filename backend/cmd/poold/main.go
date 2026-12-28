@@ -198,7 +198,7 @@ func run(args []string) int {
 	})
 
 	// --- probe (dials through runtime node/chain outbounds, direct to entry) ---
-	prober := &probe.Prober{Dialers: &probe.RuntimeDialers{Nodes: mgr, Chains: mgr, Tags: mgr}}
+	prober := &probe.Prober{Dialers: &probe.RuntimeDialers{Nodes: mgr, Tags: mgr}}
 	geoResolver := geo.NewResolver(6 * time.Hour)
 
 	// --- scheduler (source refresh + probe sweep) ---
@@ -237,7 +237,6 @@ func run(args []string) int {
 	}
 	appRef.Store(a)
 	sch.Bind(a.Sources, a.Probes)
-	sch.BindAutoChainProber(a.Probes)
 	sch.BindNodeChainTierProber(a.Probes)
 	sch.BindNodeAccessReconciler(a.NodeAccess)
 	sch.BindFailoverReconciler(a.Failover)

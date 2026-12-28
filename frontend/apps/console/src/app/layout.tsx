@@ -12,7 +12,6 @@ type NavIconName =
   | 'overview'
   | 'sources'
   | 'nodes'
-  | 'chains'
   | 'ports'
   | 'logs'
   | 'events'
@@ -25,7 +24,6 @@ interface NavItem {
     | '/'
     | '/sources'
     | '/nodes'
-    | '/chains'
     | '/ports'
     | '/logs'
     | '/events'
@@ -41,7 +39,6 @@ const NAV_ITEMS: NavItem[] = [
   { to: '/', label: '概览', icon: 'overview' },
   { to: '/sources', label: '来源', icon: 'sources' },
   { to: '/nodes', label: '节点', icon: 'nodes' },
-  { to: '/chains', label: '链路', icon: 'chains' },
   { to: '/ports', label: '端口', icon: 'ports' },
   { to: '/logs', label: '日志', icon: 'logs' },
   { to: '/events', label: '事件', icon: 'events' },
@@ -147,13 +144,6 @@ function NavGlyph({ name }: { name: NavIconName }) {
           <circle cx="6" cy="18" r="2.5" />
           <circle cx="18" cy="18" r="2.5" />
           <path d="M8.5 6h7M6 8.5v7M18 8.5v7M8.5 18h7" />
-        </StrokeIcon>
-      );
-    case 'chains':
-      return (
-        <StrokeIcon>
-          <path d="M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1.5 1.5" />
-          <path d="M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1.5-1.5" />
         </StrokeIcon>
       );
     case 'ports':

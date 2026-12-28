@@ -61,7 +61,7 @@ func TestSourceValidation(t *testing.T) {
 }
 
 func TestChainValidation(t *testing.T) {
-	c := Chain{ID: 1, Name: "chain", Hops: []NodeKey{"nk_a", "nk_b"}}
+	c := Chain{ID: 1, Name: "chain", Mode: ChainModeNode, LandingNodeKey: "nk_b", Hops: []NodeKey{"nk_a", "nk_b"}}
 	if err := c.Validate(); err != nil {
 		t.Fatalf("valid chain rejected: %v", err)
 	}
@@ -83,21 +83,13 @@ func TestChainValidation(t *testing.T) {
 }
 
 func TestAccountValidation(t *testing.T) {
-	node := AccountTarget{Kind: TargetKindNode, NodeKey: "nk_a"}
+	node := AccountTarget{NodeKey: "nk_a"}
 	if err := node.Validate(); err != nil {
 		t.Fatalf("node target rejected: %v", err)
 	}
-	cid := int64(2)
-	chain := AccountTarget{Kind: TargetKindChain, ChainID: &cid}
-	if err := chain.Validate(); err != nil {
-		t.Fatalf("chain target rejected: %v", err)
-	}
 	badTargets := []AccountTarget{
-		{Kind: TargetKindNode},
-		{Kind: TargetKindNode, NodeKey: "nk_a", ChainID: &cid},
-		{Kind: TargetKindChain},
-		{Kind: TargetKindChain, ChainID: &cid, NodeKey: "nk_a"},
-		{Kind: "bogus"},
+		{},
+		{NodeKey: " "},
 	}
 	for i, tg := range badTargets {
 		if err := tg.Validate(); err == nil {

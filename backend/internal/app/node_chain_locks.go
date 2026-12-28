@@ -3,9 +3,10 @@ package app
 import "sync"
 
 // nodeChainLocks holds the shared per-chain serialization locks. ProbeService
-// (probe/refresh) and ChainService (chain updates/candidate replacement) both
-// acquire the lock for a chain ID so a concurrent PATCH cannot replace
-// candidates while a probe is writing candidate health.
+// (probe/refresh) and NodeAccessService (managed chain create/delete/candidate
+// replacement) acquire the lock for a chain ID so a concurrent reconcile
+// cannot replace or delete candidates while a probe is writing candidate
+// health.
 var nodeChainLocks = struct {
 	mu   sync.Mutex
 	byID map[int64]*sync.Mutex

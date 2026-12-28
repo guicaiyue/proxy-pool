@@ -78,12 +78,8 @@ func TestOpenOldChainDatabaseAddsNodeChainColumns(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 	ctx := context.Background()
-	old, err := st.GetChain(ctx, 1)
-	if err != nil {
-		t.Fatalf("GetChain old: %v", err)
-	}
-	if old.LandingNodeKey != "" || old.CandidatesUpdatedAt != nil {
-		t.Fatalf("old chain node fields = %q, %v", old.LandingNodeKey, old.CandidatesUpdatedAt)
+	if _, err := st.GetChain(ctx, 1); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("legacy manual chain not removed: %v", err)
 	}
 	for _, col := range []string{"landing_node_key", "candidates_updated_at"} {
 		has, err := tableHasColumn(ctx, st.writeDB, "chains", col)
@@ -97,7 +93,7 @@ func TestOpenOldChainDatabaseAddsNodeChainColumns(t *testing.T) {
 	}
 }
 
-func TestNodeChainCreateReadUpdateAndCandidatesTimestamp(t *testing.T) {
+func TestNodeChainCreateReadAndCandidatesTimestamp(t *testing.T) {
 	st, _ := openTestStore(t)
 	ctx := context.Background()
 	chain, err := st.CreateChain(ctx, domain.Chain{
@@ -131,8 +127,8 @@ func TestNodeChainCreateReadUpdateAndCandidatesTimestamp(t *testing.T) {
 	if got.CandidatesUpdatedAt == nil || !got.CandidatesUpdatedAt.Equal(at) {
 		t.Fatalf("candidates_updated_at = %v, want %v", got.CandidatesUpdatedAt, at)
 	}
-	// A nil refreshedAt leaves the stored refresh time untouched (auto refreshes
-	// and candidate clears).
+	// A nil refreshedAt leaves the stored refresh time untouched (candidate
+	// clears).
 	if err := st.ReplaceChainCandidates(ctx, chain.ID, []domain.ChainCandidate{cand}, nil); err != nil {
 		t.Fatalf("ReplaceChainCandidates without time: %v", err)
 	}
@@ -153,18 +149,6 @@ func TestNodeChainCreateReadUpdateAndCandidatesTimestamp(t *testing.T) {
 		t.Fatalf("missing chain err = %v", err)
 	}
 
-	updated, err := st.UpdateChain(ctx, chain.ID, chain.Revision, func(c *domain.Chain) error {
-		c.MaxHops = 3
-		c.CandidateLimit = 16
-		c.Enabled = false
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("UpdateChain: %v", err)
-	}
-	if updated.LandingNodeKey != "nk_land" || updated.MaxHops != 3 || updated.CandidateLimit != 16 || updated.Enabled {
-		t.Fatalf("updated node chain = %+v", updated)
-	}
 	list, err := st.ListChains(ctx)
 	if err != nil || len(list) != 1 || list[0].LandingNodeKey != "nk_land" {
 		t.Fatalf("ListChains = %+v, %v", list, err)
@@ -221,20 +205,9 @@ func TestReplaceChainCandidatesNodeValidation(t *testing.T) {
 		t.Fatalf("direct landing candidate: %v", err)
 	}
 
-	// Auto chain generation keeps its existing lenient path_key/hops rules.
-	auto, err := st.CreateChain(ctx, domain.Chain{Name: "auto", Enabled: true, Mode: domain.ChainModeAuto})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := st.ReplaceChainCandidates(ctx, auto.ID, []domain.ChainCandidate{
-		storeAutoCandidate(auto.ID, 0, "pa", "nk_a"),
-		storeAutoCandidate(auto.ID, 1, "pb", "nk_a", "nk_b"),
-	}, nil); err != nil {
-		t.Fatalf("ReplaceChainCandidates auto: %v", err)
-	}
 }
 
-func TestNodeChainLandingSourceReferenceProtection(t *testing.T) {
+func TestNodeChainLandingSourceNotProtected(t *testing.T) {
 	st, _ := openTestStore(t)
 	ctx := context.Background()
 	src := mustCreateSource(t, st, tsrc("main", 10))
@@ -247,7 +220,8 @@ func TestNodeChainLandingSourceReferenceProtection(t *testing.T) {
 		t.Fatalf("unexpected protected = %+v", res.Protected)
 	}
 	chain, err := st.CreateChain(ctx, domain.Chain{
-		Name: "node", Enabled: true, Mode: domain.ChainModeNode, LandingNodeKey: "nk_land",
+		Name: "node-access:nk_land", Enabled: true, Mode: domain.ChainModeNode, LandingNodeKey: "nk_land",
+		Managed: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -256,18 +230,15 @@ func TestNodeChainLandingSourceReferenceProtection(t *testing.T) {
 		t.Fatalf("chain hops = %v, want empty", chain.Hops)
 	}
 
-	// The source drops nk_land (referenced only as landing_node_key, with an
-	// empty hops view); it must be protected and kept.
+	// The source drops nk_land (referenced only by the managed chain's
+	// landing_node_key); managed chains never pin nodes, so the node is
+	// deleted and the managed chain is left for reconcile to clean up.
 	_, res2 := applySnapshot(t, st, src.ID, []domain.NodeRecord{trec("nk_a", "A", "a.example", 443, "pa")}, domain.SourceRunApplied)
-	if len(res2.Protected) != 1 || res2.Protected[0] != "nk_land" {
-		t.Fatalf("protected = %+v, want [nk_land]", res2.Protected)
+	if len(res2.Protected) != 0 {
+		t.Fatalf("protected = %+v, want none", res2.Protected)
 	}
-	land, err := st.GetNode(ctx, "nk_land")
-	if err != nil {
-		t.Fatalf("protected landing node missing: %v", err)
-	}
-	if len(land.Sources) != 1 || land.Sources[0].Present {
-		t.Fatalf("landing node sources = %+v, want absent source preserved", land.Sources)
+	if _, err := st.GetNode(ctx, "nk_land"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("managed landing node still present: %v", err)
 	}
 }
 

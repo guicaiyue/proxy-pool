@@ -112,7 +112,6 @@ test.describe('真实后端页面闭环', () => {
           name: entryName,
           listen_host: '127.0.0.1',
           port,
-          mode: 'random',
           strategy: 'rotate',
           enabled: true,
         },

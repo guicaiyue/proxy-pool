@@ -1091,12 +1091,10 @@ paths:
       description: >-
         Computed on demand from the entry filter, the node health index and the
         active engine generation; nothing is cached, so two calls can differ.
-        random and sticky entries list the nodes they would draw from. A
-        custom-port specify entry lists its admitted landing pool: the nodes
-        admitted by its filter (including required_services, latency and
-        quality gates) with exit IP, occupancy and per-service evidence, plus
-        an impact preview of its accounts when failover is enabled. Explicit
-        chain entries return an empty list: their routing follows the chain.
+        Every port lists its node pool: the nodes admitted by its filter
+        (including required_services, latency and quality gates) with exit IP,
+        occupancy and per-service evidence. When failover is enabled the
+        response also carries an impact preview of the port's accounts.
       responses:
         '200':
           description: Live candidate nodes ordered by measured latency
@@ -1313,221 +1311,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AccountSecret'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '404':
-          $ref: '#/components/responses/NotFound'
-        '500':
-          $ref: '#/components/responses/InternalError'
-  /api/v1/chains:
-    get:
-      operationId: listChains
-      summary: List chains
-      parameters:
-        - $ref: '#/components/parameters/Limit'
-        - $ref: '#/components/parameters/Cursor'
-        - name: mode
-          in: query
-          required: false
-          schema:
-            type: string
-            enum: [fixed, auto, node]
-        - name: landing_node_key
-          in: query
-          required: false
-          schema:
-            type: string
-        - name: include_managed
-          in: query
-          required: false
-          schema:
-            type: boolean
-            default: false
-          description: >
-            Include system-maintained managed node-access chains. Default
-            false: only explicit chains are listed.
-      responses:
-        '200':
-          description: Chains
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ChainList'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '500':
-          $ref: '#/components/responses/InternalError'
-    post:
-      operationId: createChain
-      summary: Create a chain
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ChainCreate'
-      responses:
-        '201':
-          description: Created chain
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Chain'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '409':
-          $ref: '#/components/responses/Conflict'
-        '500':
-          $ref: '#/components/responses/InternalError'
-  /api/v1/chains/{id}:
-    parameters:
-      - name: id
-        in: path
-        required: true
-        schema:
-          type: integer
-          format: int64
-    get:
-      operationId: getChain
-      summary: Get a chain
-      responses:
-        '200':
-          description: Chain
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Chain'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '404':
-          $ref: '#/components/responses/NotFound'
-        '500':
-          $ref: '#/components/responses/InternalError'
-    patch:
-      operationId: patchChain
-      summary: Update a chain
-      parameters:
-        - $ref: '#/components/parameters/IfMatch'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ChainPatch'
-      responses:
-        '200':
-          description: Updated chain
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Chain'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '404':
-          $ref: '#/components/responses/NotFound'
-        '412':
-          $ref: '#/components/responses/PreconditionFailed'
-        '500':
-          $ref: '#/components/responses/InternalError'
-    delete:
-      operationId: deleteChain
-      summary: Delete a chain
-      parameters:
-        - $ref: '#/components/parameters/IfMatchOptional'
-      responses:
-        '204':
-          description: Deleted
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '404':
-          $ref: '#/components/responses/NotFound'
-        '409':
-          $ref: '#/components/responses/Conflict'
-        '412':
-          $ref: '#/components/responses/PreconditionFailed'
-        '500':
-          $ref: '#/components/responses/InternalError'
-  /api/v1/chains/{id}/probe:
-    parameters:
-      - name: id
-        in: path
-        required: true
-        schema:
-          type: integer
-          format: int64
-    post:
-      operationId: probeChain
-      summary: Probe a chain, or all active candidates of an auto/node chain (202 Operation)
-      description: |
-        Fixed chains probe the chain as a whole. Auto and node chains probe
-        every active candidate path end to end and update candidate health;
-        the operation result summarizes the per-candidate outcomes and includes
-        the candidate list for auto and node chains.
-      parameters:
-        - $ref: '#/components/parameters/IdempotencyKey'
-      responses:
-        '202':
-          $ref: '#/components/responses/AcceptedOperation'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '404':
-          $ref: '#/components/responses/NotFound'
-        '500':
-          $ref: '#/components/responses/InternalError'
-  /api/v1/chains/{id}/candidates/refresh:
-    parameters:
-      - name: id
-        in: path
-        required: true
-        schema:
-          type: integer
-          format: int64
-    post:
-      operationId: refreshChainCandidates
-      summary: Refresh candidate paths of an auto or node chain (202 Operation)
-      description: |
-        Regenerates the candidate paths for an auto or node chain. Node chains
-        keep the landing node fixed (every candidate ends at landing_node_key).
-        The operation result contains chain_id, whether the active candidate
-        set changed, and the refreshed candidates.
-      parameters:
-        - $ref: '#/components/parameters/IdempotencyKey'
-      responses:
-        '202':
-          $ref: '#/components/responses/AcceptedOperation'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '404':
-          $ref: '#/components/responses/NotFound'
-        '500':
-          $ref: '#/components/responses/InternalError'
-  /api/v1/chains/{id}/candidates:
-    parameters:
-      - name: id
-        in: path
-        required: true
-        schema:
-          type: integer
-          format: int64
-    get:
-      operationId: listChainCandidates
-      summary: List candidate paths of a chain
-      parameters:
-        - $ref: '#/components/parameters/Limit'
-        - $ref: '#/components/parameters/Cursor'
-      responses:
-        '200':
-          description: Chain candidates with measured health
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ChainCandidateList'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
@@ -2254,9 +2037,6 @@ components:
             $ref: '#/components/schemas/Node'
         updated:
           type: integer
-    EntryMode:
-      type: string
-      enum: [random, sticky, specify, chain]
     Strategy:
       type: string
       enum: [rotate, random, least_conn]
@@ -2369,11 +2149,9 @@ components:
         - listen_host
         - port
         - enabled
-        - mode
         - strategy
         - filter
         - category_id
-        - chain_id
         - listener
         - revision
         - created_at
@@ -2393,8 +2171,6 @@ components:
           maximum: 65535
         enabled:
           type: boolean
-        mode:
-          $ref: '#/components/schemas/EntryMode'
         strategy:
           $ref: '#/components/schemas/Strategy'
         filter:
@@ -2409,10 +2185,6 @@ components:
           type: integer
           format: int64
           nullable: true
-        chain_id:
-          type: integer
-          format: int64
-          nullable: true
         listener:
           $ref: '#/components/schemas/ListenerStatus'
         failover:
@@ -2420,8 +2192,9 @@ components:
             - $ref: '#/components/schemas/EntryFailover'
           nullable: true
           description: >-
-            Automatic account failover policy for this custom port. null means
-            failover is disabled (specify bindings stay strictly fixed).
+            Automatic account failover policy for this port (including system
+            ports). null means failover is disabled (node-bound accounts stay
+            strictly fixed).
         revision:
           type: string
         created_at:
@@ -2601,13 +2374,11 @@ components:
             or absent.
     EntryCandidates:
       type: object
-      required: [entry_id, mode, items, missing_outbound, engine_checked, view_source, quality_state, quality_source, quality_updated_at, generated_at, candidate_count, known_exit_count, unknown_exit_count, eligible_count, to_explore_count, over_limit_count]
+      required: [entry_id, items, missing_outbound, engine_checked, view_source, quality_state, quality_source, quality_updated_at, generated_at, candidate_count, known_exit_count, unknown_exit_count, eligible_count, to_explore_count, over_limit_count]
       properties:
         entry_id:
           type: integer
           format: int64
-        mode:
-          $ref: '#/components/schemas/EntryMode'
         items:
           type: array
           items:
@@ -2622,8 +2393,8 @@ components:
         engine_checked:
           type: boolean
           description: >-
-            Only meaningful for random/sticky entries. False when the runtime
-            could not be asked, so items rest on filter and health only.
+            False when the runtime could not be asked, so items rest on filter
+            and health only.
         view_source:
           type: string
           enum: [runtime, store]
@@ -2684,9 +2455,8 @@ components:
             - $ref: '#/components/schemas/EntryFailoverPreview'
           nullable: true
           description: >-
-            Account impact preview for a custom-port specify entry when
-            failover is enabled; null for other entries or when failover is
-            disabled.
+            Account impact preview when failover is enabled; null when failover
+            is disabled.
     EntryFailover:
       type: object
       additionalProperties: false
@@ -2772,7 +2542,7 @@ components:
     EntryCreate:
       type: object
       additionalProperties: false
-      required: [name, port, mode]
+      required: [name, port]
       properties:
         name:
           type: string
@@ -2786,17 +2556,11 @@ components:
         enabled:
           type: boolean
           default: true
-        mode:
-          $ref: '#/components/schemas/EntryMode'
         strategy:
           $ref: '#/components/schemas/Strategy'
         filter:
           $ref: '#/components/schemas/EntryFilter'
         category_id:
-          type: integer
-          format: int64
-          nullable: true
-        chain_id:
           type: integer
           format: int64
           nullable: true
@@ -2821,8 +2585,6 @@ components:
           maximum: 65535
         enabled:
           type: boolean
-        mode:
-          $ref: '#/components/schemas/EntryMode'
         strategy:
           $ref: '#/components/schemas/Strategy'
         filter:
@@ -2834,32 +2596,22 @@ components:
           description: >-
             Omitted keeps the current category; explicit null clears it
             (uncategorized). Entries of a system category cannot be moved out.
-        chain_id:
-          type: integer
-          format: int64
-          nullable: true
         failover:
           allOf:
             - $ref: '#/components/schemas/EntryFailover'
           nullable: true
           description: >-
             Omitted keeps the current failover policy; explicit null disables
-            failover (specify bindings stay strictly fixed); an object sets the
-            policy.
-    TargetKind:
-      type: string
-      enum: [node, chain]
+            failover (node-bound accounts stay strictly fixed); an object sets
+            the policy.
     AccountTarget:
       type: object
-      required: [kind]
+      additionalProperties: false
+      required: [node_key]
       properties:
-        kind:
-          $ref: '#/components/schemas/TargetKind'
         node_key:
           type: string
-        chain_id:
-          type: integer
-          format: int64
+          description: Landing node the account is bound to.
     Account:
       type: object
       required: [id, entry_id, username, enabled, target, revision]
@@ -2883,7 +2635,7 @@ components:
             - $ref: '#/components/schemas/AccountFailover'
           nullable: true
           description: >-
-            Server-computed failover state for specify accounts whose entry
+            Server-computed failover state for node-bound accounts whose entry
             enables failover; omitted when failover does not apply.
         revision:
           type: string
@@ -3038,25 +2790,24 @@ components:
           maxItems: 4
           items:
             type: string
-          description: Fixed chains require 1..4 hops; auto and node chains expose the currently selected path and may be empty. Node-chain paths always end at landing_node_key. Read-only view; candidate generation uses candidate_limit with min_hops..max_hops, and the outbound budget always reserves candidate_limit x max_hops regardless of the stored/selected hops length.
+          description: Read-only view of the currently selected path (may be empty). Node-chain paths always end at landing_node_key. Candidate generation uses candidate_limit with min_hops..max_hops, and the outbound budget always reserves candidate_limit x max_hops regardless of the selected hops length.
         mode:
           type: string
-          enum: [fixed, auto, node]
-          description: Fixed chains use explicit hops; auto chains compose and select candidate paths; node chains optimize the transit prefix while keeping landing_node_key fixed. Defaults to fixed.
+          enum: [node]
+          description: System-maintained node-access chains optimize the transit prefix while keeping landing_node_key fixed.
         landing_node_key:
           type: string
-          description: Fixed final hop of a node chain (required for mode=node, empty for fixed/auto). Immutable after creation.
+          description: Fixed final hop of a node chain. Immutable after creation.
         managed:
           type: boolean
           description: >
             Read-only. True for a system-maintained managed node-access chain
-            of an ordinary landing node. Managed chains are hidden from
-            listChains unless include_managed=true and cannot be patched or
-            deleted (409 conflict).
+            of an ordinary landing node. Managed chains are not user-manageable
+            through the API.
         candidates_updated_at:
           type: string
           format: date-time
-          description: When the candidate set was last refreshed. Read-only; auto chains may omit it.
+          description: When the candidate set was last refreshed. Read-only.
         filter:
           $ref: '#/components/schemas/Filter'
         min_hops:
@@ -3073,7 +2824,7 @@ components:
           type: integer
           minimum: 2
           maximum: 32
-          description: Defaults to 8. Node chains accept 2..16; auto chains accept 2..32.
+          description: Defaults to 8. Node chains accept 2..16.
         probe_url:
           type: string
           description: Optional per-chain probe URL; empty uses the global probe_latency_url.
@@ -3081,93 +2832,6 @@ components:
           type: string
         health:
           $ref: '#/components/schemas/Health'
-    ChainList:
-      type: object
-      required: [items, next_cursor]
-      properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/Chain'
-        next_cursor:
-          type: string
-          nullable: true
-    ChainCreate:
-      type: object
-      additionalProperties: false
-      required: [name]
-      properties:
-        name:
-          type: string
-        enabled:
-          type: boolean
-          default: true
-        hops:
-          type: array
-          minItems: 0
-          maxItems: 4
-          items:
-            type: string
-          description: Required for fixed chains (1..4 hops). For auto and node chains hops is a read-only selected view; input hops do not limit candidate generation and the budget reserves candidate_limit x max_hops.
-        mode:
-          type: string
-          enum: [fixed, auto, node]
-          description: Defaults to fixed.
-        landing_node_key:
-          type: string
-          description: Landing node of a node chain (required for mode=node). Fixed final hop; immutable after creation.
-        filter:
-          $ref: '#/components/schemas/Filter'
-        min_hops:
-          type: integer
-          minimum: 1
-          maximum: 4
-          description: Defaults to 1.
-        max_hops:
-          type: integer
-          minimum: 1
-          maximum: 4
-          description: Defaults to 2.
-        candidate_limit:
-          type: integer
-          minimum: 2
-          maximum: 32
-          description: Defaults to 8.
-        probe_url:
-          type: string
-    ChainPatch:
-      type: object
-      additionalProperties: false
-      properties:
-        name:
-          type: string
-        enabled:
-          type: boolean
-        hops:
-          type: array
-          minItems: 0
-          maxItems: 4
-          items:
-            type: string
-        mode:
-          type: string
-          enum: [fixed, auto, node]
-        filter:
-          $ref: '#/components/schemas/Filter'
-        min_hops:
-          type: integer
-          minimum: 1
-          maximum: 4
-        max_hops:
-          type: integer
-          minimum: 1
-          maximum: 4
-        candidate_limit:
-          type: integer
-          minimum: 2
-          maximum: 32
-        probe_url:
-          type: string
     NodeAccessView:
       type: object
       required: [node_key, state, reason_code, demand, candidates, stale, queued_count, untested_count, transit_measured]
@@ -3224,8 +2888,8 @@ components:
         demand:
           type: boolean
           description: >
-            True when the landing is demanded by an enabled specify account
-            node target or recently used by ordinary entry traffic.
+            True when the landing is demanded by an enabled account node target
+            or recently used by entry traffic.
         managed:
           type: boolean
           description: Whether a managed node-access chain exists for this node.
@@ -3465,41 +3129,6 @@ components:
           items:
             $ref: '#/components/schemas/ChainCandidateSample'
           description: Recent successful and failed probe samples in chronological order.
-    ChainCandidate:
-      type: object
-      required: [id, chain_id, slot, hops, path_key, active, health]
-      properties:
-        id:
-          type: integer
-          format: int64
-        chain_id:
-          type: integer
-          format: int64
-        slot:
-          type: integer
-        hops:
-          type: array
-          minItems: 1
-          maxItems: 4
-          items:
-            type: string
-        path_key:
-          type: string
-        active:
-          type: boolean
-        health:
-          $ref: '#/components/schemas/ChainCandidateHealth'
-    ChainCandidateList:
-      type: object
-      required: [items, next_cursor]
-      properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/ChainCandidate'
-        next_cursor:
-          type: string
-          nullable: true
     SourceKind:
       type: string
       enum: [url, file]
@@ -3916,12 +3545,12 @@ components:
           minimum: 0
           maximum: 5000
           default: 50
-          description: Hysteresis in milliseconds before switching an auto-chain selection to a faster candidate.
+          description: Hysteresis in milliseconds before switching a managed node-access path to a faster candidate. The setting name is kept for compatibility.
         auto_chain_probe_interval_s:
           type: integer
           minimum: 0
           maximum: 86400
-          description: Seconds between independent auto-chain probe runs; defaults to 0 (0 reuses the node probe sweep).
+          description: Base node-chain probe interval in seconds used for path-health stale windows and slow candidate refresh; defaults to 0 (0 reuses probe_interval_s). The setting name is kept for compatibility.
         log_level:
           type: string
           enum: [debug, info, warn, error]
@@ -3995,10 +3624,12 @@ components:
           type: integer
           minimum: 0
           maximum: 5000
+          description: Hysteresis in milliseconds before switching a managed node-access path to a faster candidate.
         auto_chain_probe_interval_s:
           type: integer
           minimum: 0
           maximum: 86400
+          description: Base node-chain probe interval in seconds used for path-health stale windows and slow candidate refresh.
         log_level:
           type: string
           enum: [debug, info, warn, error]
@@ -4248,8 +3879,8 @@ components:
           type: boolean
           description: >
             True when the connection used the transparent node-access path of
-            an ordinary entry (random/sticky/specify node target) instead of
-            an explicit chain.
+            a port (anonymous strategy traffic or a node-bound account)
+            instead of an explicit chain.
         hops:
           type: array
           items:

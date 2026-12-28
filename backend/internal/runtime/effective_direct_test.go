@@ -19,7 +19,7 @@ func TestEffectivePathSingleHopReusesDirectEvidence(t *testing.T) {
 
 	t.Run("one-hop without sample", func(t *testing.T) {
 		direct := nodeChainCandidate(41, 0, l, l)
-		p := nodeAccessPolicy(41, l, []domain.ChainCandidate{direct}, 0, nil, false)
+		p := nodeAccessPolicy(41, l, []domain.ChainCandidate{direct}, 0, nil)
 		p.Entries[1].Filter.MaxLatencyMS = &limit
 		p.Entries[1].SystemSlot = domain.SystemSlotJapan
 		m, _, _ := setupNodeAccessRuntime(t, p, Options{Now: func() time.Time { return now }})
@@ -39,7 +39,7 @@ func TestEffectivePathSingleHopReusesDirectEvidence(t *testing.T) {
 
 	t.Run("candidate sample wins when fresh", func(t *testing.T) {
 		direct := nodeChainCandidate(41, 0, l, l)
-		p := nodeAccessPolicy(41, l, []domain.ChainCandidate{direct}, 0, nil, false)
+		p := nodeAccessPolicy(41, l, []domain.ChainCandidate{direct}, 0, nil)
 		p.Entries[1].Filter.MaxLatencyMS = &limit
 		p.Entries[1].SystemSlot = domain.SystemSlotJapan
 		m, _, _ := setupNodeAccessRuntime(t, p, Options{Now: func() time.Time { return now }})
@@ -57,7 +57,7 @@ func TestEffectivePathSingleHopReusesDirectEvidence(t *testing.T) {
 
 	t.Run("multi-hop never reuses direct latency", func(t *testing.T) {
 		via := nodeChainCandidate(41, 0, l, "nk_a", l)
-		p := nodeAccessPolicy(41, l, []domain.ChainCandidate{via}, 0, nil, false)
+		p := nodeAccessPolicy(41, l, []domain.ChainCandidate{via}, 0, nil)
 		p.Entries[1].Filter.MaxLatencyMS = &limit
 		p.Entries[1].SystemSlot = domain.SystemSlotJapan
 		m, _, _ := setupNodeAccessRuntime(t, p, Options{Now: func() time.Time { return now }})

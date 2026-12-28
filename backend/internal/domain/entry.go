@@ -8,26 +8,7 @@ import (
 	"time"
 )
 
-// EntryMode selects how an entry maps connections to nodes.
-type EntryMode string
-
-const (
-	EntryModeRandom  EntryMode = "random"
-	EntryModeSticky  EntryMode = "sticky"
-	EntryModeSpecify EntryMode = "specify"
-	EntryModeChain   EntryMode = "chain"
-)
-
-// Valid reports whether m is a known entry mode.
-func (m EntryMode) Valid() bool {
-	switch m {
-	case EntryModeRandom, EntryModeSticky, EntryModeSpecify, EntryModeChain:
-		return true
-	}
-	return false
-}
-
-// Strategy selects the node within the random mode.
+// Strategy selects the node for anonymous connections of an entry.
 type Strategy string
 
 const (
@@ -220,22 +201,20 @@ type ListenerStatus struct {
 
 // Entry is one listening port entry.
 type Entry struct {
-	ID         int64     `json:"id"`
-	Name       string    `json:"name"`
-	ListenHost string    `json:"listen_host"`
-	Port       int       `json:"port"`
-	Enabled    bool      `json:"enabled"`
-	Mode       EntryMode `json:"mode"`
-	Strategy   Strategy  `json:"strategy"`
-	Filter     Filter    `json:"filter"`
-	// Failover is the optional custom-port auto-failover policy. Nil keeps the
-	// entry strictly fixed (existing specify entries keep their old behavior).
+	ID         int64    `json:"id"`
+	Name       string   `json:"name"`
+	ListenHost string   `json:"listen_host"`
+	Port       int      `json:"port"`
+	Enabled    bool     `json:"enabled"`
+	Strategy   Strategy `json:"strategy"`
+	Filter     Filter   `json:"filter"`
+	// Failover is the optional auto-failover policy. Nil keeps node-bound
+	// accounts strictly fixed.
 	Failover *EntryFailover `json:"failover,omitempty"`
 	// SystemSlot is the stable key of a permanent system port entry. Empty for
 	// ordinary entries; the store keeps it immutable and unique.
 	SystemSlot string         `json:"system_slot,omitempty"`
 	CategoryID *int64         `json:"category_id"`
-	ChainID    *int64         `json:"chain_id"`
 	Listener   ListenerStatus `json:"listener"`
 	Revision   string         `json:"revision"`
 	CreatedAt  time.Time      `json:"created_at"`
@@ -253,27 +232,7 @@ func (e Entry) Validate() error {
 	if e.Port < 1 || e.Port > 65535 {
 		return fmt.Errorf("%w: port must be 1..65535", ErrInvalid)
 	}
-	if !e.Mode.Valid() {
-		return fmt.Errorf("%w: unknown mode %q", ErrInvalid, e.Mode)
-	}
-	switch e.Mode {
-	case EntryModeRandom:
-		if !e.Strategy.Valid() {
-			return fmt.Errorf("%w: unknown strategy %q", ErrInvalid, e.Strategy)
-		}
-		if e.ChainID != nil {
-			return fmt.Errorf("%w: chain_id is only valid for chain mode", ErrInvalid)
-		}
-	case EntryModeChain:
-		if e.ChainID == nil || *e.ChainID <= 0 {
-			return fmt.Errorf("%w: chain mode requires chain_id", ErrInvalid)
-		}
-	case EntryModeSticky, EntryModeSpecify:
-		if e.ChainID != nil {
-			return fmt.Errorf("%w: chain_id is only valid for chain mode", ErrInvalid)
-		}
-	}
-	if e.Mode != EntryModeRandom && e.Strategy != "" && !e.Strategy.Valid() {
+	if !e.Strategy.Valid() {
 		return fmt.Errorf("%w: unknown strategy %q", ErrInvalid, e.Strategy)
 	}
 	for _, c := range e.Filter.Countries {
@@ -315,16 +274,9 @@ func (e Entry) Validate() error {
 	if !ValidSystemSlotKey(e.SystemSlot) {
 		return fmt.Errorf("%w: unknown system_slot %q", ErrInvalid, e.SystemSlot)
 	}
-	// Auto-failover is only meaningful for a custom specify port: system ports
-	// keep their legacy fixed/random behavior and other modes select nodes per
-	// request, so a policy there would be silently ignored.
+	// Auto-failover applies to node-bound accounts of every port, including
+	// system ports; accounts without a target keep using the strategy hash.
 	if e.Failover != nil {
-		if e.Mode != EntryModeSpecify {
-			return fmt.Errorf("%w: failover is only valid for specify entries", ErrInvalid)
-		}
-		if e.SystemSlot != "" {
-			return fmt.Errorf("%w: system entries cannot enable failover", ErrInvalid)
-		}
 		if e.Failover.RankBy != "" && !e.Failover.RankBy.Valid() {
 			return fmt.Errorf("%w: unknown failover rank_by %q", ErrInvalid, e.Failover.RankBy)
 		}

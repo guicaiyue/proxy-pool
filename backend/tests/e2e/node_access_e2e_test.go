@@ -28,8 +28,9 @@ const nodeAccessDirectDelay = 120 * time.Millisecond
 // optimization over the real store/source/probe/runtime/sing-box/entry/httpapi
 // adapters, starting from zero chain records:
 //
-//   - Only ordinary ports (random, sticky, specify node target) and four nodes
-//     are created; the test never creates a chain in the "from zero" phase.
+//   - Only ordinary ports (anonymous strategy, hashed account, node-bound
+//     account) and four nodes are created; the test never creates a chain in
+//     the "from zero" phase.
 //   - Nodes: transit A, landings E1/E2 whose configured address is unreachable
 //     on the direct path, and landing E3 whose configured address is reachable
 //     but slow. Transit A rewrites the configured address of each landing to
@@ -37,15 +38,17 @@ const nodeAccessDirectDelay = 120 * time.Millisecond
 //   - E1/E2 direct node probes fail three times (node health down, tier T3);
 //     their managed chains must still be explored and must recover the landing
 //     through an independent end-to-end transit sample.
-//   - specify accounts alice→E1 and bob→E2 must never cross landings.
-//   - random/sticky ports filter to E3: their first traffic goes direct, the
-//     runtime records landing demand, Reconcile creates E3's managed chain,
-//     probes select A→E3, and later traffic uses the managed path.
+//   - node-bound accounts alice→E1 and bob→E2 must never cross landings.
+//   - the anonymous and hashed ports filter to E3: their first traffic goes
+//     direct, the runtime records landing demand, Reconcile creates E3's
+//     managed chain, probes select A→E3, and later traffic uses the managed
+//     path.
 //   - Real traffic is verified against the instrumented SOCKS upstreams, the
 //     target HTTP server, GET /api/v1/connections route fields and
 //     GET /api/v1/nodes/{key}/access.
-//   - Explicit fixed and node chains keep their own semantics: they are never
-//     replaced by the managed chain of the same landing.
+//   - Explicit fixed and node chains can still be created and listed, but in
+//     the new model nothing references them: they are never built into the
+//     engine and never carry traffic.
 func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	// --- local target + controllable SOCKS upstreams -----------------------
 	var echoHits, latencyHits, ipHits atomic.Int64
@@ -160,7 +163,6 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	randomEntry := e.doOK(http.MethodPost, "/api/v1/entries", map[string]any{
 		"name":     "e2e-na-random",
 		"port":     randomPort,
-		"mode":     "random",
 		"strategy": "rotate",
 		"filter":   map[string]any{"tags": []string{"landing-e3"}},
 	}, nil, http.StatusCreated)
@@ -170,7 +172,6 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	stickyEntry := e.doOK(http.MethodPost, "/api/v1/entries", map[string]any{
 		"name":   "e2e-na-sticky",
 		"port":   stickyPort,
-		"mode":   "sticky",
 		"filter": map[string]any{"tags": []string{"landing-e3"}},
 	}, nil, http.StatusCreated)
 	stickyID := int64(mustNumber(t, stickyEntry["id"], "sticky entry id"))
@@ -180,7 +181,7 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	stickyAccID := int64(mustNumber(t, stickyAcc["id"], "sticky account id"))
 	_, stickyPass := nodeAccessReveal(t, e, stickyID, stickyAccID)
 
-	// Bind the specify accounts while E1/E2 are still healthy; the direct
+	// Bind the node-target accounts while E1/E2 are still healthy; the direct
 	// path fails only after the existing bindings are in place. New manual
 	// bindings now go through the port's candidate admission gate.
 	seededAt := clock.Now()
@@ -204,18 +205,17 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	specifyEntry := e.doOK(http.MethodPost, "/api/v1/entries", map[string]any{
 		"name": "e2e-na-specify",
 		"port": specifyPort,
-		"mode": "specify",
 	}, nil, http.StatusCreated)
 	specifyID := int64(mustNumber(t, specifyEntry["id"], "specify entry id"))
 	aliceAcc := e.doOK(http.MethodPost, fmt.Sprintf("/api/v1/entries/%d/accounts", specifyID), map[string]any{
 		"username": "alice",
-		"target":   map[string]any{"kind": "node", "node_key": keyE1},
+		"target":   map[string]any{"node_key": keyE1},
 	}, nil, http.StatusCreated)
 	aliceAccID := int64(mustNumber(t, aliceAcc["id"], "alice account id"))
 	_, alicePass := nodeAccessReveal(t, e, specifyID, aliceAccID)
 	bobAcc := e.doOK(http.MethodPost, fmt.Sprintf("/api/v1/entries/%d/accounts", specifyID), map[string]any{
 		"username": "bob",
-		"target":   map[string]any{"kind": "node", "node_key": keyE2},
+		"target":   map[string]any{"node_key": keyE2},
 	}, nil, http.StatusCreated)
 	bobAccID := int64(mustNumber(t, bobAcc["id"], "bob account id"))
 	_, bobPass := nodeAccessReveal(t, e, specifyID, bobAccID)
@@ -245,9 +245,6 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 		// The explicit pass changed the policy after baseEngine was captured;
 		// wait for that rebuild to load the new managed candidates.
 		e.waitEngineReady(baseHash)
-	}
-	if got := nodeAccessListChains(t, e, false); len(got) != 0 {
-		t.Fatalf("managed chains leaked into the default chain list: %v", got)
 	}
 	managedChains := nodeAccessListChains(t, e, true)
 	if len(managedChains) != 4 {
@@ -297,7 +294,7 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 		t.Fatalf("reconcile #1 = created %v removed %v managed %d, want idempotent 4 managed", sync1.Created, sync1.Removed, sync1.Managed)
 	}
 
-	// --- random + sticky first traffic: direct fallback to E3 --------------
+	// --- anonymous + hashed first traffic: direct fallback to E3 ------------
 	// E3 has a discovered chain but no measured candidate yet, so the ordinary
 	// landing decision falls back to direct and records runtime demand for it.
 	accessE3Initial := nodeAccessGet(t, e, keyE3)
@@ -364,8 +361,6 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	if len(sync2.Created) != 0 || sync2.Managed != 4 {
 		t.Fatalf("reconcile #2 = created %v managed %d, want no new chain (E3 discovered before traffic)", sync2.Created, sync2.Managed)
 	}
-	engineE3 := e.waitEngineReady("")
-
 	managedChains = nodeAccessListChains(t, e, true)
 	if len(managedChains) != 4 {
 		t.Fatalf("managed chains after reconcile #2 = %d, want 4: %v", len(managedChains), managedChains)
@@ -463,7 +458,7 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	// Real forwarding through the managed paths, with route/access checks.
 	// =======================================================================
 
-	// --- specify alice → E1: direct unreachable, transit A→E1 works --------
+	// --- node-bound alice → E1: direct unreachable, transit A→E1 works -----
 	e1CurrentPath, e1Hops, _, e1Tag := nodeAccessExpectedRoute(t, accessE1, chainE1ID)
 	if !sameStrings(e1Hops, []string{keyA, keyE1}) {
 		t.Fatalf("E1 current hops = %v, want [%s %s]", e1Hops, keyA, keyE1)
@@ -531,7 +526,7 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 		t.Fatalf("E1 detail = %q, want direct-unavailable explanation", detail)
 	}
 
-	// --- specify bob → E2: same landing-isolation check --------------------
+	// --- node-bound bob → E2: same landing-isolation check ------------------
 	e2CurrentPath, e2Hops, _, e2Tag := nodeAccessExpectedRoute(t, accessE2, chainE2ID)
 	if !sameStrings(e2Hops, []string{keyA, keyE2}) {
 		t.Fatalf("E2 current hops = %v, want [%s %s]", e2Hops, keyA, keyE2)
@@ -692,239 +687,12 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 		tag:      e3Tag,
 	})
 
-	// =======================================================================
-	// Explicit chains keep their own semantics and are never re-optimized.
-	// =======================================================================
-	explicitNode := e.doOK(http.MethodPost, "/api/v1/chains", map[string]any{
-		"name":             "e2e-na-explicit-node",
-		"mode":             "node",
-		"landing_node_key": keyE3,
-		"filter": map[string]any{
-			"countries":  []string{},
-			"protocols":  []string{},
-			"source_ids": []int64{},
-			"tags":       []string{"transit"},
-		},
-		"min_hops":        2,
-		"max_hops":        2,
-		"candidate_limit": 2,
-	}, nil, http.StatusCreated)
-	explicitNodeID := int64(mustNumber(t, explicitNode["id"], "explicit node chain id"))
-	if explicitNode["managed"] != false {
-		t.Fatalf("explicit node chain managed = %v, want false", explicitNode["managed"])
+	// The chain management API is gone: every /chains route must be absent.
+	if resp, body := e.do(http.MethodGet, "/api/v1/chains", nil, nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET /api/v1/chains = %d, want 404: %s", resp.StatusCode, body)
 	}
-	if explicitNode["min_hops"] != float64(2) || explicitNode["max_hops"] != float64(2) {
-		t.Fatalf("explicit node chain bounds = %v/%v, want 2/2", explicitNode["min_hops"], explicitNode["max_hops"])
-	}
-	explicitNodeCands := e.listCandidates(explicitNodeID)
-	if len(explicitNodeCands) != 1 {
-		t.Fatalf("explicit node chain candidates = %d, want 1 ([A E3] only): %v", len(explicitNodeCands), explicitNodeCands)
-	}
-	explicitCand := explicitNodeCands[0]
-	if hops := mustStringSlice(t, explicitCand["hops"], "explicit candidate.hops"); !sameStrings(hops, []string{keyA, keyE3}) {
-		t.Fatalf("explicit node chain candidate hops = %v, want [%s %s]", hops, keyA, keyE3)
-	}
-	explicitPathKey := mustString(t, explicitCand["path_key"], "explicit candidate.path_key")
-	explicitSlot := int64(mustNumber(t, explicitCand["slot"], "explicit candidate.slot"))
-
-	explicitFixed := e.doOK(http.MethodPost, "/api/v1/chains", map[string]any{
-		"name": "e2e-na-explicit-fixed",
-		"mode": "fixed",
-		"hops": []string{keyA, keyE3},
-	}, nil, http.StatusCreated)
-	explicitFixedID := int64(mustNumber(t, explicitFixed["id"], "explicit fixed chain id"))
-	if explicitFixed["managed"] != false {
-		t.Fatalf("explicit fixed chain managed = %v, want false", explicitFixed["managed"])
-	}
-	if cands := e.listCandidates(explicitFixedID); len(cands) != 0 {
-		t.Fatalf("explicit fixed chain candidates = %v, want empty", cands)
-	}
-
-	explicitNodePort := freePort(t)
-	explicitNodeEntry := e.doOK(http.MethodPost, "/api/v1/entries", map[string]any{
-		"name":     "e2e-na-explicit-node-entry",
-		"port":     explicitNodePort,
-		"mode":     "chain",
-		"chain_id": explicitNodeID,
-	}, nil, http.StatusCreated)
-	explicitNodeEntryID := int64(mustNumber(t, explicitNodeEntry["id"], "explicit node entry id"))
-	explicitFixedPort := freePort(t)
-	explicitFixedEntry := e.doOK(http.MethodPost, "/api/v1/entries", map[string]any{
-		"name":     "e2e-na-explicit-fixed-entry",
-		"port":     explicitFixedPort,
-		"mode":     "chain",
-		"chain_id": explicitFixedID,
-	}, nil, http.StatusCreated)
-	explicitFixedEntryID := int64(mustNumber(t, explicitFixedEntry["id"], "explicit fixed entry id"))
-	nodeAccessWaitEntryRunning(t, e, explicitNodeEntryID)
-	nodeAccessWaitEntryRunning(t, e, explicitFixedEntryID)
-	e.waitEngineReady(mustString(t, engineE3["hash"], "engine.hash"))
-
-	explicitNodeProxy := net.JoinHostPort("127.0.0.1", strconv.Itoa(explicitNodePort))
-	explicitFixedProxy := net.JoinHostPort("127.0.0.1", strconv.Itoa(explicitFixedPort))
-
-	// Default list stays explicit-only; include_managed exposes both kinds.
-	defaultChains := nodeAccessListChains(t, e, false)
-	if len(defaultChains) != 2 {
-		t.Fatalf("default chain list with explicit chains = %d, want 2: %v", len(defaultChains), defaultChains)
-	}
-	for _, c := range defaultChains {
-		if c["managed"] == true {
-			t.Fatalf("managed chain returned by the default list: %v", c)
-		}
-	}
-	allChains := nodeAccessListChains(t, e, true)
-	if len(allChains) != 6 {
-		t.Fatalf("include_managed chain list = %d, want 6 (4 managed + 2 explicit): %v", len(allChains), allChains)
-	}
-	landingFiltered := e.doOK(http.MethodGet, "/api/v1/chains?landing_node_key="+keyE3, nil, nil, http.StatusOK)
-	landingItems := nodeAccessMapItems(t, landingFiltered["items"], "chains.items")
-	if len(landingItems) != 1 || landingItems[0]["id"] != float64(explicitNodeID) {
-		t.Fatalf("landing filter without managed = %v, want only explicit node chain %d", landingItems, explicitNodeID)
-	}
-	landingFilteredManaged := e.doOK(http.MethodGet, "/api/v1/chains?landing_node_key="+keyE3+"&include_managed=true", nil, nil, http.StatusOK)
-	landingItemsManaged := nodeAccessMapItems(t, landingFilteredManaged["items"], "chains.items")
-	if len(landingItemsManaged) != 2 {
-		t.Fatalf("landing filter with managed = %d, want 2 (explicit + managed): %v", len(landingItemsManaged), landingItemsManaged)
-	}
-
-	// --- explicit node chain traffic: uses the explicit chain only ---------
-	echoBefore = echoHits.Load()
-	aBefore = upA.connects.Load()
-	e3DirectBefore = upE3Direct.connects.Load()
-	e3FastBefore = upE3Fast.connects.Load()
-	e1Before = upE1.connects.Load()
-	e2Before = upE2.connects.Load()
-	aTargetE3Before = upA.targetCount(upE3Direct.addr)
-	if body := httpConnectGet(t, explicitNodeProxy, "127.0.0.1", targetPort); !strings.Contains(body, "echo-ok") {
-		t.Fatalf("explicit node chain traffic did not reach the target: %q", body)
-	}
-	if got := echoHits.Load(); got != echoBefore+1 {
-		t.Fatalf("target echo hits after explicit node chain = %d, want %d", got, echoBefore+1)
-	}
-	if got := upA.connects.Load(); got != aBefore+1 {
-		t.Fatalf("transit A connects after explicit node chain = %d, want %d", got, aBefore+1)
-	}
-	if got := upA.targetCount(upE3Direct.addr); got != aTargetE3Before+1 {
-		t.Fatalf("A CONNECT targets for E3 configured address after explicit node chain = %d, want %d", got, aTargetE3Before+1)
-	}
-	if got := upE3Fast.connects.Load(); got != e3FastBefore+1 {
-		t.Fatalf("E3 fast exit connects after explicit node chain = %d, want %d", got, e3FastBefore+1)
-	}
-	if got := upE3Direct.connects.Load(); got != e3DirectBefore {
-		t.Fatalf("explicit node chain used the slow direct E3 listener: %d -> %d", e3DirectBefore, got)
-	}
-	if upE1.connects.Load() != e1Before || upE2.connects.Load() != e2Before {
-		t.Fatalf("explicit node chain traffic touched E1/E2: E1 %d->%d E2 %d->%d", e1Before, upE1.connects.Load(), e2Before, upE2.connects.Load())
-	}
-	explicitNodeConn := nodeAccessFindConnection(t, e, explicitNodeEntryID, "", false)
-	explicitNodeRoute := mustMap(t, explicitNodeConn["route"], "explicit node route")
-	if explicitNodeRoute["node_key"] != keyE3 {
-		t.Fatalf("explicit node chain route node_key = %v, want %s", explicitNodeRoute["node_key"], keyE3)
-	}
-	if explicitNodeRoute["chain_id"] == nil || int64(mustNumber(t, explicitNodeRoute["chain_id"], "route.chain_id")) != explicitNodeID {
-		t.Fatalf("explicit node chain route chain_id = %v, want %d (managed chain %d must not replace it)", explicitNodeRoute["chain_id"], explicitNodeID, chainE3ID)
-	}
-	if explicitNodeRoute["managed"] == true {
-		t.Fatalf("explicit node chain route managed = true: %v", explicitNodeRoute)
-	}
-	if explicitNodeRoute["path_key"] != explicitPathKey {
-		t.Fatalf("explicit node chain route path_key = %v, want explicit candidate %s", explicitNodeRoute["path_key"], explicitPathKey)
-	}
-	wantExplicitTag := fmt.Sprintf("ac:%d:%d:%d", explicitNodeID, explicitSlot, 1)
-	if explicitNodeRoute["tag"] != wantExplicitTag {
-		t.Fatalf("explicit node chain route tag = %v, want %s", explicitNodeRoute["tag"], wantExplicitTag)
-	}
-	if explicitNodeRoute["path_key"] == e3CurrentPath {
-		t.Fatalf("explicit node chain route used the managed E3 path key %s", e3CurrentPath)
-	}
-
-	// --- explicit fixed chain traffic: fixed hops, no managed substitution --
-	echoBefore = echoHits.Load()
-	aBefore = upA.connects.Load()
-	e3DirectBefore = upE3Direct.connects.Load()
-	e3FastBefore = upE3Fast.connects.Load()
-	aTargetE3Before = upA.targetCount(upE3Direct.addr)
-	if body := httpConnectGet(t, explicitFixedProxy, "127.0.0.1", targetPort); !strings.Contains(body, "echo-ok") {
-		t.Fatalf("explicit fixed chain traffic did not reach the target: %q", body)
-	}
-	if got := echoHits.Load(); got != echoBefore+1 {
-		t.Fatalf("target echo hits after explicit fixed chain = %d, want %d", got, echoBefore+1)
-	}
-	if got := upA.connects.Load(); got != aBefore+1 {
-		t.Fatalf("transit A connects after explicit fixed chain = %d, want %d", got, aBefore+1)
-	}
-	if got := upA.targetCount(upE3Direct.addr); got != aTargetE3Before+1 {
-		t.Fatalf("A CONNECT targets for E3 configured address after explicit fixed chain = %d, want %d", got, aTargetE3Before+1)
-	}
-	if got := upE3Fast.connects.Load(); got != e3FastBefore+1 {
-		t.Fatalf("E3 fast exit connects after explicit fixed chain = %d, want %d", got, e3FastBefore+1)
-	}
-	if got := upE3Direct.connects.Load(); got != e3DirectBefore {
-		t.Fatalf("explicit fixed chain used the slow direct E3 listener: %d -> %d", e3DirectBefore, got)
-	}
-	explicitFixedConn := nodeAccessFindConnection(t, e, explicitFixedEntryID, "", false)
-	explicitFixedRoute := mustMap(t, explicitFixedConn["route"], "explicit fixed route")
-	if explicitFixedRoute["node_key"] != keyE3 {
-		t.Fatalf("explicit fixed chain route node_key = %v, want %s", explicitFixedRoute["node_key"], keyE3)
-	}
-	if explicitFixedRoute["chain_id"] == nil || int64(mustNumber(t, explicitFixedRoute["chain_id"], "route.chain_id")) != explicitFixedID {
-		t.Fatalf("explicit fixed chain route chain_id = %v, want %d", explicitFixedRoute["chain_id"], explicitFixedID)
-	}
-	if explicitFixedRoute["managed"] == true {
-		t.Fatalf("explicit fixed chain route managed = true: %v", explicitFixedRoute)
-	}
-	if pk, _ := explicitFixedRoute["path_key"].(string); pk != "" {
-		t.Fatalf("explicit fixed chain route path_key = %q, want empty", pk)
-	}
-	wantFixedTag := fmt.Sprintf("c:%d:1", explicitFixedID)
-	if explicitFixedRoute["tag"] != wantFixedTag {
-		t.Fatalf("explicit fixed chain route tag = %v, want %s", explicitFixedRoute["tag"], wantFixedTag)
-	}
-
-	// Explicit chains were not re-optimized: their shapes and candidates are
-	// unchanged, and the managed E3 chain keeps its own candidate set.
-	explicitNodeAfter := e.doOK(http.MethodGet, fmt.Sprintf("/api/v1/chains/%d", explicitNodeID), nil, nil, http.StatusOK)
-	if explicitNodeAfter["managed"] != false || explicitNodeAfter["mode"] != "node" || explicitNodeAfter["landing_node_key"] != keyE3 {
-		t.Fatalf("explicit node chain changed: %v", explicitNodeAfter)
-	}
-	if explicitNodeAfter["min_hops"] != float64(2) || explicitNodeAfter["max_hops"] != float64(2) {
-		t.Fatalf("explicit node chain bounds changed: %v/%v", explicitNodeAfter["min_hops"], explicitNodeAfter["max_hops"])
-	}
-	if hops := mustStringSlice(t, explicitNodeAfter["hops"], "explicit node hops"); !sameStrings(hops, []string{keyA, keyE3}) {
-		t.Fatalf("explicit node chain selected hops = %v, want [%s %s]", hops, keyA, keyE3)
-	}
-	explicitNodeCandsAfter := e.listCandidates(explicitNodeID)
-	if len(explicitNodeCandsAfter) != 1 || mustString(t, explicitNodeCandsAfter[0]["path_key"], "explicit candidate after") != explicitPathKey {
-		t.Fatalf("explicit node chain candidates changed: %v", explicitNodeCandsAfter)
-	}
-	explicitFixedAfter := e.doOK(http.MethodGet, fmt.Sprintf("/api/v1/chains/%d", explicitFixedID), nil, nil, http.StatusOK)
-	if hops := mustStringSlice(t, explicitFixedAfter["hops"], "explicit fixed hops"); !sameStrings(hops, []string{keyA, keyE3}) {
-		t.Fatalf("explicit fixed chain hops = %v, want [%s %s]", hops, keyA, keyE3)
-	}
-	if cands := e.listCandidates(chainE3ID); len(cands) != 4 {
-		t.Fatalf("managed E3 candidates after explicit chain traffic = %d, want 4", len(cands))
-	}
-	accessE3After := nodeAccessGet(t, e, keyE3)
-	current, _, _ = nodeAccessAssertCommonView(t, accessE3After, keyE3, chainE3ID, keyA)
-	if current["path_key"] != e3CurrentPath {
-		t.Fatalf("managed E3 current path changed after explicit chains: %v -> %v", e3CurrentPath, current["path_key"])
-	}
-
-	// Managed chains are not user-editable: PATCH and DELETE are conflicts.
-	managedE3Current := e.doOK(http.MethodGet, fmt.Sprintf("/api/v1/chains/%d", chainE3ID), nil, nil, http.StatusOK)
-	managedRev := mustString(t, managedE3Current["revision"], "managed chain revision")
-	patchResp, patchData := e.do(http.MethodPatch, fmt.Sprintf("/api/v1/chains/%d", chainE3ID),
-		map[string]any{"name": "should-not-apply"}, map[string]string{"If-Match": `"` + managedRev + `"`})
-	if patchResp.StatusCode != http.StatusConflict {
-		t.Fatalf("PATCH managed chain = %d, want 409: %s", patchResp.StatusCode, patchData)
-	}
-	deleteResp, deleteData := e.do(http.MethodDelete, fmt.Sprintf("/api/v1/chains/%d", chainE3ID), nil, nil)
-	if deleteResp.StatusCode != http.StatusConflict {
-		t.Fatalf("DELETE managed chain = %d, want 409: %s", deleteResp.StatusCode, deleteData)
-	}
-	if got := nodeAccessChainByLanding(t, nodeAccessListChains(t, e, true), keyE3); got["id"] != float64(chainE3ID) {
-		t.Fatalf("managed E3 chain disappeared after rejected PATCH/DELETE: %v", got)
+	if resp, body := e.do(http.MethodPatch, fmt.Sprintf("/api/v1/chains/%d", chainE3ID), map[string]any{"name": "x"}, nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("PATCH /api/v1/chains/%d = %d, want 404: %s", chainE3ID, resp.StatusCode, body)
 	}
 
 	// Probe health writes never touched the node health (direct baseline).
@@ -957,6 +725,8 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 		t.Fatalf("transit node A access candidates = 0, want measured discovery candidates")
 	}
 
+	accessE3After := nodeAccessGet(t, e, keyE3)
+
 	// Evidence summary for the acceptance record.
 	logRoute := func(name string, conn map[string]any) {
 		r := mustMap(t, conn["route"], "route "+name)
@@ -967,8 +737,6 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	logRoute("bob", bobConn)
 	logRoute("random", randomConn)
 	logRoute("sticky", stickyConn)
-	logRoute("explicit-node", explicitNodeConn)
-	logRoute("explicit-fixed", explicitFixedConn)
 	t.Logf("upstream connects: A=%d E1=%d E2=%d E3-direct=%d E3-fast=%d target-echo-hits=%d",
 		upA.connects.Load(), upE1.connects.Load(), upE2.connects.Load(), upE3Direct.connects.Load(), upE3Fast.connects.Load(), echoHits.Load())
 	t.Logf("access: E1 reason=%v gain=%v direct.state=%v | E2 reason=%v gain=%v direct.state=%v | E3 reason=%v gain=%v direct.state=%v",

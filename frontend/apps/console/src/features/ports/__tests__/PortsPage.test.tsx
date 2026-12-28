@@ -9,7 +9,6 @@ import { formatTimestamp } from '../../../shared/format/format';
 import { streamManager, type SseEvent } from '../../../shared/realtime';
 import type {
   Account,
-  Chain,
   Entry,
   EntryCategory,
   EntryCandidate,
@@ -55,12 +54,10 @@ function makeEntry(overrides: Partial<Entry> = {}): Entry {
     listen_host: '127.0.0.1',
     port: 18080,
     enabled: true,
-    mode: 'random',
     strategy: 'rotate',
     filter: EMPTY_FILTER,
     system_slot: '',
     category_id: null,
-    chain_id: null,
     listener: { state: 'running', error: '', since: '2026-12-18T00:00:00Z' },
     revision: 'rev-1',
     created_at: '2026-12-18T00:00:00Z',
@@ -92,19 +89,6 @@ function makeCategory(
     revision: 'cat-1',
     created_at: '2026-12-18T00:00:00Z',
     updated_at: '2026-12-18T00:00:00Z',
-    ...overrides,
-  };
-}
-
-function makeChain(overrides: Partial<Chain> = {}): Chain {
-  return {
-    id: 7,
-    name: '东京链路',
-    enabled: true,
-    hops: ['nk_tokyo'],
-    managed: false,
-    revision: 'chain-1',
-    health: HEALTH,
     ...overrides,
   };
 }
@@ -223,7 +207,6 @@ function makeEntryCandidates(
   );
   return {
     entry_id: 1,
-    mode: 'specify',
     items,
     missing_outbound: [],
     engine_checked: true,
@@ -292,14 +275,10 @@ function makeProblem(overrides: Partial<Problem> = {}): Problem {
 }
 
 function installReferenceHandlers(
-  chains: Chain[] = [],
   zones: Zone[] = [],
   categories: EntryCategory[] = [makeCategory()],
 ): void {
   server.use(
-    mockHttp.get('/api/v1/chains', ({ response }) =>
-      response(200).json({ items: chains, next_cursor: null }),
-    ),
     mockHttp.get('/api/v1/zones', ({ response }) =>
       response(200).json({ items: zones }),
     ),
@@ -329,11 +308,9 @@ function installEntryWriteHandlers(
           id: 99,
           name: body.name,
           port: body.port,
-          mode: body.mode,
           strategy: body.strategy ?? 'rotate',
           enabled: body.enabled,
           filter: body.filter ?? EMPTY_FILTER,
-          chain_id: body.chain_id ?? null,
           revision: 'rev-new',
         }),
       );
@@ -357,7 +334,7 @@ function installEntryWriteHandlers(
 }
 
 /**
- * Entries + account resources for a specify drawer test. The default
+ * Entries + account resources for an accounts drawer test. The default
  * candidates answer admits the same Tokyo node as the snapshot; tests that
  * exercise admission override it.
  */
@@ -423,14 +400,13 @@ afterEach(() => {
 });
 
 describe('PortsPage', () => {
-  it('renders entries with mode, filter, chain, listener state, summary and toggle', async () => {
+  it('renders entries with strategy, filter, failover, listener state, summary and toggle', async () => {
     const entriesState = {
       items: [
         makeEntry({
           id: 1,
           name: '香港入口',
           port: 18080,
-          mode: 'random',
           strategy: 'least_conn',
           filter: {
             countries: ['HK'],
@@ -441,11 +417,10 @@ describe('PortsPage', () => {
         }),
         makeEntry({
           id: 2,
-          name: '日本链路入口',
+          name: '日本入口',
           port: 18081,
-          mode: 'chain',
           strategy: 'rotate',
-          chain_id: 7,
+          failover: { rank_by: 'latency', minimize_reuse: false },
           listener: {
             state: 'error',
             error: 'bind: address already in use',
@@ -454,7 +429,7 @@ describe('PortsPage', () => {
         }),
       ],
     };
-    installReferenceHandlers([makeChain({ id: 7, name: '东京链路' })]);
+    installReferenceHandlers();
     let ifMatchSeen: string | null = null;
     let toggleBody: unknown = null;
     server.use(
@@ -493,18 +468,24 @@ describe('PortsPage', () => {
 
     const randomRow = screen.getByRole('row', { name: /香港入口/ });
     expect(within(randomRow).getByText('127.0.0.1:18080')).toBeInTheDocument();
-    expect(within(randomRow).getByText('random')).toBeInTheDocument();
+    expect(within(randomRow).getByText('least_conn')).toBeInTheDocument();
     expect(
       within(randomRow).getByText('least_conn（最少连接）'),
     ).toBeInTheDocument();
     expect(within(randomRow).getByText(/国家 HK/)).toBeInTheDocument();
-
-    const chainRow = screen.getByRole('row', { name: /日本链路入口/ });
-    expect(within(chainRow).getByText('东京链路（#7）')).toBeInTheDocument();
-    expect(within(chainRow).getByText('错误')).toBeInTheDocument();
     expect(
-      within(chainRow).getByText('bind: address already in use'),
+      within(randomRow).getByText('自动换绑：未启用'),
     ).toBeInTheDocument();
+
+    const errorRow = screen.getByRole('row', { name: /日本入口/ });
+    expect(within(errorRow).getByText('错误')).toBeInTheDocument();
+    expect(
+      within(errorRow).getByText('bind: address already in use'),
+    ).toBeInTheDocument();
+    expect(
+      within(errorRow).getByText('自动换绑：延迟优先'),
+    ).toBeInTheDocument();
+    expect(within(errorRow).getByText('未过滤（全部候选）')).toBeInTheDocument();
 
     expect(screen.getByTestId('ports-summary')).toHaveTextContent(
       '共 2 个条目 · 启用 2 · 监听运行中 1 · 异常 1',
@@ -524,7 +505,7 @@ describe('PortsPage', () => {
 
   it('creates an entry with random strategy and filter, including zone suggestions', async () => {
     const entriesState: { items: Entry[] } = { items: [] };
-    installReferenceHandlers([], [makeZone({ country: 'JP', zone: 'proxy' })]);
+    installReferenceHandlers([makeZone({ country: 'JP', zone: 'proxy' })]);
     let createdBody: EntryCreate | null = null;
     server.use(
       mockHttp.get('/api/v1/entries', ({ response }) =>
@@ -536,8 +517,7 @@ describe('PortsPage', () => {
           id: 3,
           name: createdBody.name,
           port: createdBody.port,
-          mode: createdBody.mode,
-          strategy: createdBody.strategy ?? 'rotate',
+              strategy: createdBody.strategy ?? 'rotate',
           enabled: createdBody.enabled,
           filter: createdBody.filter ?? EMPTY_FILTER,
           revision: 'rev-new',
@@ -584,7 +564,6 @@ describe('PortsPage', () => {
       listen_host: '127.0.0.1',
       port: 18081,
       enabled: true,
-      mode: 'random',
       strategy: 'least_conn',
       category_id: null,
       filter: {
@@ -651,7 +630,7 @@ describe('PortsPage', () => {
     expect(alert).toHaveTextContent('rev-2');
     expect(alert).toHaveTextContent(/已刷新最新数据/);
     expect(ifMatchSeen).toBe('"rev-1"');
-    expect(patchBody).toMatchObject({ name: '入口 A-改', mode: 'random' });
+    expect(patchBody).toMatchObject({ name: '入口 A-改' });
     await waitFor(() => expect(entriesState.calls).toBeGreaterThanOrEqual(2));
     expect(
       screen.getByRole('dialog', { name: '编辑条目' }),
@@ -662,7 +641,6 @@ describe('PortsPage', () => {
     const entry = makeEntry({
       id: 1,
       name: '指定入口',
-      mode: 'specify',
     });
     const accountsState: { items: Account[] } = {
       items: [
@@ -670,7 +648,7 @@ describe('PortsPage', () => {
           id: 11,
           entry_id: 1,
           username: 'alice',
-          target: { kind: 'node', node_key: 'nk_tokyo' },
+          target: { node_key: 'nk_tokyo' },
           revision: 'acc-1',
         }),
         makeAccount({
@@ -682,7 +660,7 @@ describe('PortsPage', () => {
         }),
       ],
     };
-    installReferenceHandlers([makeChain({ id: 7, name: '链一' })]);
+    installReferenceHandlers();
     server.use(
       mockHttp.get('/api/v1/entries', ({ response }) =>
         response(200).json({ items: [entry], next_cursor: null }),
@@ -758,7 +736,9 @@ describe('PortsPage', () => {
     expect(within(drawer).getByText('87 · T2')).toBeInTheDocument();
     expect(within(drawer).getByText('100 干净')).toBeInTheDocument();
     expect(
-      within(drawer).getByText(/specify 模式按账号的 target/),
+      within(drawer).getByText(
+        /账号为可选认证，不限制访问：匿名连接始终可用/,
+      ),
     ).toBeInTheDocument();
     expect(within(drawer).queryByDisplayValue('reveal-pass-1')).toBeNull();
 
@@ -819,7 +799,7 @@ describe('PortsPage', () => {
   });
 
   it('shows node latency and quality in the picker and a detail tooltip on hover', async () => {
-    const entry = makeEntry({ id: 1, name: '指定入口', mode: 'specify' });
+    const entry = makeEntry({ id: 1, name: '指定入口' });
     const nodes = [
       makeNode({ key: 'nk_tokyo', name: '东京 01', country: 'JP' }),
       makeNode({
@@ -881,7 +861,7 @@ describe('PortsPage', () => {
           makeAccount({
             id: 12,
             username: 'bob',
-            target: { kind: 'node', node_key: 'nk_osaka' },
+            target: { node_key: 'nk_osaka' },
             revision: 'acc-2',
           }),
         );
@@ -938,13 +918,13 @@ describe('PortsPage', () => {
       expect(createdBody).toEqual({
         username: 'bob',
         enabled: true,
-        target: { kind: 'node', node_key: 'nk_osaka' },
+        target: { node_key: 'nk_osaka' },
       }),
     );
   });
 
   it('shows effective candidate latency and path type in the picker, not the direct health baseline', async () => {
-    const entry = makeEntry({ id: 1, name: '指定入口', mode: 'specify' });
+    const entry = makeEntry({ id: 1, name: '指定入口' });
     const accountsState: { items: Account[] } = { items: [] };
     installReferenceHandlers();
     installSpecifyDrawerHandlers(entry, accountsState);
@@ -1007,6 +987,109 @@ describe('PortsPage', () => {
     expect(
       within(picker).getByTestId('picker-selected-path-type'),
     ).toHaveAttribute('data-path-type', 'transit');
+  });
+
+  it('leaves the node optional and clears an existing target', async () => {
+    const entry = makeEntry({ id: 1, name: '指定入口' });
+    const accountsState: { items: Account[] } = {
+      items: [
+        makeAccount({
+          id: 11,
+          entry_id: 1,
+          username: 'alice',
+          target: { node_key: 'nk_tokyo' },
+          revision: 'acc-11',
+        }),
+      ],
+    };
+    const posts: unknown[] = [];
+    const patches: unknown[] = [];
+    installReferenceHandlers();
+    installSpecifyDrawerHandlers(entry, accountsState);
+    server.use(
+      mockHttp.post(
+        '/api/v1/entries/{id}/accounts',
+        async ({ request, response }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          posts.push(body);
+          const created = makeAccount({
+            id: 12,
+            entry_id: 1,
+            username: String(body.username),
+            target: null,
+            revision: 'acc-12',
+          });
+          accountsState.items = [...accountsState.items, created];
+          return response(201).json(created);
+        },
+      ),
+      mockHttp.patch(
+        '/api/v1/entries/{id}/accounts/{accountId}',
+        async ({ request, response }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          patches.push(body);
+          const updated: Account = {
+            ...accountsState.items[0]!,
+            target: null,
+            revision: 'acc-11-next',
+          };
+          accountsState.items = [updated, ...accountsState.items.slice(1)];
+          return response(200).json(updated);
+        },
+      ),
+    );
+
+    const { user } = await renderPortsPage();
+    expect(await screen.findByText('指定入口')).toBeInTheDocument();
+    await user.click(
+      screen.getByRole('button', { name: '管理 指定入口 的账号' }),
+    );
+    const drawer = await screen.findByRole('dialog', {
+      name: '账号管理 · 指定入口',
+    });
+    // Creating without a node leaves the account pinned by username only.
+    await user.click(within(drawer).getByRole('button', { name: '新建账号' }));
+    const createForm = await within(drawer).findByRole('form', {
+      name: '新建账号',
+    });
+    const createPicker = within(createForm).getByRole('combobox', {
+      name: '目标节点',
+    });
+    await waitFor(() => expect(createPicker).not.toBeDisabled());
+    expect(createPicker).toHaveTextContent('留空：按用户名固定节点');
+    await user.type(within(createForm).getByLabelText('用户名'), 'carol');
+    await user.click(
+      within(createForm).getByRole('button', { name: '保存账号' }),
+    );
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toEqual({ username: 'carol', enabled: true });
+    expect(posts[0]).not.toHaveProperty('target');
+
+    // Editing can clear an existing node binding explicitly.
+    await user.click(
+      await within(drawer).findByRole('button', { name: '编辑账号 alice' }),
+    );
+    const editForm = await within(drawer).findByRole('form', {
+      name: '编辑账号 alice',
+    });
+    const editPicker = within(editForm).getByRole('combobox', {
+      name: '目标节点',
+    });
+    await waitFor(() => expect(editPicker).not.toBeDisabled());
+    await user.click(
+      within(editForm).getByRole('button', { name: '清除目标节点' }),
+    );
+    expect(editPicker).toHaveTextContent('留空：按用户名固定节点');
+    await user.click(
+      within(editForm).getByRole('button', { name: '保存账号' }),
+    );
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect(patches[0]).toMatchObject({
+      username: 'alice',
+      enabled: true,
+      clear_target: true,
+    });
+    expect(patches[0]).not.toHaveProperty('target');
   });
 
   it('probes an entry (202 Operation), polls progress and shows the result', async () => {
@@ -1082,7 +1165,7 @@ describe('PortsPage', () => {
       makeEntry({ id: 2, name: '香港端口', port: 21000, category_id: hongkong.id }),
       makeEntry({ id: 3, name: '散养端口', port: 21001, category_id: null }),
     ];
-    installReferenceHandlers([], [], [system, hongkong]);
+    installReferenceHandlers([], [system, hongkong]);
     server.use(
       mockHttp.get('/api/v1/entries', ({ response }) =>
         response(200).json({ items: entries, next_cursor: null }),
@@ -1125,7 +1208,7 @@ describe('PortsPage', () => {
 
   it('creates a category from the ports page', async () => {
     const categories: EntryCategory[] = [makeCategory()];
-    installReferenceHandlers([], [], categories);
+    installReferenceHandlers([], categories);
     let createdBody: unknown = null;
     server.use(
       mockHttp.get('/api/v1/entries', ({ response }) =>
@@ -1224,7 +1307,6 @@ describe('PortsPage', () => {
     expect(posts[0]).toMatchObject({
       name: '新入口',
       port: 18081,
-      mode: 'random',
       strategy: 'rotate',
       filter: {
         countries: ['JP'],
@@ -1234,7 +1316,7 @@ describe('PortsPage', () => {
     });
   });
 
-  it('sends the current filter on sticky creates', async () => {
+  it('sends the current filter and the chosen strategy on creates', async () => {
     installReferenceHandlers();
     const { posts, patches } = installEntryWriteHandlers();
     const { user } = await renderPortsPage();
@@ -1243,8 +1325,7 @@ describe('PortsPage', () => {
     const dialog = await screen.findByRole('dialog', { name: '新建条目' });
     await user.type(within(dialog).getByLabelText('名称'), '固定入口');
     await user.type(within(dialog).getByLabelText('端口'), '18082');
-    await user.selectOptions(within(dialog).getByLabelText('模式'), 'sticky');
-    expect(within(dialog).queryByLabelText('策略')).toBeNull();
+    await user.selectOptions(within(dialog).getByLabelText('策略'), 'least_conn');
     await user.type(within(dialog).getByLabelText('排除国家/地区'), 'SG');
     await user.type(within(dialog).getByLabelText('延迟上限（ms）'), '500');
     await user.click(within(dialog).getByRole('button', { name: '保存' }));
@@ -1252,14 +1333,14 @@ describe('PortsPage', () => {
     await waitFor(() => expect(posts).toHaveLength(1));
     expect(patches).toHaveLength(0);
     expect(posts[0]).toMatchObject({
-      mode: 'sticky',
+      strategy: 'least_conn',
       filter: { exclude_countries: ['SG'], max_latency_ms: 500 },
     });
-    expect(posts[0]).not.toHaveProperty('strategy');
+    expect(posts[0]).not.toHaveProperty('mode');
     expect(posts[0]).not.toHaveProperty('chain_id');
   });
 
-  it('creates specify entries with the visible pool filter and failover policy', async () => {
+  it('creates entries with the pool filter and failover policy', async () => {
     installReferenceHandlers();
     const { posts, patches } = installEntryWriteHandlers();
     const { user } = await renderPortsPage();
@@ -1268,8 +1349,6 @@ describe('PortsPage', () => {
     const dialog = await screen.findByRole('dialog', { name: '新建条目' });
     await user.type(within(dialog).getByLabelText('名称'), '指定入口');
     await user.type(within(dialog).getByLabelText('端口'), '18083');
-    await user.selectOptions(within(dialog).getByLabelText('模式'), 'specify');
-    // specify is a filtering mode now: the pool filter stays visible and valid.
     expect(within(dialog).getByLabelText('排除国家/地区')).toBeVisible();
     await user.type(within(dialog).getByLabelText('排除国家/地区'), 'SG');
     await user.type(within(dialog).getByLabelText('延迟上限（ms）'), '300');
@@ -1296,7 +1375,6 @@ describe('PortsPage', () => {
     expect(posts[0]).toMatchObject({
       name: '指定入口',
       port: 18083,
-      mode: 'specify',
       filter: {
         exclude_countries: ['SG'],
         max_latency_ms: 300,
@@ -1309,71 +1387,13 @@ describe('PortsPage', () => {
       },
     });
     expect(posts[0]).not.toHaveProperty('chain_id');
-  });
-
-  it('requires a chain for chain creates before checking the hidden filter', async () => {
-    installReferenceHandlers([makeChain({ id: 7, name: '东京链路' })]);
-    const { posts, patches } = installEntryWriteHandlers();
-    const { user } = await renderPortsPage();
-    await screen.findByText('还没有端口条目。');
-    await user.click(screen.getByRole('button', { name: '新建条目' }));
-    const dialog = await screen.findByRole('dialog', { name: '新建条目' });
-    await user.type(within(dialog).getByLabelText('名称'), '链路入口');
-    await user.type(within(dialog).getByLabelText('端口'), '18084');
-    await user.type(within(dialog).getByLabelText('排除国家/地区'), 'USA');
-    await user.selectOptions(within(dialog).getByLabelText('模式'), 'chain');
-    expect(within(dialog).queryByLabelText('排除国家/地区')).toBeNull();
-    await user.click(within(dialog).getByRole('button', { name: '保存' }));
-    expect(
-      await within(dialog).findByText('chain 模式必须选择一条链路'),
-    ).toBeInTheDocument();
-    expect(posts).toHaveLength(0);
-
-    const chainSelect = within(dialog).getByLabelText('链路');
-    await within(chainSelect).findByRole('option', { name: /东京链路/ });
-    await user.selectOptions(chainSelect, '7');
-    await user.click(within(dialog).getByRole('button', { name: '保存' }));
-
-    await waitFor(() => expect(posts).toHaveLength(1));
-    expect(patches).toHaveLength(0);
-    expect(posts[0]).toMatchObject({ mode: 'chain', chain_id: 7 });
-    expect(posts[0]).not.toHaveProperty('filter');
-  });
-
-  it('restores the local filter draft when switching back from a hiding mode', async () => {
-    installReferenceHandlers([makeChain({ id: 7, name: '东京链路' })]);
-    installEntryWriteHandlers();
-    const { user } = await renderPortsPage();
-    await screen.findByText('还没有端口条目。');
-    await user.click(screen.getByRole('button', { name: '新建条目' }));
-    const dialog = await screen.findByRole('dialog', { name: '新建条目' });
-    await user.type(within(dialog).getByLabelText('名称'), '草稿入口');
-    await user.type(within(dialog).getByLabelText('端口'), '18085');
-    await user.type(within(dialog).getByLabelText('排除国家/地区'), 'HK, SG');
-
-    await user.selectOptions(within(dialog).getByLabelText('模式'), 'chain');
-    expect(within(dialog).queryByLabelText('排除国家/地区')).toBeNull();
-    await user.selectOptions(within(dialog).getByLabelText('模式'), 'specify');
-    expect(within(dialog).getByLabelText('排除国家/地区')).toHaveValue(
-      'HK, SG',
-    );
-    await user.selectOptions(within(dialog).getByLabelText('模式'), 'chain');
-    expect(within(dialog).queryByLabelText('排除国家/地区')).toBeNull();
-    await user.selectOptions(within(dialog).getByLabelText('模式'), 'random');
-    expect(within(dialog).getByLabelText('排除国家/地区')).toHaveValue(
-      'HK, SG',
-    );
-    await user.selectOptions(within(dialog).getByLabelText('模式'), 'sticky');
-    expect(within(dialog).getByLabelText('排除国家/地区')).toHaveValue(
-      'HK, SG',
-    );
+    expect(posts[0]).not.toHaveProperty('mode');
   });
 
   it('writes the current filter when editing a random entry', async () => {
     const entry = makeEntry({
       id: 1,
       name: '随机入口',
-      mode: 'random',
       filter: { ...EMPTY_FILTER, countries: ['JP'], exclude_countries: ['SG'] },
     });
     installReferenceHandlers();
@@ -1391,7 +1411,7 @@ describe('PortsPage', () => {
     expect(posts).toHaveLength(0);
     expect(patches[0]!.id).toBe(1);
     expect(patches[0]!.body).toMatchObject({
-      mode: 'random',
+      strategy: 'rotate',
       filter: {
         countries: ['JP'],
         exclude_countries: ['HK'],
@@ -1405,11 +1425,10 @@ describe('PortsPage', () => {
     });
   });
 
-  it('writes the current filter when editing a sticky entry', async () => {
+  it('shows the strategy select when editing and writes the current filter', async () => {
     const entry = makeEntry({
       id: 1,
       name: '固定入口',
-      mode: 'sticky',
       filter: { ...EMPTY_FILTER, countries: ['JP'] },
     });
     installReferenceHandlers();
@@ -1418,7 +1437,7 @@ describe('PortsPage', () => {
     expect(await screen.findByText('固定入口')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '编辑 固定入口' }));
     const dialog = await screen.findByRole('dialog', { name: '编辑条目' });
-    expect(within(dialog).queryByLabelText('策略')).toBeNull();
+    expect(within(dialog).getByLabelText('策略')).toHaveValue('rotate');
     await user.type(within(dialog).getByLabelText('延迟上限（ms）'), '300');
     await user.click(within(dialog).getByRole('button', { name: '保存' }));
 
@@ -1430,12 +1449,10 @@ describe('PortsPage', () => {
     });
   });
 
-  it('edits the specify pool filter and failover policy together', async () => {
+  it('edits the pool filter and failover policy together', async () => {
     const entry = makeEntry({
       id: 1,
       name: '指定入口',
-      mode: 'specify',
-      chain_id: 7,
       filter: {
         ...EMPTY_FILTER,
         countries: ['JP'],
@@ -1448,7 +1465,7 @@ describe('PortsPage', () => {
         country_order: ['JP'],
       },
     });
-    installReferenceHandlers([makeChain({ id: 7, name: '东京链路' })]);
+    installReferenceHandlers();
     const { posts, patches } = installEntryWriteHandlers([entry]);
     const { user } = await renderPortsPage();
     expect(await screen.findByText('指定入口')).toBeInTheDocument();
@@ -1472,8 +1489,6 @@ describe('PortsPage', () => {
     await waitFor(() => expect(patches).toHaveLength(1));
     expect(posts).toHaveLength(0);
     expect(patches[0]!.body).toMatchObject({
-      mode: 'specify',
-      chain_id: null,
       filter: {
         countries: ['JP', 'HK'],
         exclude_countries: ['TW'],
@@ -1487,53 +1502,16 @@ describe('PortsPage', () => {
     });
   });
 
-  it('keeps the server filter and submits the chosen chain when editing a chain entry', async () => {
-    const entry = makeEntry({
-      id: 1,
-      name: '链路入口',
-      mode: 'chain',
-      chain_id: 7,
-      filter: { ...EMPTY_FILTER, countries: ['JP'] },
-    });
-    installReferenceHandlers([
-      makeChain({ id: 7, name: '东京链路' }),
-      makeChain({ id: 8, name: '大阪链路' }),
-    ]);
-    const { posts, patches } = installEntryWriteHandlers([entry]);
-    const { user } = await renderPortsPage();
-    expect(await screen.findByText('链路入口')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '编辑 链路入口' }));
-    const dialog = await screen.findByRole('dialog', { name: '编辑条目' });
-    const chainSelect = within(dialog).getByLabelText('链路');
-    await within(chainSelect).findByRole('option', { name: /大阪链路/ });
-    expect(chainSelect).toHaveValue('7');
-
-    await user.selectOptions(within(dialog).getByLabelText('模式'), 'random');
-    await user.type(within(dialog).getByLabelText('排除国家/地区'), 'USA');
-    await user.selectOptions(within(dialog).getByLabelText('模式'), 'chain');
-    expect(within(dialog).queryByLabelText('排除国家/地区')).toBeNull();
-    const restoredChainSelect = within(dialog).getByLabelText('链路');
-    expect(restoredChainSelect).toHaveValue('7');
-    await user.selectOptions(restoredChainSelect, '8');
-    await user.click(within(dialog).getByRole('button', { name: '保存' }));
-
-    await waitFor(() => expect(patches).toHaveLength(1));
-    expect(posts).toHaveLength(0);
-    expect(patches[0]!.body).toMatchObject({ mode: 'chain', chain_id: 8 });
-    expect(patches[0]!.body.filter).toEqual(entry.filter);
-  });
-
-  it('rejects an unknown quality tier while visible and preserves it while hidden', async () => {
+  it('rejects an unknown quality tier and lets it be cleared', async () => {
     const entry = makeEntry({
       id: 1,
       name: '层级入口',
-      mode: 'random',
       filter: {
         ...EMPTY_FILTER,
         quality_tiers: [4] as unknown as Entry['filter']['quality_tiers'],
       },
     });
-    installReferenceHandlers([makeChain({ id: 7, name: '东京链路' })]);
+    installReferenceHandlers();
     const { posts, patches } = installEntryWriteHandlers([entry]);
     const { user } = await renderPortsPage();
     expect(await screen.findByText('层级入口')).toBeInTheDocument();
@@ -1554,23 +1532,22 @@ describe('PortsPage', () => {
     await user.click(unknownTier);
     expect(within(dialog).queryByText(/质量层级只能是/)).toBeNull();
 
-    await user.selectOptions(within(dialog).getByLabelText('模式'), 'chain');
-    expect(within(dialog).queryByText(/质量层级只能是/)).toBeNull();
-    const chainSelect = within(dialog).getByLabelText('链路');
-    await within(chainSelect).findByRole('option', { name: /东京链路/ });
-    await user.selectOptions(chainSelect, '7');
     await user.click(within(dialog).getByRole('button', { name: '保存' }));
 
     await waitFor(() => expect(patches).toHaveLength(1));
     expect(posts).toHaveLength(0);
-    expect(patches[0]!.body.filter).toEqual(entry.filter);
+    expect(patches[0]!.body.filter).toEqual({
+      ...EMPTY_FILTER,
+      max_latency_ms: null,
+      quality_tiers: [],
+      required_services: [],
+    });
   });
 
   it('disables failover with an explicit null when it is unchecked', async () => {
     const entry = makeEntry({
       id: 1,
       name: '指定入口',
-      mode: 'specify',
       failover: { rank_by: 'latency', minimize_reuse: false },
     });
     installReferenceHandlers();
@@ -1591,11 +1568,10 @@ describe('PortsPage', () => {
     expect(patches[0]!.body.failover).toBeNull();
   });
 
-  it('omits failover when saving a specify entry that never enabled it', async () => {
+  it('omits failover when saving an entry that never enabled it', async () => {
     const entry = makeEntry({
       id: 1,
       name: '指定入口',
-      mode: 'specify',
     });
     installReferenceHandlers();
     const { posts, patches } = installEntryWriteHandlers([entry]);
@@ -1614,35 +1590,10 @@ describe('PortsPage', () => {
     });
   });
 
-  it('clears failover when a specify entry stops being specify', async () => {
-    const entry = makeEntry({
-      id: 1,
-      name: '指定入口',
-      mode: 'specify',
-      failover: { rank_by: 'quality', minimize_reuse: true },
-    });
-    installReferenceHandlers();
-    const { posts, patches } = installEntryWriteHandlers([entry]);
-    const { user } = await renderPortsPage();
-    expect(await screen.findByText('指定入口')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '编辑 指定入口' }));
-    const dialog = await screen.findByRole('dialog', { name: '编辑条目' });
-    await user.selectOptions(within(dialog).getByLabelText('模式'), 'random');
-    expect(
-      within(dialog).queryByRole('checkbox', { name: '账号异常自动换绑' }),
-    ).toBeNull();
-    await user.click(within(dialog).getByRole('button', { name: '保存' }));
-
-    await waitFor(() => expect(patches).toHaveLength(1));
-    expect(posts).toHaveLength(0);
-    expect(patches[0]!.body).toMatchObject({ mode: 'random', failover: null });
-  });
-
   it('validates the failover country order against format, exclusion and allowance', async () => {
     const entry = makeEntry({
       id: 1,
       name: '指定入口',
-      mode: 'specify',
       filter: {
         ...EMPTY_FILTER,
         countries: ['JP'],
@@ -1702,34 +1653,41 @@ describe('PortsPage', () => {
     });
   });
 
-  it('hides failover for a seeded system entry without adding other restrictions', async () => {
+  it('offers failover on a seeded system entry and keeps the category lock', async () => {
     const entry = makeEntry({
       id: 1,
       name: '系统入口',
-      mode: 'specify',
       system_slot: 'hk',
       category_id: 1,
     });
     installReferenceHandlers();
-    installEntryWriteHandlers([entry]);
+    const { posts, patches } = installEntryWriteHandlers([entry]);
     const { user } = await renderPortsPage();
     expect(await screen.findByText('系统入口')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '编辑 系统入口' }));
     const dialog = await screen.findByRole('dialog', { name: '编辑条目' });
-    expect(
-      within(dialog).queryByRole('checkbox', { name: '账号异常自动换绑' }),
-    ).toBeNull();
+    const checkbox = within(dialog).getByRole('checkbox', {
+      name: '账号异常自动换绑',
+    });
+    expect(checkbox).not.toBeChecked();
+    await user.click(checkbox);
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect(posts).toHaveLength(0);
+    expect(patches[0]!.body.failover).toEqual({
+      rank_by: 'latency',
+      minimize_reuse: false,
+    });
     // The category lock from the existing system-entry rules remains.
     await waitFor(() =>
       expect(within(dialog).getByLabelText('分类')).toBeDisabled(),
     );
   });
 
-  it('shows server failover evidence for specify accounts, including disabled ones', async () => {
+  it('shows server failover evidence for node-bound accounts, including disabled ones', async () => {
     const entry = makeEntry({
       id: 1,
       name: '指定入口',
-      mode: 'specify',
       failover: { rank_by: 'latency', minimize_reuse: true, country_order: ['JP'] },
     });
     const accountsState = {
@@ -1738,7 +1696,7 @@ describe('PortsPage', () => {
           id: 11,
           entry_id: 1,
           username: 'alice',
-          target: { kind: 'node', node_key: 'nk_tokyo' },
+          target: { node_key: 'nk_tokyo' },
           revision: 'acc-1',
           failover: {
             enabled: true,
@@ -1830,11 +1788,10 @@ describe('PortsPage', () => {
     ).toBeInTheDocument();
   });
 
-  it('marks specify accounts as fixed when the port has no failover policy', async () => {
+  it('marks node-bound accounts as fixed when the port has no failover policy', async () => {
     const entry = makeEntry({
       id: 1,
       name: '指定入口',
-      mode: 'specify',
     });
     const accountsState = {
       items: [
@@ -1842,7 +1799,7 @@ describe('PortsPage', () => {
           id: 11,
           entry_id: 1,
           username: 'alice',
-          target: { kind: 'node', node_key: 'nk_tokyo' },
+          target: { node_key: 'nk_tokyo' },
         }),
       ],
     };
@@ -1863,11 +1820,10 @@ describe('PortsPage', () => {
     ).toBeInTheDocument();
   });
 
-  it('auto-picks a node for specify accounts without sending a target', async () => {
+  it('auto-picks a node for accounts without sending a target', async () => {
     const entry = makeEntry({
       id: 1,
       name: '指定入口',
-      mode: 'specify',
       failover: { rank_by: 'latency', minimize_reuse: true },
     });
     const accountsState: { items: Account[] } = { items: [] };
@@ -1885,7 +1841,7 @@ describe('PortsPage', () => {
             id: 21,
             entry_id: 1,
             username: String(body.username),
-            target: { kind: 'node', node_key: 'nk_tokyo' },
+            target: { node_key: 'nk_tokyo' },
             revision: 'acc-21',
           });
           accountsState.items = [...accountsState.items, created];
@@ -1906,7 +1862,7 @@ describe('PortsPage', () => {
               typeof body.username === 'string'
                 ? body.username
                 : current.username,
-            target: { kind: 'node', node_key: 'nk_tokyo' },
+            target: { node_key: 'nk_tokyo' },
             revision: `${current.revision}-next`,
           };
           accountsState.items = accountsState.items.map((item) =>
@@ -1972,7 +1928,6 @@ describe('PortsPage', () => {
     const entry = makeEntry({
       id: 1,
       name: '指定入口',
-      mode: 'specify',
     });
     const accountsState: { items: Account[] } = { items: [] };
     const posts: unknown[] = [];
@@ -1982,7 +1937,6 @@ describe('PortsPage', () => {
       mockHttp.get('/api/v1/entries/{id}/candidates', ({ response }) =>
         response(200).json({
           entry_id: 1,
-          mode: 'specify',
           items: [
             {
               node_key: 'nk_tokyo',
@@ -2027,7 +1981,7 @@ describe('PortsPage', () => {
             id: 31,
             entry_id: 1,
             username: String(body.username),
-            target: { kind: 'node', node_key: 'nk_tokyo' },
+            target: { node_key: 'nk_tokyo' },
           });
           accountsState.items = [...accountsState.items, created];
           return response(201).json(created);
@@ -2062,15 +2016,14 @@ describe('PortsPage', () => {
     expect(posts[0]).toEqual({
       username: 'carol',
       enabled: true,
-      target: { kind: 'node', node_key: 'nk_tokyo' },
+      target: { node_key: 'nk_tokyo' },
     });
   });
 
-  it('only offers port-admitted candidates for a constrained custom specify port', async () => {
+  it('only offers port-admitted candidates for a constrained port', async () => {
     const entry = makeEntry({
       id: 1,
       name: '指定入口',
-      mode: 'specify',
       filter: { ...EMPTY_FILTER, max_latency_ms: 300 },
       failover: { rank_by: 'latency', minimize_reuse: true },
     });
@@ -2121,7 +2074,7 @@ describe('PortsPage', () => {
             id: 31,
             entry_id: 1,
             username: String(body.username),
-            target: { kind: 'node', node_key: 'nk_tokyo' },
+            target: { node_key: 'nk_tokyo' },
           });
           accountsState.items = [...accountsState.items, created];
           return response(201).json(created);
@@ -2160,7 +2113,6 @@ describe('PortsPage', () => {
     const entry = makeEntry({
       id: 1,
       name: '指定入口',
-      mode: 'specify',
       filter: { ...EMPTY_FILTER, max_latency_ms: 300 },
     });
     const accountsState: { items: Account[] } = { items: [] };
@@ -2204,7 +2156,6 @@ describe('PortsPage', () => {
     const entry = makeEntry({
       id: 1,
       name: '指定入口',
-      mode: 'specify',
       filter: { ...EMPTY_FILTER, max_latency_ms: 300 },
     });
     const accountsState: { items: Account[] } = { items: [] };
@@ -2251,7 +2202,6 @@ describe('PortsPage', () => {
     const entry = makeEntry({
       id: 1,
       name: '指定入口',
-      mode: 'specify',
       filter: { ...EMPTY_FILTER, max_latency_ms: 300 },
     });
     const accountsState: { items: Account[] } = {
@@ -2260,7 +2210,7 @@ describe('PortsPage', () => {
           id: 11,
           entry_id: 1,
           username: 'alice',
-          target: { kind: 'node', node_key: 'nk_osaka' },
+          target: { node_key: 'nk_osaka' },
           revision: 'acc-1',
         }),
       ],
@@ -2371,18 +2321,17 @@ describe('PortsPage', () => {
     expect(patches[0]).toEqual({
       username: 'alice2',
       enabled: true,
-      target: { kind: 'node', node_key: 'nk_osaka' },
+      target: { node_key: 'nk_osaka' },
     });
     expect(
       await within(drawer).findByText(/账号 alice2 已更新/),
     ).toBeInTheDocument();
   });
 
-  it('offers only entry candidates for system specify ports, never the global snapshot', async () => {
+  it('offers only entry candidates for system ports, never the global snapshot', async () => {
     const entry = makeEntry({
       id: 1,
       name: '系统指定',
-      mode: 'specify',
       system_slot: 'hk',
       category_id: 1,
     });
@@ -2451,7 +2400,6 @@ describe('PortsPage', () => {
     const entry = makeEntry({
       id: 1,
       name: '指定入口',
-      mode: 'specify',
       failover: { rank_by: 'latency', minimize_reuse: true },
     });
     const accountsState: { items: Account[] } = { items: [] };
@@ -2477,7 +2425,7 @@ describe('PortsPage', () => {
             id: 30 + posts.length,
             entry_id: 1,
             username: String(body.username),
-            target: { kind: 'node', node_key: 'nk_tokyo' },
+            target: { node_key: 'nk_tokyo' },
           });
           accountsState.items = [...accountsState.items, created];
           return response(201).json(created);
@@ -2510,7 +2458,7 @@ describe('PortsPage', () => {
     expect(posts[0]).toEqual({
       username: 'carol',
       enabled: true,
-      target: { kind: 'node', node_key: 'nk_tokyo' },
+      target: { node_key: 'nk_tokyo' },
     });
 
     await within(drawer).findByText('carol');
@@ -2536,12 +2484,12 @@ describe('PortsPage', () => {
     expect(posts[1]).toEqual({
       username: 'dave',
       enabled: true,
-      target: { kind: 'node', node_key: 'nk_tokyo' },
+      target: { node_key: 'nk_tokyo' },
     });
   });
 
   it('invalidates port candidate views on node.access_measured and engine.rebuilt', async () => {
-    installReferenceHandlers([], []);
+    installReferenceHandlers();
     server.use(
       mockHttp.get('/api/v1/entries', ({ response }) =>
         response(200).json({ items: [], next_cursor: null }),
@@ -2635,7 +2583,6 @@ describe('PortsPage', () => {
       const entry = makeEntry({
         id: 1,
         name: '指定入口',
-        mode: 'specify',
         failover: { rank_by: 'latency', minimize_reuse: false },
       });
       let candidateCalls = 0;
@@ -2643,7 +2590,7 @@ describe('PortsPage', () => {
       let measured = false;
       const account = () =>
         makeAccount({
-          target: { kind: 'node', node_key: 'nk_tokyo' },
+          target: { node_key: 'nk_tokyo' },
           failover: {
             enabled: true,
             status: 'keep',
@@ -2765,7 +2712,6 @@ describe('PortsPage', () => {
       const entry = makeEntry({
         id: 1,
         name: '指定入口',
-        mode: 'specify',
         failover: { rank_by: 'latency', minimize_reuse: false },
       });
       let calls = 0;
@@ -2773,7 +2719,7 @@ describe('PortsPage', () => {
       let fresh = false;
       const account = () =>
         makeAccount({
-          target: { kind: 'node', node_key: 'nk_tokyo' },
+          target: { node_key: 'nk_tokyo' },
           failover: {
             enabled: true,
             status: 'keep',
@@ -2891,7 +2837,6 @@ describe('PortsPage', () => {
     const entry = makeEntry({
       id: 1,
       name: '自动切换',
-      mode: 'specify',
       failover: { rank_by: 'latency', minimize_reuse: false },
     });
     let fresh = false;
@@ -2906,7 +2851,6 @@ describe('PortsPage', () => {
           items: [
             makeAccount({
               target: {
-                kind: 'node',
                 node_key: fresh ? 'nk_osaka' : 'nk_tokyo',
               },
               failover: {
@@ -3004,7 +2948,6 @@ describe('PortsPage', () => {
       const entry = makeEntry({
         id: 1,
         name: '自动切换',
-        mode: 'specify',
         failover: { rank_by: 'latency', minimize_reuse: false },
       });
       let fresh = false;
@@ -3026,7 +2969,7 @@ describe('PortsPage', () => {
           accounts++;
           const item = makeAccount({
             revision: fresh ? 'acc-2' : 'acc-1',
-            target: { kind: 'node', node_key: target() },
+            target: { node_key: target() },
             failover: {
               enabled: true,
               status: 'keep',
@@ -3135,7 +3078,6 @@ describe('PortsPage', () => {
       const entry = makeEntry({
         id: 1,
         name: '自动切换',
-        mode: 'specify',
         failover: { rank_by: 'latency', minimize_reuse: false },
       });
       let fresh = false;
@@ -3174,7 +3116,7 @@ describe('PortsPage', () => {
             return response(200).json({
               items: [
                 makeAccount({
-                  target: { kind: 'node', node_key: target() },
+                  target: { node_key: target() },
                   failover: {
                     enabled: true,
                     status: 'keep',
@@ -3293,7 +3235,6 @@ describe('PortsPage', () => {
     const entry = makeEntry({
       id: 1,
       name: '指定入口',
-      mode: 'specify',
       failover: { rank_by: 'latency', minimize_reuse: false },
     });
     let accounts = 0;
@@ -3309,7 +3250,7 @@ describe('PortsPage', () => {
       resumeCandidates = resolve;
     });
     const alice = makeAccount({
-      target: { kind: 'node', node_key: 'nk_tokyo' },
+      target: { node_key: 'nk_tokyo' },
       failover: {
         enabled: true,
         status: 'keep',
@@ -3406,12 +3347,11 @@ describe('PortsPage', () => {
       const entry = makeEntry({
         id: 1,
         name: '自动切换',
-        mode: 'specify',
         failover: { rank_by: 'latency', minimize_reuse: false },
       });
       const state: { items: Account[] } = {
         items: [
-          makeAccount({ target: { kind: 'node', node_key: 'nk_tokyo' } }),
+          makeAccount({ target: { node_key: 'nk_tokyo' } }),
         ],
       };
       let details = 0;
@@ -3474,7 +3414,7 @@ describe('PortsPage', () => {
         state.items = [
           makeAccount({
             revision: 'acc-2',
-            target: { kind: 'node', node_key: 'nk_osaka' },
+            target: { node_key: 'nk_osaka' },
           }),
         ];
         if (scenario === 'old-read-done') {
@@ -3519,11 +3459,10 @@ describe('PortsPage', () => {
     const entry = makeEntry({
       id: 1,
       name: '指定入口',
-      mode: 'specify',
     });
     const state: { items: Account[] } = {
       items: [
-        makeAccount({ target: { kind: 'node', node_key: 'nk_tokyo' } }),
+        makeAccount({ target: { node_key: 'nk_tokyo' } }),
       ],
     };
     let details = 0;
@@ -3593,7 +3532,7 @@ describe('PortsPage', () => {
       state.items = [
         makeAccount({
           revision: 'acc-2',
-          target: { kind: 'node', node_key: 'nk_osaka' },
+          target: { node_key: 'nk_osaka' },
         }),
       ];
       const { PortsPage } = await import('../PortsPage');
@@ -3644,11 +3583,10 @@ describe('PortsPage', () => {
     const entry = makeEntry({
       id: 1,
       name: '指定入口',
-      mode: 'specify',
     });
     const state: { items: Account[] } = {
       items: [
-        makeAccount({ target: { kind: 'node', node_key: 'nk_tokyo' } }),
+        makeAccount({ target: { node_key: 'nk_tokyo' } }),
       ],
     };
     let details = 0;
@@ -3671,7 +3609,7 @@ describe('PortsPage', () => {
               ? state.items[0]!
               : makeAccount({
                   revision: 'acc-2',
-                  target: { kind: 'node', node_key: 'nk_osaka' },
+                  target: { node_key: 'nk_osaka' },
                 }),
           );
         },
@@ -3741,11 +3679,10 @@ describe('PortsPage', () => {
       const entry = makeEntry({
         id: 1,
         name: '指定入口',
-        mode: 'specify',
         failover: { rank_by: 'latency', minimize_reuse: false },
       });
       const state = {
-        items: [makeAccount({ target: { kind: 'node', node_key: 'nk_tokyo' } })],
+        items: [makeAccount({ target: { node_key: 'nk_tokyo' } })],
       };
       const tokyo = { key: 'nk_tokyo', name: '东京 01' };
       const osaka = { key: 'nk_osaka', name: '大阪 02' };
@@ -3805,7 +3742,7 @@ describe('PortsPage', () => {
         state.items = [
           makeAccount({
             revision: 'acc-2',
-            target: { kind: 'node', node_key: 'nk_osaka' },
+            target: { node_key: 'nk_osaka' },
           }),
         ];
         const beforeLists = lists;
@@ -3839,11 +3776,10 @@ describe('PortsPage', () => {
     const entry = makeEntry({
       id: 1,
       name: '指定入口',
-      mode: 'specify',
       failover: { rank_by: 'latency', minimize_reuse: false },
     });
     const state = {
-      items: [makeAccount({ target: { kind: 'node', node_key: 'nk_tokyo' } })],
+      items: [makeAccount({ target: { node_key: 'nk_tokyo' } })],
     };
     const tokyo = { key: 'nk_tokyo', name: '东京 01' };
     const osaka = { key: 'nk_osaka', name: '大阪 02' };
@@ -3887,7 +3823,7 @@ describe('PortsPage', () => {
       state.items = [
         makeAccount({
           revision: 'acc-2',
-          target: { kind: 'node', node_key: 'nk_osaka' },
+          target: { node_key: 'nk_osaka' },
         }),
       ];
       await act(async () => {

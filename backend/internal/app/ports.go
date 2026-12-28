@@ -112,20 +112,11 @@ type Store interface {
 	// Chains.
 	ListChains(ctx context.Context) ([]domain.Chain, error)
 	GetChain(ctx context.Context, id int64) (domain.Chain, error)
-	CreateChain(ctx context.Context, chain domain.Chain) (domain.Chain, error)
 	// CreateChainWithCandidates creates a chain and writes its initial
 	// candidates together with the refresh time in one transaction. A failed
 	// candidate write rolls the chain row back, so explicit and managed node
 	// chains never leave a candidate-less row behind.
 	CreateChainWithCandidates(ctx context.Context, chain domain.Chain, now time.Time, build func(domain.Chain) []domain.ChainCandidate) (domain.Chain, error)
-	UpdateChain(ctx context.Context, id int64, expectRevision string, mutate func(*domain.Chain) error) (domain.Chain, error)
-	// UpdateChainWithCandidates applies an If-Match chain update and replaces
-	// the chain's active candidates in one transaction. build receives the
-	// updated chain and the previously active candidates; refreshedAt stamps
-	// candidates_updated_at when non-nil. A failed candidate write rolls the
-	// chain row and revision back, so configuration and candidates never
-	// diverge.
-	UpdateChainWithCandidates(ctx context.Context, id int64, expectRevision string, mutate func(*domain.Chain) error, refreshedAt *time.Time, build func(domain.Chain, []domain.ChainCandidate) []domain.ChainCandidate) (domain.Chain, error)
 	// ReplaceNodeChainCandidates replaces a node chain's active candidates only
 	// if the chain still has expectRevision at commit time. The revision check
 	// and candidate/timestamp write share one transaction, so a refresh built
@@ -134,15 +125,6 @@ type Store interface {
 	ReplaceNodeChainCandidates(ctx context.Context, chainID int64, expectRevision string, candidates []domain.ChainCandidate, refreshedAt *time.Time) error
 	DeleteChain(ctx context.Context, id int64, expectRevision string) error
 	SetChainHealth(ctx context.Context, chainID int64, health domain.Health) error
-	// ReplaceChainCandidates replaces the active candidate paths of a chain.
-	// When refreshedAt is non-nil it also records the chain's last successful
-	// candidate refresh time, and both writes commit atomically in one store
-	// transaction: a failed timestamp write rolls the candidate changes back.
-	// A nil refreshedAt leaves the stored time untouched (auto refreshes and
-	// candidate clears); a non-nil zero time is invalid. Node callers always
-	// pass their injected clock time, even when the active path_key set is
-	// unchanged or the refreshed candidate list is empty.
-	ReplaceChainCandidates(ctx context.Context, chainID int64, candidates []domain.ChainCandidate, refreshedAt *time.Time) error
 	ListChainCandidates(ctx context.Context, chainID int64) ([]domain.ChainCandidate, error)
 	GetChainCandidateHealth(ctx context.Context, chainID int64) (domain.PathHealthIndex, error)
 	SetChainCandidateHealth(ctx context.Context, chainID int64, pathKey string, health domain.ChainCandidateHealth) error
@@ -500,7 +482,6 @@ type EntryFailoverPreview struct {
 // draw from.
 type EntryCandidates struct {
 	EntryID int64               `json:"entry_id"`
-	Mode    domain.EntryMode    `json:"mode"`
 	Items   []EntryCandidateRow `json:"items"`
 	// MissingOutbound lists nodes that pass the filter and health checks but
 	// have no outbound in the active engine (they are not dialable yet).
@@ -540,8 +521,8 @@ type EntryCandidates struct {
 	// OverLimitCount is the subset of EligibleCount with a fresh effective
 	// latency above the entry's max_latency_ms.
 	OverLimitCount int `json:"over_limit_count"`
-	// FailoverPreview is the account impact preview for specify entries (nil
-	// for other modes).
+	// FailoverPreview is the account impact preview when failover is enabled
+	// (nil when failover is disabled).
 	FailoverPreview *EntryFailoverPreview `json:"failover_preview,omitempty"`
 }
 
@@ -622,7 +603,6 @@ type ProbeTargetKind string
 
 const (
 	ProbeTargetNode           ProbeTargetKind = "node"
-	ProbeTargetChain          ProbeTargetKind = "chain"
 	ProbeTargetChainCandidate ProbeTargetKind = "chain_candidate"
 	ProbeTargetEntry          ProbeTargetKind = "entry"
 	// ProbeTargetNodeAccess dials one node through its current effective path
@@ -740,15 +720,8 @@ type Scheduler interface {
 	EnsureSource(source domain.Source) error
 	RemoveSource(sourceID int64) error
 	EnsureProbe(interval time.Duration) error
-	EnsureAutoChainProbe(interval time.Duration) error
 	Start(ctx context.Context) error
 	Stop(ctx context.Context) error
-}
-
-// AutoChainProber is the subset of app.ProbeService the scheduler needs for
-// the independent auto-chain probe job.
-type AutoChainProber interface {
-	ProbeAllAutoChains(ctx context.Context) error
 }
 
 // StreamMessage is one SSE message delivered by EventBus.

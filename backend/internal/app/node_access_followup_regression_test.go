@@ -103,10 +103,10 @@ func TestNodeAccessEmptyPoolCoversUntriedPendingLanding(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			st, rt, a, clock := mixedPriorityDiscoveryFixture(t, tc.jp+1, tc.jp+1)
-			st.entries[0].Mode = domain.EntryModeSpecify
+			st.entries[0].Failover = &domain.EntryFailover{}
 			st.entries[0].Filter.Countries = []string{"JP", "SG"}
 			st.entries[0].Filter.RequiredServices = []string{"anthropic"}
-			st.entries = append(st.entries, domain.Entry{ID: 2, Name: "JP-only", Mode: domain.EntryModeRandom, Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(400), RequiredServices: []string{"anthropic"}}})
+			st.entries = append(st.entries, domain.Entry{ID: 2, Name: "JP-only", Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(400), RequiredServices: []string{"anthropic"}}})
 			appendDiscoverySystemPorts(st, 100)
 			configureDiscoveryJPNodes(st, rt)
 			target := st.configs[tc.jp].Key
@@ -175,19 +175,19 @@ func followupSharedScenario(t *testing.T, sharedAtHead, reverseInput bool) (int6
 	ctx := context.Background()
 	st, rt, a, clock := mixedPriorityDiscoveryFixture(t, 66, 66)
 	// Port 2 is the SG port that must get its own primary opportunity.
-	st.entries = append(st.entries, domain.Entry{ID: 2, Name: "SG", Mode: domain.EntryModeSpecify, Enabled: true, Filter: domain.Filter{Countries: []string{"SG"}, MaxLatencyMS: int64Ptr(100)}})
+	st.entries = append(st.entries, domain.Entry{ID: 2, Name: "SG", Failover: &domain.EntryFailover{}, Enabled: true, Filter: domain.Filter{Countries: []string{"SG"}, MaxLatencyMS: int64Ptr(100)}})
 	if sharedAtHead {
-		st.entries = append(st.entries, domain.Entry{ID: 1, Name: "JP-fast", Mode: domain.EntryModeRandom, Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(90)}})
-		st.entries = append(st.entries, domain.Entry{ID: 3, Name: "JP", Mode: domain.EntryModeRandom, Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100)}})
+		st.entries = append(st.entries, domain.Entry{ID: 1, Name: "JP-fast", Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(90)}})
+		st.entries = append(st.entries, domain.Entry{ID: 3, Name: "JP", Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100)}})
 	} else {
-		st.entries = append(st.entries, domain.Entry{ID: 1, Name: "JP", Mode: domain.EntryModeRandom, Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100)}})
-		st.entries = append(st.entries, domain.Entry{ID: 3, Name: "JP-fast", Mode: domain.EntryModeRandom, Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(90)}})
+		st.entries = append(st.entries, domain.Entry{ID: 1, Name: "JP", Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100)}})
+		st.entries = append(st.entries, domain.Entry{ID: 3, Name: "JP-fast", Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(90)}})
 	}
-	st.entries = append(st.entries, domain.Entry{ID: 4, Name: "pinned", Mode: domain.EntryModeSpecify, Enabled: true})
+	st.entries = append(st.entries, domain.Entry{ID: 4, Name: "pinned", Failover: &domain.EntryFailover{}, Enabled: true})
 	for i := 0; i < 63; i++ {
 		k := st.configs[i].Key
 		st.configs[i].Country = "US"
-		st.accounts[4] = append(st.accounts[4], domain.Account{ID: int64(i + 1), EntryID: 4, Enabled: true, Username: string(k), Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: k}})
+		st.accounts[4] = append(st.accounts[4], domain.Account{ID: int64(i + 1), EntryID: 4, Enabled: true, Username: string(k), Target: &domain.AccountTarget{NodeKey: k}})
 	}
 	appendDiscoverySystemPorts(st, 100)
 	target := st.configs[65].Key
@@ -277,15 +277,15 @@ func TestNodeAccessSharedLandingCursorPrimaryNominator(t *testing.T) {
 		st.configs[64].ExitCountry = "SG"
 		rt.view.Nodes = nodeRoutesFromConfigs(st.configs)
 		st.entries = []domain.Entry{
-			{ID: 4, Name: "pinned", Mode: domain.EntryModeSpecify, Enabled: true},
-			{ID: 2, Name: "SG", Mode: domain.EntryModeSpecify, Enabled: true, Filter: domain.Filter{Countries: []string{"SG"}, MaxLatencyMS: int64Ptr(100)}},
+			{ID: 4, Name: "pinned", Failover: &domain.EntryFailover{}, Enabled: true},
+			{ID: 2, Name: "SG", Failover: &domain.EntryFailover{}, Enabled: true, Filter: domain.Filter{Countries: []string{"SG"}, MaxLatencyMS: int64Ptr(100)}},
 		}
 		for i := 0; i < 63; i++ {
 			key := st.configs[i].Key
-			st.accounts[4] = append(st.accounts[4], domain.Account{ID: int64(i + 1), EntryID: 4, Enabled: true, Username: string(key), Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: key}})
+			st.accounts[4] = append(st.accounts[4], domain.Account{ID: int64(i + 1), EntryID: 4, Enabled: true, Username: string(key), Target: &domain.AccountTarget{NodeKey: key}})
 		}
 		key := st.configs[64].Key
-		st.accounts[4] = append(st.accounts[4], domain.Account{ID: 64, EntryID: 4, Enabled: true, Username: string(key), Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: key}})
+		st.accounts[4] = append(st.accounts[4], domain.Account{ID: 64, EntryID: 4, Enabled: true, Username: string(key), Target: &domain.AccountTarget{NodeKey: key}})
 		if _, err := a.NodeAccess.Reconcile(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -324,13 +324,13 @@ func TestNodeAccessSharedLandingCursorPrimaryNominator(t *testing.T) {
 		st.configs[63].ExitCountry = "JP"
 		rt.view.Nodes = nodeRoutesFromConfigs(st.configs)
 		st.entries = []domain.Entry{
-			{ID: 1, Name: "JP", Mode: domain.EntryModeSpecify, Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100)}},
-			{ID: 2, Name: "SG", Mode: domain.EntryModeSpecify, Enabled: true, Filter: domain.Filter{Countries: []string{"SG"}, MaxLatencyMS: int64Ptr(100)}},
-			{ID: 4, Name: "pinned", Mode: domain.EntryModeSpecify, Enabled: true},
+			{ID: 1, Name: "JP", Failover: &domain.EntryFailover{}, Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100)}},
+			{ID: 2, Name: "SG", Failover: &domain.EntryFailover{}, Enabled: true, Filter: domain.Filter{Countries: []string{"SG"}, MaxLatencyMS: int64Ptr(100)}},
+			{ID: 4, Name: "pinned", Failover: &domain.EntryFailover{}, Enabled: true},
 		}
 		for i := 0; i < 63; i++ {
 			key := st.configs[i].Key
-			st.accounts[4] = append(st.accounts[4], domain.Account{ID: int64(i + 1), EntryID: 4, Enabled: true, Username: string(key), Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: key}})
+			st.accounts[4] = append(st.accounts[4], domain.Account{ID: int64(i + 1), EntryID: 4, Enabled: true, Username: string(key), Target: &domain.AccountTarget{NodeKey: key}})
 		}
 		store := &followupCreateFailStore{memStore: st, failLanding: "nk_063", failLeft: 1}
 		a.NodeAccess.store = store
@@ -380,14 +380,14 @@ func TestNodeAccessWaitingPortsTurnWithinPortCount(t *testing.T) {
 	st.configs[65].ExitCountry = "US"
 	rt.view.Nodes = nodeRoutesFromConfigs(st.configs)
 	st.entries = []domain.Entry{
-		{ID: 1, Name: "SG", Mode: domain.EntryModeSpecify, Enabled: true, Filter: domain.Filter{Countries: []string{"SG"}, MaxLatencyMS: int64Ptr(100)}},
-		{ID: 2, Name: "JP", Mode: domain.EntryModeSpecify, Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100)}},
-		{ID: 3, Name: "US-free", Mode: domain.EntryModeSpecify, Enabled: true, Filter: domain.Filter{Countries: []string{"US"}, MaxLatencyMS: int64Ptr(100)}},
-		{ID: 4, Name: "pinned", Mode: domain.EntryModeSpecify, Enabled: true},
+		{ID: 1, Name: "SG", Failover: &domain.EntryFailover{}, Enabled: true, Filter: domain.Filter{Countries: []string{"SG"}, MaxLatencyMS: int64Ptr(100)}},
+		{ID: 2, Name: "JP", Failover: &domain.EntryFailover{}, Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100)}},
+		{ID: 3, Name: "US-free", Failover: &domain.EntryFailover{}, Enabled: true, Filter: domain.Filter{Countries: []string{"US"}, MaxLatencyMS: int64Ptr(100)}},
+		{ID: 4, Name: "pinned", Failover: &domain.EntryFailover{}, Enabled: true},
 	}
 	for i := 0; i < 63; i++ {
 		key := st.configs[i].Key
-		st.accounts[4] = append(st.accounts[4], domain.Account{ID: int64(i + 1), EntryID: 4, Enabled: true, Username: string(key), Target: &domain.AccountTarget{Kind: domain.TargetKindNode, NodeKey: key}})
+		st.accounts[4] = append(st.accounts[4], domain.Account{ID: int64(i + 1), EntryID: 4, Enabled: true, Username: string(key), Target: &domain.AccountTarget{NodeKey: key}})
 	}
 	appendDiscoverySystemPorts(st, 100)
 	wantCursor := []int64{1, 2, 3, 1}
@@ -658,7 +658,7 @@ func TestNodeAccessPendingWindowUnionProtectsLanding(t *testing.T) {
 	ctx := context.Background()
 	st, rt, a, clock := mixedPriorityDiscoveryFixture(t, 65, 65)
 	st.entries[0].Filter.RequiredServices = []string{"anthropic"}
-	st.entries = append(st.entries, domain.Entry{ID: 2, Name: "openai", Enabled: false, Mode: domain.EntryModeRandom, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"openai"}}})
+	st.entries = append(st.entries, domain.Entry{ID: 2, Name: "openai", Enabled: false, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"openai"}}})
 	appendDiscoverySystemPorts(st, 100)
 	configureDiscoveryJPNodes(st, rt)
 	var since time.Time
@@ -738,7 +738,7 @@ func TestNodeAccessPairHistoryReclaimedOnPortChanges(t *testing.T) {
 	ctx := context.Background()
 	t.Run("deleted_and_disabled", func(t *testing.T) {
 		st, _, a, _ := mixedPriorityDiscoveryFixture(t, 64, 64)
-		st.entries = append(st.entries, domain.Entry{ID: 2, Name: "jp2", Mode: domain.EntryModeRandom, Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100)}})
+		st.entries = append(st.entries, domain.Entry{ID: 2, Name: "jp2", Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100)}})
 		if _, err := a.NodeAccess.Reconcile(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -1005,10 +1005,10 @@ func TestNodeAccessBlockedFailureCoverageRound(t *testing.T) {
 				extra = 1
 			}
 			st, rt, a, clock := mixedPriorityDiscoveryFixture(t, jp+1+extra, jp+1+extra)
-			st.entries[0].Mode = domain.EntryModeSpecify
+			st.entries[0].Failover = &domain.EntryFailover{}
 			st.entries[0].Filter.Countries = []string{"JP", "SG"}
 			st.entries[0].Filter.RequiredServices = []string{"anthropic"}
-			st.entries = append(st.entries, domain.Entry{ID: 2, Name: "JP-only", Mode: domain.EntryModeRandom, Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(400), RequiredServices: []string{"anthropic"}}})
+			st.entries = append(st.entries, domain.Entry{ID: 2, Name: "JP-only", Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(400), RequiredServices: []string{"anthropic"}}})
 			appendDiscoverySystemPorts(st, 100)
 			configureDiscoveryJPNodes(st, rt)
 			target := st.configs[jp].Key
@@ -1031,6 +1031,7 @@ func TestNodeAccessBlockedFailureCoverageRound(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			pauseFailoverWake(reach)
 			a.Failover.SetReachability(reach.Reachability)
 			targetGrants := 0
 			seen := map[domain.NodeKey]bool{}

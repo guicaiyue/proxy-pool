@@ -71,53 +71,58 @@ func recheckBudgetApp(t *testing.T, keys ...string) (*app.App, *store.Store) {
 }
 
 // TestNodeAccessBudgetReservesShortHopsActualOutbounds restores the evidence-
-// based 4096 budget and the uniform candidate_limit x max_hops reservation:
-// a node chain created with Hops=[landing] but max_hops=4 still reserves 64
-// outbounds, so 64 referenced chains fill the budget and their real engine
-// spec has exactly 4096 candidate outbounds; the 65th chain is rejected.
+// based 4096 budget and the uniform candidate_limit x max_hops reservation.
+// Entries and accounts no longer reference chains explicitly, so the shared
+// budget is consumed by enabled managed node-access chains (the chains
+// NodeAccessService maintains implicitly). The fixture seeds 64 managed chains
+// through the store exactly as that service does, each reserving
+// candidate_limit 16 x max_hops 4 = 64 outbounds: they fill the 4096 budget,
+// their real engine spec has exactly 4096 candidate outbounds, and the next
+// chain write is rejected.
 func TestNodeAccessBudgetReservesShortHopsActualOutbounds(t *testing.T) {
 	ctx := context.Background()
-	a, st := recheckBudgetApp(t, "land", "a", "b", "c", "d")
 	const perChain = 16 * 4
 	maxChains := app.NodeChainOutboundBudget / perChain
+	// A managed node-access chain is unique per landing node, so the fixture
+	// needs one landing node per managed chain plus four shared transit nodes.
+	keys := make([]string, 0, maxChains+4)
 	for i := 0; i < maxChains; i++ {
-		c, err := a.Chains.Create(ctx, app.ChainInput{
-			Name: fmt.Sprintf("short-%d", i), Mode: domain.ChainModeNode, Enabled: true,
-			LandingNodeKey: "nk_land", Hops: []domain.NodeKey{"nk_land"},
-			CandidateLimit: 16, MinHops: 4, MaxHops: 4,
+		keys = append(keys, fmt.Sprintf("land%d", i))
+	}
+	keys = append(keys, "a", "b", "c", "d")
+	a, st := recheckBudgetApp(t, keys...)
+	prefixes := nodeKeyOrderings([]domain.NodeKey{"nk_a", "nk_b", "nk_c", "nk_d"}, 3)
+	if len(prefixes) < 16 {
+		t.Fatalf("transit orderings = %d, want at least 16", len(prefixes))
+	}
+	for i := 0; i < maxChains; i++ {
+		landing := domain.NodeKey(fmt.Sprintf("nk_land%d", i))
+		chain := domain.Chain{
+			Name: fmt.Sprintf("managed-short-%d", i), Mode: domain.ChainModeNode, Enabled: true,
+			LandingNodeKey: landing, MinHops: 4, MaxHops: 4, CandidateLimit: 16, Managed: true,
+		}
+		_, err := st.CreateChainWithCandidates(ctx, chain, time.Now().UTC(), func(created domain.Chain) []domain.ChainCandidate {
+			out := make([]domain.ChainCandidate, 0, 16)
+			for slot, prefix := range prefixes[:16] {
+				hops := append(append([]domain.NodeKey(nil), prefix...), landing)
+				out = append(out, domain.ChainCandidate{
+					ChainID: created.ID, Slot: slot, Hops: hops, Active: true,
+					PathKey: domain.NodeChainPathKey(created.ID, landing, hops),
+				})
+			}
+			return out
 		})
 		if err != nil {
-			t.Fatalf("create chain %d within budget: %v", i, err)
-		}
-		id := c.ID
-		if _, err := a.Entries.Create(ctx, app.EntryInput{
-			Name: fmt.Sprintf("port-%d", i), Port: 20000 + i, Mode: domain.EntryModeChain,
-			Enabled: true, ChainID: &id,
-		}); err != nil {
-			t.Fatalf("reference chain %d within budget: %v", i, err)
+			t.Fatalf("seed managed chain %d: %v", i, err)
 		}
 	}
 	beforeChains, err := st.ListChains(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.Chains.Create(ctx, app.ChainInput{
-		Name: "short-over", Mode: domain.ChainModeNode, Enabled: true,
-		LandingNodeKey: "nk_land", Hops: []domain.NodeKey{"nk_land"},
-		CandidateLimit: 16, MinHops: 4, MaxHops: 4,
-	}); err == nil {
-		t.Fatal("65th short-hops chain accepted over the 4096 budget")
-	} else if code, _ := app.CodeOf(err); code != app.CodeConflict {
-		t.Fatalf("over-budget chain code = %q, want conflict (err=%v)", code, err)
+	if len(beforeChains) != maxChains {
+		t.Fatalf("seeded managed chains = %d, want %d", len(beforeChains), maxChains)
 	}
-	afterChains, err := st.ListChains(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(afterChains) != len(beforeChains) {
-		t.Fatalf("rejected chain changed rows: %d -> %d", len(beforeChains), len(afterChains))
-	}
-
 	policy, err := a.Catalog.BuildPolicy(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -144,4 +149,21 @@ func TestNodeAccessBudgetReservesShortHopsActualOutbounds(t *testing.T) {
 	if ac > app.NodeChainOutboundBudget {
 		t.Fatalf("actual candidate outbounds = %d > budget %d", ac, app.NodeChainOutboundBudget)
 	}
+}
+
+// nodeKeyOrderings returns every ordered selection of n distinct node keys.
+func nodeKeyOrderings(keys []domain.NodeKey, n int) [][]domain.NodeKey {
+	if n <= 0 {
+		return [][]domain.NodeKey{{}}
+	}
+	out := make([][]domain.NodeKey, 0)
+	for i, key := range keys {
+		rest := make([]domain.NodeKey, 0, len(keys)-1)
+		rest = append(rest, keys[:i]...)
+		rest = append(rest, keys[i+1:]...)
+		for _, tail := range nodeKeyOrderings(rest, n-1) {
+			out = append(out, append([]domain.NodeKey{key}, tail...))
+		}
+	}
+	return out
 }

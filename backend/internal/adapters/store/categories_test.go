@@ -21,7 +21,6 @@ func tentry(name string, port int) domain.Entry {
 		ListenHost: "127.0.0.1",
 		Port:       port,
 		Enabled:    true,
-		Mode:       domain.EntryModeRandom,
 		Strategy:   domain.StrategyRotate,
 		Listener:   domain.ListenerStatus{State: domain.ListenerStopped},
 		CreatedAt:  now,

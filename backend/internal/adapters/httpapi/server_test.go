@@ -263,7 +263,7 @@ func TestProblemMapping(t *testing.T) {
 
 	// Validation failure with field path.
 	resp, body = env.do(http.MethodPost, "/api/v1/entries", map[string]any{
-		"name": "bad", "port": 18080, "mode": "nonsense",
+		"name": "bad", "port": 18080, "strategy": "nonsense",
 	}, nil)
 	p := requireProblem(t, resp, body, http.StatusBadRequest, "validation_failed")
 	if p.Errors == nil || len(*p.Errors) == 0 {
@@ -276,13 +276,13 @@ func TestProblemMapping(t *testing.T) {
 
 	// Port conflict (409).
 	resp, body = env.do(http.MethodPost, "/api/v1/entries", map[string]any{
-		"name": "e1", "port": 18080, "mode": "random",
+		"name": "e1", "port": 18080,
 	}, nil)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create entry: %d %s", resp.StatusCode, body)
 	}
 	resp, body = env.do(http.MethodPost, "/api/v1/entries", map[string]any{
-		"name": "e2", "port": 18080, "mode": "random",
+		"name": "e2", "port": 18080,
 	}, nil)
 	requireProblem(t, resp, body, http.StatusConflict, "port_in_use")
 
@@ -294,7 +294,7 @@ func TestProblemMapping(t *testing.T) {
 func TestIfMatchPreconditionAndETag(t *testing.T) {
 	env := newTestEnv(t)
 	resp, body := env.do(http.MethodPost, "/api/v1/entries", map[string]any{
-		"name": "entry", "port": 18081, "mode": "random",
+		"name": "entry", "port": 18081,
 	}, nil)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create entry: %d %s", resp.StatusCode, body)
@@ -526,7 +526,7 @@ func TestOperationAcceptedLocationAndIdempotency(t *testing.T) {
 func TestCredentialsNoStoreAndReveal(t *testing.T) {
 	env := newTestEnv(t)
 	resp, body := env.do(http.MethodPost, "/api/v1/entries", map[string]any{
-		"name": "cred-entry", "port": 18082, "mode": "random",
+		"name": "cred-entry", "port": 18082,
 	}, nil)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create entry: %d %s", resp.StatusCode, body)
@@ -626,7 +626,7 @@ func TestSnapshotNodeStatusAndNodes(t *testing.T) {
 		ExitIP: "203.0.113.1", Country: "JP", City: "Tokyo", ASN: 64500, Org: "Example", UpdatedAt: now,
 		Purity: domain.Purity{Score: 90, Label: "clean", RulesVersion: "purity-v1"},
 	}
-	env.store.entries[1] = &fakeEntry{entry: domain.Entry{ID: 1, Name: "e", ListenHost: "127.0.0.1", Port: 18090, Enabled: true, Mode: domain.EntryModeRandom, Strategy: domain.StrategyRotate, CreatedAt: now, UpdatedAt: now}, rev: 1}
+	env.store.entries[1] = &fakeEntry{entry: domain.Entry{ID: 1, Name: "e", ListenHost: "127.0.0.1", Port: 18090, Enabled: true, Strategy: domain.StrategyRotate, CreatedAt: now, UpdatedAt: now}, rev: 1}
 	env.store.mu.Unlock()
 
 	resp, body := env.do(http.MethodGet, "/api/v1/snapshot", nil, nil)
@@ -817,7 +817,7 @@ func TestCORSEnabled(t *testing.T) {
 
 func ptrInt64(v int64) *int64 { return &v }
 
-func TestSourceAndChainCRUD(t *testing.T) {
+func TestSourceCRUDAndZones(t *testing.T) {
 	env := newTestEnv(t)
 
 	// Create source with write-only secret headers.
@@ -871,29 +871,6 @@ func TestSourceAndChainCRUD(t *testing.T) {
 	}
 	if strings.Contains(string(body), "secret-header-value") {
 		t.Fatalf("patched source leaked header secret: %s", body)
-	}
-
-	// Chain CRUD over a seeded node (hops must exist and be enabled).
-	env.store.seedNode(domain.Node{NodeBase: domain.NodeBase{Key: "nk_a", Name: "a", Protocol: "socks", Server: "1.1.1.1", Port: 1080, Revision: "nd1"}})
-	resp, body = env.do(http.MethodPost, "/api/v1/chains", map[string]any{
-		"name": "chain-one",
-		"hops": []string{"nk_a"},
-	}, nil)
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create chain: %d %s", resp.StatusCode, body)
-	}
-	chain := decodeMap(t, body)
-	if chain["enabled"] != true || len(chain["hops"].([]any)) != 1 {
-		t.Fatalf("unexpected chain: %v", chain)
-	}
-	chainRev := chain["revision"].(string)
-	resp, body = env.do(http.MethodPatch, "/api/v1/chains/1", map[string]any{"name": "renamed"}, map[string]string{"If-Match": `"` + chainRev + `"`})
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("patch chain: %d %s", resp.StatusCode, body)
-	}
-	resp, body = env.do(http.MethodDelete, "/api/v1/chains/1", nil, nil)
-	if resp.StatusCode != http.StatusNoContent {
-		t.Fatalf("delete chain: %d %s", resp.StatusCode, body)
 	}
 
 	// Zone patch and list.

@@ -1,8 +1,8 @@
 // Package runtime owns the cheap control-plane snapshots and the hot engine
 // lifecycle for proxy-pool: an atomic policy snapshot, an atomic health
 // snapshot, one active sing-box-backed Engine with reference-counted drain,
-// debounced single-flight engine reconciliation, and the four entry routing
-// modes (random, sticky, specify, chain).
+// debounced single-flight engine reconciliation, and the three entry routing
+// paths (strategy, per-account sticky hash, account node target).
 //
 // Dependency direction: stdlib + internal/app + internal/domain. The package
 // never imports a concrete engine adapter; adapters/singbox implements the
@@ -179,21 +179,21 @@ func NodeTag(key domain.NodeKey) string { return "n:" + string(key) }
 // RouteDecision is the resolved route for one connection.
 type RouteDecision struct {
 	EntryID int64
-	Mode    domain.EntryMode
 	// Tag is the engine outbound tag to dial (node tag or chain terminal tag).
 	Tag string
-	// Node is the selected node: the chosen node for random/sticky, the target
-	// node for specify, or the terminal hop for chain.
+	// Node is the chosen landing node: the strategy/hash pick, or the account's
+	// target node.
 	Node domain.NodeKey
-	// ChainID is set when the decision routes through a chain.
+	// ChainID is the managed node-access chain used for the landing, 0 for a
+	// direct node outbound or an explicit-chain resolution.
 	ChainID int64
 	// CandidateSlot and PathKey identify the selected auto-chain candidate.
 	CandidateSlot int
 	PathKey       string
 	// Managed is true when the decision uses the transparent node-access path
-	// of an ordinary entry (random/sticky/specify node target) rather than an
-	// explicitly referenced chain. Hops is the full path actually selected:
-	// [landing] for a direct fallback or the chosen candidate's hops.
+	// of a landing node rather than an explicitly referenced chain. Hops is
+	// the full path actually selected: [landing] for a direct fallback or the
+	// chosen candidate's hops.
 	Managed bool
 	Hops    []domain.NodeKey
 }

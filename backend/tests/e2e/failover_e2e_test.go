@@ -37,7 +37,7 @@ func openFailoverStack(t *testing.T, clock app.Clock, dataDir string) (*e2eStack
 	bus := app.NewHub(clock, st)
 	mgr := runtime.NewManager(singbox.NewBuilder(), runtime.Options{})
 	entryMgr := entry.NewManager(mgr, entryDial(mgr), entry.Options{})
-	prober := &probe.Prober{Dialers: &probe.RuntimeDialers{Nodes: mgr, Chains: mgr, Tags: mgr}}
+	prober := &probe.Prober{Dialers: &probe.RuntimeDialers{Nodes: mgr, Tags: mgr}}
 	a, err := app.New(app.Deps{
 		Clock:     clock,
 		Store:     st,
@@ -194,7 +194,6 @@ func createFailoverEntry(t *testing.T, e *env, name string, filter map[string]an
 	resp := e.doOK(http.MethodPost, "/api/v1/entries", map[string]any{
 		"name":     name,
 		"port":     freePort(t),
-		"mode":     "specify",
 		"filter":   filter,
 		"failover": failover,
 	}, nil, http.StatusCreated)
@@ -208,7 +207,7 @@ func createFailoverAccount(t *testing.T, e *env, entryID int64, username, nodeKe
 	acc := e.doOK(http.MethodPost, fmt.Sprintf("/api/v1/entries/%d/accounts", entryID), map[string]any{
 		"username": username,
 		"enabled":  true,
-		"target":   map[string]any{"kind": "node", "node_key": nodeKey},
+		"target":   map[string]any{"node_key": nodeKey},
 	}, nil, http.StatusCreated)
 	return int64(mustNumber(t, acc["id"], "account.id"))
 }
@@ -261,7 +260,7 @@ func waitFailoverTargets(t *testing.T, e *env, entryID int64, pred func(target s
 }
 
 // TestFailoverE2EServiceGateAndReconcile drives the real store, runtime and
-// HTTP API: a specify pool gated by the openai service only lists and switches
+// HTTP API: a port pool gated by the openai service only lists and switches
 // to nodes with a fresh passing reachability result; an expired result stops
 // the switch and marks the account waiting; the original node's recovery does
 // not drag a healthy account back.
@@ -528,10 +527,21 @@ func TestFailoverE2ESpreadRankingAndIsolation(t *testing.T) {
 	if len(items) < 2 {
 		t.Fatalf("candidates = %v", items)
 	}
-	last := mustMap(t, items[len(items)-1], "last item")
-	lastIP, _ := last["exit_ip"].(string)
-	if lastIP != "" || last["node_key"] != c1 {
-		t.Fatalf("unknown-IP candidate = %v, want %s last", last, c1)
+	// The candidates view now returns the port's node pool ordered by latency
+	// (unmeasured last), not the failover pool ranking; the unknown exit is
+	// reported through unknown_exit_count and still carries an empty exit_ip.
+	var unknown map[string]any
+	for _, raw := range items {
+		item := mustMap(t, raw, "candidate item")
+		if item["node_key"] == c1 {
+			unknown = item
+		}
+	}
+	if unknown == nil {
+		t.Fatalf("unknown-IP candidate %s missing from items: %v", c1, items)
+	}
+	if ip, _ := unknown["exit_ip"].(string); ip != "" {
+		t.Fatalf("unknown-IP candidate exit_ip = %q, want empty: %v", ip, unknown)
 	}
 }
 
