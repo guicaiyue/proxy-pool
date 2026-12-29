@@ -114,8 +114,11 @@ tools/archtest           依赖方向 + 直接调用断言
      语义探测周期为 T1 60s / T2 300s / T3 900s（managed 链在落地 T3 时按 T2 调度）。
      scheduler job tick 为 T1/T2 10s、
      T3 900s（no-op）；app 按 chainID 的
-     FNV-1a 确定性槽位（槽数 `interval/tick`）分桶，槽位匹配且
-     `now >= lastProbeStart + interval` 才到期（无状态时按槽位在首个周期内分散），
+     FNV-1a 确定性槽位（槽数 `interval/tick`）分桶：从未探测的链只在槽位 tick
+     到期（首个周期内分散）；已探测后，`now` 进入 `lastProbeStart` 之后的新周期
+     （槽位边界已过）且距 `lastProbeStart` 不少于 `interval/2` 即到期——不再要求
+     当前 tick 正好命中槽位（探测启动晚于槽位边界几十毫秒不再白等一个周期，
+     上一 tick 轮次超时漏拍在下一 tick 补上）；无内存锚点时以持久化链健康时间作同周期锚点，
      每 tick 先收集全部到期链，有到期链才补读完整快照（空轮只读链列表与落地 tier）；
      先过滤本轮快照中明确不可探测的链（落地缺失/禁用；落地直连 down 仍可经中转探测），
      再应用 32 条上限，超限时按最久未测
@@ -132,7 +135,9 @@ tools/archtest           依赖方向 + 直接调用断言
      时本轮 0 探测且不推进 lastProbeStart，下一到期取最早 cooldown 到期与 interval
      的较小值。候选集合、slot、path_key 与 `EngineHash` 不变；链删除/候选刷新、
      catalog 刷新与节点健康变化会失效复用缓存（节点健康单次/整轮 sweep 后
-     批量失效一次；慢刷新自身通过 generation 豁免）。落地不可用返回
+     批量失效一次；慢刷新自身通过 generation 豁免）；失效只清复用结果与
+     in-flight 缓存标记，保留调度起点 `lastProbeStart`（空闲超过 1h 的锚点丢弃），
+     避免回退到持久化链健康时间把链误判为立刻到期。落地不可用返回
      `target_unavailable`，不换出口。选中前缀变化发布
      `chain.node_switched`，节点 tier 变化发布 `node.tier_changed`。
    - **节点自动访问（managed node 链）**：端口先按策略或账号指定选定落地节点 `L`，再自动
@@ -144,8 +149,8 @@ tools/archtest           依赖方向 + 直接调用断言
      无候选时还会为“符合过滤规则、仅因直探 down 被排除”的落地登记有界探索需求（每次决策
      最多 1 个、多候轮转，禁用/过滤掉的不登记；首次连接仍拒绝，新成功样本出现后才可拨号）；
      `app.NodeAccessService.Reconcile`
-     由 scheduler job `node_access.reconcile`（10s 节流、单飞）驱动，创建/删除/刷新 managed 链（候选与刷新时间同事务提交）。调度采用每轮从只读快照生成唯一目标集合、按差集执行：`buildNodeAccessSnapshot` 收集配置、路由视图、实际链、预算与历史，`nodeAccessAssess`/`planNodeAccessAllocation` 纯规划给出每落地唯一目标、受益端口和等待原因，`Reconcile` 只执行与发布。路径与服务证据按 `(entry, 落地)` 独立判断，开了 `failover` 的端口用 `domain.Admits`，其余用 `domain.SelectEntryCandidates`；候选落地使用单一稳定排序（未看过 → 非待验证 → 最久未尝试），空池按稳定 entryID 轮转并在**实际获配**后推进游标，同一落地共享给多个端口时只记一个主提名者和一份获配，受益端口不推游标；每端口只有一个“本轮需要探索”集合，由 `nodeAccessPairNeedsExploration` 同时供空池提名和覆盖轮次完成判定使用：仅 `ExplorePath` 算未完成，显式服务 FAIL（`Blocked`）、只等服务补测（`RetestService`）和已准入（`Ready`）不占覆盖名额；只有实际获配/已存在链才记为已看，获配失败不虚记。失败证据过期或恢复后该配对自动重新进入集合；按端口维护的覆盖轮次在集合内全部看过后重置，配对历史按当前端口/过滤规则签名及当前有效配对裁剪，同一 entry ID 改配清空旧尝试。空池端口完成第一圈覆盖后，重复提名让位于全局从未尝试的后台落地：先由通用轮转覆盖未测节点，容量仍有剩余时再恢复有限重试，不通过提高 64 上限或固定节点解决。待复测保护按 `(entry, 落地)` 合并：任一对仍在窗口内即保护落地，全部过期后才允许作为 donor；窗口从首次进入时的服务记录版本起算、约 60s 上限，重复 Challenge 不续期；同落地并发手动测量按落地引用计数保护在途。删除提交前对可回收主链用一次当前有效读取（路由、质量 tier、有效/直连路径、服务索引）重建该落地的完整复核视图，并在读到最新观测后取判定时间：刚发布的 PASS/质量提升/国家变更都按当前事实重新准入；持久化质量表缺行时预览回退同一当前质量视图。未知路由、质量状态不可用或证据无法对齐时取消本次删除并唤醒下一轮；真实未来时间戳仍按“非新鲜证据”处理，不会一律拒绝回收。结构失效/额外链仍按清理处理；有保护或复核失败则取消本次删除并留待下一轮；删除/创建冲突时重读，删除失败不超额创建。最终回读失败时以本轮已确认创建/接管及剩余行作为回退并返回错误；若删除后回读也失败则不覆盖已发布的 `lastSync`，读恢复后的下一轮收敛。落地 T3 时 managed 链经 `nodeChainSchedulingTier`
-     按 T2 调度、新建首轮不受槽位/到期限制；同时维护的受管落地数上限 64（每落地至多一条 managed 链）、
+     由 scheduler job `node_access.reconcile`（10s 节流、单飞）驱动，创建/删除/刷新 managed 链（候选与刷新时间同事务提交）。调度采用每轮从只读快照生成唯一目标集合、按差集执行：`buildNodeAccessSnapshot` 收集配置、路由视图、实际链、预算与历史，`nodeAccessAssess`/`planNodeAccessAllocation` 纯规划给出每落地唯一目标、受益端口和等待原因，`Reconcile` 只执行与发布。路径与服务证据按 `(entry, 落地)` 独立判断，开了 `failover` 的端口用 `domain.Admits`，其余用 `domain.SelectEntryCandidates`；候选落地使用单一稳定排序（未看过 → 非待验证 → 最久未尝试），空池按稳定 entryID 轮转并在**实际获配**后推进游标，同一落地共享给多个端口时只记一个主提名者和一份获配，受益端口不推游标；每端口只有一个“本轮需要探索”集合，由 `nodeAccessPairNeedsExploration` 同时供空池提名和覆盖轮次完成判定使用：仅 `ExplorePath` 算未完成，显式服务 FAIL（`Blocked`）、只等服务补测（`RetestService`）和已准入（`Ready`）不占覆盖名额；只有实际获配/已存在链才记为已看，获配失败不虚记。失败证据过期或恢复后该配对自动重新进入集合；按端口维护的覆盖轮次在集合内全部看过后重置，配对历史按当前端口/过滤规则签名及当前有效配对裁剪，同一 entry ID 改配清空旧尝试。空池端口完成第一圈覆盖后，重复提名让位于全局从未尝试的后台落地：先由通用轮转覆盖未测节点，容量仍有剩余时再恢复有限重试，不通过固定节点解决。待复测保护按 `(entry, 落地)` 合并：任一对仍在窗口内即保护落地，全部过期后才允许作为 donor；窗口从首次进入时的服务记录版本起算、约 60s 上限，重复 Challenge 不续期；同落地并发手动测量按落地引用计数保护在途。删除提交前对可回收主链用一次当前有效读取（路由、质量 tier、有效/直连路径、服务索引）重建该落地的完整复核视图，并在读到最新观测后取判定时间：刚发布的 PASS/质量提升/国家变更都按当前事实重新准入；持久化质量表缺行时预览回退同一当前质量视图。未知路由、质量状态不可用或证据无法对齐时取消本次删除并唤醒下一轮；真实未来时间戳仍按“非新鲜证据”处理，不会一律拒绝回收。结构失效/额外链仍按清理处理；有保护或复核失败则取消本次删除并留待下一轮；删除/创建冲突时重读，删除失败不超额创建。最终回读失败时以本轮已确认创建/接管及剩余行作为回退并返回错误；若删除后回读也失败则不覆盖已发布的 `lastSync`，读恢复后的下一轮收敛。落地 T3 时 managed 链经 `nodeChainSchedulingTier`
+     按 T2 调度、新建首轮不受槽位/到期限制；同时维护的受管落地数上限默认等于出站预算可容纳的 managed 链数 `NodeChainOutboundBudget/(candidate_limit×max_hops)=512`（每落地至多一条 managed 链；`app.Deps.NodeAccessMaxLandings` 仅供测试下调；落地数超过上限时仍按下面的规则截断与轮转）、
      候选 outbound 总预留受 `NodeChainOutboundBudget=4096` 限制（所有 node 链统一按
      `candidate_limit×max_hops` 预留，输入/存储的 `hops` 是只读选中视图，短 hops 记录不少计）；
      `Reconcile` 在预算门禁下执行，创建经 `CreateChainWithCandidates`、候选刷新经

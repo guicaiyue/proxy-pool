@@ -219,13 +219,13 @@ func TestNodeAccessEmptyPoolsShareOneReleasableSlot(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Reconcile: %v", err)
 			}
-			if res.Managed != NodeAccessMaxLandings {
-				t.Fatalf("managed=%d, want %d", res.Managed, NodeAccessMaxLandings)
+			if res.Managed != testNodeAccessMaxLandings {
+				t.Fatalf("managed=%d, want %d", res.Managed, testNodeAccessMaxLandings)
 			}
 			return roundResult{Created: append([]domain.NodeKey(nil), res.Created...), Removed: append([]domain.NodeKey(nil), res.Removed...)}
 		}
 		out = append(out, do())
-		if len(out[0].Created) != NodeAccessMaxLandings || !discoveryKeySetHas(out[0].Created, "nk_064") || discoveryKeySetHas(out[0].Created, "nk_063") {
+		if len(out[0].Created) != testNodeAccessMaxLandings || !discoveryKeySetHas(out[0].Created, "nk_064") || discoveryKeySetHas(out[0].Created, "nk_063") {
 			t.Fatalf("round 1 created=%v, want 63 pinned plus nk_064 (not nk_063)", out[0].Created)
 		}
 		if len(out[0].Removed) != 1 || out[0].Removed[0] != "nk_063" {
@@ -347,7 +347,7 @@ func TestNodeAccessEmptyPoolsShareOneReleasableSlot(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(res.Created) != NodeAccessMaxLandings || !discoveryKeySetHas(res.Created, "nk_064") || len(res.Removed) != 1 || res.Removed[0] != "nk_063" {
+		if len(res.Created) != testNodeAccessMaxLandings || !discoveryKeySetHas(res.Created, "nk_064") || len(res.Removed) != 1 || res.Removed[0] != "nk_063" {
 			t.Fatalf("shared landing reconcile created=%v removed=%v, want 63 pinned plus nk_064 and nk_063 released", res.Created, res.Removed)
 		}
 		if got := schedulerChainCount(t, st, "nk_064"); got != 1 {
@@ -471,8 +471,8 @@ func TestNodeAccessPendingChallengeWindowAndUnknownAdmission(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(res.Created) != NodeAccessMaxLandings {
-			t.Fatalf("seed created=%d, want %d", len(res.Created), NodeAccessMaxLandings)
+		if len(res.Created) != testNodeAccessMaxLandings {
+			t.Fatalf("seed created=%d, want %d", len(res.Created), testNodeAccessMaxLandings)
 		}
 		return st, rt, a, clock
 	}
@@ -678,16 +678,16 @@ func TestNodeAccessHardProtectedCapRecoversSlot(t *testing.T) {
 		}
 	}
 	// nk_064 is also pinned while the cap is full.
-	addPinned(NodeAccessMaxLandings)
+	addPinned(testNodeAccessMaxLandings)
 	first, err := a.NodeAccess.Reconcile(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(first.Created) != NodeAccessMaxLandings || first.Managed != NodeAccessMaxLandings {
+	if len(first.Created) != testNodeAccessMaxLandings || first.Managed != testNodeAccessMaxLandings {
 		t.Fatalf("seed created=%d managed=%d, want cap", len(first.Created), first.Managed)
 	}
 	// Add a 65th pinned demand.
-	addPinned(NodeAccessMaxLandings + 1)
+	addPinned(testNodeAccessMaxLandings + 1)
 	before, err := st.ListChains(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -696,7 +696,7 @@ func TestNodeAccessHardProtectedCapRecoversSlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second.Managed != NodeAccessMaxLandings || len(second.Removed) != 0 || len(second.Created) != 0 {
+	if second.Managed != testNodeAccessMaxLandings || len(second.Removed) != 0 || len(second.Created) != 0 {
 		t.Fatalf("over-cap pinned reconcile created=%v removed=%v managed=%d, want no changes at cap", second.Created, second.Removed, second.Managed)
 	}
 	if !discoveryKeySetHas(second.Capped, "nk_064") || !discoveryKeySetHas(second.Capped, "nk_065") {
@@ -744,7 +744,7 @@ func TestNodeAccessHardProtectedCapRecoversSlot(t *testing.T) {
 	if len(third.Removed) != 1 || third.Removed[0] != "nk_063" {
 		t.Fatalf("after releasing a protected slot removed=%v, want nk_063", third.Removed)
 	}
-	if third.Managed != NodeAccessMaxLandings {
+	if third.Managed != testNodeAccessMaxLandings {
 		t.Fatalf("managed after recovery=%d, want cap", third.Managed)
 	}
 }
@@ -761,8 +761,8 @@ func TestNodeAccessConcurrentManualMeasureKeepsInflight(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(first.Created) != NodeAccessMaxLandings {
-		t.Fatalf("seed created=%d, want %d", len(first.Created), NodeAccessMaxLandings)
+	if len(first.Created) != testNodeAccessMaxLandings {
+		t.Fatalf("seed created=%d, want %d", len(first.Created), testNodeAccessMaxLandings)
 	}
 	var mu sync.Mutex
 	calls := 0
@@ -825,7 +825,7 @@ func TestNodeAccessConcurrentManualMeasureKeepsInflight(t *testing.T) {
 	if schedulerChainCount(t, st, "nk_064") != 1 || schedulerChainCount(t, st, "nk_065") != 1 {
 		t.Fatalf("in-flight chains: nk_064=%d nk_065=%d, want 1/1", schedulerChainCount(t, st, "nk_064"), schedulerChainCount(t, st, "nk_065"))
 	}
-	if bg.Managed != NodeAccessMaxLandings {
+	if bg.Managed != testNodeAccessMaxLandings {
 		t.Fatalf("managed=%d during concurrent manual measure, want cap", bg.Managed)
 	}
 	// A second request for the same landing with a canceled context joins the
@@ -934,7 +934,7 @@ func TestNodeAccessDeleteFailureAndCreateConflictNoDrift(t *testing.T) {
 		}
 		store := &schedulerDeleteFaultStore{memStore: st}
 		clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
-		a, err := New(Deps{Clock: clock, Store: store, Prober: newNodeFakeProber(), Engine: &nodeAccessDemandEngine{fakeEngine: &fakeEngine{}}})
+		a, err := New(Deps{Clock: clock, Store: store, Prober: newNodeFakeProber(), Engine: &nodeAccessDemandEngine{fakeEngine: &fakeEngine{}}, NodeAccessMaxLandings: testNodeAccessMaxLandings})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -945,8 +945,8 @@ func TestNodeAccessDeleteFailureAndCreateConflictNoDrift(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(seed.Created) != NodeAccessMaxLandings {
-			t.Fatalf("seed created=%d, want %d", len(seed.Created), NodeAccessMaxLandings)
+		if len(seed.Created) != testNodeAccessMaxLandings {
+			t.Fatalf("seed created=%d, want %d", len(seed.Created), testNodeAccessMaxLandings)
 		}
 		st.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_064"}}}
 		store.mu.Lock()
@@ -957,7 +957,7 @@ func TestNodeAccessDeleteFailureAndCreateConflictNoDrift(t *testing.T) {
 		if err != nil {
 			t.Fatalf("reconcile with delete failure: %v", err)
 		}
-		if res.Managed != NodeAccessMaxLandings {
+		if res.Managed != testNodeAccessMaxLandings {
 			t.Fatalf("managed after delete failure=%d, want cap", res.Managed)
 		}
 		if len(res.Created) != 0 || len(res.Removed) != 0 {
@@ -974,7 +974,7 @@ func TestNodeAccessDeleteFailureAndCreateConflictNoDrift(t *testing.T) {
 		if len(res.Created) != 1 || res.Created[0] != "nk_064" || len(res.Removed) != 1 || res.Removed[0] != "nk_063" {
 			t.Fatalf("recovery created=%v removed=%v, want nk_064/nk_063", res.Created, res.Removed)
 		}
-		if res.Managed != NodeAccessMaxLandings {
+		if res.Managed != testNodeAccessMaxLandings {
 			t.Fatalf("managed after recovery=%d, want cap", res.Managed)
 		}
 	})
@@ -989,7 +989,7 @@ func TestNodeAccessDeleteFailureAndCreateConflictNoDrift(t *testing.T) {
 		}
 		store := &schedulerCreateConflictStore{memStore: st, landing: "nk_064"}
 		clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
-		a, err := New(Deps{Clock: clock, Store: store, Prober: newNodeFakeProber(), Engine: &nodeAccessDemandEngine{fakeEngine: &fakeEngine{}}})
+		a, err := New(Deps{Clock: clock, Store: store, Prober: newNodeFakeProber(), Engine: &nodeAccessDemandEngine{fakeEngine: &fakeEngine{}}, NodeAccessMaxLandings: testNodeAccessMaxLandings})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1004,7 +1004,7 @@ func TestNodeAccessDeleteFailureAndCreateConflictNoDrift(t *testing.T) {
 		if err != nil {
 			t.Fatalf("reconcile with create conflict: %v", err)
 		}
-		if res.Managed != NodeAccessMaxLandings {
+		if res.Managed != testNodeAccessMaxLandings {
 			t.Fatalf("managed after create conflict=%d, want cap", res.Managed)
 		}
 		if len(res.Created) != 0 {
@@ -1023,7 +1023,7 @@ func TestNodeAccessDeleteFailureAndCreateConflictNoDrift(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if again.Managed != NodeAccessMaxLandings || len(again.Created) != 0 || len(again.Removed) != 0 {
+		if again.Managed != testNodeAccessMaxLandings || len(again.Created) != 0 || len(again.Removed) != 0 {
 			t.Fatalf("pass after conflict created=%v removed=%v managed=%d, want stable cap", again.Created, again.Removed, again.Managed)
 		}
 		if schedulerChainCount(t, st, "nk_064") != 1 {
@@ -1231,8 +1231,8 @@ func TestNodeAccessNoDemandTicksDoNotProbeOrRebuild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.Managed != NodeAccessMaxLandings || len(first.Created) != NodeAccessMaxLandings {
-		t.Fatalf("seed reconcile = %+v, want %d managed", first, NodeAccessMaxLandings)
+	if first.Managed != testNodeAccessMaxLandings || len(first.Created) != testNodeAccessMaxLandings {
+		t.Fatalf("seed reconcile = %+v, want %d managed", first, testNodeAccessMaxLandings)
 	}
 	before, err := st.ListChains(ctx)
 	if err != nil {
@@ -1255,8 +1255,8 @@ func TestNodeAccessNoDemandTicksDoNotProbeOrRebuild(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(res.Created) != 0 || len(res.Removed) != 0 || res.Managed != NodeAccessMaxLandings {
-			t.Fatalf("tick %d created=%v removed=%v managed=%d, want stable %d", tick, res.Created, res.Removed, res.Managed, NodeAccessMaxLandings)
+		if len(res.Created) != 0 || len(res.Removed) != 0 || res.Managed != testNodeAccessMaxLandings {
+			t.Fatalf("tick %d created=%v removed=%v managed=%d, want stable %d", tick, res.Created, res.Removed, res.Managed, testNodeAccessMaxLandings)
 		}
 	}
 	if calls != 0 {

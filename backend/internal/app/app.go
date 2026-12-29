@@ -34,6 +34,11 @@ type Deps struct {
 	// domain.DefaultReachabilityTargets(); tests and e2e point the same target
 	// keys at local servers instead of the real providers.
 	ReachabilityTargets []domain.ReachabilityTarget
+	// NodeAccessMaxLandings overrides how many managed node-access chains are
+	// kept at once. Zero keeps NodeAccessMaxLandings, which is what the
+	// outbound budget can hold; the rotation regression tests lower it to put
+	// a small fixture under capacity pressure.
+	NodeAccessMaxLandings int
 }
 
 // App is the composition root of the application services.
@@ -121,7 +126,7 @@ func New(deps Deps) (*App, error) {
 	a.Sources = &SourceService{clock: a.clock, store: a.store, bus: a.bus, fetcher: a.fetcher, converter: a.converter, blobs: a.blobs, flight: a.flight, scheduler: a.scheduler, catalog: a.Catalog}
 	a.Operations = &OperationService{clock: a.clock, store: a.store, bus: a.bus}
 	a.Probes = &ProbeService{clock: a.clock, store: a.store, bus: a.bus, prober: a.prober, geo: a.geo, catalog: a.Catalog, nodeFlights: nodeFlights, logger: deps.Logger}
-	a.NodeAccess = newNodeAccessService(a.clock, a.store, a.bus, a.Catalog, a.engine, nodeFlights, budgetGate)
+	a.NodeAccess = newNodeAccessService(a.clock, a.store, a.bus, a.Catalog, a.engine, nodeFlights, budgetGate, deps.NodeAccessMaxLandings)
 	a.NodeAccess.SetChainProbeOutcome(func(ctx context.Context, chainID int64) (nodeAccessProbeOutcome, error) {
 		before := a.NodeAccess.chainSampleCount(ctx, chainID)
 		_, outcome, err := a.Probes.probeNodeChainWithOutcome(ctx, chainID)

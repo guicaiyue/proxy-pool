@@ -151,6 +151,101 @@ func TestNodeChainProbeActualIntervalOnTickGrid(t *testing.T) {
 	}
 }
 
+// TestNodeChainProbeDueToleratesLateStartAndMissedTicks covers the two ways a
+// real tick loop differs from an ideal one. A probe starts a little after its
+// slot boundary, and a tick can be skipped when the previous round overruns.
+// Neither may stretch the period to two intervals.
+func TestNodeChainProbeDueToleratesLateStartAndMissedTicks(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		interval, tick time.Duration
+	}{
+		{"T1", NodeChainTierT1Interval, NodeChainTierT1Tick},
+		{"T2", NodeChainTierT2Interval, NodeChainTierT2Tick},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			interval, tick := tc.interval, tc.tick
+			chainID := int64(77)
+			base := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+			slot := base
+			for !NodeChainProbeSlotMatches(chainID, interval, tick, slot) {
+				slot = slot.Add(tick)
+			}
+
+			// The probe started 40ms after its slot boundary. It is due again on
+			// the next boundary, which is 40ms short of a full interval later.
+			started := slot.Add(40 * time.Millisecond)
+			next := slot.Add(interval)
+			if !NodeChainProbeDue(&started, chainID, interval, tick, next.Add(5*time.Millisecond)) {
+				t.Fatal("chain not due on the next slot boundary after a late start")
+			}
+			// Not due anywhere inside its own cycle.
+			for at := started; at.Before(next); at = at.Add(tick) {
+				if NodeChainProbeDue(&started, chainID, interval, tick, at) {
+					t.Fatalf("chain due again at +%v, inside the same cycle", at.Sub(started))
+				}
+			}
+
+			// The tick on the boundary never ran. The chain is still due on the
+			// following ticks instead of waiting for the next slot match.
+			for missed := 1; missed <= 3; missed++ {
+				at := next.Add(time.Duration(missed) * tick)
+				if !NodeChainProbeDue(&started, chainID, interval, tick, at) {
+					t.Fatalf("chain not due %d tick(s) after a missed slot", missed)
+				}
+			}
+
+			// A catch-up probe that started late in the cycle does not shift the
+			// schedule: the chain is due again on its next boundary, as long as
+			// half an interval has passed.
+			late := next.Add(2 * tick)
+			if !NodeChainProbeDue(&late, chainID, interval, tick, next.Add(interval)) {
+				t.Fatal("chain not due on its slot after a catch-up probe")
+			}
+
+			// A probe that started just before a boundary (manual probe, forced
+			// first probe) is not repeated at that boundary.
+			offSlot := next.Add(-tick / 2)
+			if NodeChainProbeDue(&offSlot, chainID, interval, tick, next) {
+				t.Fatal("chain due again within half an interval of an off-slot probe")
+			}
+			if !NodeChainProbeDue(&offSlot, chainID, interval, tick, offSlot.Add(interval/2).Add(tick)) {
+				t.Fatal("chain not due half an interval after an off-slot probe")
+			}
+		})
+	}
+}
+
+// TestNodeChainProbeRealPeriodWithJitter simulates a tick loop whose probes
+// start a few milliseconds after each tick and asserts the measured period
+// stays one interval, not two.
+func TestNodeChainProbeRealPeriodWithJitter(t *testing.T) {
+	interval, tick := NodeChainTierT2Interval, NodeChainTierT2Tick
+	start := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+	for id := int64(1); id <= 40; id++ {
+		var last *time.Time
+		var starts []time.Time
+		for step := 0; step < int(6*interval/tick); step++ {
+			// The due check runs a few ms into the tick; the probe itself starts
+			// later still, after the round snapshot was loaded.
+			now := start.Add(time.Duration(step) * tick).Add(3 * time.Millisecond)
+			if NodeChainProbeDue(last, id, interval, tick, now) {
+				at := now.Add(35 * time.Millisecond)
+				last = &at
+				starts = append(starts, at)
+			}
+		}
+		if len(starts) < 5 {
+			t.Fatalf("chain %d probed %d times in six intervals, want at least 5", id, len(starts))
+		}
+		for i := 1; i < len(starts); i++ {
+			if gap := starts[i].Sub(starts[i-1]); gap != interval {
+				t.Fatalf("chain %d probe gap %v, want %v", id, gap, interval)
+			}
+		}
+	}
+}
+
 func TestNodeChainCandidateCooldown(t *testing.T) {
 	interval := NodeChainTierT2Interval
 	staleAfter := 900 * time.Second

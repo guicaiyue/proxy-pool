@@ -133,18 +133,59 @@ func NodeChainProbeSlotMatches(chainID int64, interval, tick time.Duration, now 
 	return int(tickIndex%int64(slots)) == NodeChainProbeSlot(chainID, interval, tick)
 }
 
-// NodeChainProbeDue reports whether a chain is due for a tier probe: its
-// deterministic bucket must match the current tick and either it has never
-// been probed (lastProbeStart nil/zero, spread across slots on first use) or at
-// least interval has elapsed since the last probe started.
+// nodeChainProbeCycle returns the index of the chain's schedule cycle that
+// contains t. A cycle starts on the chain's slot boundary (the tick where
+// NodeChainProbeSlotMatches is true) and lasts one semantic interval, so two
+// instants share a cycle exactly when no slot boundary lies between them.
+func nodeChainProbeCycle(chainID int64, interval, tick time.Duration, t time.Time) int64 {
+	slots := int64(nodeChainSlotCount(interval, tick))
+	offset := t.UnixNano()/int64(tick) - int64(NodeChainProbeSlot(chainID, interval, tick))
+	cycle := offset / slots
+	if offset%slots < 0 {
+		cycle--
+	}
+	return cycle
+}
+
+// NodeChainProbeDue reports whether a chain is due for a tier probe.
+//
+// A chain that was never probed (lastProbeStart nil/zero) is due only on its
+// deterministic slot, which spreads first probes across the interval.
+//
+// A chain that was probed is due once a slot boundary has passed since that
+// probe started, i.e. now lies in a later schedule cycle than the last start.
+// Comparing cycles instead of requiring "slot matches now and a full interval
+// elapsed" matters in two ways:
+//   - a probe always starts a little after its slot boundary (snapshot load,
+//     worker hand-off). The next boundary is then a few milliseconds short of
+//     a full interval after that start, and the old rule skipped it and waited
+//     for the following match, doubling the real period;
+//   - a tick that never ran (the previous round overran the tick) no longer
+//     costs the chain a whole interval: the chain stays due until it is
+//     probed, so the next tick catches up.
+//
+// The interval/2 floor keeps a probe that started off its slot (manual probe,
+// forced first probe, catch-up) from being repeated at a boundary that
+// happens to follow immediately.
+//
+// Callers without an in-memory probe start pass the persisted chain health
+// time (the selected path's last sample, written by the same round); it lies
+// in the same cycle as that round's start, so the cycle comparison still
+// anchors the next probe to the following slot boundary.
 func NodeChainProbeDue(lastProbeStart *time.Time, chainID int64, interval, tick time.Duration, now time.Time) bool {
-	if !NodeChainProbeSlotMatches(chainID, interval, tick, now) {
+	if lastProbeStart == nil || lastProbeStart.IsZero() {
+		return NodeChainProbeSlotMatches(chainID, interval, tick, now)
+	}
+	if interval <= 0 {
+		interval = NodeChainTierT2Interval
+	}
+	if tick <= 0 {
+		tick = interval
+	}
+	if now.Sub(*lastProbeStart) < interval/2 {
 		return false
 	}
-	if lastProbeStart == nil || lastProbeStart.IsZero() {
-		return true
-	}
-	return !now.Before(lastProbeStart.Add(interval))
+	return nodeChainProbeCycle(chainID, interval, tick, now) > nodeChainProbeCycle(chainID, interval, tick, *lastProbeStart)
 }
 
 // NodeChainCandidateCooldown returns the failure backoff for one candidate:

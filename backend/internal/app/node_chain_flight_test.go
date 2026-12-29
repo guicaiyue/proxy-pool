@@ -624,13 +624,21 @@ func TestProbeNodeChainsForTierSpreadsBySlot(t *testing.T) {
 	chA := createNodeProbeChainWithID(t, base, clock, idA, "slot-a", 1, 2, 2)
 	chB := createNodeProbeChainWithID(t, base, clock, idB, "slot-b", 1, 2, 2)
 	base.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierNormal}
-	// Only managed node-access chains are implicitly referenced. Give both a
-	// previous probe time so the managed-chain first-probe shortcut does not
+	// Only managed node-access chains are implicitly referenced. Each chain
+	// was last probed on its own most recent slot boundary, so both are inside
+	// their current cycle and the managed-chain first-probe shortcut does not
 	// bypass the slot schedule this test pins.
-	lastProbe := clock.now.Add(-interval)
+	lastSlot := func(id int64) time.Time {
+		at := clock.now
+		for i := 0; i < int(interval/tick)+2 && !domain.NodeChainProbeSlotMatches(id, interval, tick, at); i++ {
+			at = at.Add(-tick)
+		}
+		return at
+	}
 	for i := range base.chains {
+		at := lastSlot(base.chains[i].ID)
 		base.chains[i].Managed = true
-		base.chains[i].Health.CheckedAt = &lastProbe
+		base.chains[i].Health.CheckedAt = &at
 	}
 	prober := newNodeFakeProber()
 	a, err := New(Deps{Clock: clock, Store: base, Prober: prober})
@@ -638,37 +646,102 @@ func TestProbeNodeChainsForTierSpreadsBySlot(t *testing.T) {
 		t.Fatal(err)
 	}
 	pauseNodeAccessWake(a)
-	// Advance to chA's slot: only chA is due.
-	for i := 0; i < int(interval/tick)+2 && !domain.NodeChainProbeSlotMatches(chA.ID, interval, tick, clock.now); i++ {
+	// Run every tick of one full interval. Each chain is probed exactly once,
+	// on the tick of its own slot, and never on the other chain's slot.
+	probedAt := map[int64][]time.Time{}
+	for i := 0; i < int(interval/tick); i++ {
 		clock.now = clock.now.Add(tick)
+		prober.calls = nil
+		if err := a.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierNormal); err != nil {
+			t.Fatal(err)
+		}
+		seen := map[int64]int{}
+		for _, c := range prober.snapshotCalls() {
+			seen[c.ChainID]++
+		}
+		for id, n := range seen {
+			if n != 2 {
+				t.Fatalf("chain %d probed %d candidates in one tick, want 2", id, n)
+			}
+			if !domain.NodeChainProbeSlotMatches(id, interval, tick, clock.now) {
+				t.Fatalf("chain %d probed off its slot at %v", id, clock.now)
+			}
+			probedAt[id] = append(probedAt[id], clock.now)
+		}
 	}
+	for _, ch := range []domain.Chain{chA, chB} {
+		if got := len(probedAt[ch.ID]); got != 1 {
+			t.Fatalf("chain %d probed %d times in one interval, want 1 (%v)", ch.ID, got, probedAt[ch.ID])
+		}
+	}
+	if probedAt[chA.ID][0].Equal(probedAt[chB.ID][0]) {
+		t.Fatalf("chains in different slots were probed on the same tick %v", probedAt[chA.ID][0])
+	}
+}
+
+// TestProbeNodeChainsForTierCatchesUpMissedSlot pins the catch-up rule: when
+// the tick on a chain's slot never ran (the previous round overran it), the
+// chain is probed on the next tick instead of waiting a whole interval.
+func TestProbeNodeChainsForTierCatchesUpMissedSlot(t *testing.T) {
+	ctx := context.Background()
+	base := newMemStore()
+	base.configs = nodeTestConfigs()
+	base.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
+	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
+	interval := domain.NodeChainTierInterval(domain.NodeTierNormal)
+	tick := domain.NodeChainTierTick(domain.NodeTierNormal)
+	ch := createNodeProbeChainWithID(t, base, clock, 2000, "catch-up", 1, 2, 2)
+	base.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierNormal}
+	slot := clock.now
+	for i := 0; i < int(interval/tick)+2 && !domain.NodeChainProbeSlotMatches(ch.ID, interval, tick, slot); i++ {
+		slot = slot.Add(-tick)
+	}
+	// The last probe started a little after its slot boundary, as a real
+	// round does once the snapshot is loaded.
+	last := slot.Add(40 * time.Millisecond)
+	for i := range base.chains {
+		base.chains[i].Managed = true
+		base.chains[i].Health.CheckedAt = &last
+	}
+	prober := newNodeFakeProber()
+	a, err := New(Deps{Clock: clock, Store: base, Prober: prober})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pauseNodeAccessWake(a)
+
+	// One tick before the next boundary: still inside the cycle.
+	clock.now = slot.Add(interval - tick)
+	if err := a.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierNormal); err != nil {
+		t.Fatal(err)
+	}
+	if got := prober.callCount(); got != 0 {
+		t.Fatalf("probed %d candidates before the next slot boundary", got)
+	}
+	// The boundary tick is skipped entirely; the tick after it catches up.
+	clock.now = slot.Add(interval + tick)
 	if err := a.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierNormal); err != nil {
 		t.Fatal(err)
 	}
 	if got := prober.callCount(); got != 2 {
-		t.Fatalf("slot tick calls = %d, want 2 (only chain A)", got)
+		t.Fatalf("catch-up tick probed %d candidates, want 2", got)
 	}
-	calls := prober.snapshotCalls()
-	for _, c := range calls {
-		if c.ChainID != chA.ID {
-			t.Fatalf("probed chain %d at chain A's slot", c.ChainID)
-		}
-	}
-	// Advance to chB's slot: only chB is due.
+	// The catch-up does not shift the schedule: the chain is due again on its
+	// own next boundary, not a full interval after the late start.
 	prober.calls = nil
-	for i := 0; i < int(interval/tick)+2 && !domain.NodeChainProbeSlotMatches(chB.ID, interval, tick, clock.now); i++ {
-		clock.now = clock.now.Add(tick)
+	clock.now = slot.Add(2*interval - tick)
+	if err := a.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierNormal); err != nil {
+		t.Fatal(err)
 	}
+	if got := prober.callCount(); got != 0 {
+		t.Fatalf("probed %d candidates before the following boundary", got)
+	}
+	clock.now = slot.Add(2 * interval)
 	if err := a.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierNormal); err != nil {
 		t.Fatal(err)
 	}
 	if got := prober.callCount(); got != 2 {
-		t.Fatalf("slot tick B calls = %d, want 2 (only chain B)", got)
-	}
-	for _, c := range prober.snapshotCalls() {
-		if c.ChainID != chB.ID {
-			t.Fatalf("probed chain %d at chain B's slot", c.ChainID)
-		}
+		t.Fatalf("following boundary probed %d candidates, want 2", got)
 	}
 }
 

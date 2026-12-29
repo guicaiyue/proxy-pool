@@ -12,10 +12,14 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
-// NodeAccessMaxLandings bounds the number of managed node-access chains
-// (one per landing node) the system creates and keeps. Explicit node chains
-// share the outbound budget but not this count.
-const NodeAccessMaxLandings = 64
+// NodeAccessMaxLandings is the default bound on managed node-access chains
+// (one per landing node). It is exactly the number of managed chains the
+// outbound budget can hold: NodeChainOutboundBudget / (candidate_limit x
+// max_hops) = 4096 / 8 = 512. Below it every explorable landing keeps its own
+// chain, so nothing is reclaimed and no landing waits for an exploration
+// slot; rotation only starts once the pool is larger than this. Deps can
+// lower it (the rotation regression tests run at 64).
+const NodeAccessMaxLandings = NodeChainOutboundBudget / (nodeAccessManagedCandidateLimit * nodeAccessManagedMaxHops)
 
 // NodeAccessDemandTTL is how long a managed chain of a landing that this
 // process once observed as demanded survives after the demand disappeared.
@@ -169,6 +173,9 @@ type NodeAccessService struct {
 	engine      EngineRuntime
 	nodeFlights *nodeChainProbeCoordinator
 	budget      *nodeChainBudgetGate
+	// maxLandings bounds the managed chains this service keeps. Zero means
+	// NodeAccessMaxLandings; read it through landingCap.
+	maxLandings int
 
 	reconcileMu sync.Mutex
 
@@ -210,7 +217,7 @@ type NodeAccessService struct {
 	}
 }
 
-func newNodeAccessService(clock Clock, store Store, bus EventBus, catalog *CatalogService, engine EngineRuntime, flights *nodeChainProbeCoordinator, budget *nodeChainBudgetGate) *NodeAccessService {
+func newNodeAccessService(clock Clock, store Store, bus EventBus, catalog *CatalogService, engine EngineRuntime, flights *nodeChainProbeCoordinator, budget *nodeChainBudgetGate, maxLandings int) *NodeAccessService {
 	return &NodeAccessService{
 		clock:        clock,
 		store:        store,
@@ -219,6 +226,7 @@ func newNodeAccessService(clock Clock, store Store, bus EventBus, catalog *Catal
 		engine:       engine,
 		nodeFlights:  flights,
 		budget:       budget,
+		maxLandings:  maxLandings,
 		observed:     map[domain.NodeKey]time.Time{},
 		explore:      map[domain.NodeKey]nodeAccessExploreRecord{},
 		rotationSeen: map[domain.NodeKey]bool{},
@@ -230,6 +238,14 @@ func newNodeAccessService(clock Clock, store Store, bus EventBus, catalog *Catal
 		pending:      map[nodeAccessPair]nodeAccessPendingRecord{},
 		inflight:     map[domain.NodeKey]int{},
 	}
+}
+
+// landingCap is the effective bound on managed chains for this service.
+func (s *NodeAccessService) landingCap() int {
+	if s == nil || s.maxLandings <= 0 {
+		return NodeAccessMaxLandings
+	}
+	return s.maxLandings
 }
 
 // MaybeReconcile runs Reconcile at most once per nodeAccessReconcileInterval.
@@ -668,7 +684,7 @@ func (s *NodeAccessService) logReconcile(ctx context.Context, result NodeAccessS
 		"eligible":        result.Eligible,
 		"queued":          result.Queued,
 		"managed":         result.Managed,
-		"max_landings":    NodeAccessMaxLandings,
+		"max_landings":    s.landingCap(),
 		"outbound_budget": NodeChainOutboundBudget,
 	}
 	s.logNodeAccess(ctx, level, "node access managed chains reconciled", attrs)
@@ -807,7 +823,7 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 			case keySetHas(snap.Capped, key):
 				out.ReasonCode = NodeAccessReasonCapExceeded
 				out.WaitingReason = NodeAccessWaitCapacity
-				out.WaitingDetail = fmt.Sprintf("受管落地上限 %d 已满，另有 %d 个落地排队等待探索名额", NodeAccessMaxLandings, out.QueuedCount)
+				out.WaitingDetail = fmt.Sprintf("受管落地上限 %d 已满，另有 %d 个落地排队等待探索名额", s.landingCap(), out.QueuedCount)
 			case keySetHas(snap.OverBudget, key):
 				out.ReasonCode = NodeAccessReasonBudgetExhausted
 				out.WaitingReason = NodeAccessWaitBudget
@@ -1187,7 +1203,7 @@ func nodeAccessDetail(reason, state string, chosen *domain.ChainCandidate) strin
 		}
 		return "该节点尚未被普通端口或指定端口使用，保持直连"
 	case NodeAccessReasonCapExceeded:
-		return fmt.Sprintf("受管自动优化链数量已达上限 %d，该落地暂保持直连", NodeAccessMaxLandings)
+		return "受管自动优化链数量已达上限，该落地暂保持直连"
 	case NodeAccessReasonBudgetExhausted:
 		return "中转出站预算不足，该落地暂保持直连"
 	case NodeAccessReasonNoCandidates:

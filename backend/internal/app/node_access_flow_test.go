@@ -246,11 +246,11 @@ func TestNodeAccessReconcileRuntimeDemandPriorityAndCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
-	if res.Demanded != total || res.Managed != NodeAccessMaxLandings {
-		t.Fatalf("result = %+v, want demanded=%d managed=%d", res, total, NodeAccessMaxLandings)
+	if res.Demanded != total || res.Managed != testNodeAccessMaxLandings {
+		t.Fatalf("result = %+v, want demanded=%d managed=%d", res, total, testNodeAccessMaxLandings)
 	}
-	if len(res.Created) != NodeAccessMaxLandings || len(res.Capped) != total-NodeAccessMaxLandings {
-		t.Fatalf("created=%d capped=%d, want %d/%d", len(res.Created), len(res.Capped), NodeAccessMaxLandings, total-NodeAccessMaxLandings)
+	if len(res.Created) != testNodeAccessMaxLandings || len(res.Capped) != total-testNodeAccessMaxLandings {
+		t.Fatalf("created=%d capped=%d, want %d/%d", len(res.Created), len(res.Capped), testNodeAccessMaxLandings, total-testNodeAccessMaxLandings)
 	}
 	if res.Created[0] != "nk_000" {
 		t.Fatalf("first created = %s, want pinned nk_000", res.Created[0])
@@ -696,7 +696,7 @@ func TestNodeAccessReconcileRestartGraceAndLRU(t *testing.T) {
 		store.health[key] = domain.Health{State: domain.HealthHealthy, LatencyMS: &lat}
 	}
 	// 64 managed chains from a previous process, no candidates, no demand.
-	for i := 0; i < NodeAccessMaxLandings; i++ {
+	for i := 0; i < testNodeAccessMaxLandings; i++ {
 		if _, err := store.CreateChain(ctx, nodeAccessManagedChain(domain.NodeKey(fmt.Sprintf("nk_%03d", i)))); err != nil {
 			t.Fatal(err)
 		}
@@ -708,7 +708,7 @@ func TestNodeAccessReconcileRestartGraceAndLRU(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
-	if res.Managed != NodeAccessMaxLandings || len(res.Removed) != 0 {
+	if res.Managed != testNodeAccessMaxLandings || len(res.Removed) != 0 {
 		t.Fatalf("startup reconcile = %+v, want 64 managed and no removals", res)
 	}
 	if len(res.Capped) != 2 || res.Capped[0] != "nk_064" || res.Capped[1] != "nk_065" {
@@ -721,7 +721,7 @@ func TestNodeAccessReconcileRestartGraceAndLRU(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Created) != 0 || len(res.Removed) != 0 || res.Managed != NodeAccessMaxLandings {
+	if len(res.Created) != 0 || len(res.Removed) != 0 || res.Managed != testNodeAccessMaxLandings {
 		t.Fatalf("reconcile inside dwell = %+v, want no churn while the batch is measured", res)
 	}
 
@@ -747,8 +747,8 @@ func TestNodeAccessReconcileRestartGraceAndLRU(t *testing.T) {
 	if len(res.Removed) != 2 || !removed["nk_062"] || !removed["nk_063"] {
 		t.Fatalf("removed after dwell = %v, want rotating nk_062/nk_063", res.Removed)
 	}
-	if res.Managed != NodeAccessMaxLandings {
-		t.Fatalf("managed = %d, want cap %d", res.Managed, NodeAccessMaxLandings)
+	if res.Managed != testNodeAccessMaxLandings {
+		t.Fatalf("managed = %d, want cap %d", res.Managed, testNodeAccessMaxLandings)
 	}
 	// Reclaimed landings wait in no-benefit backoff (view shows backoff and a
 	// capacity wait) instead of holding a slot forever.
@@ -784,8 +784,8 @@ func TestNodeAccessReconcileRestartGraceAndLRU(t *testing.T) {
 	if len(res.Removed) != 1 || !removed["nk_064"] {
 		t.Fatalf("removed after backoff = %v, want nk_064 rotated out", res.Removed)
 	}
-	if res.Managed != NodeAccessMaxLandings {
-		t.Fatalf("managed after backoff = %d, want cap %d", res.Managed, NodeAccessMaxLandings)
+	if res.Managed != testNodeAccessMaxLandings {
+		t.Fatalf("managed after backoff = %d, want cap %d", res.Managed, testNodeAccessMaxLandings)
 	}
 }
 
@@ -831,7 +831,7 @@ func TestNodeAccessReconcilePublishFailureRetries(t *testing.T) {
 	base.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}}}
 	fault := &nodeAccessPublishFaultStore{memStore: base}
 	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
-	a, err := New(Deps{Clock: clock, Store: fault, Prober: newNodeFakeProber(), Engine: &fakeEngine{}})
+	a, err := New(Deps{Clock: clock, Store: fault, Prober: newNodeFakeProber(), Engine: &fakeEngine{}, NodeAccessMaxLandings: testNodeAccessMaxLandings})
 	if err != nil {
 		t.Fatal(err)
 	}

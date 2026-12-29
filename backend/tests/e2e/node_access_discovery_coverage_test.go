@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/guicaiyue/proxy-pool/backend/internal/app"
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
@@ -25,10 +26,12 @@ func TestNodeAccessLocal300Coverage(t *testing.T) {
 
 // nodeAccessRunLocal300Coverage is the formal regression for the first-review
 // 300-landing coverage gap. With 300 real local SOCKS landings, no port,
-// binding or traffic demand, and 300ms direct health, six 15-minute rounds
+// binding or traffic demand, and 300ms direct health, five 15-minute rounds
 // must cover every landing through managed chains, measure every transit path,
 // and publish engine generations. The old optimization-only retention stopped
-// after the first 64 landings.
+// after the first 64 landings. The test lowers the managed-landing cap to 64
+// so the rotation path stays covered: the production default is what the
+// outbound budget holds (512), which fits all 300 landings in one pass.
 func nodeAccessRunLocal300Coverage(t *testing.T, fresh bool) {
 	var echoHits, latencyHits atomic.Int64
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -63,7 +66,7 @@ func nodeAccessRunLocal300Coverage(t *testing.T, fresh bool) {
 	// Start the manual clock slightly ahead of the wall clock so health seeded
 	// with time.Now is already in the past and counts as fresh.
 	clock := newManualClock(time.Now().UTC().Add(time.Minute))
-	stack := newNodeAccessStack(t, clock, nil)
+	stack := newNodeAccessStack(t, clock, nil, func(deps *app.Deps) { deps.NodeAccessMaxLandings = 64 })
 	e := stack.env
 	ctx := context.Background()
 

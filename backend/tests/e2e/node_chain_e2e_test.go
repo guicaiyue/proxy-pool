@@ -204,6 +204,63 @@ func e2eAdvanceToNodeChainDue(clock *manualClock, chainID int64, interval, tick 
 	panic("e2e: no due node-chain slot found")
 }
 
+// e2eTickTierRoundsUntilProbed drives the manual clock one T2 tick at a time
+// and runs one tier round on every tick — the scheduler job loop's real shape.
+// It stops on the first tick that probed chainID and returns the per-chain
+// probe calls made on that tick (chainID first, then watch). Running every tick
+// matters because a tick that never ran leaves a chain due: the next tick
+// catches it up instead of waiting another interval.
+func e2eTickTierRoundsUntilProbed(t *testing.T, clock *manualClock, stack *e2eStack, counting *blockingCountingProber, chainID int64, watch ...int64) map[int64]int {
+	t.Helper()
+	ctx := context.Background()
+	interval := domain.NodeChainTierInterval(domain.NodeTierT2)
+	tick := domain.NodeChainTierTick(domain.NodeTierT2)
+	ids := append([]int64{chainID}, watch...)
+	// A chain with no schedule anchor yet (first probe after a restart or a
+	// baseline health seed) is due on its slot only once a full interval has
+	// elapsed, which can be the second slot within two intervals.
+	for i := 0; i < 2*int(interval/tick)+4; i++ {
+		clock.Advance(tick)
+		before := make(map[int64]int, len(ids))
+		for _, id := range ids {
+			before[id] = counting.chainCalls(id)
+		}
+		if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT2); err != nil {
+			t.Fatalf("tier round tick %d: %v", i, err)
+		}
+		delta := make(map[int64]int, len(ids))
+		for _, id := range ids {
+			delta[id] = counting.chainCalls(id) - before[id]
+		}
+		if delta[chainID] > 0 {
+			return delta
+		}
+	}
+	t.Fatalf("chain %d was not probed within one interval", chainID)
+	return nil
+}
+
+// e2eAdvanceTicksToSlot advances the manual clock one T2 tick at a time and
+// runs one tier round on every tick that is not chainID's own slot, then stops
+// on chainID's slot tick without running a round there. The caller can start a
+// manual probe on that tick and hand the tier round a chain that is due.
+func e2eAdvanceTicksToSlot(t *testing.T, clock *manualClock, stack *e2eStack, chainID int64) {
+	t.Helper()
+	ctx := context.Background()
+	interval := domain.NodeChainTierInterval(domain.NodeTierT2)
+	tick := domain.NodeChainTierTick(domain.NodeTierT2)
+	for i := 0; i < 2*int(interval/tick)+4; i++ {
+		clock.Advance(tick)
+		if domain.NodeChainProbeSlotMatches(chainID, interval, tick, clock.Now()) {
+			return
+		}
+		if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT2); err != nil {
+			t.Fatalf("tier round tick %d: %v", i, err)
+		}
+	}
+	t.Fatalf("no due slot found for chain %d", chainID)
+}
+
 // countingProber wraps a real prober and counts candidate probe calls per
 // chain tag prefix so tests can assert which chains a tier job touched.
 type countingProber struct {
@@ -1092,17 +1149,16 @@ func TestNodeChainTierDueSelectiveAndEvents(t *testing.T) {
 	}
 	engineHash := mustString(t, engineNow["hash"], "engine.hash")
 
-	// Due round for chain A only: budget 2 probes out of 4 candidates.
+	// Due round for chain A only: budget 2 probes out of 4 candidates. Drive
+	// every tick with a round, as the scheduler job loop does, so no slot tick
+	// is skipped and no chain is left due from an unrun tick.
 	counting.reset()
-	e2eAdvanceToNodeChainDue(clock, chainA, t2Interval, t2Tick, baseline)
-	if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT2); err != nil {
-		t.Fatalf("tier round 1: %v", err)
+	delta := e2eTickTierRoundsUntilProbed(t, clock, stack, counting, chainA, chainB)
+	if delta[chainA] != 2 {
+		t.Fatalf("chain A tier calls = %d, want 2 (budget 2 of 4 candidates)", delta[chainA])
 	}
-	if got := counting.chainCalls(chainA); got != 2 {
-		t.Fatalf("chain A tier calls = %d, want 2 (budget 2 of 4 candidates)", got)
-	}
-	if got := counting.chainCalls(chainB); got != 0 {
-		t.Fatalf("chain B probed at chain A's slot: %d", got)
+	if delta[chainB] != 0 {
+		t.Fatalf("chain B probed at chain A's slot: %d", delta[chainB])
 	}
 	// The first probe round evaluates selection immediately and emits the
 	// initial chain.node_switched event (not delayed to a later round).
@@ -1115,7 +1171,6 @@ func TestNodeChainTierDueSelectiveAndEvents(t *testing.T) {
 			t.Fatalf("chain A switch event new_hops = %v, want landing %s", hops, keyL1)
 		}
 	}
-	tA := clock.Now()
 	// Same clock tick again: not due -> no new dials.
 	if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT2); err != nil {
 		t.Fatalf("tier not-due round: %v", err)
@@ -1124,32 +1179,24 @@ func TestNodeChainTierDueSelectiveAndEvents(t *testing.T) {
 		t.Fatalf("not-due round dialed chain A: %d", got)
 	}
 	// Advance past the semantic interval to chain A's next slot: probes again.
-	e2eAdvanceToNodeChainDue(clock, chainA, t2Interval, t2Tick, tA)
-	if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT2); err != nil {
-		t.Fatalf("tier round 2: %v", err)
+	delta = e2eTickTierRoundsUntilProbed(t, clock, stack, counting, chainA, chainB)
+	if delta[chainA] != 2 || counting.chainCalls(chainA) != 4 {
+		t.Fatalf("chain A second due round calls = %d (total %d), want 2/4", delta[chainA], counting.chainCalls(chainA))
 	}
-	if got := counting.chainCalls(chainA); got != 4 {
-		t.Fatalf("chain A second due round calls = %d, want 4", got)
+	if delta[chainB] != 0 {
+		t.Fatalf("chain B probed at chain A's second slot: %d", delta[chainB])
 	}
-	if got := counting.chainCalls(chainB); got != 0 {
-		t.Fatalf("chain B probed at chain A's second slot: %d", got)
-	}
-	tA = clock.Now()
 	// Chain B's slot probes only chain B.
-	e2eAdvanceToNodeChainDue(clock, chainB, t2Interval, t2Tick, time.Time{})
-	if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT2); err != nil {
-		t.Fatalf("tier round chain B: %v", err)
+	delta = e2eTickTierRoundsUntilProbed(t, clock, stack, counting, chainB, chainA)
+	if delta[chainB] != 2 {
+		t.Fatalf("chain B due round calls = %d, want 2", delta[chainB])
 	}
-	if got := counting.chainCalls(chainB); got != 2 {
-		t.Fatalf("chain B due round calls = %d, want 2", got)
+	if delta[chainA] != 0 {
+		t.Fatalf("chain A probed at chain B's slot: %d", delta[chainA])
 	}
 	eventsB := len(chainSwitchEvents(t, e, chainB))
 	if eventsB == 0 {
 		t.Fatal("chain B initial switch event was not emitted with the probe round")
-	}
-	tB := clock.Now()
-	if got := counting.chainCalls(chainA); got != 4 {
-		t.Fatalf("chain A probed at chain B's slot: %d", got)
 	}
 	// Candidate health updates never rebuild the engine or change slots/paths.
 	if eng := e.doOK(http.MethodGet, "/api/v1/engine", nil, nil, http.StatusOK); mustString(t, eng["hash"], "engine.hash") != engineHash {
@@ -1180,14 +1227,13 @@ func TestNodeChainTierDueSelectiveAndEvents(t *testing.T) {
 		t.Fatalf("landing L1 state after one failure = %q, want degraded", state)
 	}
 	before := counting.chainCalls(chainA)
-	e2eAdvanceToNodeChainDue(clock, chainA, t2Interval, t2Tick, tA)
-	if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT2); err != nil {
-		t.Fatalf("tier round degraded landing: %v", err)
+	delta = e2eTickTierRoundsUntilProbed(t, clock, stack, counting, chainA, chainB)
+	if delta[chainA] != 2 || counting.chainCalls(chainA) != before+2 {
+		t.Fatalf("degraded landing chain A calls = %d (total %d), want +2 budget from %d", delta[chainA], counting.chainCalls(chainA), before)
 	}
-	if got := counting.chainCalls(chainA); got != before+2 {
-		t.Fatalf("degraded landing chain A calls = %d, want %d (+2 budget)", got, before+2)
-	}
-	// Down landing skips the whole round without candidate writes.
+	// A managed chain keeps exploring transit when the landing's direct probe
+	// goes down. A non-due tick dials nothing and writes no candidate health;
+	// the chain's next slot still probes and records the failed samples.
 	e.probeNode(keyL1, "e2e-sel-l1-fail-2")
 	e.probeNode(keyL1, "e2e-sel-l1-fail-3")
 	if state := nodeHealthState(t, e, keyL1); state != "down" {
@@ -1198,24 +1244,33 @@ func TestNodeChainTierDueSelectiveAndEvents(t *testing.T) {
 	for _, c := range e.listCandidates(chainA) {
 		samplesBefore[mustString(t, c["path_key"], "path_key")] = mustNumber(t, mustMap(t, c["health"], "health")["sample_count"], "sample_count")
 	}
-	clock.Advance(t2Interval + t2Tick)
+	clock.Advance(t2Tick)
 	if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT2); err != nil {
-		t.Fatalf("tier round down landing: %v", err)
+		t.Fatalf("tier non-due round on down landing: %v", err)
 	}
 	if got := counting.chainCalls(chainA); got != before {
-		t.Fatalf("down landing chain A calls = %d, want unchanged %d", got, before)
+		t.Fatalf("non-due tick dialed down-landing chain A: %d, want unchanged %d", got, before)
 	}
+	delta = e2eTickTierRoundsUntilProbed(t, clock, stack, counting, chainA, chainB)
+	if delta[chainA] != 2 {
+		t.Fatalf("down landing chain A calls = %d, want 2 (managed chain keeps exploring transit)", delta[chainA])
+	}
+	samplesChanged := false
 	for _, c := range e.listCandidates(chainA) {
 		pathKey := mustString(t, c["path_key"], "path_key")
 		if got := mustNumber(t, mustMap(t, c["health"], "health")["sample_count"], "sample_count"); got != samplesBefore[pathKey] {
-			t.Fatalf("down landing changed candidate %s sample_count: %v -> %v", pathKey, samplesBefore[pathKey], got)
+			samplesChanged = true
 		}
+	}
+	if !samplesChanged {
+		t.Fatal("down landing probe wrote no candidate samples")
 	}
 
 	// Deterministic manual/tier overlap: the tier round must skip the
 	// in-flight chain without waiting or dialing; only the manual leader's
-	// budget is dialed.
-	e2eAdvanceToNodeChainDue(clock, chainB, t2Interval, t2Tick, tB)
+	// budget is dialed. Advance to chain B's slot tick without running a round
+	// there, so the overlap starts with chain B due.
+	e2eAdvanceTicksToSlot(t, clock, stack, chainB)
 	started, release := counting.startGate(chainB)
 	manualDone := make(chan error, 1)
 	go func() {

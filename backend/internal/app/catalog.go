@@ -397,7 +397,7 @@ func (c *CatalogService) Refresh(ctx context.Context) error {
 	// catalog/node changes are never masked by a stale 5s result. A slow
 	// candidate refresh triggered by a probe leader exempts its own flight via
 	// the coordinator generation.
-	c.nodeFlights.forgetAll()
+	c.nodeFlights.forgetAll(c.clock.Now())
 	if c.engine == nil {
 		return nil
 	}

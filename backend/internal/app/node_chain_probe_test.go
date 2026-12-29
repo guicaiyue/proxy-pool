@@ -52,13 +52,20 @@ func (p *nodeFakeProber) snapshotCalls() []ProbeTarget {
 	return append([]ProbeTarget(nil), p.calls...)
 }
 
+// testNodeAccessMaxLandings is the managed-chain cap the rotation regression
+// fixtures run under. Production keeps one chain per landing up to what the
+// outbound budget holds (NodeAccessMaxLandings); these fixtures seed 65-300
+// landings, so they lower the cap to keep exercising capacity pressure,
+// rotation, donors and pre-delete revalidation.
+const testNodeAccessMaxLandings = 64
+
 func newNodeProbeApp(t *testing.T, store *memStore, prober Prober, engine EngineRuntime) (*App, *fixedClock) {
 	t.Helper()
 	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
 	if engine == nil {
 		engine = &fakeEngine{}
 	}
-	a, err := New(Deps{Clock: clock, Store: store, Prober: prober, Engine: engine})
+	a, err := New(Deps{Clock: clock, Store: store, Prober: prober, Engine: engine, NodeAccessMaxLandings: testNodeAccessMaxLandings})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -815,6 +815,7 @@ func (s *NodeAccessService) Reconcile(ctx context.Context) (NodeAccessSyncResult
 		return result, err
 	}
 	snap.Budget = NodeChainOutboundBudget
+	snap.MaxLandings = s.landingCap()
 	result.Eligible = len(snap.Order)
 
 	s.mu.Lock()
@@ -974,7 +975,7 @@ func (s *NodeAccessService) Reconcile(ctx context.Context) (NodeAccessSyncResult
 			})
 			continue
 		}
-		if actualManagedCount >= NodeAccessMaxLandings {
+		if actualManagedCount >= s.landingCap() {
 			result.Capped = append(result.Capped, landing)
 			continue
 		}

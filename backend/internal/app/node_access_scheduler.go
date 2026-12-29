@@ -242,7 +242,17 @@ type nodeAccessSnapshot struct {
 	Chains           []domain.Chain
 	ManagedByLanding map[domain.NodeKey]domain.Chain
 	Budget           int
-	Progress         nodeAccessProgress
+	// MaxLandings is the managed-chain count bound of this pass. Zero means
+	// NodeAccessMaxLandings.
+	MaxLandings int
+	Progress    nodeAccessProgress
+}
+
+func (s *nodeAccessSnapshot) landingCap() int {
+	if s == nil || s.MaxLandings <= 0 {
+		return NodeAccessMaxLandings
+	}
+	return s.MaxLandings
 }
 
 type nodeAccessReason int
@@ -582,8 +592,8 @@ func nodeAccessPlanStates(snap *nodeAccessSnapshot) (map[domain.NodeKey]*nodeAcc
 	return states, structural, primaryByLanding
 }
 
-func nodeAccessWaitFor(managedCount, used, budget, cost int) nodeAccessWaitReason {
-	if managedCount >= NodeAccessMaxLandings {
+func nodeAccessWaitFor(managedCount, maxLandings, used, budget, cost int) nodeAccessWaitReason {
+	if managedCount >= maxLandings {
 		return nodeAccessWaitCapacity
 	}
 	if used+cost > budget {
@@ -604,6 +614,7 @@ func planNodeAccessAllocation(snap *nodeAccessSnapshot, progress nodeAccessProgr
 		return alloc
 	}
 	now := snap.Now
+	maxLandings := snap.landingCap()
 	states, structural, _ := nodeAccessPlanStates(snap)
 
 	// Delete every structural chain, every extra managed chain for a landing,
@@ -625,7 +636,7 @@ func planNodeAccessAllocation(snap *nodeAccessSnapshot, progress nodeAccessProgr
 	managedCount := 0
 	used := 0
 	fits := func(cost int) bool {
-		return managedCount < NodeAccessMaxLandings && used+cost <= snap.Budget
+		return managedCount < maxLandings && used+cost <= snap.Budget
 	}
 	admit := func(cost int) {
 		managedCount++
@@ -655,12 +666,12 @@ func planNodeAccessAllocation(snap *nodeAccessSnapshot, progress nodeAccessProgr
 		if _, ok := alloc.Waiting[st.landing.Key]; ok {
 			return
 		}
-		reason := nodeAccessWaitFor(managedCount, used, snap.Budget, st.cost)
+		reason := nodeAccessWaitFor(managedCount, maxLandings, used, snap.Budget, st.cost)
 		if reason == nodeAccessWaitNone {
 			// The landing did not fit for another planner reason (for example a
 			// protected slot is kept); report the most useful capacity reason
 			// instead of silently dropping it.
-			if managedCount >= NodeAccessMaxLandings {
+			if managedCount >= maxLandings {
 				reason = nodeAccessWaitCapacity
 			} else {
 				reason = nodeAccessWaitBudget
@@ -930,7 +941,7 @@ func planNodeAccessAllocation(snap *nodeAccessSnapshot, progress nodeAccessProgr
 				releasableCost += st2.cost
 			}
 		}
-		if managedCount-releasableCount+1 > NodeAccessMaxLandings || used-releasableCost+st.cost > snap.Budget {
+		if managedCount-releasableCount+1 > maxLandings || used-releasableCost+st.cost > snap.Budget {
 			return false
 		}
 		for !fits(st.cost) {

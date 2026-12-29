@@ -108,8 +108,8 @@ func TestNodeAccessMixedPriorityRotationCoversAllLandings(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if res.Managed > NodeAccessMaxLandings {
-						t.Fatalf("window %d round %d managed=%d exceeds cap %d", window, round+1, res.Managed, NodeAccessMaxLandings)
+					if res.Managed > testNodeAccessMaxLandings {
+						t.Fatalf("window %d round %d managed=%d exceeds cap %d", window, round+1, res.Managed, testNodeAccessMaxLandings)
 					}
 					for _, c := range st.chains {
 						if c.Managed {
@@ -238,7 +238,7 @@ func TestNodeAccessMeasureExistingAtCapKeepsAll(t *testing.T) {
 		t.Run(string(key), func(t *testing.T) {
 			st, _, a, _ := mixedPriorityDiscoveryFixture(t, 64, 64)
 			first, err := a.NodeAccess.Reconcile(ctx)
-			if err != nil || first.Managed != NodeAccessMaxLandings {
+			if err != nil || first.Managed != testNodeAccessMaxLandings {
 				t.Fatalf("initial managed=%d err=%v", first.Managed, err)
 			}
 			for click := 0; click < 2; click++ {
@@ -257,8 +257,8 @@ func TestNodeAccessMeasureExistingAtCapKeepsAll(t *testing.T) {
 						found = true
 					}
 				}
-				if managed != NodeAccessMaxLandings || !found {
-					t.Fatalf("click %d managed=%d found=%v, want all %d chains including %s", click, managed, found, NodeAccessMaxLandings, key)
+				if managed != testNodeAccessMaxLandings || !found {
+					t.Fatalf("click %d managed=%d found=%v, want all %d chains including %s", click, managed, found, testNodeAccessMaxLandings, key)
 				}
 				if !result.Managed || !result.Probed {
 					t.Fatalf("click %d result managed=%v probed=%v waiting=%s", click, result.Managed, result.Probed, result.WaitingReason)
@@ -308,8 +308,8 @@ func TestNodeAccessServiceRetestRespectsMeasurementDwell(t *testing.T) {
 					t.Fatal(err)
 				}
 				if tick == 0 {
-					if res.Managed != NodeAccessMaxLandings {
-						t.Fatalf("initial managed = %d, want cap %d", res.Managed, NodeAccessMaxLandings)
+					if res.Managed != testNodeAccessMaxLandings {
+						t.Fatalf("initial managed = %d, want cap %d", res.Managed, testNodeAccessMaxLandings)
 					}
 				} else if len(res.Created) != 0 || len(res.Removed) != 0 {
 					t.Fatalf("tick %d replaced chains during initial dwell: created=%v removed=%v", tick, res.Created, res.Removed)
@@ -389,8 +389,8 @@ func TestNodeAccessMultiPortRetentionUsesPerPortAdmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.Managed != NodeAccessMaxLandings {
-		t.Fatalf("initial managed = %d, want cap %d", first.Managed, NodeAccessMaxLandings)
+	if first.Managed != testNodeAccessMaxLandings {
+		t.Fatalf("initial managed = %d, want cap %d", first.Managed, testNodeAccessMaxLandings)
 	}
 	clock.now = clock.now.Add(16 * time.Minute)
 	// A fresh explicit failure for the CA landing's required service: the
@@ -525,7 +525,7 @@ func TestNodeAccessFairRotationKeepsPinnedTrafficAndUsesFreedSlot(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.Managed != NodeAccessMaxLandings {
+	if first.Managed != testNodeAccessMaxLandings {
 		t.Fatalf("initial managed = %d, want cap", first.Managed)
 	}
 	if !nodeAccessKeySetEqual(first.Capped, "nk_062", "nk_063") {
@@ -857,8 +857,8 @@ func TestNodeAccessNoPortRotationCoversAllLandings(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res.Managed > NodeAccessMaxLandings {
-			t.Fatalf("round %d managed=%d exceeds cap %d", round+1, res.Managed, NodeAccessMaxLandings)
+		if res.Managed > testNodeAccessMaxLandings {
+			t.Fatalf("round %d managed=%d exceeds cap %d", round+1, res.Managed, testNodeAccessMaxLandings)
 		}
 		if len(res.Created) == 0 {
 			t.Fatalf("round %d created no chain although landings remain", round+1)
@@ -1573,7 +1573,7 @@ func TestNodeAccessProbeOutcomeJoinedZeroSampleIsNotReused(t *testing.T) {
 	chain := nodeProbeTestChain(t, store, 1, 2, 2)
 	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
 	prober := &joinedZeroSampleProber{started: make(chan struct{}), release: make(chan struct{})}
-	a, err := New(Deps{Clock: clock, Store: store, Prober: prober})
+	a, err := New(Deps{Clock: clock, Store: store, Prober: prober, NodeAccessMaxLandings: testNodeAccessMaxLandings})
 	if err != nil {
 		t.Fatal(err)
 	}

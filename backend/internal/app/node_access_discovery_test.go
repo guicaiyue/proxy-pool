@@ -93,8 +93,8 @@ func TestNodeAccessCapRotationKeepsPinnedBinding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first Reconcile: %v", err)
 	}
-	if first.Managed != NodeAccessMaxLandings || len(first.Created) != NodeAccessMaxLandings {
-		t.Fatalf("first reconcile = %+v, want %d managed", first, NodeAccessMaxLandings)
+	if first.Managed != testNodeAccessMaxLandings || len(first.Created) != testNodeAccessMaxLandings {
+		t.Fatalf("first reconcile = %+v, want %d managed", first, testNodeAccessMaxLandings)
 	}
 	if first.Created[0] != "nk_000" {
 		t.Fatalf("first created = %s, want pinned nk_000", first.Created[0])
@@ -125,8 +125,8 @@ func TestNodeAccessCapRotationKeepsPinnedBinding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second Reconcile: %v", err)
 	}
-	if second.Eligible != total || second.Managed != NodeAccessMaxLandings {
-		t.Fatalf("second reconcile = %+v, want eligible=%d managed=%d", second, total, NodeAccessMaxLandings)
+	if second.Eligible != total || second.Managed != testNodeAccessMaxLandings {
+		t.Fatalf("second reconcile = %+v, want eligible=%d managed=%d", second, total, testNodeAccessMaxLandings)
 	}
 	if !nodeAccessKeySetEqual(second.Created, "nk_064", "nk_065") {
 		t.Fatalf("second created = %v, want previously capped traffic landings nk_064/nk_065", second.Created)
@@ -382,8 +382,8 @@ func TestNodeAccessMeasureNowAndWake(t *testing.T) {
 				managed++
 			}
 		}
-		if managed != NodeAccessMaxLandings {
-			t.Fatalf("managed chains after boost = %d, want cap %d", managed, NodeAccessMaxLandings)
+		if managed != testNodeAccessMaxLandings {
+			t.Fatalf("managed chains after boost = %d, want cap %d", managed, testNodeAccessMaxLandings)
 		}
 	})
 }
@@ -414,7 +414,7 @@ func TestNodeAccessPinnedAndBoostPreemptDwell(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seed reconcile: %v", err)
 		}
-		if first.Managed != NodeAccessMaxLandings || len(first.Capped) != 2 {
+		if first.Managed != testNodeAccessMaxLandings || len(first.Capped) != 2 {
 			t.Fatalf("seed reconcile = %+v, want full cap with 2 waiting", first)
 		}
 		return store, engine, a, clock
@@ -431,7 +431,7 @@ func TestNodeAccessPinnedAndBoostPreemptDwell(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Reconcile: %v", err)
 		}
-		if len(res.Created) != 1 || res.Created[0] != "nk_065" || res.Managed != NodeAccessMaxLandings {
+		if len(res.Created) != 1 || res.Created[0] != "nk_065" || res.Managed != testNodeAccessMaxLandings {
 			t.Fatalf("pinned reconcile = %+v, want nk_065 created and cap kept", res)
 		}
 		if len(res.Removed) != 1 || res.Removed[0] != "nk_063" {
@@ -464,8 +464,8 @@ func TestNodeAccessPinnedAndBoostPreemptDwell(t *testing.T) {
 				}
 			}
 		}
-		if managed != NodeAccessMaxLandings || !found {
-			t.Fatalf("managed after measure = %d found=%v, want cap %d including nk_065", managed, found, NodeAccessMaxLandings)
+		if managed != testNodeAccessMaxLandings || !found {
+			t.Fatalf("managed after measure = %d found=%v, want cap %d including nk_065", managed, found, testNodeAccessMaxLandings)
 		}
 	})
 }
@@ -638,7 +638,7 @@ func TestPushNodeChainPathHealthManagedPublishesMeasuredEvent(t *testing.T) {
 	}}
 	bus := &captureBus{}
 	clock := &fixedClock{now: time.Date(2026, 12, 19, 3, 0, 0, 0, time.UTC)}
-	a, err := New(Deps{Clock: clock, Store: store, Engine: engine, Bus: bus})
+	a, err := New(Deps{Clock: clock, Store: store, Engine: engine, Bus: bus, NodeAccessMaxLandings: testNodeAccessMaxLandings})
 	if err != nil {
 		t.Fatal(err)
 	}

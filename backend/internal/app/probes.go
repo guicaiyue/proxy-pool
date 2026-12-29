@@ -511,7 +511,7 @@ func (s *ProbeService) ProbeNode(ctx context.Context, key domain.NodeKey) (domai
 	}
 	// Node health changes invalidate reusable node-chain probe results once
 	// per single-node probe (the sweep invalidates once after its whole loop).
-	s.nodeFlights.forgetAll()
+	s.nodeFlights.forgetAll(s.clock.Now())
 	if s.catalog != nil {
 		_ = s.catalog.PushHealth(ctx)
 		// A fresh exit profile must reach routing without waiting for the next
@@ -933,7 +933,7 @@ func (s *ProbeService) Sweep(ctx context.Context, keys ...domain.NodeKey) (resul
 	advance(phaseHealth)
 	// Invalidate reusable node-chain probe results once after the whole sweep
 	// instead of once per node.
-	s.nodeFlights.forgetAll()
+	s.nodeFlights.forgetAll(s.clock.Now())
 	result.Applied = true
 	result.FinishedAt = s.clock.Now()
 	if s.catalog != nil {

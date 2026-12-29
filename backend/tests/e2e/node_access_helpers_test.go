@@ -36,7 +36,10 @@ import (
 //     path dwell/cooldown/selection state advance with the probe clock;
 //   - the entry listener manager is wired as the ConnectionRegistry, so
 //     GET /api/v1/connections exposes the routes of real forwarded traffic.
-func newNodeAccessStack(t *testing.T, clock app.Clock, wrap func(*probe.Prober) app.Prober) *e2eStack {
+//
+// opts may adjust the app dependencies before wiring (for example to lower
+// the managed-landing cap so a 300-landing fixture exercises rotation).
+func newNodeAccessStack(t *testing.T, clock app.Clock, wrap func(*probe.Prober) app.Prober, opts ...func(*app.Deps)) *e2eStack {
 	t.Helper()
 	dataDir := t.TempDir()
 	st, err := store.Open(dataDir)
@@ -67,6 +70,9 @@ func newNodeAccessStack(t *testing.T, clock app.Clock, wrap func(*probe.Prober) 
 		Connections: entryMgr,
 		Prober:      prober,
 		Bus:         bus,
+	}
+	for _, opt := range opts {
+		opt(&deps)
 	}
 	a, err := app.New(deps)
 	if err != nil {

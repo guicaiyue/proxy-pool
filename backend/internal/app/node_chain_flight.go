@@ -12,6 +12,12 @@ import (
 // not change the Operation result contract.
 const nodeChainProbeReuseWindow = 5 * time.Second
 
+// nodeChainFlightStateRetention bounds how long an idle chain's schedule
+// anchor is kept across invalidations. A chain that has not been probed for
+// this long (a removed chain, or one that never ran) drops its state and
+// falls back to the persisted chain health for its next due time.
+const nodeChainFlightStateRetention = time.Hour
+
 type nodeChainProbeMode int
 
 const (
@@ -169,7 +175,19 @@ func (c *nodeChainProbeCoordinator) complete(chainID int64, call *nodeChainFligh
 			st.inFlight = nil
 		}
 		if st.discardLast {
-			delete(c.byChain, chainID)
+			// The in-flight result was invalidated: never cache it, but keep
+			// the schedule anchor of the round that actually ran so the next
+			// due check stays anchored to this probe start.
+			st.discardLast = false
+			st.last = nil
+			if advanced {
+				st.lastStart = call.startedAt
+				st.hasStart = true
+				st.overrideDue = nil
+			} else if nextDue != nil {
+				t := *nextDue
+				st.overrideDue = &t
+			}
 		} else {
 			if advanced {
 				st.lastStart = call.startedAt
@@ -215,7 +233,15 @@ func (c *nodeChainProbeCoordinator) forget(chainID int64) {
 // forgetAll invalidates every chain's reusable result (catalog/node-health
 // changes). In-flight probes finish normally but are not cached unless the
 // leader itself exempted the next invalidation (slow-refresh self refresh).
-func (c *nodeChainProbeCoordinator) forgetAll() {
+//
+// The scheduling anchor (lastStart / overrideDue) is kept for idle chains: a
+// node or catalog change invalidates reusable results, not the probe
+// schedule. Without it the next due check would fall back to the persisted
+// aggregate chain health, whose CheckedAt is the selected path's sample time
+// and can be much older than the last probe start, making the chain look
+// overdue on the very next tick. Idle anchors older than the retention are
+// dropped so removed chains do not accumulate.
+func (c *nodeChainProbeCoordinator) forgetAll(now time.Time) {
 	if c == nil {
 		return
 	}
@@ -231,7 +257,9 @@ func (c *nodeChainProbeCoordinator) forgetAll() {
 			}
 			continue
 		}
-		delete(c.byChain, id)
+		if st.overrideDue == nil && (!st.hasStart || now.Sub(st.lastStart) > nodeChainFlightStateRetention) {
+			delete(c.byChain, id)
+		}
 	}
 }
 
