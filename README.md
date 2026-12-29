@@ -2,7 +2,7 @@
 
 单机多出口代理池（原 mihomo-pool 彻底重构版）：Go 后端 + 最新 sing-box 官方 Go 库（outbound-only 嵌入）+ React 管理面板。
 
-> 本仓库为 `rewrite/go` 分支的零兼容重构。旧 Python/mihomo 实现只留在 `master` 历史里；不迁移旧数据，不兼容旧 API/面板。
+> 主分支 `master` 就是这次零兼容重构的产物（2026-12-29 由原 `rewrite/go` 分支快进覆盖，两分支同指一个提交）。旧 Python/mihomo 实现只留在历史与旧分支里；不迁移旧数据，不兼容旧 API/面板。
 
 ## 能力边界（v1）
 

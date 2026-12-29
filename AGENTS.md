@@ -1,6 +1,6 @@
 # proxy-pool
 
-单机多出口代理池：Go 后端（outbound-only 嵌入 sing-box）+ React 管理面板；分支 `rewrite/go` 是零兼容重写，旧 Python/mihomo 实现只在 `master` 历史，不迁移旧数据。
+单机多出口代理池：Go 后端（outbound-only 嵌入 sing-box）+ React 管理面板；`master` 是零兼容重写（2026-12-29 由 `rewrite/go` 快进覆盖，两分支同指一个提交），旧 Python/mihomo 实现只在历史与旧分支，不迁移旧数据。
 
 ## 怎么跑
 
@@ -20,7 +20,7 @@
 
 ## 约定
 
-- 不改 `master` 旧实现，不做旧数据兼容。
+- 不维护旧 Python/mihomo 实现（只在历史与 `backup/master-before-rewrite` 等旧分支），不做旧数据兼容。
 - 不提交 `.env`、`secrets/`、token 或运行态数据；根 compose 通过 `.env` 的 `POOL_ADMIN_TOKEN` 提供 token（不要用 0600 root 文件 secret，容器 65532 读不到）。
 - 不自行 `git commit/push`，除非用户明确要求；提交前跑相关门禁。
 - 旧目录 `bin/`、`configs/`、`runtime/`、`tests/`、`tools/`、`.local/`、`.venv/` 与 `dev-screens/` 是旧实现残留/验证截图，不是本分支代码；不要删除或纳入构建（`.gitignore`/`.dockerignore` 已处理）。
@@ -28,6 +28,7 @@
 
 ## 当前状态（2026-12-29）
 
+- **2026-12-29 仓库定位变更（解除 fork + 主分支换成重写版）**：仓库已按独立项目对待，本地删掉 `upstream`（`qq928820655/mihomo-pool`）远程；GitHub 侧的 fork 标记要手动点 Settings → Danger Zone → **Leave fork network**（不满足自服务条件时走 support 的 detach 工单）。`master` 快进到 `8f611cf`（整部 Go 重写 + `docs/horon`），`rewrite/go` 与 `master` 同指；覆盖前的旧实现留在本地分支 `backup/master-before-rewrite`（`f09bfdc`），远端仍可由 `refactor/*`、`fix/*` 等分支追到。
 - **2026-12-29 已发布 `v2026.12.29`（commit `3053311`，`rewrite/go` 与 tag 已推 origin，并部署到 NAS）**：本轮包含 1) 受管 node 链上限由固定 64 放开为出站预算可容纳链数 `NodeChainOutboundBudget/(candidate_limit×max_hops)=512`，落地数不超过上限时全部各自持有受管链、不再轮转/排队（`Deps.NodeAccessMaxLandings` 仅供测试下调；超限仍按原规则截断轮转）；2) 节点链探测到期修正：已探测链在槽位边界过去后即到期、不再因启动晚于槽位多等一个周期，漏拍 tick 下一 tick 补测；catalog/节点健康导致的复用缓存失效保留调度起点（空闲 >1h 丢弃）；3) 此前已提交未发布的端口去模式化与链路收敛（`docs/plans/entry-mode-removal.md`）及引擎换代排空只回收空闲连接（`9525340`）。**升级行为变化（端口去模式化）**：有账号的端口现在也接受匿名连接（原 `specify` 端口监听 `0.0.0.0` 时匿名可达；HTTP 不再先回 407，依赖 407 才发凭据的客户端会变成匿名请求）。**回滚必须同时恢复升级前的数据备份**：旧版本读迁移后的库会把原 `specify` 端口当作随机端口，账号出口会改变且不报错。
 - **线上实测（2026-12-29 10:34–10:50）**：容器 `proxy-pool:v2026.12.29` healthy；`/healthz` version=v2026.12.29、`/readyz` 200（engine ready，generation=2 稳定 15min 无重建，outbounds=2297）、`/api/v1/status` commit=3053311…、288 节点 / 2 来源 / 12 条目 / 287 链（全部 managed；288 节点中 1 个 `no_source` 无链）；12 个条目全部 running，原 3 个 specify 端口（现普通端口 5/9/12）12 账号 / 12 个指定节点保留；`GET /nodes/{key}/access` 全量核对 287 managed、0 `cap_exceeded`（升级前 221 个 capped），状态 optimized 160 / direct 68 / unavailable 60，候选样本年龄中位 153s / p90 402s / max 803s（T2 TTL 900s）；容器内存约 110–120MiB、CPU 2–20%；面板 `http://192.168.1.4:8006/` 与 tailnet `https://xrznas.tail1eeff.ts.net:8007/` 均 200。
 - **探测负载观测**：287 条链后 T2 每轮（10s tick、每 tick 上限 32 链）在启动后约 10 分钟内因 223 条新链首轮/补测集中到期多次满载（due=32、单轮 10–36s，与节点 sweep 重叠时偶发 50s+），随后回落到 due≈14–21、单轮 11–16s；样本年龄仍在 T2 TTL 内。若后续节点数接近 512 或探测耗时上升，需评估提高 `probe_concurrency`/`nodeChainMaxDuePerTick` 或错开节点 sweep。

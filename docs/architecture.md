@@ -1,6 +1,6 @@
 # proxy-pool 架构
 
-本文件描述 `rewrite/go` 分支的后端结构。历史决策基线见 `docs/REFACTOR.md`
+本文件描述 `master`（原 `rewrite/go` 分支，2026-12-29 已快进合入）的后端结构。历史决策基线见 `docs/REFACTOR.md`
 （v1 初始规划；与现状不一致处以本文、README、docs 与代码为准）；契约唯一源是
 `backend/api/openapi.yaml`。
 

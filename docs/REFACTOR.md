@@ -1,6 +1,6 @@
 # proxy-pool rewrite — working decisions (2026-12-18)
 
-本文件是本轮重构的共享决策记录，供编码代理直接执行。仓库已从 mihomo-pool 改名为 proxy-pool，分支 `rewrite/go`，旧实现留在 `master`，不做任何兼容。
+本文件是本轮重构的共享决策记录，供编码代理直接执行。仓库已从 mihomo-pool 改名为 proxy-pool，当时在分支 `rewrite/go` 上重写（2026-12-29 该分支已快进到 `master`，两分支同指一个提交），旧实现留在历史分支，不做任何兼容。
 
 > 历史状态说明（2026-12-18）：本文是 v1 重构开始时的决策基线，保留当时的目录/路由/CI 规划作历史证据；其中部分计划已在实现中演进（例如原 `/status` 页已合并进概览、`backend.yml`/`web.yml` 已合并为 `.github/workflows/ci.yml`、DNS/geo 与 `proxy-pool-ops` skill 为后续新增）。当前行为与命令以 `README.md`、`docs/architecture.md`、`docs/data.md`、`docs/engine.md`、`docs/deploy.md` 和代码为准。
 
