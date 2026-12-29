@@ -18,7 +18,7 @@ paths:
 
 ## 踩坑
 
-- `frontend/README.md` 的路由表还写着 `/chains` → `features/chains`，该 feature 与路由已删除，别照着建。
+- 没有链路页：`frontend/README.md` 的路由表已去掉 `/chains`（原先误列），链路只有系统维护的 managed node 链。
 - 跨 feature 复用要上移到 `shared/` 或 `packages/`；feature 之间只能从 `index.ts` 进出。
 
 ## 关键变更

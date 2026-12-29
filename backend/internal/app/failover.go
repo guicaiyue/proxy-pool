@@ -64,8 +64,9 @@ type poolSnapshot struct {
 	occupancy    map[string]int
 }
 
-// FailoverService evaluates and commits automatic account rebinding for custom
-// specify ports, previews the same rules for the candidate/account views, and
+// FailoverService evaluates and commits automatic account rebinding for entries
+// whose accounts carry a node target, previews the same rules for the
+// candidate/account views, and
 // schedules the service/latency retests that keep the evidence fresh.
 type FailoverService struct {
 	clock        Clock
@@ -280,7 +281,7 @@ func (s *FailoverService) buildPoolSnapshot(ctx context.Context, entry domain.En
 		} else if tier := view.quality.Tier(cfg.Key); tier.Valid() {
 			// The runtime effective view is the same current quality evidence
 			// ordinary ports admit from. Use it when the persisted score table
-			// has no row for this landing, so specify previews cannot reject a
+			// has no row for this landing, so failover previews cannot reject a
 			// tier that the shared admission view already trusts.
 			obs.Tier = tier
 			obs.QualityKnown = view.qualityState == domain.QualityStateOK
@@ -421,7 +422,7 @@ func gateForEvaluation(ev domain.PoolEvaluation) domain.AccountGate {
 // Preview and account views
 // ---------------------------------------------------------------------------
 
-// previewEntry builds the specify candidate pool rows and the account impact
+// previewEntry builds the candidate pool rows and the account impact
 // preview. It is pure with respect to the store: previewing never allocates,
 // consumes a slot or commits a switch.
 func (s *FailoverService) previewEntry(ctx context.Context, entry domain.Entry, configs []domain.NodeConfig, view candidateView) (EntryCandidates, error) {
@@ -753,8 +754,9 @@ func (s *FailoverService) admitListedTarget(ctx context.Context, entry domain.En
 // Reconcile and commit
 // ---------------------------------------------------------------------------
 
-// Reconcile runs one full allocation pass over every failover-enabled custom
-// specify entry and clears gates of entries that no longer qualify. It blocks
+// Reconcile runs one full allocation pass over every failover-enabled entry
+// that has node-target accounts and clears gates of entries that no longer
+// qualify. It blocks
 // until the pass is done (startup, tests); background hooks use
 // MaybeReconcile.
 func (s *FailoverService) Reconcile(ctx context.Context) error {

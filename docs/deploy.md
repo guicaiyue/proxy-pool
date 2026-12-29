@@ -296,7 +296,7 @@ systemd 单元 `TimeoutStopSec=30s`、compose `stop_grace_period: 30s`，均大�
 
 ## 8. Agent skill（proxy-pool-ops）
 
-仓库内 skill：`.dsh/skills/proxy-pool-ops/SKILL.md`，唯一实现是 `scripts/pp`（Python 3 标准库 CLI，只通过 HTTP API 读写节点、端口条目、分类与 Operation）。回归测试：`make check-skill`（`scripts/ci/test_skill_pp.py`）。
+仓库内 skill：`.dsh/skills/proxy-pool-ops/SKILL.md`，唯一实现是 `.dsh/skills/proxy-pool-ops/scripts/pp`（Python 3 标准库 CLI，只通过 HTTP API 读写节点、端口条目、分类与 Operation）。回归测试：`make check-skill`（`scripts/ci/test_skill_pp.py`）。
 
 配置（不要把真实 token 写进仓库、文档或命令历史）：
 
@@ -305,7 +305,7 @@ systemd 单元 `TimeoutStopSec=30s`、compose `stop_grace_period: 30s`，均大�
 - 配置文件：`PROXY_POOL_CONFIG` 指定，或默认 `${XDG_CONFIG_HOME:-$HOME/.config}/proxy-pool/client.env`（逐行 `KEY=VALUE`，不执行 shell 展开；建议 `chmod 600`）。
 - 请求使用系统 CA、不跟随重定向、默认忽略环境代理、默认超时 15s；token 不进入命令行参数、URL、stdout/stderr 或错误消息。
 
-快捷命令安装（全部是软链，指向唯一的 `scripts/pp`；不改 shell rc、token 或配置）：
+快捷命令安装（全部是软链，指向唯一的 `.dsh/skills/proxy-pool-ops/scripts/pp`；不改 shell rc、token 或配置）：
 
 ```bash
 .dsh/skills/proxy-pool-ops/scripts/install-quick-commands.sh
@@ -317,4 +317,4 @@ systemd 单元 `TimeoutStopSec=30s`、compose `stop_grace_period: 30s`，均大�
 
 退出码：`0` 成功；`2` 用法/参数错误；`3` 配置错误；`4` HTTP 401；`5` HTTP 404；`6` HTTP 409/412；`7` 其他 4xx；`8` 网络/DNS/TLS/超时/重定向/5xx 或响应非 JSON；`9` `--wait` 的 Operation 为 failed/canceled 或等待超时；`130` SIGINT。
 
-仓库外使用 / 挂载：把 `.dsh/skills/proxy-pool-ops` 目录软链或只读挂载到 bot 的 skills 目录（保持 `scripts/pp` 可执行）；URL/token 放在 bot 自身环境或仓库外的配置文件（`chmod 600`，可用 `PROXY_POOL_CONFIG` 指向仓库外文件）；快捷命令安装到仓库外目录并加入 `PATH`。`pp ports add` 是写操作，只在明确要求新增时执行，可先加 `--dry-run` 核对请求体；端口没有模式与链路选择。
+仓库外使用 / 挂载：把 `.dsh/skills/proxy-pool-ops` 目录软链或只读挂载到 bot 的 skills 目录（保持 skill 目录内 `scripts/pp` 可执行）；URL/token 放在 bot 自身环境或仓库外的配置文件（`chmod 600`，可用 `PROXY_POOL_CONFIG` 指向仓库外文件）；快捷命令安装到仓库外目录并加入 `PATH`。`pp ports add` 是写操作，只在明确要求新增时执行，可先加 `--dry-run` 核对请求体；端口没有模式与链路选择。

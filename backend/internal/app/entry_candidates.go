@@ -96,7 +96,7 @@ func entryCandidateCounts(view candidateView, filter domain.Filter) (eligible, t
 	return eligible, toExplore, overLimit
 }
 
-// entryCandidateCountsFromObservations is the specify-entry variant of the
+// entryCandidateCountsFromObservations is the failover-entry variant of the
 // same partition, computed from the snapshot observations the failover
 // preview already built.
 func entryCandidateCountsFromObservations(observations []domain.LandingObservation, filter domain.Filter) (eligible, toExplore, overLimit int) {

@@ -5,7 +5,7 @@ description: 当用户要求查看/搜索 proxy-pool 节点、查看节点详情
 
 # proxy-pool 运维命令（pp）
 
-本 skill 提供 `scripts/pp` 这一个 Python 3 标准库 CLI，通过 proxy-pool 的 HTTP API 操作节点和端口条目。所有快捷命令都是指向它的软链，按 `argv[0]` 名称分发，不复制实现。
+本 skill 提供 skill 目录内的 `scripts/pp` 这一个 Python 3 标准库 CLI（仓库根没有 `scripts/pp`，引用时写全 `.dsh/skills/proxy-pool-ops/scripts/pp`），通过 proxy-pool 的 HTTP API 操作节点和端口条目。所有快捷命令都是指向它的软链，按 `argv[0]` 名称分发，不复制实现。
 
 约束：
 
@@ -162,7 +162,7 @@ pp [GLOBAL OPTIONS] <command> ...
 | 设置/分区 | `settings`、`zones` | 探测间隔、国家分区 |
 | 观测 | `events`、`logs`、`diagnostics`、`snapshot`、`node-status`、`engine`、`engine/reconcile`、`stream` | 排障、看事件流与引擎状态 |
 
-后端加了新端点到要用之前，要一起改三处：`backend/api/openapi.yaml`、`scripts/pp`、`scripts/ci/test_skill_pp.py`，最后同步这张表。
+后端加了新端点到要用之前，要一起改三处：`backend/api/openapi.yaml`、`.dsh/skills/proxy-pool-ops/scripts/pp`、`scripts/ci/test_skill_pp.py`，最后同步这张表。
 
 为方便输入，也接受单数别名：`pp port ID` 等价于 `pp ports get ID`，`pp port add ...` 等价于 `pp ports add ...`，`pp port list` / `pp port get ID` / `pp port probe ID` 同理；`pp node KEY` 等价于 `pp nodes get KEY`。快捷命令名（如 `pp-port-add`）不受影响。
 

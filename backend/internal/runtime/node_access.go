@@ -275,7 +275,7 @@ func (m *Manager) nodeAccessTransitionLocked(st *nodeChainSelectionState, chain 
 // nodeAccessReachable returns the landing nodes whose direct health is down
 // but which are reachable through a fresh end-to-end candidate path sample.
 // It is the reachability override ordinary candidate selection uses, so a
-// landing recovered through transit is not filtered out of random/sticky
+// landing recovered through transit is not filtered out of strategy
 // candidate sets before the path can be chosen.
 func (m *Manager) nodeAccessReachable(p *domain.PolicySnapshot, health domain.HealthIndex, tags outboundView) map[domain.NodeKey]bool {
 	reachable := map[domain.NodeKey]bool{}
@@ -514,7 +514,7 @@ func (m *Manager) DialNodeAccess(ctx context.Context, key domain.NodeKey, networ
 // recordExplorationDemand records bounded exploration demand for a filter's
 // landing nodes that were excluded only because their effective path is
 // unusable (direct probe down and no usable managed candidate yet).
-// It runs only when an ordinary random/sticky entry had no candidate at all:
+// It runs only when an ordinary entry (no node-target account) had no candidate at all:
 // a filter-matching node with a usable effective path (direct or managed)
 // would have produced a candidate, so exploration never loosens routing for
 // healthy alternatives and never touches nodes that fail a non-path filter

@@ -477,10 +477,10 @@ func (s *NodeAccessService) buildNodeAccessSnapshot(ctx context.Context, configs
 	return snap, nil
 }
 
-// nodeAccessServiceEvidenceMap derives the specify-port observation map from
+// nodeAccessServiceEvidenceMap derives the per-landing service observation map from
 // one service index entry and the same route/time used for admission. Keeping
 // this beside nodeAccessApplyViewFacts prevents a recheck from refreshing
-// ServiceEntry while leaving specify's old ServiceEvidence snapshot behind.
+// ServiceEntry while leaving an entry's old ServiceEvidence snapshot behind.
 func nodeAccessServiceEvidenceMap(idx domain.ServiceIndexEntry, route domain.NodeRoute, now time.Time) map[string]domain.ServiceObservation {
 	evidence := make(map[string]domain.ServiceObservation, len(domain.BuiltinServiceKeys))
 	for _, name := range domain.BuiltinServiceKeys {
@@ -502,7 +502,7 @@ func nodeAccessServiceEvidenceMap(idx domain.ServiceIndexEntry, route domain.Nod
 // nodeAccessApplyViewFacts installs every field derived from one effective
 // view read. Both snapshot construction and pre-delete revalidation call it so
 // route, tier, quality/outbound facts, effective/direct paths, service entry
-// and specify's service evidence always describe the same generation.
+// and the service evidence routing reads always describe the same generation.
 func nodeAccessApplyViewFacts(
 	n *nodeAccessLanding,
 	view candidateView,

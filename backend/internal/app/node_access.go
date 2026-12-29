@@ -495,7 +495,7 @@ type nodeAccessDemandEntry struct {
 	LastUsed time.Time
 }
 
-// nodeAccessDemandSet is the ordered demand set: pinned (specify node targets)
+// nodeAccessDemandSet is the ordered demand set: pinned (account node targets)
 // first, then runtime-recorded landings by most recent use.
 type nodeAccessDemandSet struct {
 	entries []nodeAccessDemandEntry

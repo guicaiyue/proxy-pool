@@ -79,7 +79,7 @@ type CatalogService struct {
 	// discovery re-evaluates retention/priority without waiting for a UI poll.
 	nodeAccess *NodeAccessService
 	// failoverRelevant records whether the last published policy contains any
-	// failover-managed specify entry. notifyFailover only wakes the allocation
+	// failover-managed entry (one with node-target accounts). notifyFailover only wakes the allocation
 	// pass when it does, so catalogs without failover never pay for (or race
 	// tests with) an asynchronous store read after every publication.
 	failoverRelevant atomic.Bool

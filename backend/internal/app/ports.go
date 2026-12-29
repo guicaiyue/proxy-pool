@@ -345,7 +345,7 @@ type ServiceIndexSetter interface {
 
 // AccountGateSetter is an optional EngineRuntime capability: the app publishes
 // the per-account dial gate derived from the committed failover decision. The
-// runtime consults it before dialing a failover-managed specify account.
+// runtime consults it before dialing a failover-managed account.
 type AccountGateSetter interface {
 	SetAccountGates(gates map[domain.AccountGateKey]domain.AccountGate)
 }
@@ -374,7 +374,7 @@ type LandingDemand struct {
 }
 
 // LandingDemandSource is an optional EngineRuntime capability: the landing
-// nodes ordinary entries (random/sticky/specify node target) recently routed
+// nodes ordinary entries (strategy pick or an account's node target) recently routed
 // to, most recently used first and bounded by the runtime. The app bounds and
 // prioritizes the set again before creating managed chains.
 type LandingDemandSource interface {

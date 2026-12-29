@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline tests for the proxy-pool-ops project skill CLI (pp).
 
-Runs a local fake HTTP API on 127.0.0.1 and invokes scripts/pp with
+Runs a local fake HTTP API on 127.0.0.1 and invokes the skill's scripts/pp with
 subprocess.  No external network access is used.
 
 Run with:

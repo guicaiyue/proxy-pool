@@ -16,16 +16,14 @@ import (
 //   - Every enabled (non-disabled) node becomes an outbound tagged
 //     "n:<node_key>". Nodes whose outbound fails ValidateOutbound are skipped
 //     so one bad node cannot poison the whole generation.
-//   - Every fixed chain referenced by an entry (mode=chain) or by a specify
-//     account target gets one outbound per hop, tagged c:<chainID>:<i>, with
-//     hop i>0 detouring through hop i-1. Every candidate path of an auto chain
-//     gets outbounds tagged ac:<chainID>:<slot>:<i> with the same detour
-//     chain (auto chains are prebuilt while enabled). A node chain is built
-//     only when it is enabled and referenced, and only candidate paths whose
-//     last hop equals the fixed landing node and whose prefix never repeats it
-//     are built. Chains/candidates whose hops are missing, disabled, invalid,
-//     or fail outbound validation are omitted (routing then reports
-//     chain_unavailable / target_unavailable).
+//   - Every enabled managed node chain (mode=node, managed=1, fixed landing)
+//     gets one outbound per hop for each of its candidate paths, tagged
+//     ac:<chainID>:<slot>:<i>, with hop i>0 detouring through hop i-1. Only
+//     candidate paths whose last hop equals the chain's landing node and whose
+//     prefix never repeats it are built. Candidates whose hops are missing,
+//     disabled, invalid, or fail outbound validation are omitted (routing then
+//     falls back to the direct path or reports no_available_node /
+//     target_unavailable).
 //   - BuilderVersion / SingBoxVersion come from the engine builder and
 //     participate in the hash.
 func (m *Manager) BuildSpec(input app.EngineInput) (domain.EngineSpec, error) {

@@ -19,7 +19,7 @@ pnpm workspace (no Nx/Turbo/Bazel). Contract source of truth:
 | `pnpm typecheck` | `tsr generate` + `tsc --noEmit` for every workspace package |
 | `pnpm test` / `pnpm test:run` | Vitest (root `test` is non-watch, suitable for `make check-web`); console has node + jsdom projects |
 | `pnpm check` | gen:check + lint + lint:deps + typecheck + test:run |
-| `pnpm e2e` | Playwright suites under `apps/console/e2e/` (mock API by default; real-backend modes in its README) |
+| `pnpm e2e` | Playwright suites under `apps/console/e2e/` (mock API by default; real-backend modes in its README). Local only: CI runs the Go end-to-end suite (`make e2e`), not Playwright |
 
 根 `Makefile` / CI 调用上述脚本；CI、镜像与部署说明见 `../docs/deploy.md`。
 
@@ -144,7 +144,6 @@ All authenticated routes are children of the pathless `_auth` layout (guard +
 | `/sources` | `/_auth/sources/` | `features/sources` | `SourcesPage` |
 | `/sources/$id` | `/_auth/sources/$id` | `features/sources` | `SourceDetailPage` |
 | `/nodes` | `/_auth/nodes` | `features/nodes` | `NodesPage` |
-| `/chains` | `/_auth/chains` | `features/chains` | `ChainsPage` |
 | `/ports` | `/_auth/ports` | `features/ports` | `PortsPage` |
 | `/logs` | `/_auth/logs` | `features/logs` | `LogsPage` |
 | `/events` | `/_auth/events` | `features/events` | `EventsPage` |
@@ -190,6 +189,9 @@ Notes for feature agents:
   origin. In browsers/dev it stays same-origin (`''`).
 - `pnpm e2e` runs the Playwright suites in `apps/console/e2e/` (mock API by
   default; real-backend modes are documented in that directory's README).
+  Playwright is local only; CI's `e2e` job runs the Go suite (`make e2e`).
+- There is no chain page or `/chains` route: chains are system-managed node
+  access paths exposed per node via `GET /nodes/{key}/access`.
 
 ## Layering guards (validated with temporary probes)
 
@@ -213,7 +215,7 @@ Notes for feature agents:
 ## Current state (2026-12-19)
 
 - Feature pages are implemented: `auth`, `overview` (merged former status page
-  + 3D node globe), `sources`, `nodes`, `chains`, `ports`, `logs`, `events`,
+  + 3D node globe), `sources`, `nodes`, `ports`, `logs`, `events`,
   `diagnostics`, `settings`, `api-access`. `features/status` was removed;
   `/status` is a compatibility redirect to `/`.
 - `packages/api-client/src/schema.d.ts` is generated from

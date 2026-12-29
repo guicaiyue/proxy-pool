@@ -42,8 +42,8 @@ func (r FailoverRank) Effective() FailoverRank {
 }
 
 // EntryFailover is the optional per-entry auto-failover configuration. A nil
-// pointer on the entry keeps failover disabled; existing specify entries stay
-// strictly fixed.
+// pointer on the entry keeps failover disabled; accounts with a node target
+// stay strictly fixed.
 type EntryFailover struct {
 	RankBy        FailoverRank `json:"rank_by"`
 	MinimizeReuse bool         `json:"minimize_reuse"`
@@ -299,7 +299,7 @@ const (
 type AccountFailoverStatus string
 
 const (
-	// FailoverStatusFixed is a specify node account whose entry has failover
+	// FailoverStatusFixed is a node-target account whose entry has failover
 	// disabled; the binding is strictly fixed.
 	FailoverStatusFixed       AccountFailoverStatus = "fixed"
 	FailoverStatusKeep        AccountFailoverStatus = "keep"
@@ -946,8 +946,8 @@ type AccountFailoverView struct {
 	LastSwitch         *AccountFailoverSwitch
 }
 
-// SelectEntryCandidates is the single candidate selector for random/sticky
-// routing, specify previews and pool decisions. It differs from the legacy
+// SelectEntryCandidates is the single candidate selector for strategy routing,
+// failover previews and pool decisions. It differs from the legacy
 // SelectCandidatesWithReachability in exactly the ways the new port model
 // requires: reachability comes from the effective path (managed path selected
 // or direct), latency is the effective-path latency (never a stale direct

@@ -1,5 +1,7 @@
 # 定制端口落地池与账号自动换绑（2026-12-26 实施）
 
+> 2026-12-29 注：端口去模式化（commit `046fc6d`，见 [entry-mode-removal.md](entry-mode-removal.md)）删除了端口模式与手动链路，本文中「`specify` 端口」一类表述已不适用：任意端口（含系统端口）都可开启 `failover`，自动换绑只作用于指定了节点的账号。
+
 方案原文：`~/.codex/plans/proxy-pool-90fdec0/port-pool-failover/README.md`。
 本次实现已随 `v2026.12.26`（commit `73a6795`）**提交、打 tag 推送并部署到 NAS**；发布与验收记录见 `AGENTS.md`。
 
@@ -43,9 +45,9 @@
 - 分配期间 gate：可切换账号等待提交（`wait`），无可用替补的不可用账号拒绝新连接（`deny`），
   仅对尚未转发业务数据的新连接生效；runtime 在拨号前查询 gate，一次失败通知分配流程后
   最多重新决策一次。
-- `app/entry_candidates.go`：specify 定制端口返回落地池候选与预览；无筛选/系统端口保持原行为。
+- `app/entry_candidates.go`：接口返回落地池候选与换绑预览（端口去模式化后不再区分端口模式，系统端口同样支持 `failover`）。
 - `app/node_access.go`：换绑提交后异步唤醒 managed 节点链重算，使受保护目标与探测需求跟随
-  新绑定；`app/catalog.go` 只在发布策略含 failover 管理的 specify 端口时异步唤醒分配流程。
+  新绑定；`app/catalog.go` 只在发布策略含 failover 管理的端口时异步唤醒分配流程。
 - `app/failover_test.go`（约 720 行内存 fake）覆盖换绑/事件/gate/等待/无替补/冲突重试/
   自动挑选/12 账号分散/固定模式/禁用清理/候选预览。
 
@@ -55,15 +57,15 @@
   否则直连），延迟只在健康样本未过期时作为门槛输入。
 - `runtime/manager.go`：实现服务索引、账号 gate、观测代次与不可用通知器接口；
   `RoutingView` 发布 `Effective`/`Services`/`Generation` 并做代次重试；
-  `random`/`sticky` 使用统一候选选择，`specify` 在自动换绑开启时读取 gate 并按需通知一次；
-  非 failover 端口、系统端口与显式链保持固定绑定。
+  匿名或未指定节点的连接使用统一候选选择，指定节点的账号在自动换绑开启时读取 gate 并按需
+  通知一次；未开启 `failover` 的端口与所有指定节点账号保持固定绑定。
 - `runtime/failover_test.go` 覆盖生效路径、服务过滤、gate 拒绝/等待、通知单次重试与代次变化。
 
 ### 前端
 
-- 端口表单：specify 显示筛选（含 `required_services` 多选）与自动换绑字段组
-  （排序、最低重复率、`country_order` 校验）；仅非系统 specify 显示；关闭时按需 PATCH
-  `failover:null`，离开 specify 时清理。
+- 端口表单：显示筛选（含 `required_services` 多选）与自动换绑字段组
+  （排序、最低重复率、`country_order` 校验）；任意端口（含系统端口）都可设置；关闭时按需
+  PATCH `failover:null`，切换端口时清理。
 - 候选抽屉：合格落地池、已知/未知独立出口计数、生效延迟、出口 IP、质量、占用、服务证据、
   健康与来源缺失，以及 `failover_preview` 的逐账号预计结果。
 - 账号抽屉：自动换绑证据、上次换绑原因/依据/时间、待复测与缺失证据；支持“自动挑选”
@@ -91,8 +93,8 @@
 
 ## 已知边界
 
-- 自动换绑只适用于启用且非系统的 `specify` 节点账号；`random`/`sticky`/`chain` 与系统端口
-  不参与。关闭 `failover` 的 specify 保持严格固定。
+- 自动换绑只作用于**指定了节点**的账号；未指定节点的账号按「端口 ID + 用户名」哈希选节点，
+  不需要换绑。任意端口（含系统端口）都可开启 `failover`，关闭时指定节点的账号严格固定。
 - 候选预览在关闭自动换绑时仍返回 `enabled:false` 的 `failover_preview` 对象（前端兼容
   `null` 与 `enabled:false`）。
 - failover e2e 主动断开 `NodeAccess` 钩子以隔离分配器断言；节点自动访问本身由

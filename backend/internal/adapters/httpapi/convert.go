@@ -497,8 +497,8 @@ func entryPathTypeToGen(v string) gen.EntryCandidatePathType {
 	}
 }
 
-// entryFailoverPreviewToGen renders the account-impact preview of a specify
-// entry. Accounts is always an array (empty, never null).
+// entryFailoverPreviewToGen renders the account-impact preview of a
+// failover-enabled entry. Accounts is always an array (empty, never null).
 func entryFailoverPreviewToGen(p *app.EntryFailoverPreview) *gen.EntryFailoverPreview {
 	if p == nil {
 		return nil

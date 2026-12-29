@@ -768,7 +768,7 @@ func (r nodeRefs) any() bool {
 func (s *Store) nodeReferences(ctx context.Context, key domain.NodeKey) (nodeRefs, error) {
 	var refs nodeRefs
 	// Entries reference nodes only through filters (not hard per-node refs),
-	// so only accounts (specify node targets) are hard references. Managed
+	// so only accounts (node targets) are hard references. Managed
 	// node-access chains never pin a node in the catalog: a node that a source
 	// stops providing can disappear and the managed chain is cleaned up or its
 	// candidates pruned on the next refresh.
@@ -830,7 +830,7 @@ func (s *Store) recomputeNodeWithRefs(ctx context.Context, key domain.NodeKey, a
 		if _, err := s.w.ExecContext(ctx, `DELETE FROM target_health WHERE target_kind = 'node' AND target_id = ?`, string(key)); err != nil {
 			return false, mapDBErr(err)
 		}
-		// Clear specify accounts pointing at the vanished node.
+		// Clear node-target accounts pointing at the vanished node.
 		if _, err := s.w.ExecContext(ctx, `UPDATE accounts SET target_kind = '', target_node_key = '', updated_at = ?, revision = revision + 1
 			WHERE target_kind = 'node' AND target_node_key = ?`, fmtTime(at), string(key)); err != nil {
 			return false, mapDBErr(err)

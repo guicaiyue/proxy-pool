@@ -211,7 +211,7 @@ func (m *Manager) accountGate(entryID int64, username string) (domain.AccountGat
 
 // SetAccountUnavailableNotifier installs the callback runtime routing invokes
 // (at most once per decision, synchronously and without runtime locks held)
-// when a failover-managed specify account's committed target is gated or
+// when a failover-managed account's committed target is gated or
 // unusable. The callback returns true when the caller may re-decide once with
 // freshly loaded state.
 func (m *Manager) SetAccountUnavailableNotifier(fn func(entryID int64, username string) bool) {
@@ -1193,7 +1193,7 @@ func (m *Manager) decideWith(h *EngineHandle, entryID int64, username string) (R
 }
 
 // decideWithRetry is the single decision path. allowRetry is true for the
-// first attempt of a connection decision: when a failover-managed specify
+// first attempt of a connection decision: when a failover-managed
 // account's committed target is gated or unusable, the notifier is invoked at
 // most once and the decision is re-run once with freshly loaded state.
 // allowRetry=false on the second pass guarantees the notifier can never loop.

@@ -1,5 +1,7 @@
 # 节点链路优化 292 节点压测记录（2026-12-19）
 
+> 2026-12-29 注：本文压测用的 292 条显式 `mode=node` 链与 `entry.mode=chain` 引用已在 commit `046fc6d`（端口去模式化）中删除，现在只保留系统按落地维护的 managed node 链；下列数字仅作历史记录。
+
 范围：本地 `poold`（2026-12-19 压测时的工作树构建，`go build -tags with_quic,with_utls,with_wireguard`），两个真实订阅合计 **292 个唯一节点**（L站 288 + infiniPort 12，经订阅解析/去重后 292）。测试数据目录独立，未使用生产数据；订阅 URL 与 token 不写入本文件。
 
 ## 配置
