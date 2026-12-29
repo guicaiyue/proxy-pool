@@ -29,12 +29,13 @@
 - `0006_node_reachability.sql` 建 `node_reachability` 表（`IF NOT EXISTS`，无 `ensureColumns` 补列）。它只存按需「检测 AI 入口」的最新结果，不参与选路；表结构与语义见下方 `node_reachability` 小节。
 - `0008_entry_mode_removal.sql`（SQL）+ `migrateLegacyChainAccountTargets`（Go）：端口去模式化。`entries.mode`/`chain_id` 保留为废弃列（`mode` 恒 `'random'`、`chain_id` 恒 `NULL`），空 `strategy` 写 `rotate`；`entries` 表不重建，避免外键级联删除账号。账号的链路目标在 `ensureColumns` 补出 `chains.mode`/`chains.landing_node_key` 之后由 Go 迁移改为节点（`fixed` 取最后一个 hop，`node` 取 `landing_node_key`，`auto`/悬空清空）。`Open` 分两次执行 SQL 迁移：先跑 ≤0008，再跑账号目标迁移，最后跑 0009。
 - `0009_manual_chain_removal.sql`：删除 `managed=0` 的手动链及其 `chain_candidates`、`chain_candidate_health` 与 `target_health` 行；只保留系统维护的 managed node 链。
+- 手动节点来源（Go 迁移 `migrateSourcesKindSchema`，`migrate_sources.go`）：`0001` 给 `sources.kind` 加了 `CHECK (kind IN ('url','file'))`，SQLite 不能改 CHECK，因此在 SQL 迁移与 `ensureColumns`（补 `sources.content TEXT NOT NULL DEFAULT ''`）之后，对单条固定连接关掉 `PRAGMA foreign_keys` 重建 `sources`（建 `sources_new` → 复制 → 删 `sources` → 重命名 `sources_new`，从不重命名 `sources` 本身，故 `source_runs/source_nodes` 的 FK 引用不变、不级联删子行），新表**去掉 `kind` CHECK**，之后跑 `PRAGMA foreign_key_check` 确认无违规并恢复 `foreign_keys=ON`。幂等：DDL 已无 kind CHECK 时直接跳过。回滚到不含 manual 的旧二进制时，已存在的 `kind='manual'` 行不会被删，但旧版 `Validate`/Fetch 会拒绝该 kind（手动刷新失败、存量节点保留）。
 - `0001_init.sql` 表清单：
 
 | 表 | 关键列 / 约束 |
 | --- | --- |
 | `settings` | `key` PK（`control` 行存 JSON 文档：pepper + 全部 typed settings） |
-| `sources` | `name` UNIQUE，`kind IN ('url','file')`，`schedule_interval_s`，`priority`，`options` JSON，`headers` JSON（密钥，仅 `json:"-"` / `GetSourceHeaders` 暴露），`etag/last_modified/last_run_id/last_sha256/last_ok_at/node_count/next_attempt_at/last_error`，`revision` |
+| `sources` | `name` UNIQUE，`kind`（`url/file/manual`，SQL 无 CHECK、由 `domain.Source.Validate` 校验），`url`（manual 存空串），`content`（manual 的内联节点正文，其余为空串），`schedule_interval_s`（manual 恒 0），`priority`，`options` JSON，`headers` JSON（密钥，仅 `json:"-"` / `GetSourceHeaders` 暴露），`etag/last_modified/last_run_id/last_sha256/last_ok_at/node_count/next_attempt_at/last_error`，`revision` |
 | `source_runs` | `id` 自增，`state IN (queued,running,applied,suspect,approved,failed,not_modified)`，`trigger_kind`，`started_at/finished_at`，`fetched_bytes`，`sha256`，`node_count/prev_node_count`，`diff` JSON，`skipped` JSON，`error`，`not_modified`，`etag/last_modified`，`candidate_nodes` JSON（staged） |
 | `source_nodes` | PK `(source_id,node_key)`；`present`、`position`、`record`（`domain.NodeRecord` JSON）、`config_hash`、`first_seen_at/last_seen_at/last_run_id` |
 | `nodes` | `node_key` PK；`name/protocol/server/port`、`transport`/`security` JSON、`config` JSON（归一化 outbound，无 tag）、`country/country_source`、`disabled`、`tags`、`note`、`dns_servers` JSON（节点级覆盖，空数组清除）、`first_seen_at/last_seen_at/updated_at`、`revision` |
@@ -125,6 +126,11 @@
 - 文件（`SourceKindFile`，需 `Fetcher.AllowFiles=true`）：
   - 仅绝对路径（或 `file://` URL），`FileRoots` 非空时限制在根目录内；目录/越界分别报 `file_denied`，缺失 `file_not_found`，权限 `file_denied`。
   - 计算弱 ETag `W/"<modtime-ns>-<size>"` 与 `Last-Modified`；`req.ETag` 相等时返回 `NotModified`。
+- 手动内联节点（`SourceKindManual = "manual"`）：
+  - 正文存 `Source.Content`（≤1MiB 且非空白，URL 允许空串）；**不调用 Fetcher**（`refreshOnce` 直接取 `[]byte(Content)`，不经 `GetSourceHeaders`，仍写 sha256 blob 与 source_runs 差值）。
+  - `schedule_interval_s` 在 Create/Update/`applySourceDefaults` 强制为 `0`（scheduler 跳过 `<=0` 的来源），`next_attempt_at` 置空，失败后也不设周期重试。
+  - 手工编辑视为明确意图：**不触发 `IsSuspectDrop` suspect 保护**，改少节点也直接应用。
+  - `SourceService.Create`/`Update` 在落库前先用 Converter 试转 `Content`，无法转出可用节点返回 400（`source.content` 字段错误）且不保存坏内容；启用的 manual 来源在 Create/Update 成功后立即 `Refresh`（`trigger="create"/"update"`）并返回刷新后的最新 source（含新 revision/state），也可继续手动刷新。删除来源与 URL 来源一样按引用保护清理节点。
 - 错误分类：`FetchError{Class, Status, Temporary, RetryAfter, Message, Err}`；错误信息不含 URL/headers/密码/完整路径。`ClassifyFetchError(err) (class, retryable)` 供调度退避使用。
 - 退避（`backoff.go`）：基于 `github.com/cenkalti/backoff/v7`，1m 起步、30m 上限、×2、±20% 抖动；`RetryDelay(attempt)`、`NextAttempt(now, attempt)`、`NextAttemptAfterFailure(now, attempt, err)`（永久错误返回零时间）。
 - 测试使用 `httptest` 与临时文件，不访问外网。
@@ -138,7 +144,7 @@
 
 处理流程：
 
-1. 格式探测：YAML 根映射含 `proxies` 或 `proxy-groups` → Clash YAML；否则尝试整段 base64（Std/RawStd/URL/RawURL，先删空白）解码，解出 Clash YAML 或链接列表则按对应格式；再否则原文按链接列表；都不符合返回 `ErrUnsupportedFormat`。
+1. 格式探测：YAML 根映射含 `proxies` 或 `proxy-groups` → Clash YAML；否则 `wrapBareProxyYAML` 识别**裸节点列表**（YAML 根序列且首项为含 `type`/`server` 的映射）或**单个节点映射**（含 `type`/`server` 的映射），包成 `proxies:` 后按 Clash YAML 转换（方便直接粘贴 mihomo/clash 配置里的 `- name: ...` 块）；再否则尝试整段 base64（Std/RawStd/URL/RawURL，先删空白）解码，解出 Clash YAML 或链接列表则按对应格式；再否则原文按链接列表；都不符合返回 `ErrUnsupportedFormat`。`Converter.Convert` 只裁掉正文首尾换行 `\r\n`，不裁首行前导空格，避免缩进的 `- name:` 首行被顶格后与其余字段错位导致 YAML 解析失败。mihomo 的 `dialer-proxy` 在 `clash2singbox v0.2.0` 中只对 WireGuard 映射 `detour`，普通 VLESS/VMess 等节点（如 `xirizhi-us`）不会带入悬空 `detour`；需要中转时由本系统 managed node 链自动优化前缀。
 2. Clash YAML：
    - 逐条 `proxies` 单独调用 `convert.Clash2sing(clash.Clash{Proxies: []clash.Proxies{p}})`，坏节点只进 `Skipped`（`Index` 为 proxies 序号，`Name` 为节点名，`Reason` 经过密钥脱敏）。`ssr` 等不支持类型进 `Skipped`；WireGuard 端点在 `model/singbox` 中是 endpoint 而非 outbound，进 `Skipped`。
    - 插件选项修正：`clash.Proxies.PluginOpts` 是 `gopkg.in/yaml.v3` 的 `yaml.Node`，本包按预置依赖使用 `go.yaml.in/yaml/v3` 解码（两者 `yaml.Node` 类型不同），因此 `plugin-opts` 无法经库的 `UnmarshalYAML` 进入 `PluginOpts`。转换后从通用 YAML 文档读取 `plugin-opts`，按 clash2singbox 的格式补回 `ss` 的 `obfs`（`plugin: obfs` → `plugin=obfs-local`，`obfs=<mode>;obfs-host=<host>`）与 `v2ray-plugin`（`tls;host=...;path=...;mode=...;mux`）的 `PluginOpts`，转义规则与库一致（`\ ; =`）。

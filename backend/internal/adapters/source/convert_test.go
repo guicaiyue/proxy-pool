@@ -14,6 +14,76 @@ import (
 
 var testPepper = []byte("unit-test-pepper-0123456789abcdef")
 
+func TestConvertManualInlinePayloads(t *testing.T) {
+	// Mirrors NAS mihomo runtime.yaml xirizhi-us block, including dialer-proxy
+	// and comments. dialer-proxy must not leak a dangling detour into sing-box.
+	proxyYAML := `
+    - name: xirizhi-us
+      type: vless
+      server: 172.245.22.18
+      port: 45987
+      uuid: 098631ec-decc-471a-964b-dde762d56d83
+      udp: true
+      flow: xtls-rprx-vision
+      tls: true
+      servername: www.lovelive-anime.jp
+      reality-opts:
+        public-key: PVTNrVRAahCd_5Ngv-vEGT6bYG48eCR_WOWDUiNesQ8
+        short-id: 6ba85179e30d4fc2
+      client-fingerprint: chrome
+      dialer-proxy: "🔗 CPA 中转"
+`
+	// Build single mapping without sequence dash or extra indent.
+	var sb strings.Builder
+	for _, line := range strings.Split(strings.TrimSpace(proxyYAML), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "- ") {
+			trimmed = strings.TrimSpace(trimmed[2:])
+		}
+		sb.WriteString("\n" + trimmed)
+	}
+	proxyMapping := strings.TrimSpace(sb.String())
+
+	link := "vless://098631ec-decc-471a-964b-dde762d56d83@172.245.22.18:45987?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.lovelive-anime.jp&fp=chrome&pbk=PVTNrVRAahCd_5Ngv-vEGT6bYG48eCR_WOWDUiNesQ8&sid=6ba85179e30d4fc2&type=tcp#xirizhi-us"
+
+	for name, payload := range map[string]string{
+		"clash_proxies": "proxies:\n" + proxyYAML,
+		"bare_list":     proxyYAML,
+		"single_map":    proxyMapping,
+		"share_link":    link,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := &Converter{}
+			res, err := c.Convert(context.Background(), app.ConvertRequest{
+				Source:  domain.Source{ID: 9, Kind: domain.SourceKindManual},
+				Payload: []byte(payload),
+				Pepper:  testPepper,
+			})
+			if err != nil {
+				t.Fatalf("Convert: %v (skipped=%+v)", err, res.Skipped)
+			}
+			if len(res.Nodes) != 1 {
+				t.Fatalf("nodes = %d, want 1 (skipped=%+v)", len(res.Nodes), res.Skipped)
+			}
+			n := res.Nodes[0]
+			if n.Protocol != "vless" || n.Server != "172.245.22.18" || n.Port != 45987 {
+				t.Fatalf("unexpected node summary: %+v", n)
+			}
+			if _, hasDetour := n.Config["detour"]; hasDetour {
+				t.Fatalf("dialer-proxy produced dangling detour in node config: %v", n.Config["detour"])
+			}
+		})
+	}
+
+	// Non-proxy YAML sequence must not be misclassified as bare proxy YAML.
+	c := &Converter{}
+	if _, err := c.Convert(context.Background(), app.ConvertRequest{
+		Source: domain.Source{Kind: domain.SourceKindManual}, Payload: []byte("- foo: bar\n  baz: qux\n"), Pepper: testPepper,
+	}); err == nil {
+		t.Fatal("non-proxy YAML sequence unexpectedly converted")
+	}
+}
+
 func convertFile(t *testing.T, name string) (app.ConvertResult, error) {
 	t.Helper()
 	data, err := os.ReadFile("testdata/" + name)

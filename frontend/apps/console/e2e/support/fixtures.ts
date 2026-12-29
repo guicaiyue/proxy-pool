@@ -309,6 +309,7 @@ export function sourceFixture(overrides: Partial<Schemas['Source']> = {}): Schem
     id: 1,
     name: 'Mock 订阅',
     url: 'https://example.invalid/sub.yaml',
+    content: '',
     kind: 'url',
     enabled: true,
     schedule: { interval_seconds: 3600 },

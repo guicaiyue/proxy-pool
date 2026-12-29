@@ -141,6 +141,10 @@ func Open(dataDir string, opts ...Option) (*Store, error) {
 		_ = writeDB.Close()
 		return nil, err
 	}
+	if err := migrateSourcesKindSchema(context.Background(), writeDB); err != nil {
+		_ = writeDB.Close()
+		return nil, err
+	}
 	if err := ensureIndexes(context.Background(), writeDB); err != nil {
 		_ = writeDB.Close()
 		return nil, err
@@ -496,6 +500,7 @@ var columnMigrations = []columnMigration{
 	{"node_profiles", "geo_source", "ALTER TABLE node_profiles ADD COLUMN geo_source TEXT NOT NULL DEFAULT ''"},
 	{"node_profiles", "hosting", "ALTER TABLE node_profiles ADD COLUMN hosting INTEGER NOT NULL DEFAULT 0"},
 	{"node_profiles", "proxy", "ALTER TABLE node_profiles ADD COLUMN proxy INTEGER NOT NULL DEFAULT 0"},
+	{"sources", "content", "ALTER TABLE sources ADD COLUMN content TEXT NOT NULL DEFAULT ''"},
 }
 
 // indexMigrations are indexes that depend on a column added by

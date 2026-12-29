@@ -16,6 +16,7 @@ export function makeSource(overrides: SourceOverrides = {}): Source {
     id: 1,
     name: '机场 A',
     url: 'https://example.com/sub-a',
+    content: '',
     kind: 'url',
     enabled: true,
     schedule: { interval_seconds: 3600, ...schedule },

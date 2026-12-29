@@ -13,6 +13,9 @@ type SourceKind string
 const (
 	SourceKindURL  SourceKind = "url"
 	SourceKindFile SourceKind = "file"
+	// SourceKindManual holds inline node definitions (share links or Clash
+	// YAML) stored directly on the source, without a remote URL or file fetch.
+	SourceKindManual SourceKind = "manual"
 )
 
 // SourceSchedule is the refresh cadence of a source.
@@ -60,6 +63,7 @@ type Source struct {
 	ID       int64          `json:"id"`
 	Name     string         `json:"name"`
 	URL      string         `json:"url"`
+	Content  string         `json:"content"`
 	Kind     SourceKind     `json:"kind"`
 	Enabled  bool           `json:"enabled"`
 	Schedule SourceSchedule `json:"schedule"`
@@ -78,18 +82,28 @@ func (s Source) Validate() error {
 		return fmt.Errorf("%w: source name is required", ErrInvalid)
 	}
 	loc := strings.TrimSpace(s.URL)
-	if loc == "" {
-		return fmt.Errorf("%w: source url is required", ErrInvalid)
-	}
 	switch s.Kind {
 	case SourceKindURL:
+		if loc == "" {
+			return fmt.Errorf("%w: source url is required", ErrInvalid)
+		}
 		u, err := url.Parse(loc)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return fmt.Errorf("%w: source url must be http or https", ErrInvalid)
 		}
 	case SourceKindFile:
+		if loc == "" {
+			return fmt.Errorf("%w: source url is required", ErrInvalid)
+		}
 		if strings.ContainsRune(loc, 0) {
 			return fmt.Errorf("%w: invalid source path", ErrInvalid)
+		}
+	case SourceKindManual:
+		if strings.TrimSpace(s.Content) == "" {
+			return fmt.Errorf("%w: manual source content is required", ErrInvalid)
+		}
+		if len(s.Content) > 1<<20 {
+			return fmt.Errorf("%w: manual source content must not exceed 1 MiB", ErrInvalid)
 		}
 	default:
 		return fmt.Errorf("%w: unknown source kind %q", ErrInvalid, s.Kind)

@@ -1,5 +1,11 @@
-import type { SourceRunState } from './api';
+import type { SourceKind, SourceRunState } from './api';
 import type { Tone } from './ui';
+
+export const SOURCE_KIND_LABEL: Record<SourceKind, string> = {
+  url: 'URL 订阅',
+  file: '本地文件',
+  manual: '手动节点',
+};
 
 export const RUN_STATE_LABEL: Record<SourceRunState, string> = {
   queued: '排队中',

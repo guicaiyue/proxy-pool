@@ -15,7 +15,7 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
-const sourceCols = `id, name, url, kind, enabled, schedule_interval_s, priority, options, headers,
+const sourceCols = `id, name, url, content, kind, enabled, schedule_interval_s, priority, options, headers,
 	etag, last_modified, last_run_id, last_sha256, last_ok_at, node_count, next_attempt_at, last_error,
 	created_at, updated_at, revision`
 
@@ -37,7 +37,7 @@ func scanSourceRow(sc interface{ Scan(...any) error }) (sourceRow, error) {
 	var lastOK, nextAttempt sql.NullString
 	var rev int64
 	var created, updated string
-	if err := sc.Scan(&row.src.ID, &row.src.Name, &row.src.URL, &kind, &enabled, &scheduleS, &priority,
+	if err := sc.Scan(&row.src.ID, &row.src.Name, &row.src.URL, &row.src.Content, &kind, &enabled, &scheduleS, &priority,
 		&options, &headers, &row.src.State.ETag, &row.src.State.LastModified, &lastRun,
 		&row.src.State.LastSHA256, &lastOK, &nodeCount, &nextAttempt, &row.lastError,
 		&created, &updated, &rev); err != nil {
@@ -146,9 +146,9 @@ func (s *Store) CreateSource(ctx context.Context, src domain.Source) (domain.Sou
 		return domain.Source{}, fmt.Errorf("%w: encode headers: %v", domain.ErrInvalid, err)
 	}
 	ts := fmtTime(nowUTC())
-	res, err := s.w.ExecContext(ctx, `INSERT INTO sources (name, url, kind, enabled, schedule_interval_s, priority, options, headers, created_at, updated_at, revision)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-		src.Name, src.URL, string(src.Kind), boolInt(src.Enabled), src.Schedule.IntervalSeconds, src.Priority,
+	res, err := s.w.ExecContext(ctx, `INSERT INTO sources (name, url, content, kind, enabled, schedule_interval_s, priority, options, headers, created_at, updated_at, revision)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+		src.Name, src.URL, src.Content, string(src.Kind), boolInt(src.Enabled), src.Schedule.IntervalSeconds, src.Priority,
 		string(options), string(headersRaw), ts, ts)
 	if err != nil {
 		return domain.Source{}, mapDBErr(err)
@@ -207,10 +207,10 @@ func (s *Store) UpdateSource(ctx context.Context, id int64, expectRevision strin
 			st.NextAttemptAt = row.src.State.NextAttemptAt
 		}
 		rev := row.rev + 1
-		if _, err := tx.w.ExecContext(ctx, `UPDATE sources SET name=?, url=?, kind=?, enabled=?, schedule_interval_s=?, priority=?,
+		if _, err := tx.w.ExecContext(ctx, `UPDATE sources SET name=?, url=?, content=?, kind=?, enabled=?, schedule_interval_s=?, priority=?,
 			options=?, headers=?, etag=?, last_modified=?, last_run_id=?, last_sha256=?, last_ok_at=?, node_count=?, next_attempt_at=?,
 			last_error=?, updated_at=?, revision=? WHERE id=?`,
-			cur.Name, cur.URL, string(cur.Kind), boolInt(cur.Enabled), cur.Schedule.IntervalSeconds, cur.Priority,
+			cur.Name, cur.URL, cur.Content, string(cur.Kind), boolInt(cur.Enabled), cur.Schedule.IntervalSeconds, cur.Priority,
 			string(options), string(headersRaw), st.ETag, st.LastModified, st.LastRunID, st.LastSHA256, fmtTimePtr(st.LastOKAt),
 			st.NodeCount, fmtTimePtr(st.NextAttemptAt), row.lastError, fmtTime(nowUTC()), rev, id); err != nil {
 			return mapDBErr(err)

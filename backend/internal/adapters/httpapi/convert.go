@@ -921,6 +921,7 @@ func sourceToGen(s domain.Source) gen.Source {
 		Id:       s.ID,
 		Name:     s.Name,
 		Url:      s.URL,
+		Content:  s.Content,
 		Kind:     kind,
 		Enabled:  s.Enabled,
 		Schedule: gen.SourceSchedule{IntervalSeconds: s.Schedule.IntervalSeconds},
@@ -1259,6 +1260,7 @@ func sourceInputFromCreate(in gen.SourceCreate) app.SourceInput {
 	input := app.SourceInput{
 		Name:     in.Name,
 		URL:      in.Url,
+		Content:  derefString(in.Content),
 		Enabled:  true,
 		Priority: 0,
 		Options:  sourceOptionsFromInput(in.Options),
@@ -1289,6 +1291,7 @@ func sourcePatchFromGen(in gen.SourcePatch) app.SourcePatch {
 	patch := app.SourcePatch{
 		Name:     in.Name,
 		URL:      in.Url,
+		Content:  in.Content,
 		Enabled:  in.Enabled,
 		Priority: in.Priority,
 	}

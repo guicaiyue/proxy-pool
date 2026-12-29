@@ -13,7 +13,7 @@ import {
   sourceRunsQueryOptions,
   type Operation,
 } from './api';
-import { RUN_STATE_LABEL, RUN_STATE_TONE, shortSha } from './labels';
+import { RUN_STATE_LABEL, RUN_STATE_TONE, SOURCE_KIND_LABEL, shortSha } from './labels';
 import { OperationProgress } from './OperationProgress';
 import { RunDetail } from './RunDetail';
 import { CARD_CLASS, TABLE_CLASS, TD_CLASS, TH_CLASS } from './styles';
@@ -184,8 +184,15 @@ export function SourceDetailPage() {
                 </Badge>
               </div>
               <p className="mt-1 break-all text-sm text-text-muted">
-                来源 #{source.id} ·{' '}
-                <span className="font-mono text-xs">{source.url}</span>
+                来源 #{source.id}
+                {source.kind === 'manual' ? (
+                  ' · 手动节点'
+                ) : (
+                  <>
+                    {' · '}
+                    <span className="font-mono text-xs">{source.url}</span>
+                  </>
+                )}
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -212,14 +219,18 @@ export function SourceDetailPage() {
           <div className={`${CARD_CLASS} p-4`}>
             <h2 className="mb-3 text-base font-semibold">来源信息</h2>
             <dl className="grid gap-x-4 gap-y-2 sm:grid-cols-2 lg:grid-cols-3">
-              <Info label="类型">{source.kind === 'file' ? '本地文件' : 'URL'}</Info>
-              <Info label="URL / 路径">
-                <span className="font-mono text-xs">{source.url}</span>
-              </Info>
+              <Info label="类型">{SOURCE_KIND_LABEL[source.kind]}</Info>
+              {source.kind !== 'manual' ? (
+                <Info label="URL / 路径">
+                  <span className="font-mono text-xs">{source.url}</span>
+                </Info>
+              ) : null}
               <Info label="定时间隔">
-                {source.schedule.interval_seconds > 0
-                  ? `每 ${source.schedule.interval_seconds} 秒`
-                  : '默认间隔'}
+                {source.kind === 'manual'
+                  ? '保存时应用（不定时抓取）'
+                  : source.schedule.interval_seconds > 0
+                    ? `每 ${source.schedule.interval_seconds} 秒`
+                    : '默认间隔'}
               </Info>
               <Info label="优先级">{source.priority}</Info>
               <Info label="最近成功" title={source.state.last_ok_at ?? undefined}>
@@ -229,7 +240,9 @@ export function SourceDetailPage() {
                 label="下次尝试"
                 title={source.state.next_attempt_at ?? undefined}
               >
-                {formatTimestamp(source.state.next_attempt_at)}
+                {source.kind === 'manual' && source.state.next_attempt_at === null
+                  ? '—'
+                  : formatTimestamp(source.state.next_attempt_at)}
               </Info>
               <Info label="节点数">{source.state.node_count}</Info>
               <Info label="最近运行">
@@ -261,6 +274,14 @@ export function SourceDetailPage() {
               </Info>
               <Info label="可疑比例阈值">{source.options.suspect_min_ratio}</Info>
             </dl>
+            {source.kind === 'manual' ? (
+              <div className="mt-4">
+                <h3 className="mb-1 text-xs font-medium text-text-muted">节点内容</h3>
+                <pre className="max-h-96 overflow-auto whitespace-pre rounded-md border border-border bg-surface-muted p-3 font-mono text-xs">
+                  {source.content}
+                </pre>
+              </div>
+            ) : null}
           </div>
         </>
       )}

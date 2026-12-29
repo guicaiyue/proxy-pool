@@ -53,8 +53,11 @@ func (c *Converter) Convert(ctx context.Context, req app.ConvertRequest) (app.Co
 		return app.ConvertResult{}, err
 	}
 	raw := bytes.TrimPrefix(req.Payload, []byte{0xEF, 0xBB, 0xBF})
-	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 {
+	// Trim only outer newlines, not leading spaces: an indented YAML list's
+	// first line ("    - name: ...") must keep its column so its keys stay
+	// aligned with continuation lines.
+	raw = bytes.Trim(raw, "\r\n")
+	if len(bytes.TrimSpace(raw)) == 0 {
 		return app.ConvertResult{}, fmt.Errorf("%w: empty payload", ErrUnsupportedFormat)
 	}
 	var ver model.SingBoxVer = model.SINGLATEST
@@ -137,6 +140,9 @@ func convertPayload(raw []byte, pepper []byte, ver model.SingBoxVer) (app.Conver
 	if isClashYAML(raw) {
 		return convertClash(raw, pepper, ver)
 	}
+	if wrapped, ok := wrapBareProxyYAML(raw); ok {
+		return convertClash(wrapped, pepper, ver)
+	}
 	clean := stripSpace(string(raw))
 	if dec, ok := decodeBase64Any(clean); ok {
 		dec = bytes.TrimSpace(dec)
@@ -152,6 +158,55 @@ func convertPayload(raw []byte, pepper []byte, ver model.SingBoxVer) (app.Conver
 	}
 	return app.ConvertResult{Nodes: []domain.NodeRecord{}, Skipped: []domain.SkippedNode{}},
 		fmt.Errorf("%w: payload is neither Clash YAML with proxies nor share links", ErrUnsupportedFormat)
+}
+
+// wrapBareProxyYAML accepts YAML pasted without a top-level `proxies:` key:
+// either a sequence of proxy mappings (`- name: ... type: ...`) or a single
+// proxy mapping (`name: ... type: ... server: ...`). It rewrites them into a
+// standard Clash `proxies:` document so manual sources can paste a proxy block
+// straight out of a mihomo/clash config.
+func wrapBareProxyYAML(data []byte) ([]byte, bool) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil || len(doc.Content) == 0 {
+		return nil, false
+	}
+	root := doc.Content[0]
+	switch root.Kind {
+	case yaml.SequenceNode:
+		if len(root.Content) == 0 || !looksLikeProxyMapping(root.Content[0]) {
+			return nil, false
+		}
+		wrapped, err := yaml.Marshal(map[string]any{"proxies": root})
+		return wrapped, err == nil
+	case yaml.MappingNode:
+		if !looksLikeProxyMapping(root) {
+			return nil, false
+		}
+		seq := &yaml.Node{Kind: yaml.SequenceNode, Content: []*yaml.Node{root}}
+		wrapped, err := yaml.Marshal(map[string]any{"proxies": seq})
+		return wrapped, err == nil
+	}
+	return nil, false
+}
+
+func looksLikeProxyMapping(node *yaml.Node) bool {
+	if node == nil || node.Kind != yaml.MappingNode {
+		return false
+	}
+	hasType, hasServer := false, false
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		k := node.Content[i]
+		if k.Kind != yaml.ScalarNode {
+			continue
+		}
+		switch k.Value {
+		case "type":
+			hasType = true
+		case "server":
+			hasServer = true
+		}
+	}
+	return hasType && hasServer
 }
 
 func isClashYAML(data []byte) bool {

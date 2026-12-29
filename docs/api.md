@@ -48,6 +48,7 @@
 
 - `Source.state`：`{etag,last_modified,last_run_id,last_sha256,last_ok_at,
   node_count,next_attempt_at}`。
+- `Source.kind` 为 `url`（URL 订阅）、`file`（本地文件）或 `manual`（手动内联节点）；`manual` 用 `content` 传分享链接/Clash YAML/裸节点 YAML（`SourceCreate.url` 传 `""`），不走定时抓取、保存即校验并应用、不进 suspect 审批。`Source` 响应恒带 `content`（非 manual 为 `""`）。
 - `SourceRun.state`：`queued/running/applied/suspect/approved/failed/
   not_modified`；`diff` 为 `added/removed/changed/unchanged`。
 - `headers` 只在创建/更新请求中出现，响应仅 `options.header_names`。

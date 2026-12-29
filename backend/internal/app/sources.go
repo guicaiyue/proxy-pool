@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,6 +17,7 @@ import (
 type SourceInput struct {
 	Name     string
 	URL      string
+	Content  string
 	Kind     domain.SourceKind
 	Enabled  bool
 	Schedule domain.SourceSchedule
@@ -27,6 +30,7 @@ type SourceInput struct {
 type SourcePatch struct {
 	Name     *string
 	URL      *string
+	Content  *string
 	Kind     *domain.SourceKind
 	Enabled  *bool
 	Schedule *domain.SourceSchedule
@@ -89,6 +93,7 @@ func (s *SourceService) Create(ctx context.Context, in SourceInput) (domain.Sour
 	src := domain.Source{
 		Name:     strings.TrimSpace(in.Name),
 		URL:      strings.TrimSpace(in.URL),
+		Content:  in.Content,
 		Kind:     in.Kind,
 		Enabled:  in.Enabled,
 		Schedule: in.Schedule,
@@ -103,6 +108,11 @@ func (s *SourceService) Create(ctx context.Context, in SourceInput) (domain.Sour
 	if err := src.Validate(); err != nil {
 		return domain.Source{}, WrapInvalid("source", err)
 	}
+	if src.Kind == domain.SourceKindManual {
+		if err := s.validateManualContent(ctx, src, settings.Pepper); err != nil {
+			return domain.Source{}, err
+		}
+	}
 	created, err := s.store.CreateSource(ctx, src)
 	if err != nil {
 		return domain.Source{}, mapStoreErr(err)
@@ -112,7 +122,33 @@ func (s *SourceService) Create(ctx context.Context, in SourceInput) (domain.Sour
 			return created, &Error{Code: CodeInternal, Detail: err.Error(), Cause: err}
 		}
 	}
+	if created.Kind == domain.SourceKindManual && created.Enabled {
+		if _, rerr := s.Refresh(ctx, created.ID, "create"); rerr != nil {
+			_ = s.store.DeleteSource(ctx, created.ID, "")
+			if s.scheduler != nil {
+				_ = s.scheduler.RemoveSource(created.ID)
+			}
+			return domain.Source{}, rerr
+		}
+		return s.Get(ctx, created.ID)
+	}
 	return created, nil
+}
+
+// validateManualContent checks that inline node definitions parse into at least
+// one usable outbound before a manual source is persisted.
+func (s *SourceService) validateManualContent(ctx context.Context, src domain.Source, pepper []byte) error {
+	if s.converter == nil {
+		return InternalError("source converter is not configured", nil)
+	}
+	res, err := s.converter.Convert(ctx, ConvertRequest{Source: src, Payload: []byte(src.Content), Pepper: pepper})
+	if err != nil || len(res.Nodes) == 0 {
+		if err != nil {
+			return ValidationErrorf("source.content", "节点内容解析失败：%v", err)
+		}
+		return ValidationErrorf("source.content", "节点内容没有可转换的节点")
+	}
+	return nil
 }
 
 // Update applies a partial update with If-Match semantics.
@@ -124,12 +160,19 @@ func (s *SourceService) Update(ctx context.Context, id int64, expectRevision str
 	if expectRevision == "" {
 		return domain.Source{}, PreconditionError("If-Match revision is required", cur.Revision)
 	}
+	settings, err := s.store.GetSettings(ctx)
+	if err != nil {
+		return domain.Source{}, mapStoreErr(err)
+	}
 	updated, err := s.store.UpdateSource(ctx, id, expectRevision, func(src *domain.Source) error {
 		if patch.Name != nil {
 			src.Name = strings.TrimSpace(*patch.Name)
 		}
 		if patch.URL != nil {
 			src.URL = strings.TrimSpace(*patch.URL)
+		}
+		if patch.Content != nil {
+			src.Content = *patch.Content
 		}
 		if patch.Kind != nil {
 			src.Kind = *patch.Kind
@@ -170,8 +213,18 @@ func (s *SourceService) Update(ctx context.Context, id int64, expectRevision str
 			src.Headers = *patch.Headers
 			src.Options.HeaderNames = sortedHeaderNames(src.Headers)
 		}
+		if src.Kind == domain.SourceKindManual {
+			src.Schedule.IntervalSeconds = 0
+			src.State.ETag = ""
+			src.State.LastModified = ""
+		}
 		if err := src.Validate(); err != nil {
 			return WrapInvalid("source", err)
+		}
+		if src.Kind == domain.SourceKindManual {
+			if err := s.validateManualContent(ctx, *src, settings.Pepper); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -184,6 +237,14 @@ func (s *SourceService) Update(ctx context.Context, id int64, expectRevision str
 		} else {
 			_ = s.scheduler.RemoveSource(updated.ID)
 		}
+	}
+	if updated.Kind == domain.SourceKindManual {
+		if updated.Enabled {
+			if _, rerr := s.Refresh(ctx, updated.ID, "update"); rerr != nil {
+				return updated, rerr
+			}
+		}
+		return s.Get(ctx, updated.ID)
 	}
 	if s.catalog != nil {
 		if err := s.catalog.Refresh(ctx); err != nil {
@@ -309,22 +370,30 @@ func (s *SourceService) refreshOnce(ctx context.Context, sourceID int64, trigger
 	if err != nil {
 		return domain.SourceRun{}, mapStoreErr(err)
 	}
-	if s.fetcher == nil {
+	if s.fetcher == nil && source.Kind != domain.SourceKindManual {
 		return domain.SourceRun{}, InternalError("source fetcher is not configured", nil)
 	}
 	started := s.clock.Now()
-	headers, err := s.store.GetSourceHeaders(ctx, sourceID)
-	if err != nil {
-		return domain.SourceRun{}, mapStoreErr(err)
-	}
-	res, ferr := s.fetcher.Fetch(ctx, FetchRequest{
-		Source:       source,
-		Headers:      headers,
-		ETag:         source.State.ETag,
-		LastModified: source.State.LastModified,
-	})
-	if ferr != nil {
-		return s.failRun(ctx, source, trigger, started, CodeOperationFailed, "fetch failed: "+ferr.Error())
+	var res FetchResult
+	if source.Kind == domain.SourceKindManual {
+		body := []byte(source.Content)
+		sum := sha256.Sum256(body)
+		res = FetchResult{Body: body, Bytes: int64(len(body)), SHA256: hex.EncodeToString(sum[:])}
+	} else {
+		headers, herr := s.store.GetSourceHeaders(ctx, sourceID)
+		if herr != nil {
+			return domain.SourceRun{}, mapStoreErr(herr)
+		}
+		var ferr error
+		res, ferr = s.fetcher.Fetch(ctx, FetchRequest{
+			Source:       source,
+			Headers:      headers,
+			ETag:         source.State.ETag,
+			LastModified: source.State.LastModified,
+		})
+		if ferr != nil {
+			return s.failRun(ctx, source, trigger, started, CodeOperationFailed, "fetch failed: "+ferr.Error())
+		}
 	}
 	if res.NotModified {
 		finished := s.clock.Now()
@@ -352,8 +421,7 @@ func (s *SourceService) refreshOnce(ctx context.Context, sourceID int64, trigger
 			if res.LastModified != "" {
 				st.LastModified = res.LastModified
 			}
-			next := finished.Add(intervalOf(source))
-			st.NextAttemptAt = &next
+			st.NextAttemptAt = nextSourceAttempt(source, finished)
 		})
 		publish(ctx, s.bus, s.clock, domain.EventSourceRunFinished, map[string]any{
 			"source_id": source.ID, "run_id": run.ID, "state": run.State, "not_modified": true,
@@ -389,7 +457,10 @@ func (s *SourceService) refreshOnce(ctx context.Context, sourceID int64, trigger
 		return domain.SourceRun{}, mapStoreErr(err)
 	}
 	diff := domain.DiffNodes(recordRefs(prevRecords), recordRefs(conv.Nodes))
-	suspect := domain.IsSuspectDrop(len(prevRecords), len(conv.Nodes), source.Options.SuspectMinRatio)
+	// Manual sources are edited explicitly by hand: an intentional node removal
+	// is applied directly instead of stopping in the suspect approval flow.
+	suspect := source.Kind != domain.SourceKindManual &&
+		domain.IsSuspectDrop(len(prevRecords), len(conv.Nodes), source.Options.SuspectMinRatio)
 
 	finished := s.clock.Now()
 	state := domain.SourceRunApplied
@@ -418,8 +489,7 @@ func (s *SourceService) refreshOnce(ctx context.Context, sourceID int64, trigger
 	if suspect {
 		_ = s.updateSourceState(ctx, source.ID, func(st *domain.SourceState) {
 			st.LastRunID = &run.ID
-			next := finished.Add(intervalOf(source))
-			st.NextAttemptAt = &next
+			st.NextAttemptAt = nextSourceAttempt(source, finished)
 		})
 		publish(ctx, s.bus, s.clock, domain.EventSourceSuspect, map[string]any{
 			"source_id": source.ID, "run_id": run.ID, "prev_count": len(prevRecords), "node_count": len(conv.Nodes),
@@ -440,8 +510,7 @@ func (s *SourceService) refreshOnce(ctx context.Context, sourceID int64, trigger
 		})
 		_ = s.updateSourceState(ctx, source.ID, func(st *domain.SourceState) {
 			st.LastRunID = &run.ID
-			next := finished.Add(failedSourceRetry)
-			st.NextAttemptAt = &next
+			st.NextAttemptAt = nextFailureAttempt(source, finished)
 		})
 		return run, mapStoreErr(err)
 	}
@@ -460,8 +529,7 @@ func (s *SourceService) refreshOnce(ctx context.Context, sourceID int64, trigger
 		st.LastOKAt = &okAt
 		st.NodeCount = nodeCount
 		st.LastRunID = &run.ID
-		next := finished.Add(intervalOf(source))
-		st.NextAttemptAt = &next
+		st.NextAttemptAt = nextSourceAttempt(source, finished)
 	})
 	publish(ctx, s.bus, s.clock, domain.EventNodeCatalogChanged, map[string]any{
 		"source_id": source.ID, "run_id": run.ID, "node_count": nodeCount,
@@ -519,8 +587,7 @@ func (s *SourceService) Approve(ctx context.Context, sourceID, runID int64) (dom
 		st.LastOKAt = &okAt
 		st.NodeCount = applyRes.NodeCount
 		st.LastRunID = &runID
-		next := finished.Add(intervalOf(source))
-		st.NextAttemptAt = &next
+		st.NextAttemptAt = nextSourceAttempt(source, finished)
 	})
 	publish(ctx, s.bus, s.clock, domain.EventNodeCatalogChanged, map[string]any{
 		"source_id": sourceID, "run_id": runID, "node_count": applyRes.NodeCount,
@@ -560,8 +627,7 @@ func (s *SourceService) failRunMeta(ctx context.Context, source domain.Source, t
 	}
 	_ = s.updateSourceState(ctx, source.ID, func(st *domain.SourceState) {
 		st.LastRunID = &run.ID
-		next := finished.Add(failedSourceRetry)
-		st.NextAttemptAt = &next
+		st.NextAttemptAt = nextFailureAttempt(source, finished)
 	})
 	publish(ctx, s.bus, s.clock, domain.EventSourceRunFinished, map[string]any{
 		"source_id": source.ID, "run_id": run.ID, "state": run.State, "error": run.Error,
@@ -588,7 +654,9 @@ func applySourceDefaults(src *domain.Source, settings domain.Settings) {
 	if src.Kind == "" {
 		src.Kind = domain.SourceKindURL
 	}
-	if src.Schedule.IntervalSeconds == 0 {
+	if src.Kind == domain.SourceKindManual {
+		src.Schedule.IntervalSeconds = 0
+	} else if src.Schedule.IntervalSeconds == 0 {
 		src.Schedule.IntervalSeconds = defaultSourceIntervalS
 	}
 	o := &src.Options
@@ -617,6 +685,22 @@ func intervalOf(src domain.Source) time.Duration {
 		return time.Duration(defaultSourceIntervalS) * time.Second
 	}
 	return time.Duration(src.Schedule.IntervalSeconds) * time.Second
+}
+
+func nextSourceAttempt(src domain.Source, base time.Time) *time.Time {
+	if src.Kind == domain.SourceKindManual {
+		return nil
+	}
+	next := base.Add(intervalOf(src))
+	return &next
+}
+
+func nextFailureAttempt(src domain.Source, base time.Time) *time.Time {
+	if src.Kind == domain.SourceKindManual {
+		return nil
+	}
+	next := base.Add(failedSourceRetry)
+	return &next
 }
 
 func recordRefs(records []domain.NodeRecord) []domain.NodeRef {

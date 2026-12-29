@@ -1569,7 +1569,7 @@ export interface components {
             recent_samples?: components["schemas"]["ChainCandidateSample"][];
         };
         /** @enum {string} */
-        SourceKind: "url" | "file";
+        SourceKind: "url" | "file" | "manual";
         SourceSchedule: {
             interval_seconds: number;
         };
@@ -1609,6 +1609,8 @@ export interface components {
             id: number;
             name: string;
             url: string;
+            /** @description Inline node payload for kind=manual (share links or Clash YAML); empty for URL/file sources. */
+            content: string;
             kind: components["schemas"]["SourceKind"];
             enabled: boolean;
             schedule: components["schemas"]["SourceSchedule"];
@@ -1623,7 +1625,10 @@ export interface components {
         };
         SourceCreate: {
             name: string;
+            /** @description Required for kind=url/file; pass an empty string for kind=manual. */
             url: string;
+            /** @description Inline node definitions when kind=manual. */
+            content?: string;
             kind?: components["schemas"]["SourceKind"];
             /** @default true */
             enabled: boolean;
@@ -1639,6 +1644,8 @@ export interface components {
         SourcePatch: {
             name?: string;
             url?: string;
+            /** @description Inline node definitions when kind=manual. */
+            content?: string;
             kind?: components["schemas"]["SourceKind"];
             enabled?: boolean;
             schedule?: components["schemas"]["SourceSchedule"];

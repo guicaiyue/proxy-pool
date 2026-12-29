@@ -2,6 +2,7 @@ package domain
 
 import (
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -24,6 +25,34 @@ func TestIsSuspectDrop(t *testing.T) {
 		if got := IsSuspectDrop(c.prev, c.next, c.ratio); got != c.want {
 			t.Errorf("IsSuspectDrop(%d,%d,%v) = %v, want %v", c.prev, c.next, c.ratio, got, c.want)
 		}
+	}
+}
+
+func TestSourceValidateManualKind(t *testing.T) {
+	base := Source{
+		Name:    "xirizhi-us",
+		Kind:    SourceKindManual,
+		Content: "- name: xirizhi-us\ntype: vless\nserver: 172.245.22.18\nport: 45987\n",
+		Enabled: true,
+		Options: DefaultSourceOptions(),
+	}
+	if err := base.Validate(); err != nil {
+		t.Fatalf("valid manual source rejected: %v", err)
+	}
+	emptyURL := base
+	emptyURL.URL = ""
+	if err := emptyURL.Validate(); err != nil {
+		t.Fatalf("manual source with empty URL rejected: %v", err)
+	}
+	noContent := base
+	noContent.Content = "  \n"
+	if err := noContent.Validate(); err == nil {
+		t.Fatal("manual source with blank content accepted")
+	}
+	huge := base
+	huge.Content = strings.Repeat("a", (1<<20)+1)
+	if err := huge.Validate(); err == nil {
+		t.Fatal("oversized manual content accepted")
 	}
 }
 

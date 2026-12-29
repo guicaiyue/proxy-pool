@@ -3131,7 +3131,7 @@ components:
           description: Recent successful and failed probe samples in chronological order.
     SourceKind:
       type: string
-      enum: [url, file]
+      enum: [url, file, manual]
     SourceSchedule:
       type: object
       required: [interval_seconds]
@@ -3219,7 +3219,7 @@ components:
           nullable: true
     Source:
       type: object
-      required: [id, name, url, kind, enabled, schedule, priority, options, state, revision]
+      required: [id, name, url, content, kind, enabled, schedule, priority, options, state, revision]
       properties:
         id:
           type: integer
@@ -3228,6 +3228,9 @@ components:
           type: string
         url:
           type: string
+        content:
+          type: string
+          description: Inline node payload for kind=manual (share links or Clash YAML); empty for URL/file sources.
         kind:
           $ref: '#/components/schemas/SourceKind'
         enabled:
@@ -3262,6 +3265,10 @@ components:
           type: string
         url:
           type: string
+          description: Required for kind=url/file; pass an empty string for kind=manual.
+        content:
+          type: string
+          description: Inline node definitions when kind=manual.
         kind:
           $ref: '#/components/schemas/SourceKind'
         enabled:
@@ -3287,6 +3294,9 @@ components:
           type: string
         url:
           type: string
+        content:
+          type: string
+          description: Inline node definitions when kind=manual.
         kind:
           $ref: '#/components/schemas/SourceKind'
         enabled:

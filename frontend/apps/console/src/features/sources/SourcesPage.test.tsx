@@ -158,6 +158,56 @@ describe('SourcesPage', () => {
     expect(createdBody).not.toHaveProperty('headers');
   });
 
+  it('新建手动节点来源无需 URL，提交节点内容并显示手动节点类型', async () => {
+    const user = userEvent.setup();
+    const yaml = '- name: xirizhi-us\n  type: vless\n  server: 172.245.22.18';
+    let sources = [makeSource()];
+    let createdBody: Record<string, unknown> | null = null;
+    server.use(
+      mockHttp.get('/api/v1/sources', ({ response }) =>
+        response(200).json({ items: sources, next_cursor: null }),
+      ),
+      mockHttp.post('/api/v1/sources', async ({ request, response }) => {
+        createdBody = (await request.json()) as Record<string, unknown>;
+        const created = makeSource({
+          id: 3,
+          name: 'xirizhi-us',
+          kind: 'manual',
+          url: '',
+          content: yaml,
+          schedule: { interval_seconds: 0 },
+          state: { node_count: 1 },
+          revision: 'rev-manual-1',
+        });
+        sources = [...sources, created];
+        return response(201).json(created);
+      }),
+    );
+
+    renderWithClient(<SourcesPage />);
+    await screen.findByRole('link', { name: '机场 A' });
+    await user.click(screen.getByRole('button', { name: '新建来源' }));
+    await user.selectOptions(screen.getByLabelText('类型'), 'manual');
+    expect(screen.queryByLabelText('URL / 路径')).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText('名称'), 'xirizhi-us');
+    await user.type(screen.getByLabelText('节点内容'), yaml);
+    await user.click(screen.getByRole('button', { name: '创建来源' }));
+
+    expect(await screen.findByRole('link', { name: 'xirizhi-us' })).toBeInTheDocument();
+    expect(createdBody).toMatchObject({
+      name: 'xirizhi-us',
+      kind: 'manual',
+      url: '',
+      content: yaml,
+      schedule: { interval_seconds: 0 },
+    });
+    const row = (await screen.findByRole('link', { name: 'xirizhi-us' })).closest('tr');
+    expect(row).not.toBeNull();
+    const rowScope = within(row as HTMLElement);
+    expect(rowScope.getByText('手动节点')).toBeInTheDocument();
+    expect(rowScope.getByText('保存时应用')).toBeInTheDocument();
+  });
+
   it('PATCH 收到 412 时提示已修改并可重新加载列表', async () => {
     const user = userEvent.setup();
     let listCalls = 0;

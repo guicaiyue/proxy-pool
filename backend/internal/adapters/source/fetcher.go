@@ -128,6 +128,8 @@ func (f *Fetcher) Fetch(ctx context.Context, req app.FetchRequest) (app.FetchRes
 		return f.fetchHTTP(ctx, req, timeout, maxBytes, opts.UserAgent)
 	case domain.SourceKindFile:
 		return f.fetchFile(ctx, req, maxBytes)
+	case domain.SourceKindManual:
+		return app.FetchResult{}, &FetchError{Class: FetchClassUnsupported, Message: "manual sources do not fetch external payloads", Temporary: false}
 	default:
 		return app.FetchResult{}, &FetchError{Class: FetchClassUnsupported, Message: "unknown source kind"}
 	}

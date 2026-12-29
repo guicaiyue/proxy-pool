@@ -63,6 +63,7 @@ export function SourceForm({ source, onSaved, onCancel }: SourceFormProps) {
   const isEdit = source !== undefined;
   const [name, setName] = useState(source?.name ?? '');
   const [url, setUrl] = useState(source?.url ?? '');
+  const [content, setContent] = useState(source?.content ?? '');
   const [kind, setKind] = useState<SourceKind>(source?.kind ?? 'url');
   const [enabled, setEnabled] = useState(source?.enabled ?? true);
   const [intervalSeconds, setIntervalSeconds] = useState(
@@ -80,6 +81,8 @@ export function SourceForm({ source, onSaved, onCancel }: SourceFormProps) {
     (source?.options.dns_servers ?? []).join('\n'),
   );
   const [formError, setFormError] = useState<string | null>(null);
+
+  const isManual = kind === 'manual';
 
   function handleError(error: unknown): void {
     if (isPreconditionFailed(error)) {
@@ -113,8 +116,12 @@ export function SourceForm({ source, onSaved, onCancel }: SourceFormProps) {
       setFormError('名称不能为空');
       return;
     }
-    if (!trimmedUrl) {
+    if (!isManual && !trimmedUrl) {
       setFormError('URL / 路径不能为空');
+      return;
+    }
+    if (isManual && !content.trim()) {
+      setFormError('节点内容不能为空');
       return;
     }
 
@@ -139,6 +146,9 @@ export function SourceForm({ source, onSaved, onCancel }: SourceFormProps) {
       setFormError(parsedHeaders.error);
       return;
     }
+    if (isManual) {
+      scheduleValue = 0;
+    }
 
     const options: SourceOptions = {
       user_agent: userAgent.trim(),
@@ -155,7 +165,8 @@ export function SourceForm({ source, onSaved, onCancel }: SourceFormProps) {
     if (source) {
       const patch: SourcePatch = {
         name: trimmedName,
-        url: trimmedUrl,
+        url: isManual ? '' : trimmedUrl,
+        content: isManual ? content : '',
         kind,
         enabled,
         schedule: { interval_seconds: scheduleValue },
@@ -167,7 +178,8 @@ export function SourceForm({ source, onSaved, onCancel }: SourceFormProps) {
     } else {
       const body: SourceCreate = {
         name: trimmedName,
-        url: trimmedUrl,
+        url: isManual ? '' : trimmedUrl,
+        content: isManual ? content : '',
         kind,
         enabled,
         schedule: { interval_seconds: scheduleValue },
@@ -190,7 +202,9 @@ export function SourceForm({ source, onSaved, onCancel }: SourceFormProps) {
         <p className="mt-1 text-xs text-text-muted">
           {isEdit
             ? '保存时会带上当前 revision 作为 If-Match；若期间被修改会返回 412。'
-            : '创建后可立即手动刷新，也可以等待定时抓取。'}
+            : isManual
+              ? '手动节点保存时立即校验并应用，不做定时抓取；修改内容保存即生效。'
+              : '创建后可立即手动刷新，也可以等待定时抓取。'}
         </p>
       </div>
       {formError ? <Banner tone="danger">{formError}</Banner> : null}
@@ -204,16 +218,6 @@ export function SourceForm({ source, onSaved, onCancel }: SourceFormProps) {
             required
           />
         </Field>
-        <Field label="URL / 路径" htmlFor="source-url">
-          <input
-            id="source-url"
-            className={INPUT_CLASS}
-            value={url}
-            onChange={(event) => setUrl(event.target.value)}
-            placeholder="https://example.com/subscription"
-            required
-          />
-        </Field>
         <Field label="类型" htmlFor="source-kind">
           <select
             id="source-kind"
@@ -221,10 +225,27 @@ export function SourceForm({ source, onSaved, onCancel }: SourceFormProps) {
             value={kind}
             onChange={(event) => setKind(event.target.value as SourceKind)}
           >
-            <option value="url">URL</option>
+            <option value="url">URL 订阅</option>
             <option value="file">本地文件</option>
+            <option value="manual">手动节点</option>
           </select>
         </Field>
+        {!isManual ? (
+          <Field label="URL / 路径" htmlFor="source-url">
+            <input
+              id="source-url"
+              className={INPUT_CLASS}
+              value={url}
+              onChange={(event) => setUrl(event.target.value)}
+              placeholder={
+                kind === 'file'
+                  ? '/absolute/path/to/nodes.yaml'
+                  : 'https://example.com/subscription'
+              }
+              required
+            />
+          </Field>
+        ) : null}
         <div className="space-y-1">
           <span className="block text-xs font-medium text-text-muted">状态</span>
           <label
@@ -237,23 +258,25 @@ export function SourceForm({ source, onSaved, onCancel }: SourceFormProps) {
               checked={enabled}
               onChange={(event) => setEnabled(event.target.checked)}
             />
-            启用（参与定时抓取）
+            {isManual ? '启用（保存时立即应用节点）' : '启用（参与定时抓取）'}
           </label>
         </div>
-        <Field
-          label="定时间隔（秒）"
-          htmlFor="source-interval"
-          hint="0 或留空使用后端默认间隔。"
-        >
-          <input
-            id="source-interval"
-            type="number"
-            min={0}
-            className={INPUT_CLASS}
-            value={intervalSeconds}
-            onChange={(event) => setIntervalSeconds(event.target.value)}
-          />
-        </Field>
+        {!isManual ? (
+          <Field
+            label="定时间隔（秒）"
+            htmlFor="source-interval"
+            hint="0 或留空使用后端默认间隔。"
+          >
+            <input
+              id="source-interval"
+              type="number"
+              min={0}
+              className={INPUT_CLASS}
+              value={intervalSeconds}
+              onChange={(event) => setIntervalSeconds(event.target.value)}
+            />
+          </Field>
+        ) : null}
         <Field label="优先级" htmlFor="source-priority" hint="数值越小优先级越高。">
           <input
             id="source-priority"
@@ -263,67 +286,90 @@ export function SourceForm({ source, onSaved, onCancel }: SourceFormProps) {
             onChange={(event) => setPriority(event.target.value)}
           />
         </Field>
-        <Field
-          label="User-Agent"
-          htmlFor="source-user-agent"
-          hint="留空：创建时使用全局默认 User-Agent，编辑时保持原值。"
-        >
-          <input
-            id="source-user-agent"
-            className={INPUT_CLASS}
-            value={userAgent}
-            onChange={(event) => setUserAgent(event.target.value)}
-          />
-        </Field>
-        <Field
-          label="超时（毫秒）"
-          htmlFor="source-timeout"
-          hint="0 或留空：创建时使用全局默认超时，编辑时保持原值。"
-        >
-          <input
-            id="source-timeout"
-            type="number"
-            min={0}
-            className={INPUT_CLASS}
-            value={timeoutMs}
-            onChange={(event) => setTimeoutMs(event.target.value)}
-          />
-        </Field>
-        <Field
-          label="大小上限（字节）"
-          htmlFor="source-max-bytes"
-          hint="0 或留空：创建时使用全局默认大小上限（默认 4 MiB），编辑时保持原值。"
-        >
-          <input
-            id="source-max-bytes"
-            type="number"
-            min={0}
-            className={INPUT_CLASS}
-            value={maxBytes}
-            onChange={(event) => setMaxBytes(event.target.value)}
-          />
-        </Field>
-        <Field
-          label="可疑比例阈值"
-          htmlFor="source-suspect-ratio"
-          hint="新节点数低于上一轮的该比例时标记为 suspect，范围 0–1；0 在创建时取默认、编辑时保持原值。"
-        >
-          <input
-            id="source-suspect-ratio"
-            type="number"
-            min={0}
-            max={1}
-            step={0.01}
-            className={INPUT_CLASS}
-            value={suspectRatio}
-            onChange={(event) => setSuspectRatio(event.target.value)}
-          />
-        </Field>
+        {!isManual ? (
+          <>
+            <Field
+              label="User-Agent"
+              htmlFor="source-user-agent"
+              hint="留空：创建时使用全局默认 User-Agent，编辑时保持原值。"
+            >
+              <input
+                id="source-user-agent"
+                className={INPUT_CLASS}
+                value={userAgent}
+                onChange={(event) => setUserAgent(event.target.value)}
+              />
+            </Field>
+            <Field
+              label="超时（毫秒）"
+              htmlFor="source-timeout"
+              hint="0 或留空：创建时使用全局默认超时，编辑时保持原值。"
+            >
+              <input
+                id="source-timeout"
+                type="number"
+                min={0}
+                className={INPUT_CLASS}
+                value={timeoutMs}
+                onChange={(event) => setTimeoutMs(event.target.value)}
+              />
+            </Field>
+            <Field
+              label="大小上限（字节）"
+              htmlFor="source-max-bytes"
+              hint="0 或留空：创建时使用全局默认大小上限（默认 4 MiB），编辑时保持原值。"
+            >
+              <input
+                id="source-max-bytes"
+                type="number"
+                min={0}
+                className={INPUT_CLASS}
+                value={maxBytes}
+                onChange={(event) => setMaxBytes(event.target.value)}
+              />
+            </Field>
+            <Field
+              label="可疑比例阈值"
+              htmlFor="source-suspect-ratio"
+              hint="新节点数低于上一轮的该比例时标记为 suspect，范围 0–1；0 在创建时取默认、编辑时保持原值。"
+            >
+              <input
+                id="source-suspect-ratio"
+                type="number"
+                min={0}
+                max={1}
+                step={0.01}
+                className={INPUT_CLASS}
+                value={suspectRatio}
+                onChange={(event) => setSuspectRatio(event.target.value)}
+              />
+            </Field>
+          </>
+        ) : null}
       </div>
+      {isManual ? (
+        <Field
+          label="节点内容"
+          htmlFor="source-content"
+          hint="支持分享链接（每行一条，如 vless://）、Clash 的 proxies: 段，或直接粘贴单个节点 YAML / 节点列表（可从 mihomo 配置复制 - name: ... 块）。mihomo 专有 dialer-proxy 不随节点导入，中转前缀由系统自动优化。"
+        >
+          <textarea
+            id="source-content"
+            className={`${INPUT_CLASS} min-h-56 font-mono text-xs`}
+            rows={12}
+            value={content}
+            onChange={(event) => setContent(event.target.value)}
+            placeholder={
+              'vless://uuid@example.com:443?security=reality&type=tcp#my-node\n\n# 或直接粘贴 YAML：\n# - name: my-node\n#   type: vless\n#   server: 1.2.3.4\n#   port: 443'
+            }
+            spellCheck={false}
+          />
+        </Field>
+      ) : null}
       <Field
         label="节点域名 DNS 服务器（可选）"
         htmlFor="source-dns-servers"
-        hint="每行一个，按顺序使用第一个；留空继承全局设置。仅用于解析该订阅下节点的域名，动态 IP 建议全局关闭 DNS 缓存。支持 udp://host[:port]、tcp://、tls://、https://host/path（DoH）、system。"
+        hint="每行一个，按顺序使用第一个；留空继承全局设置。仅用于解析该来源下节点的域名，动态 IP 建议全局关闭 DNS 缓存。支持 udp://host[:port]、tcp://、tls://、https://host/path（DoH）、system。"
       >
         <textarea
           id="source-dns-servers"
@@ -335,32 +381,34 @@ export function SourceForm({ source, onSaved, onCancel }: SourceFormProps) {
           spellCheck={false}
         />
       </Field>
-      <Field
-        label="请求头（写一次，密钥不显示）"
-        htmlFor="source-headers"
-        hint={
-          isEdit ? (
-            <>
-              当前已保存的请求头名称：
-              {source.options.header_names.length > 0
-                ? source.options.header_names.join('、')
-                : '无'}
-              。留空表示保留现有请求头；填写后会整体替换已存请求头（值不会被回显）。
-            </>
-          ) : (
-            '每行一个 "名称: 值"，可选；保存后只回显请求头名称，值不再返回。'
-          )
-        }
-      >
-        <textarea
-          id="source-headers"
-          className={`${INPUT_CLASS} min-h-20 font-mono`}
-          rows={3}
-          value={headersText}
-          onChange={(event) => setHeadersText(event.target.value)}
-          placeholder={'Authorization: Bearer <token>\nX-Custom: value'}
-        />
-      </Field>
+      {!isManual ? (
+        <Field
+          label="请求头（写一次，密钥不显示）"
+          htmlFor="source-headers"
+          hint={
+            isEdit ? (
+              <>
+                当前已保存的请求头名称：
+                {source.options.header_names.length > 0
+                  ? source.options.header_names.join('、')
+                  : '无'}
+                。留空表示保留现有请求头；填写后会整体替换已存请求头（值不会被回显）。
+              </>
+            ) : (
+              '每行一个 "名称: 值"，可选；保存后只回显请求头名称，值不再返回。'
+            )
+          }
+        >
+          <textarea
+            id="source-headers"
+            className={`${INPUT_CLASS} min-h-20 font-mono`}
+            rows={3}
+            value={headersText}
+            onChange={(event) => setHeadersText(event.target.value)}
+            placeholder={'Authorization: Bearer <token>\nX-Custom: value'}
+          />
+        </Field>
+      ) : null}
       <div className="flex items-center gap-2">
         <Button type="submit" variant="primary" disabled={pending}>
           {pending ? '保存中…' : isEdit ? '保存修改' : '创建来源'}

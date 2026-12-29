@@ -15,7 +15,7 @@ import {
   type Operation,
   type Source,
 } from './api';
-import { RUN_STATE_LABEL, RUN_STATE_TONE } from './labels';
+import { RUN_STATE_LABEL, RUN_STATE_TONE, SOURCE_KIND_LABEL } from './labels';
 import { OperationProgress } from './OperationProgress';
 import { SourceForm } from './SourceForm';
 import { CARD_CLASS, INPUT_CLASS, TABLE_CLASS, TD_CLASS, TH_CLASS } from './styles';
@@ -161,7 +161,8 @@ export function SourcesPage() {
     ? items.filter(
         (source) =>
           source.name.toLowerCase().includes(keyword) ||
-          source.url.toLowerCase().includes(keyword),
+          source.url.toLowerCase().includes(keyword) ||
+          source.content.toLowerCase().includes(keyword),
       )
     : items;
 
@@ -171,7 +172,7 @@ export function SourcesPage() {
         <div>
           <h1 className="text-2xl font-semibold">来源</h1>
           <p className="mt-1 text-sm text-text-muted">
-            订阅来源、抓取计划与手动刷新；疑似变更在来源详情页的应用入口处理。
+            订阅（URL / 本地文件）或手动节点来源；手动节点保存即应用，订阅疑似变更在来源详情页处理。
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -243,7 +244,7 @@ export function SourcesPage() {
           className={`${INPUT_CLASS} max-w-xs`}
           value={filter}
           onChange={(event) => setFilter(event.target.value)}
-          placeholder="按名称或 URL 过滤"
+          placeholder="按名称、URL 或内容过滤"
         />
       </div>
 
@@ -264,7 +265,7 @@ export function SourcesPage() {
             {visible.length === 0 ? (
               <p className="p-4 text-sm text-text-muted">
                 {items.length === 0
-                  ? '暂无来源。点击“新建来源”添加订阅或本地文件来源。'
+                  ? '暂无来源。点击“新建来源”添加订阅、本地文件或手动节点来源。'
                   : '当前页没有匹配的来源。'}
               </p>
             ) : (
@@ -272,7 +273,7 @@ export function SourcesPage() {
                 <thead>
                   <tr>
                     <th className={TH_CLASS}>名称</th>
-                    <th className={TH_CLASS}>URL</th>
+                    <th className={TH_CLASS}>URL / 内容</th>
                     <th className={TH_CLASS}>类型</th>
                     <th className={TH_CLASS}>启用</th>
                     <th className={TH_CLASS}>计划</th>
@@ -297,23 +298,31 @@ export function SourcesPage() {
                         <div className="text-xs text-text-muted">#{source.id}</div>
                       </td>
                       <td className={`${TD_CLASS} max-w-xs`}>
-                        <span
-                          className="block truncate font-mono text-xs"
-                          title={source.url}
-                        >
-                          {source.url}
-                        </span>
+                        {source.kind === 'manual' ? (
+                          <span className="text-xs text-text-muted">
+                            内联节点内容（{source.content.length} 字符）
+                          </span>
+                        ) : (
+                          <span
+                            className="block truncate font-mono text-xs"
+                            title={source.url}
+                          >
+                            {source.url}
+                          </span>
+                        )}
                       </td>
-                      <td className={TD_CLASS}>{source.kind === 'file' ? '文件' : 'URL'}</td>
+                      <td className={TD_CLASS}>{SOURCE_KIND_LABEL[source.kind]}</td>
                       <td className={TD_CLASS}>
                         <Badge tone={source.enabled ? 'success' : 'neutral'}>
                           {source.enabled ? '已启用' : '已停用'}
                         </Badge>
                       </td>
                       <td className={TD_CLASS}>
-                        {source.schedule.interval_seconds > 0
-                          ? `每 ${source.schedule.interval_seconds} 秒`
-                          : '默认间隔'}
+                        {source.kind === 'manual'
+                          ? '保存时应用'
+                          : source.schedule.interval_seconds > 0
+                            ? `每 ${source.schedule.interval_seconds} 秒`
+                            : '默认间隔'}
                       </td>
                       <td className={TD_CLASS} title={source.state.last_ok_at ?? undefined}>
                         {formatTimestamp(source.state.last_ok_at)}
