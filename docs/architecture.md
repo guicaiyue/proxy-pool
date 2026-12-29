@@ -90,7 +90,7 @@ tools/archtest           依赖方向 + 直接调用断言
      保留旧结果与时间戳且不发布完成事件（节点已重新启用也以拨号时的拒绝为准）；真实目标的 HTTP/网络错误
      仍按 per-target 分类。HTTP Transport 的底层拨号直接绑定本次探测的 `pctx`（而非 net/http 用
      `context.WithoutCancel` 派生的拨号上下文），批次取消/超时时在途拨号同步退出并释放并发槽位。经该节点**当前有效路径**
-     探测四个内置目标（有 managed node 链时用其选中的终端 tag，否则用 `n:` 直连 tag；
+     探测内置目标 `openai/anthropic/gemini/grok/workbuddy`（有 managed node 链时用其选中的终端 tag，否则用 `n:` 直连 tag；
      经 runtime 的 `DialNodeAccess` 或等价接口），每节点只留最新一条结果
      （`node_reachability`），不写健康/画像/质量/路径健康、不参与选路与周期 sweep，
      结果变化不触发策略或引擎变更。

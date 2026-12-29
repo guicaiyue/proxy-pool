@@ -273,9 +273,9 @@ func (s *ReachabilityService) execute(ctx context.Context, key domain.NodeKey, n
 	return rec, nil
 }
 
-// checkTargets returns the targets one check probes. The built-in four are the
+// checkTargets returns the targets one check probes. The built-in list is the
 // production default; an injected list (e2e) must keep the same target keys so
-// the aggregate and the classifier still describe the four AI entries.
+// the aggregate and the classifier still describe the built-in AI entries.
 func (s *ReachabilityService) checkTargets() []domain.ReachabilityTarget {
 	if len(s.targets) == 0 {
 		return domain.DefaultReachabilityTargets()
@@ -286,7 +286,7 @@ func (s *ReachabilityService) checkTargets() []domain.ReachabilityTarget {
 // localConditions reports whether the check can run through this node right
 // now. It never falls back to a direct connection: an engine that is not
 // ready or that has no outbound for the node means the local conditions are
-// insufficient, not that the four services are unreachable.
+// insufficient, not that the AI entries are unreachable.
 func (s *ReachabilityService) localConditions(key domain.NodeKey) error {
 	if s.engine == nil {
 		return NewError(CodeTargetUnavailable, "reachability check requires a ready engine with the node outbound")

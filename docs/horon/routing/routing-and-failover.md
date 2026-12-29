@@ -12,6 +12,7 @@ paths:
 - 三条选路分支（`docs/architecture.md:230-248`）：匿名或无账号 → 按端口 `strategy` 在过滤后的池里选（`rotate` 计数取模 / `random` / `least_conn` 最少活跃连接、平局随机）；有账号未指定节点 → 对候选做 `(entryID, username)` 的 HRW（`domain.StickyPick`，无状态、只迁移原本选该节点的用户）；有账号且指定节点 → 直接用该节点，不可用即 `target_unavailable`，**不回退**节点池。
 - 选定落地后统一经 `resolveNodeAccess` 换成 managed 路径或直连（见 `routing/node-access`）；优化只换中转前缀，不改哈希映射的落地。
 - 自动换绑（`failover`）是端口级开关、默认关，只作用于**指定了节点的账号**（`docs/architecture.md:97-111`、`docs/data.md:73-77`）；准入 `<= max_latency_ms`，已绑定账号只在延迟 `>= 2 × L` 或硬条件失败时换绑。
+- 必需服务门槛 `filter.required_services` 的合法值就是 `domain.BuiltinServiceKeys`（`backend/internal/domain/pool.go`：`openai/anthropic/gemini/grok/workbuddy`），每项都要求同名的可达性目标有新鲜 `pass`；面板表单列出除 `grok` 外的四项。
 - 提交前校验端口 revision、账号 revision/target 与观测代次，单事务写 `accounts.target_*` 并追加 `account_failover_switches`；线上的绑定事实仍只在 `accounts.target_*`。
 - 拨号门 `AccountGate`：`wait`（提交中的换绑）/`deny`（无可用替补）时新连接拒绝并最多重新决策一次，已转发流量不重放（`docs/engine.md:167-173`）。
 

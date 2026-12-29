@@ -344,8 +344,8 @@ func TestReachabilityCheckPersistsOnceAndPublishesOnce(t *testing.T) {
 	if rec.NodeKey != "nk_a" || rec.Status != domain.ReachabilityPass {
 		t.Fatalf("record = %+v", rec)
 	}
-	if len(rec.Items) != 4 {
-		t.Fatalf("items = %d, want 4 built-in targets", len(rec.Items))
+	if len(rec.Items) != len(domain.DefaultReachabilityTargets()) {
+		t.Fatalf("items = %d, want %d built-in targets", len(rec.Items), len(domain.DefaultReachabilityTargets()))
 	}
 	if !rec.CheckedAt.Equal(start) {
 		t.Fatalf("checked_at = %s, want %s", rec.CheckedAt, start)
@@ -353,8 +353,8 @@ func TestReachabilityCheckPersistsOnceAndPublishesOnce(t *testing.T) {
 	if rec.ExitIP != "198.51.100.10" || rec.ExitCountry != "JP" {
 		t.Fatalf("exit = %q/%q, want the node's known exit", rec.ExitIP, rec.ExitCountry)
 	}
-	if prober.totalCalls() != 4 {
-		t.Fatalf("target probes = %d, want 4", prober.totalCalls())
+	if prober.totalCalls() != len(domain.DefaultReachabilityTargets()) {
+		t.Fatalf("target probes = %d, want %d", prober.totalCalls(), len(domain.DefaultReachabilityTargets()))
 	}
 	if got := store.putCount(); got != 1 {
 		t.Fatalf("store writes = %d, want 1", got)
@@ -415,8 +415,8 @@ func TestReachabilityTTLReusesPersistedResultAcrossRestart(t *testing.T) {
 	if !reused.CheckedAt.Equal(first.CheckedAt) || reused.Status != first.Status {
 		t.Fatalf("reused record = %+v, want %+v", reused, first)
 	}
-	if prober.totalCalls() != 4 {
-		t.Fatalf("target probes after reuse = %d, want 4 (no new probe)", prober.totalCalls())
+	if prober.totalCalls() != len(domain.DefaultReachabilityTargets()) {
+		t.Fatalf("target probes after reuse = %d, want %d (no new probe)", prober.totalCalls(), len(domain.DefaultReachabilityTargets()))
 	}
 	if store.putCount() != 1 || len(store.reachEvents()) != 1 {
 		t.Fatalf("reuse wrote store=%d events=%d, want 1/1", store.putCount(), len(store.reachEvents()))
@@ -431,8 +431,8 @@ func TestReachabilityTTLReusesPersistedResultAcrossRestart(t *testing.T) {
 	if !fresh.CheckedAt.After(first.CheckedAt) {
 		t.Fatalf("checked_at did not advance: %s", fresh.CheckedAt)
 	}
-	if prober.totalCalls() != 8 {
-		t.Fatalf("target probes after expiry = %d, want 8", prober.totalCalls())
+	if want := 2 * len(domain.DefaultReachabilityTargets()); prober.totalCalls() != want {
+		t.Fatalf("target probes after expiry = %d, want %d", prober.totalCalls(), want)
 	}
 	if store.putCount() != 2 || len(store.reachEvents()) != 2 {
 		t.Fatalf("expired check wrote store=%d events=%d, want 2/2", store.putCount(), len(store.reachEvents()))
@@ -458,8 +458,8 @@ func TestReachabilityForceBypassesCacheButRespectsCooldown(t *testing.T) {
 	if _, err := a.Reachability.Check(ctx, "nk_a", false); err != nil {
 		t.Fatalf("cached Check: %v", err)
 	}
-	if prober.totalCalls() != 4 {
-		t.Fatalf("target probes = %d, want 4", prober.totalCalls())
+	if prober.totalCalls() != len(domain.DefaultReachabilityTargets()) {
+		t.Fatalf("target probes = %d, want %d", prober.totalCalls(), len(domain.DefaultReachabilityTargets()))
 	}
 
 	// force inside the 10s start cooldown: rejected with a retryable error,
@@ -471,7 +471,7 @@ func TestReachabilityForceBypassesCacheButRespectsCooldown(t *testing.T) {
 	if code, _ := CodeOf(err); code != CodeConflict {
 		t.Fatalf("cooldown code = %q, want %q", code, CodeConflict)
 	}
-	if prober.totalCalls() != 4 || store.putCount() != 1 || len(store.reachEvents()) != 1 {
+	if prober.totalCalls() != len(domain.DefaultReachabilityTargets()) || store.putCount() != 1 || len(store.reachEvents()) != 1 {
 		t.Fatalf("cooldown did work: probes=%d puts=%d events=%d", prober.totalCalls(), store.putCount(), len(store.reachEvents()))
 	}
 
@@ -484,7 +484,7 @@ func TestReachabilityForceBypassesCacheButRespectsCooldown(t *testing.T) {
 	if !rec.CheckedAt.Equal(start.Add(10 * time.Second)) {
 		t.Fatalf("checked_at = %s, want %s", rec.CheckedAt, start.Add(10*time.Second))
 	}
-	if prober.totalCalls() != 8 || store.putCount() != 2 || len(store.reachEvents()) != 2 {
+	if want := 2 * len(domain.DefaultReachabilityTargets()); prober.totalCalls() != want || store.putCount() != 2 || len(store.reachEvents()) != 2 {
 		t.Fatalf("forced check: probes=%d puts=%d events=%d", prober.totalCalls(), store.putCount(), len(store.reachEvents()))
 	}
 }
@@ -531,7 +531,7 @@ func TestReachabilitySingleFlightProbesOnce(t *testing.T) {
 			t.Fatalf("caller %d result = %+v", i, results[i])
 		}
 	}
-	if prober.totalCalls() != 4 {
+	if prober.totalCalls() != len(domain.DefaultReachabilityTargets()) {
 		t.Fatalf("target probes = %d, want one round of 4", prober.totalCalls())
 	}
 	if store.putCount() != 1 || len(store.reachEvents()) != 1 {
@@ -570,8 +570,8 @@ func TestReachabilityDifferentNodesProbeIndependently(t *testing.T) {
 			t.Fatalf("node %d: %v", i, err)
 		}
 	}
-	if prober.nodeCalls("nk_a") != 4 || prober.nodeCalls("nk_b") != 4 {
-		t.Fatalf("per-node target probes = %d/%d, want 4/4", prober.nodeCalls("nk_a"), prober.nodeCalls("nk_b"))
+	if want := len(domain.DefaultReachabilityTargets()); prober.nodeCalls("nk_a") != want || prober.nodeCalls("nk_b") != want {
+		t.Fatalf("per-node target probes = %d/%d, want %d/%d", prober.nodeCalls("nk_a"), prober.nodeCalls("nk_b"), len(domain.DefaultReachabilityTargets()), len(domain.DefaultReachabilityTargets()))
 	}
 	if store.putCount() != 2 || len(store.reachEvents()) != 2 {
 		t.Fatalf("puts=%d events=%d, want 2/2", store.putCount(), len(store.reachEvents()))
@@ -802,8 +802,8 @@ func TestReachabilityLocalConditionsUnavailable(t *testing.T) {
 			if _, err := a.Reachability.Check(ctx, "nk_a", true); err != nil {
 				t.Fatalf("Check after fix: %v", err)
 			}
-			if prober.totalCalls() != baseCalls+4 {
-				t.Fatalf("target probes after fix = %d, want %d", prober.totalCalls(), baseCalls+4)
+			if want := baseCalls + len(domain.DefaultReachabilityTargets()); prober.totalCalls() != want {
+				t.Fatalf("target probes after fix = %d, want %d", prober.totalCalls(), want)
 			}
 			if store.putCount() != basePuts+1 || len(store.reachEvents()) != baseEvents+1 {
 				t.Fatalf("puts=%d events=%d, want %d/%d", store.putCount(), len(store.reachEvents()), basePuts+1, baseEvents+1)
@@ -848,7 +848,7 @@ func TestReachabilityExitChangeMarksResultStale(t *testing.T) {
 	if !stale.Stale || stale.StaleReason != domain.ReachabilityStaleExitChanged {
 		t.Fatalf("stale markers = %v/%q, want true/%q", stale.Stale, stale.StaleReason, domain.ReachabilityStaleExitChanged)
 	}
-	if !stale.CheckedAt.Equal(first.CheckedAt) || len(stale.Items) != 4 || stale.Status != first.Status {
+	if !stale.CheckedAt.Equal(first.CheckedAt) || len(stale.Items) != len(domain.DefaultReachabilityTargets()) || stale.Status != first.Status {
 		t.Fatalf("stale record lost its measured content: %+v", stale)
 	}
 
@@ -859,7 +859,7 @@ func TestReachabilityExitChangeMarksResultStale(t *testing.T) {
 	} else if code, _ := CodeOf(err); code != CodeConflict {
 		t.Fatalf("cooldown code = %q, want %q", code, CodeConflict)
 	}
-	if prober.totalCalls() != 4 || store.putCount() != 1 || len(store.reachEvents()) != 1 {
+	if prober.totalCalls() != len(domain.DefaultReachabilityTargets()) || store.putCount() != 1 || len(store.reachEvents()) != 1 {
 		t.Fatalf("cooldown did work: probes=%d puts=%d events=%d", prober.totalCalls(), store.putCount(), len(store.reachEvents()))
 	}
 
@@ -873,8 +873,8 @@ func TestReachabilityExitChangeMarksResultStale(t *testing.T) {
 	if rec.ExitIP != "203.0.113.7" || rec.Stale {
 		t.Fatalf("re-checked record = %+v", rec)
 	}
-	if prober.totalCalls() != 8 || store.putCount() != 2 || len(store.reachEvents()) != 2 {
-		t.Fatalf("probes=%d puts=%d events=%d, want 8/2/2", prober.totalCalls(), store.putCount(), len(store.reachEvents()))
+	if want := 2 * len(domain.DefaultReachabilityTargets()); prober.totalCalls() != want || store.putCount() != 2 || len(store.reachEvents()) != 2 {
+		t.Fatalf("probes=%d puts=%d events=%d, want %d/2/2", prober.totalCalls(), store.putCount(), len(store.reachEvents()), want)
 	}
 	current, ok, err := a.Reachability.Get(ctx, "nk_a")
 	if err != nil || !ok {
@@ -908,8 +908,8 @@ func TestReachabilityUsesBuiltInTargetsByDefault(t *testing.T) {
 		t.Fatalf("Check: %v", err)
 	}
 	urls := prober.urlsByKey()
-	if len(urls) != 4 {
-		t.Fatalf("probed targets = %d, want 4", len(urls))
+	if want := len(domain.DefaultReachabilityTargets()); len(urls) != want {
+		t.Fatalf("probed targets = %d, want %d", len(urls), want)
 	}
 	for _, target := range domain.DefaultReachabilityTargets() {
 		if urls[target.Key] != target.URL {
@@ -926,8 +926,8 @@ func TestReachabilityUsesInjectedTargets(t *testing.T) {
 	prober := newReachabilityTestProber()
 	engine := newReachabilityTestEngine("nk_a")
 
-	// e2e/local runs replace only the URLs; the four built-in keys stay so the
-	// aggregate and the classifier still describe the four AI entries.
+	// e2e/local runs replace only the URLs; the built-in keys stay so the
+	// aggregate and the classifier still describe the built-in AI entries.
 	injected := domain.DefaultReachabilityTargets()
 	for i := range injected {
 		injected[i].URL = "http://127.0.0.1:18080/" + injected[i].Key
@@ -943,8 +943,8 @@ func TestReachabilityUsesInjectedTargets(t *testing.T) {
 		t.Fatalf("Check: %v", err)
 	}
 	urls := prober.urlsByKey()
-	if len(urls) != 4 {
-		t.Fatalf("probed targets = %d, want 4", len(urls))
+	if len(urls) != len(domain.DefaultReachabilityTargets()) {
+		t.Fatalf("probed targets = %d, want %d", len(urls), len(domain.DefaultReachabilityTargets()))
 	}
 	for _, target := range injected {
 		if urls[target.Key] != target.URL {
@@ -973,8 +973,8 @@ func TestReachabilityPartialResultsAggregateToWorst(t *testing.T) {
 	if rec.Status != domain.ReachabilityChallenge {
 		t.Fatalf("aggregate = %q, want challenge", rec.Status)
 	}
-	if len(rec.Items) != 4 {
-		t.Fatalf("items = %d, want 4", len(rec.Items))
+	if len(rec.Items) != len(domain.DefaultReachabilityTargets()) {
+		t.Fatalf("items = %d, want %d", len(rec.Items), len(domain.DefaultReachabilityTargets()))
 	}
 }
 
@@ -1019,14 +1019,14 @@ func TestProbeNodeTargetsUsesLimiterSlots(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProbeNodeTargets: %v", err)
 	}
-	if len(items) != 4 {
-		t.Fatalf("items = %d, want 4", len(items))
+	if len(items) != len(domain.DefaultReachabilityTargets()) {
+		t.Fatalf("items = %d, want %d", len(items), len(domain.DefaultReachabilityTargets()))
 	}
 	if peak := prober.peakActive(); peak != 1 {
 		t.Fatalf("peak concurrent target requests = %d, want 1 with ProbeConcurrency=1", peak)
 	}
-	if prober.totalCalls() != 4 {
-		t.Fatalf("target calls = %d, want 4", prober.totalCalls())
+	if prober.totalCalls() != len(domain.DefaultReachabilityTargets()) {
+		t.Fatalf("target calls = %d, want %d", prober.totalCalls(), len(domain.DefaultReachabilityTargets()))
 	}
 	if active := limiterActive(&a.Probes.limiter); active != 0 {
 		t.Fatalf("limiter slots still held = %d, want 0", active)
@@ -1051,8 +1051,8 @@ func TestProbeNodeTargetsCapsConcurrencyAtThree(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProbeNodeTargets: %v", err)
 	}
-	if len(items) != 4 || prober.totalCalls() != 4 {
-		t.Fatalf("items=%d calls=%d, want 4/4", len(items), prober.totalCalls())
+	if len(items) != len(domain.DefaultReachabilityTargets()) || prober.totalCalls() != len(domain.DefaultReachabilityTargets()) {
+		t.Fatalf("items=%d calls=%d, want %d/%d", len(items), prober.totalCalls(), len(domain.DefaultReachabilityTargets()), len(domain.DefaultReachabilityTargets()))
 	}
 	if peak := prober.peakActive(); peak > reachabilityTargetConcurrency {
 		t.Fatalf("peak concurrent target requests = %d, cap %d", peak, reachabilityTargetConcurrency)

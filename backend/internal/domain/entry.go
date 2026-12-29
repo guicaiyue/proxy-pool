@@ -53,7 +53,7 @@ type Filter struct {
 	// chain filter schema does not expose it.
 	QualityTiers []NodeTier
 	// RequiredServices gates candidates by fresh AI-entry reachability results
-	// (openai/anthropic/gemini/grok): every listed service must have a fresh,
+	// (openai/anthropic/gemini/grok/workbuddy): every listed service must have a fresh,
 	// explicit pass. Empty means no service constraint. Entry-only; chains do
 	// not expose it.
 	RequiredServices []string

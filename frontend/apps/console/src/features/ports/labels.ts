@@ -22,7 +22,7 @@ export const STRATEGY_LABELS: Record<EntryStrategy, string> = {
   least_conn: 'least_conn（最少连接）',
 };
 
-/** Services exposed in the entry form (OpenAI / Claude / Gemini). */
+/** Services exposed in the entry form (OpenAI / Claude / Gemini / WorkBuddy). */
 export const REQUIRED_SERVICE_OPTIONS: ReadonlyArray<{
   value: RequiredService;
   label: string;
@@ -30,6 +30,7 @@ export const REQUIRED_SERVICE_OPTIONS: ReadonlyArray<{
   { value: 'openai', label: 'OpenAI' },
   { value: 'anthropic', label: 'Claude' },
   { value: 'gemini', label: 'Gemini' },
+  { value: 'workbuddy', label: 'WorkBuddy' },
 ];
 
 /** Every accepted required-service identifier, including grok (API symmetry). */
@@ -38,6 +39,7 @@ export const REQUIRED_SERVICE_LABELS: Record<string, string> = {
   anthropic: 'Claude',
   gemini: 'Gemini',
   grok: 'Grok',
+  workbuddy: 'WorkBuddy',
 };
 
 export function requiredServiceLabel(service: string): string {

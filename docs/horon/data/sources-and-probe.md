@@ -14,7 +14,7 @@ paths:
 - 转换（`docs/data.md:132-163`）：`clash2singbox v0.2.0`，处理 `proxies`、`type: relay` 组、分享链接，以及 `wrapBareProxyYAML` 包装的裸节点列表/单节点 YAML（含 `type`/`server`）；不转 rules/DNS/providers。坏节点进 `Skipped`；helper outbound 与 WireGuard endpoint 不进目录。
 - 探测（`docs/data.md:180-199`）：心跳与出口画像各是一组**有序目标**（`settings.probe_latency_urls`/`probe_ip_urls` 权威，单值只是首项镜像）；每组一份总预算，按「剩余预算 ÷ 剩余目标数」分配；心跳只认 200/204，首个成功即停；画像兼容多家 IP API 字段别名与纯文本 IP。
 - 健康状态机在 `internal/domain`：`unknown|healthy|degraded|down`，`down_after` 默认 3，冷却 30s→1h；被动拨号失败只降为 `degraded`；一轮失败率 >80% 且样本 ≥5 时整轮不应用（`docs/architecture.md:209-218`）。
-- AI 入口可达性 `ReachabilityService` 是按需只读能力：经节点当前有效路径探测四个内置入口，只留最新一条，不写健康/画像/质量/路径健康（`docs/architecture.md:88-96`）。
+- AI 入口可达性 `ReachabilityService` 是按需只读能力：经节点当前有效路径探测内置入口 `openai/anthropic/gemini/grok/workbuddy`（各目标的 URL 与期望响应见 `backend/internal/domain/reachability.go` 的 `DefaultReachabilityTargets`；同一组 key 也是 `filter.required_services` 的合法值，见 `domain.BuiltinServiceKeys`），只留最新一条，不写健康/画像/质量/路径健康（`docs/architecture.md:88-96`）。
 
 ## 踩坑
 

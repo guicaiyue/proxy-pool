@@ -84,10 +84,10 @@
   检测经该节点**当前有效路径**（有 managed node 链时用其选中的终端 tag，否则用 `n:`
   直连 tag，经 runtime `DialNodeAccess` 或等价接口）。
   - `GET /nodes/{key}/reachability` → 200 `{node_key, checked_at, status, items[],
-    stale, stale_reason}`。`status` 为 `pass|warn|fail|challenge|unknown`：四个内置目标
+    stale, stale_reason}`。`status` 为 `pass|warn|fail|challenge|unknown`：内置目标
     全部 pass 才汇总 pass，否则取最差（`challenge > fail > warn > unknown`，缺项按
     unknown 计）。`items[]` 每项 `{target, name, status, http_status, latency_ms,
-    message, cf_ray}`（`target` 为 `openai/anthropic/gemini/grok`；`http_status`/
+    message, cf_ray}`（`target` 为 `openai/anthropic/gemini/grok/workbuddy`；`http_status`/
     `latency_ms`/`cf_ray` 在无实测值时是 `null`）。尚无结果（从未检测）返回 404；节点
     不存在返回 404；进程未装配可达性能力返回 503 `target_unavailable`。已知出口 IP 或
     选路用出口国家变化后仍返回 200，但带 `stale=true` 且 `stale_reason=exit_changed`，
@@ -100,11 +100,11 @@
      后仍可复用）；`force=true` 只绕过缓存，不绕过「同节点 10 秒内至多启动一次真实检测」
      的冷却；冷却中、引擎未就绪或该节点在活动引擎代里没有任何可用出站等执行错误写在
      Operation 的 `error` 上，不写进 202 响应（不会用直连替代：有 managed 路径时经其
-     终端 tag，无 managed 路径时才用 `n:` 直连 tag；也不会写成四家服务均失败）。同一
+     终端 tag，无 managed 路径时才用 `n:` 直连 tag；也不会写成所有目标均失败）。同一
     节点已有检测进行时后来者共用该次结果；只有真正完成的检测写入结果并发布一次
     `node.reachability_checked` 事件。
-  - 每次真实检测固定四个 HTTPS 目标（OpenAI `/v1/models`、Anthropic `/v1/messages`、
-    Gemini Discovery `?version=v1beta`、xAI `/v1/models`），显式 GET、不跟随重定向、
+  - 每次真实检测固定探测全部内置 HTTPS 目标（OpenAI `/v1/models`、Anthropic `/v1/messages`、
+    Gemini Discovery `?version=v1beta`、xAI `/v1/models`、WorkBuddy 首页 `https://www.workbuddy.ai/`），显式 GET、不跟随重定向、
     不重试、不带凭据；单目标总超时 10s、响应头超时 6s、只读前 8 KiB 正文且正文不落库；
     每节点最多同时 3 个目标请求，各占一个低优先级探测槽位。
 - 节点身份 `node_key` 只由规范化配置 + credTag 派生，名称/来源顺序不参与。
@@ -125,7 +125,7 @@
   勾选后未测出出口 IP 的节点不计入，不传表示不限；
   `quality_tiers` 取 `[1]` / `[2]` / `[3]` / 组合，按节点的**已评估质量层级**收口
   （1=T1 高价值、2=T2 普通、3=T3 不可用），未评估过质量的节点不计入，不传表示不限；
-  `required_services` 取 `[openai,anthropic,gemini,grok]` 子集，要求所选项的单项可达性结果
+  `required_services` 取 `[openai,anthropic,gemini,grok,workbuddy]` 子集，要求所选项的单项可达性结果
   新鲜且 `pass`（过期、`warn/challenge/unknown/fail` 或缺失都视为证据缺失）；未勾选服务
   不参与判断，未配置时零额外服务探测。`Entry.failover` 可空，任意端口（含系统端口）可设，
   字段为 `rank_by`（`latency|country|quality`）、

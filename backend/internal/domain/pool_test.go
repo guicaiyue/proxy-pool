@@ -1243,6 +1243,7 @@ func TestServiceIndexPasses(t *testing.T) {
 			Statuses: map[string]ReachabilityStatus{
 				"anthropic": ReachabilityPass,
 				"openai":    ReachabilityFail,
+				"workbuddy": ReachabilityPass,
 			},
 		},
 		"stale": {
@@ -1266,7 +1267,9 @@ func TestServiceIndexPasses(t *testing.T) {
 		want    bool
 	}{
 		{name: "fresh pass", key: "fresh", route: sameExit("fresh"), service: "anthropic", want: true},
+		{name: "fresh workbuddy pass", key: "fresh", route: sameExit("fresh"), service: "workbuddy", want: true},
 		{name: "fresh fail", key: "fresh", route: sameExit("fresh"), service: "openai", want: false},
+		{name: "fresh missing workbuddy", key: "stale", route: sameExit("stale"), service: "workbuddy", want: false},
 		{name: "missing service", key: "fresh", route: sameExit("fresh"), service: "gemini", want: false},
 		{name: "stale pass", key: "stale", route: sameExit("stale"), service: "anthropic", want: false},
 		{name: "fresh unknown", key: "unknown", route: sameExit("unknown"), service: "anthropic", want: false},

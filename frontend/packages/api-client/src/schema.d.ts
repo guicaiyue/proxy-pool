@@ -571,7 +571,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Check the four AI entries through one node (202 Operation) */
+        /** Check the built-in AI entries through one node (202 Operation) */
         post: operations["checkNodeReachability"];
         delete?: never;
         options?: never;
@@ -1099,7 +1099,7 @@ export interface components {
             /** @description Entry-only quality-tier gate on the node's persisted quality state: a node is a candidate only when its evaluated tier (1 = T1 high value, 2 = T2 normal, 3 = T3 bad) is in the list. Nodes that were never evaluated carry no tier and are excluded. Unset means no tier constraint. The seeded `high_quality` system port uses `[1]`, i.e. T1 nodes only. */
             quality_tiers?: (1 | 2 | 3)[];
             /** @description Entry-only service gate: every listed service must have a fresh explicit pass from the AI-entry reachability check for the node's current exit. Unset or empty means no service constraint. A partial pass (for example only one of several listed services) does not satisfy the filter. */
-            required_services?: ("openai" | "anthropic" | "gemini" | "grok")[];
+            required_services?: ("openai" | "anthropic" | "gemini" | "grok" | "workbuddy")[];
         };
         /** @enum {string} */
         ListenerState: "starting" | "running" | "stopped" | "error";
@@ -1201,7 +1201,7 @@ export interface components {
             source_missing?: boolean;
         };
         EntryCandidateService: {
-            /** @description Service identifier (openai, anthropic, gemini, grok). */
+            /** @description Service identifier (openai, anthropic, gemini, grok, workbuddy). */
             service: string;
             /**
              * @description Last recorded AI-entry reachability status.
@@ -2117,7 +2117,7 @@ export interface components {
          */
         ReachabilityStatus: "pass" | "warn" | "fail" | "challenge" | "unknown";
         ReachabilityItem: {
-            /** @description Stable target key (openai, anthropic, gemini, grok). */
+            /** @description Stable target key (openai, anthropic, gemini, grok, workbuddy). */
             target: string;
             /** @description Human-readable target name. */
             name: string;

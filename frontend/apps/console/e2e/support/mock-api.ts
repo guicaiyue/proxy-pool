@@ -119,12 +119,13 @@ function parseEntryFilter(
       : base.quality_tiers,
     required_services: Array.isArray(raw.required_services)
       ? (raw.required_services.filter(
-          (service): service is 'openai' | 'anthropic' | 'gemini' | 'grok' =>
+          (service): service is 'openai' | 'anthropic' | 'gemini' | 'grok' | 'workbuddy' =>
             service === 'openai' ||
             service === 'anthropic' ||
             service === 'gemini' ||
-            service === 'grok',
-        ) as ('openai' | 'anthropic' | 'gemini' | 'grok')[])
+            service === 'grok' ||
+            service === 'workbuddy',
+        ) as ('openai' | 'anthropic' | 'gemini' | 'grok' | 'workbuddy')[])
       : base.required_services,
   };
 }

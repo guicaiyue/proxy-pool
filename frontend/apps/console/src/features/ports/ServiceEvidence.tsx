@@ -10,7 +10,7 @@ import { formatTimestamp } from '../../shared/format/format';
  * Canonical display order for AI-entry service evidence. Services that are not
  * in this list (or duplicates) keep their relative order after the known ones.
  */
-const SERVICE_ORDER = ['openai', 'anthropic', 'gemini', 'grok'];
+const SERVICE_ORDER = ['openai', 'anthropic', 'gemini', 'grok', 'workbuddy'];
 
 function sortServices(
   services: readonly EntryCandidateService[],

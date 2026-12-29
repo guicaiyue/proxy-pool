@@ -16,20 +16,25 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
+// builtinTargetCount is how many built-in reachability targets one check
+// probes; assertions stay correct when a provider is added.
+var builtinTargetCount = len(domain.DefaultReachabilityTargets())
+
 // reachabilityTargetHits counts how many requests each local AI-entry endpoint
-// received. Paths mirror the four built-in target keys.
+// received. Paths mirror the built-in target keys.
 type reachabilityTargetHits struct {
 	openai    atomic.Int64
 	anthropic atomic.Int64
 	gemini    atomic.Int64
 	grok      atomic.Int64
+	workbuddy atomic.Int64
 }
 
 func (h *reachabilityTargetHits) total() int64 {
-	return h.openai.Load() + h.anthropic.Load() + h.gemini.Load() + h.grok.Load()
+	return h.openai.Load() + h.anthropic.Load() + h.gemini.Load() + h.grok.Load() + h.workbuddy.Load()
 }
 
-// newReachabilityTargetServer serves the four expected anonymous responses so
+// newReachabilityTargetServer serves the expected anonymous responses so
 // domain.ClassifyTargetProbe classifies every target as pass without ever
 // leaving the machine.
 func newReachabilityTargetServer(t *testing.T, hits *reachabilityTargetHits) *httptest.Server {
@@ -52,6 +57,9 @@ func newReachabilityTargetServer(t *testing.T, hits *reachabilityTargetHits) *ht
 			hits.grok.Add(1)
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = w.Write([]byte(`{"code":"Unauthenticated","error":"no api key provided"}`))
+		case "/workbuddy":
+			hits.workbuddy.Add(1)
+			_, _ = w.Write([]byte(`<!DOCTYPE html><html lang="en-US"><head><script type="text/javascript" data-wb-injected="head-bootstrap"></script><title>WorkBuddy</title></head><body></body></html>`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -60,7 +68,7 @@ func newReachabilityTargetServer(t *testing.T, hits *reachabilityTargetHits) *ht
 	return srv
 }
 
-// localReachabilityTargets keeps the four built-in keys (the aggregate and the
+// localReachabilityTargets keeps the built-in keys (the aggregate and the
 // classifier are keyed off them) but points every URL at the local server.
 func localReachabilityTargets(baseURL string) []domain.ReachabilityTarget {
 	targets := domain.DefaultReachabilityTargets()
@@ -75,7 +83,7 @@ func localReachabilityTargets(baseURL string) []domain.ReachabilityTarget {
 // TestReachabilityVerticalSlice exercises the on-demand AI-entry reachability
 // check over the real store/probe/runtime/sing-box/httpapi adapters:
 //
-//   - the four targets are local HTTP servers reached through the node's real
+//   - every built-in target is a local HTTP server reached through the node's real
 //     sing-box outbound (the instrumented SOCKS5 upstream counts every
 //     connection: exactly one per target, no direct bypass),
 //   - the check writes the result and publishes node.reachability_checked once,
@@ -156,10 +164,10 @@ func TestReachabilityVerticalSlice(t *testing.T) {
 		t.Fatalf("fresh check stale = %v, want false", reach["stale"])
 	}
 	items := mustItems(t, reach["items"])
-	if len(items) != 4 {
-		t.Fatalf("items = %d, want 4", len(items))
+	if len(items) != builtinTargetCount {
+		t.Fatalf("items = %d, want %d", len(items), builtinTargetCount)
 	}
-	wantStatus := map[string]float64{"openai": 401, "anthropic": 401, "gemini": 200, "grok": 401}
+	wantStatus := map[string]float64{"openai": 401, "anthropic": 401, "gemini": 200, "grok": 401, "workbuddy": 200}
 	for _, item := range items {
 		targetKey := mustString(t, item["target"], "item.target")
 		if item["status"] != "pass" {
@@ -178,19 +186,19 @@ func TestReachabilityVerticalSlice(t *testing.T) {
 
 	// Every target was contacted exactly once, through exactly one connection
 	// to the node's SOCKS5 upstream: no retry, no reuse, no direct bypass.
-	if got := up.connects.Load(); got != 4 {
-		t.Fatalf("node upstream connections = %d, want 4 (one per target)", got)
+	if got := up.connects.Load(); got != int64(builtinTargetCount) {
+		t.Fatalf("node upstream connections = %d, want %d (one per target)", got, builtinTargetCount)
 	}
-	if got := up.dials.Load(); got != 4 {
-		t.Fatalf("node upstream dials = %d, want 4", got)
+	if got := up.dials.Load(); got != int64(builtinTargetCount) {
+		t.Fatalf("node upstream dials = %d, want %d", got, builtinTargetCount)
 	}
-	if got := hits.total(); got != 4 {
-		t.Fatalf("target requests = %d, want 4 (openai=%d anthropic=%d gemini=%d grok=%d)",
-			got, hits.openai.Load(), hits.anthropic.Load(), hits.gemini.Load(), hits.grok.Load())
+	if got := hits.total(); got != int64(builtinTargetCount) {
+		t.Fatalf("target requests = %d, want %d (openai=%d anthropic=%d gemini=%d grok=%d workbuddy=%d)",
+			got, builtinTargetCount, hits.openai.Load(), hits.anthropic.Load(), hits.gemini.Load(), hits.grok.Load(), hits.workbuddy.Load())
 	}
-	if hits.openai.Load() != 1 || hits.anthropic.Load() != 1 || hits.gemini.Load() != 1 || hits.grok.Load() != 1 {
-		t.Fatalf("per-target requests = %d/%d/%d/%d, want 1 each",
-			hits.openai.Load(), hits.anthropic.Load(), hits.gemini.Load(), hits.grok.Load())
+	if hits.openai.Load() != 1 || hits.anthropic.Load() != 1 || hits.gemini.Load() != 1 || hits.grok.Load() != 1 || hits.workbuddy.Load() != 1 {
+		t.Fatalf("per-target requests = %d/%d/%d/%d/%d, want 1 each",
+			hits.openai.Load(), hits.anthropic.Load(), hits.gemini.Load(), hits.grok.Load(), hits.workbuddy.Load())
 	}
 
 	// The result is persisted and readable.
@@ -198,8 +206,8 @@ func TestReachabilityVerticalSlice(t *testing.T) {
 	if stored["checked_at"] != checkedAt || stored["status"] != "pass" || stored["stale"] != false {
 		t.Fatalf("stored result = %v", stored)
 	}
-	if got := mustItems(t, stored["items"]); len(got) != 4 {
-		t.Fatalf("stored items = %d, want 4", len(got))
+	if got := mustItems(t, stored["items"]); len(got) != builtinTargetCount {
+		t.Fatalf("stored items = %d, want %d", len(got), builtinTargetCount)
 	}
 
 	// Exactly one event, carrying node/status/time.
@@ -243,11 +251,11 @@ func TestReachabilityVerticalSlice(t *testing.T) {
 	if cachedReach["checked_at"] != checkedAt {
 		t.Fatalf("cached check checked_at = %v, want %s", cachedReach["checked_at"], checkedAt)
 	}
-	if got := up.connects.Load(); got != 4 {
-		t.Fatalf("cached check opened %d node connections, want 4", got)
+	if got := up.connects.Load(); got != int64(builtinTargetCount) {
+		t.Fatalf("cached check opened %d node connections, want %d", got, builtinTargetCount)
 	}
-	if got := hits.total(); got != 4 {
-		t.Fatalf("cached check sent %d target requests, want 4", got)
+	if got := hits.total(); got != int64(builtinTargetCount) {
+		t.Fatalf("cached check sent %d target requests, want %d", got, builtinTargetCount)
 	}
 	if got := len(eventDataList(t, e, "node.reachability_checked")); got != 1 {
 		t.Fatalf("cached check published %d events, want 1", got)
@@ -269,11 +277,11 @@ func TestReachabilityVerticalSlice(t *testing.T) {
 	if errMap, ok := refused["error"].(map[string]any); !ok || errMap["code"] != "conflict" {
 		t.Fatalf("cooldown error = %v, want conflict", refused["error"])
 	}
-	if got := hits.total(); got != 4 {
-		t.Fatalf("refused check sent %d target requests, want 4", got)
+	if got := hits.total(); got != int64(builtinTargetCount) {
+		t.Fatalf("refused check sent %d target requests, want %d", got, builtinTargetCount)
 	}
-	if got := up.connects.Load(); got != 4 {
-		t.Fatalf("refused check opened %d node connections, want 4", got)
+	if got := up.connects.Load(); got != int64(builtinTargetCount) {
+		t.Fatalf("refused check opened %d node connections, want %d", got, builtinTargetCount)
 	}
 
 	// --- exit change marks the stored result stale -------------------------
@@ -287,8 +295,8 @@ func TestReachabilityVerticalSlice(t *testing.T) {
 	if stale["checked_at"] != checkedAt {
 		t.Fatalf("stale result checked_at = %v, want %s", stale["checked_at"], checkedAt)
 	}
-	if got := mustItems(t, stale["items"]); len(got) != 4 {
-		t.Fatalf("stale result items = %d, want 4", len(got))
+	if got := mustItems(t, stale["items"]); len(got) != builtinTargetCount {
+		t.Fatalf("stale result items = %d, want %d", len(got), builtinTargetCount)
 	}
 
 	// --- a later check clears the stale flag -------------------------------
@@ -312,11 +320,11 @@ func TestReachabilityVerticalSlice(t *testing.T) {
 	if clear["stale"] != false || clear["stale_reason"] != nil {
 		t.Fatalf("stale markers after re-check = %v/%v, want false/null", clear["stale"], clear["stale_reason"])
 	}
-	if got := hits.total(); got != 8 {
-		t.Fatalf("target requests after re-check = %d, want 8", got)
+	if got := hits.total(); got != int64(2*builtinTargetCount) {
+		t.Fatalf("target requests after re-check = %d, want %d", got, 2*builtinTargetCount)
 	}
-	if got := up.connects.Load(); got != 8 {
-		t.Fatalf("node connections after re-check = %d, want 8", got)
+	if got := up.connects.Load(); got != int64(2*builtinTargetCount) {
+		t.Fatalf("node connections after re-check = %d, want %d", got, 2*builtinTargetCount)
 	}
 	if got := len(eventDataList(t, e, "node.reachability_checked")); got != 2 {
 		t.Fatalf("reachability events = %d, want 2", got)

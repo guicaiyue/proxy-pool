@@ -825,7 +825,7 @@ paths:
           type: string
     post:
       operationId: checkNodeReachability
-      summary: Check the four AI entries through one node (202 Operation)
+      summary: Check the built-in AI entries through one node (202 Operation)
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -2112,7 +2112,7 @@ components:
               type: array
               items:
                 type: string
-                enum: [openai, anthropic, gemini, grok]
+                enum: [openai, anthropic, gemini, grok, workbuddy]
               description: >-
                 Entry-only service gate: every listed service must have a fresh
                 explicit pass from the AI-entry reachability check for the
@@ -2345,7 +2345,7 @@ components:
       properties:
         service:
           type: string
-          description: Service identifier (openai, anthropic, gemini, grok).
+          description: Service identifier (openai, anthropic, gemini, grok, workbuddy).
         status:
           type: string
           enum: [pass, warn, fail, challenge, unknown]
@@ -4287,7 +4287,8 @@ components:
       properties:
         target:
           type: string
-          description: Stable target key (openai, anthropic, gemini, grok).
+          description: Stable target key (openai, anthropic, gemini, grok,
+            workbuddy).
         name:
           type: string
           description: Human-readable target name.

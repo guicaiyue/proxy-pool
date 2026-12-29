@@ -267,7 +267,7 @@ func TestNodeReachabilityCheckOperationThenGet(t *testing.T) {
 		t.Fatalf("operation reachability checked_at = %v", opReach["checked_at"])
 	}
 
-	// GET returns the stored result with all four targets and nullable fields.
+	// GET returns the stored result with all built-in targets and nullable fields.
 	resp, body = env.do(http.MethodGet, "/api/v1/nodes/nk_a/reachability", nil, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("get status = %d, body=%s", resp.StatusCode, body)
@@ -286,8 +286,8 @@ func TestNodeReachabilityCheckOperationThenGet(t *testing.T) {
 		t.Fatalf("checked_at = %v", got["checked_at"])
 	}
 	items, ok := got["items"].([]any)
-	if !ok || len(items) != 4 {
-		t.Fatalf("items = %v", got["items"])
+	if want := len(domain.DefaultReachabilityTargets()); !ok || len(items) != want {
+		t.Fatalf("items = %v, want %d entries", got["items"], want)
 	}
 	byTarget := map[string]map[string]any{}
 	for _, raw := range items {
@@ -310,8 +310,8 @@ func TestNodeReachabilityCheckOperationThenGet(t *testing.T) {
 			t.Fatalf("grok %s = %v, want null", field, v)
 		}
 	}
-	if prober.callCount() != 4 {
-		t.Fatalf("target probes = %d, want 4", prober.callCount())
+	if want := len(domain.DefaultReachabilityTargets()); prober.callCount() != want {
+		t.Fatalf("target probes = %d, want %d", prober.callCount(), want)
 	}
 }
 
@@ -403,8 +403,8 @@ func TestNodeReachabilityCheckReusesFreshResult(t *testing.T) {
 	if firstResult["checked_at"] != secondResult["checked_at"] {
 		t.Fatalf("cached check returned a new checked_at: %v -> %v", firstResult["checked_at"], secondResult["checked_at"])
 	}
-	if prober.callCount() != 4 {
-		t.Fatalf("target probes = %d, want 4 (the second check reused the result)", prober.callCount())
+	if prober.callCount() != len(domain.DefaultReachabilityTargets()) {
+		t.Fatalf("target probes = %d, want %d (the second check reused the result)", prober.callCount(), len(domain.DefaultReachabilityTargets()))
 	}
 }
 
@@ -437,7 +437,7 @@ func TestNodeReachabilityExitChangeMarksStale(t *testing.T) {
 	if stale["checked_at"] != firstCheckedAt || stale["status"] != "pass" {
 		t.Fatalf("stale result lost its measured content: %v", stale)
 	}
-	if items, _ := stale["items"].([]any); len(items) != 4 {
+	if items, _ := stale["items"].([]any); len(items) != len(domain.DefaultReachabilityTargets()) {
 		t.Fatalf("stale items = %v", stale["items"])
 	}
 

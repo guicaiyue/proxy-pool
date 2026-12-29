@@ -60,8 +60,8 @@ func TestReachabilityStatusValidAndSeverity(t *testing.T) {
 
 func TestDefaultReachabilityTargets(t *testing.T) {
 	targets := DefaultReachabilityTargets()
-	if len(targets) != 4 {
-		t.Fatalf("targets = %d, want 4", len(targets))
+	if len(targets) != 5 {
+		t.Fatalf("targets = %d, want 5", len(targets))
 	}
 	want := []struct {
 		key     string
@@ -73,6 +73,7 @@ func TestDefaultReachabilityTargets(t *testing.T) {
 		{"anthropic", "Anthropic", "https://api.anthropic.com/v1/messages", []int{400, 401, 405}},
 		{"gemini", "Gemini", "https://generativelanguage.googleapis.com/$discovery/rest?version=v1beta", []int{200}},
 		{"grok", "Grok", "https://api.x.ai/v1/models", []int{401}},
+		{"workbuddy", "WorkBuddy", "https://www.workbuddy.ai/", []int{200}},
 	}
 	for i, w := range want {
 		got := targets[i]
@@ -109,7 +110,7 @@ func TestDefaultReachabilityTargets(t *testing.T) {
 }
 
 func TestIsBuiltInReachabilityTarget(t *testing.T) {
-	for _, key := range []string{"openai", "anthropic", "gemini", "grok"} {
+	for _, key := range []string{"openai", "anthropic", "gemini", "grok", "workbuddy"} {
 		if !IsBuiltInReachabilityTarget(key) {
 			t.Errorf("%q should be built-in", key)
 		}
@@ -132,6 +133,9 @@ func TestClassifyTargetProbe(t *testing.T) {
 	grokError := `{"code":"Unauthenticated","error":"No authorization header was provided."}`
 	discovery := `{"kind":"discovery#restDescription","discoveryVersion":"v1","id":"generativelanguage:v1beta","name":"generativelanguage","version":"v1beta","rootUrl":"https://generativelanguage.googleapis.com/"}`
 	challengePage := `<!DOCTYPE html><html><head><title>Just a moment...</title></head><body><script>window._cf_chl_opt={cvId:'3'};</script></body></html>`
+	// Prefix of the real https://www.workbuddy.ai/ response (2026-12-29): the
+	// edge injects its bootstrap scripts into <head> before anything else.
+	workBuddyPage := `<!DOCTYPE html><html lang="en-US"><head><script type="text/javascript" data-wb-injected="onetrust-loader">(function(){})()</script><title>WorkBuddy - AI Agent for Everyday Office Work</title><link rel="canonical" href="https://www.workbuddy.ai/"/>`
 
 	cases := []struct {
 		name        string
@@ -209,6 +213,34 @@ func TestClassifyTargetProbe(t *testing.T) {
 		{
 			name: "grok 401 without feature", target: "grok", code: 401,
 			body: `{}`, want: ReachabilityWarn,
+		},
+		{
+			name: "workbuddy 200 landing page", target: "workbuddy", code: 200,
+			body: workBuddyPage, want: ReachabilityPass,
+		},
+		{
+			// The retained body is an 8 KiB prefix of a ~25 KiB page; the
+			// injected bootstrap marker sits in the first bytes.
+			name: "workbuddy 200 huge truncated page", target: "workbuddy", code: 200,
+			body: workBuddyPage + strings.Repeat(" ", 32<<10), want: ReachabilityPass,
+		},
+		{
+			// A captive portal or a generic CDN page may echo the provider name
+			// without being the real entry.
+			name: "workbuddy 200 name without marker", target: "workbuddy", code: 200,
+			body: `<html><head><title>workbuddy login</title></head></html>`, want: ReachabilityWarn,
+		},
+		{
+			name: "workbuddy 200 unrelated page", target: "workbuddy", code: 200,
+			body: `{"hello":"world"}`, want: ReachabilityWarn,
+		},
+		{
+			name: "workbuddy 404 apisix route not found is warn", target: "workbuddy", code: 404,
+			body: `{"error_msg":"404 Route Not Found"}`, want: ReachabilityWarn,
+		},
+		{
+			name: "workbuddy 403 refusal", target: "workbuddy", code: 403,
+			body: `{"error_msg":"forbidden"}`, want: ReachabilityFail,
 		},
 
 		// Challenges ---------------------------------------------------------
@@ -344,12 +376,25 @@ func TestAggregateReachability(t *testing.T) {
 		return ReachabilityItem{Target: target, Status: status}
 	}
 	all := func(status ReachabilityStatus) []ReachabilityItem {
-		return []ReachabilityItem{
-			item("openai", status), item("anthropic", status),
-			item("gemini", status), item("grok", status),
+		// Built from the live target list so adding a provider cannot silently
+		// turn "all pass" into "unknown" here.
+		targets := DefaultReachabilityTargets()
+		items := make([]ReachabilityItem, 0, len(targets))
+		for _, target := range targets {
+			items = append(items, item(target.Key, status))
 		}
+		return items
 	}
 	passAll := all(ReachabilityPass)
+	with := func(overrides map[string]ReachabilityStatus) []ReachabilityItem {
+		out := append([]ReachabilityItem(nil), passAll...)
+		for i := range out {
+			if status, ok := overrides[out[i].Target]; ok {
+				out[i].Status = status
+			}
+		}
+		return out
+	}
 
 	cases := []struct {
 		name  string
@@ -358,38 +403,32 @@ func TestAggregateReachability(t *testing.T) {
 	}{
 		{"all pass", passAll, ReachabilityPass},
 		{"empty", nil, ReachabilityUnknown},
-		{"missing one target is unknown, never pass", passAll[:3], ReachabilityUnknown},
+		{"missing one target is unknown, never pass", passAll[:len(passAll)-1], ReachabilityUnknown},
 		{"missing three targets", passAll[:1], ReachabilityUnknown},
 		{
 			"challenge beats fail",
-			[]ReachabilityItem{
-				item("openai", ReachabilityChallenge), item("anthropic", ReachabilityFail),
-				item("gemini", ReachabilityPass), item("grok", ReachabilityWarn),
-			},
+			with(map[string]ReachabilityStatus{
+				"openai": ReachabilityChallenge, "anthropic": ReachabilityFail, "grok": ReachabilityWarn,
+			}),
 			ReachabilityChallenge,
 		},
 		{
 			"fail beats warn",
-			[]ReachabilityItem{
-				item("openai", ReachabilityPass), item("anthropic", ReachabilityWarn),
-				item("gemini", ReachabilityFail), item("grok", ReachabilityPass),
-			},
+			with(map[string]ReachabilityStatus{
+				"anthropic": ReachabilityWarn, "gemini": ReachabilityFail,
+			}),
 			ReachabilityFail,
 		},
 		{
 			"warn beats unknown",
-			[]ReachabilityItem{
-				item("openai", ReachabilityUnknown), item("anthropic", ReachabilityWarn),
-				item("gemini", ReachabilityPass), item("grok", ReachabilityPass),
-			},
+			with(map[string]ReachabilityStatus{
+				"openai": ReachabilityUnknown, "anthropic": ReachabilityWarn,
+			}),
 			ReachabilityWarn,
 		},
 		{
 			"unknown beats pass",
-			[]ReachabilityItem{
-				item("openai", ReachabilityPass), item("anthropic", ReachabilityPass),
-				item("gemini", ReachabilityUnknown), item("grok", ReachabilityPass),
-			},
+			with(map[string]ReachabilityStatus{"gemini": ReachabilityUnknown}),
 			ReachabilityUnknown,
 		},
 		{
@@ -399,19 +438,12 @@ func TestAggregateReachability(t *testing.T) {
 		},
 		{
 			"duplicate target takes the worst",
-			[]ReachabilityItem{
-				item("openai", ReachabilityPass), item("openai", ReachabilityFail),
-				item("anthropic", ReachabilityPass), item("gemini", ReachabilityPass),
-				item("grok", ReachabilityPass),
-			},
+			append(append([]ReachabilityItem(nil), passAll...), item("openai", ReachabilityFail)),
 			ReachabilityFail,
 		},
 		{
 			"invalid item status is unknown",
-			[]ReachabilityItem{
-				item("openai", ReachabilityPass), item("anthropic", ReachabilityPass),
-				item("gemini", ReachabilityPass), item("grok", ReachabilityStatus("bogus")),
-			},
+			with(map[string]ReachabilityStatus{"grok": ReachabilityStatus("bogus")}),
 			ReachabilityUnknown,
 		},
 		{
@@ -430,14 +462,24 @@ func TestAggregateReachability(t *testing.T) {
 }
 
 func TestAggregateReachabilityOrderIndependence(t *testing.T) {
-	base := []ReachabilityItem{
-		{Target: "openai", Status: ReachabilityPass},
-		{Target: "anthropic", Status: ReachabilityFail},
-		{Target: "gemini", Status: ReachabilityWarn},
-		{Target: "grok", Status: ReachabilityPass},
+	// Cover every built-in target so the aggregate sees a complete list.
+	base := make([]ReachabilityItem, 0, len(DefaultReachabilityTargets()))
+	for _, target := range DefaultReachabilityTargets() {
+		base = append(base, ReachabilityItem{Target: target.Key, Status: ReachabilityPass})
+	}
+	for i := range base {
+		if base[i].Target == "anthropic" {
+			base[i].Status = ReachabilityFail
+		}
+		if base[i].Target == "gemini" {
+			base[i].Status = ReachabilityWarn
+		}
 	}
 	want := AggregateReachability(base)
-	reversed := []ReachabilityItem{base[3], base[2], base[1], base[0]}
+	reversed := make([]ReachabilityItem, len(base))
+	for i := range base {
+		reversed[len(base)-1-i] = base[i]
+	}
 	if got := AggregateReachability(reversed); got != want {
 		t.Fatalf("reversed aggregate = %q, want %q", got, want)
 	}

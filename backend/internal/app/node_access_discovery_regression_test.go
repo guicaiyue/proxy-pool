@@ -1237,8 +1237,8 @@ func TestNodeAccessColdServiceEvidenceExploresThenRetests(t *testing.T) {
 						t.Fatalf("round 2 pool=%d, want 0: missing service evidence is not a pass", poolCount)
 					}
 				case 3:
-					if calls != 4 {
-						t.Fatalf("round 3 serviceCalls=%d, want exactly one service probe pass (4 targets) after the path became eligible", calls)
+					if want := len(domain.DefaultReachabilityTargets()); calls != want {
+						t.Fatalf("round 3 serviceCalls=%d, want exactly one service probe pass (%d targets) after the path became eligible", calls, want)
 					}
 					if poolCount != 1 {
 						t.Fatalf("round 3 pool=%d, want 1 after the service probe passed", poolCount)
@@ -1252,8 +1252,8 @@ func TestNodeAccessColdServiceEvidenceExploresThenRetests(t *testing.T) {
 			if chainRound != 2 || firstProbeRound != 3 {
 				t.Fatalf("chainRound=%d firstProbeRound=%d, want chain at 2 then service probe at 3", chainRound, firstProbeRound)
 			}
-			if firstProbeCalls != 4 {
-				t.Fatalf("first service probe calls=%d, want 4 (one per required service target)", firstProbeCalls)
+			if want := len(domain.DefaultReachabilityTargets()); firstProbeCalls != want {
+				t.Fatalf("first service probe calls=%d, want %d (one per reachability target)", firstProbeCalls, want)
 			}
 			if poolCount != 1 {
 				t.Fatalf("final pool=%d, want 1", poolCount)

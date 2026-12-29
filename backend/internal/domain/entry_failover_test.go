@@ -184,6 +184,8 @@ func TestEntryValidateRequiredServices(t *testing.T) {
 		{name: "openai", services: []string{"openai"}},
 		{name: "anthropic and gemini", services: []string{"anthropic", "gemini"}},
 		{name: "grok is accepted for API symmetry", services: []string{"grok"}},
+		{name: "workbuddy", services: []string{"workbuddy"}},
+		{name: "workbuddy alongside openai", services: []string{"openai", "workbuddy"}},
 		{name: "uppercase and padding accepted", services: []string{" OpenAI "}},
 		{name: "unknown service", services: []string{"bogus"}, wantErr: true},
 		{name: "unknown service alongside a valid one", services: []string{"openai", "claude"}, wantErr: true},

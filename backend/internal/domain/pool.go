@@ -96,16 +96,18 @@ func NormalizeEntryFailover(f EntryFailover, allowed, excluded []string) (EntryF
 	return out, nil
 }
 
-// BuiltinServiceKeys is the display order of the built-in AI entries (the UI
-// shows the first three; grok is kept for API symmetry).
-var BuiltinServiceKeys = []string{"openai", "anthropic", "gemini", "grok"}
+// BuiltinServiceKeys is the display order of the built-in AI entries. Every
+// key has a matching reachability target of the same name, so a fresh pass of
+// that target is the service evidence; grok stays API-only (the entry form
+// does not offer it).
+var BuiltinServiceKeys = []string{"openai", "anthropic", "gemini", "grok", "workbuddy"}
 
 // ValidRequiredService reports whether name is one of the built-in AI entry
-// points usable as a required service. The UI exposes the first three; grok
-// exists in the reachability layer and is accepted for API symmetry.
+// points usable as a required service. The entry form offers every entry but
+// grok; the API accepts all of them.
 func ValidRequiredService(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "openai", "anthropic", "gemini", "grok":
+	case "openai", "anthropic", "gemini", "grok", "workbuddy":
 		return true
 	}
 	return false

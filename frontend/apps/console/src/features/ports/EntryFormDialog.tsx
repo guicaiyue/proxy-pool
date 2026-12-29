@@ -180,14 +180,14 @@ const filterDraftSchema = entryFormBaseSchema
     }
     if (
       !value.required_services.every((service) =>
-        ['openai', 'anthropic', 'gemini', 'grok'].includes(service),
+        ['openai', 'anthropic', 'gemini', 'grok', 'workbuddy'].includes(service),
       )
     ) {
       ctx.addIssue({
         code: 'custom',
         path: ['required_services'],
         message:
-          '必需服务只能是 OpenAI、Claude、Gemini 或 Grok，请重新勾选',
+          '必需服务只能是 OpenAI、Claude、Gemini、Grok 或 WorkBuddy，请重新勾选',
       });
     }
     const allowed = csvTokens(value.countries).map((code) => code.toUpperCase());
