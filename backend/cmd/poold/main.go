@@ -172,6 +172,18 @@ func run(args []string) int {
 		logger.Warn("read settings at startup", "error", err)
 	}
 	builder := singbox.NewBuilder()
+	fallbackLog := &dialFallbackLog{}
+	builder.OnDialFallback = func(f singbox.DialFallback) {
+		// A recovered dial means a server address accepted the connection and
+		// then failed the handshake. The node keeps probing healthy, so this
+		// log is the only trace that it is partly broken. An unrecovered dial
+		// is an ordinary failure its caller reports.
+		logger.Debug("outbound dial switched server address", "tag", f.Tag, "attempts", f.Attempts,
+			"recovered", f.Recovered, "switched_from", f.Switched, "error", f.Err)
+		if attrs := fallbackLog.record(f, clock.Now()); attrs != nil {
+			publishLog(bus, clock, "info", "outbound dial recovered after switching server address", attrs)
+		}
+	}
 	mgr := runtime.NewManager(builder, rtOpts)
 
 	// --- entry listeners (SOCKS5 + HTTP CONNECT) ---

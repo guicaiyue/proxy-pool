@@ -81,6 +81,8 @@ sing-box DNS 选项与每个 `domain_resolver`；DoH/DoT 服务器主机名自�
 | 两个/八个 Box 并发创建、Start、Close | 通过（`-race`），但**必须串行化 `include.Context`**：`include.InboundRegistry()` 在 `include/quic_stub.go:48` 写全局 `naive.ConfigureHTTP3ListenerFunc`，并发调用 `include.Context` 会被 `-race` 抓成 DATA RACE；`singbox` 包用 `includeMu` 包住 `include.Context`（每次仍新建注册表 + `service.ExtendContext`） |
 | `Box.Close` 对直拨连接的影响 | **会关闭**通过 `Outbound().DialContext` 直拨的连接：默认 dialer 调用 `route.ConnectionManager.TrackConn`，而 `Box.Close` 的 scope 调用 `ConnectionManager.CloseAll()`（与“只跟踪经 router 的连接”的猜测相反）。因此旧代必须 **drain 后再 Close**（见 runtime.EngineHandle） |
 | sing-box 连接包装层与半关闭 | 上游 `route.trackedConn` 嵌入 `net.Conn` 且未实现 `CloseWrite`，会吞掉半关闭导致 entry 隧道在客户端 EOF 后挂起；`runtime.trackedConn.CloseWrite` 沿 `Upstream() any` 解包找到底层 TCPConn；entry relay 也做同样的解包并在不支持时降级为完整关闭 |
+| 服务器域名多地址时的握手失败 | **不换地址**：outbound 每次新建连接才解析服务器域名（AnyTLS/mux 有可复用会话时不解析），拿到地址后只循环到第一个 TCP 能连上的（`common/dialer/resolve.go` → `N.DialSerial`；`N.DialParallel` 只在 IPv4 与 IPv6 两族之间竞速，同族内不竞速），代理握手在这一条连接上做，失败原样返回。域名里只要有一个地址「TCP 通但不服务该端口」，排到第一位的那次新建连接就失败。链式 hop 同样在本地解析（`domain_resolver.server` 非空时 detour 拨号器外仍包解析层），且中转对任何地址都「连得上」，所以必取第一个地址。处理见 §2「服务器地址回退」 |
+| `sing-anytls v0.0.11` 的数据竞争 | 落地 hop 经 **AnyTLS 中转**握手失败时，`session.Stream.dieErr` 被 `Write` 读、被会话接收循环写，没有锁，`-race` 会报（与本仓库代码无关，关掉地址回退原样复现）。本包的链式回退用例因此用 SOCKS5 中转 |
 | 版本号 | 库内 `version.Version` 默认 `"unknown"`（仅 cmd 构建注入）；`Builder.SingBoxVersion()` 从 `debug.ReadBuildInfo` 读 `github.com/sagernet/sing-box` 版本，读不到时回退固定 `v1.14.9` |
 
 ### 0.3 混合入口协议复用可行性
@@ -189,6 +191,15 @@ sing-box DNS 选项与每个 `domain_resolver`；DoH/DoT 服务器主机名自�
 - `ValidateOutbound(ctx, spec)` / 包级 `ValidateOutbound(spec)`：单 outbound 解析 + 临时 `box.New`（不 Start）校验；带 `Detour` 的 chain hop 用 stub `direct` outbound 占位，校验后关闭。捕获未知类型、字段类型错误、依赖缺失等；不拨号、不检查服务器可达性。
 - `Engine`：`HasTag`（关闭后 false）、`DialContext(ctx, tag, network, runtime.Dest)`（`M.ParseSocksaddrHostPort`，未知名报错且关闭后拒绝）、`Close`（幂等：cancel context → `Box.Close`）、`Spec`。
 - 并发安全：`includeMu` 串行 `include.Context`；每个 Engine 独立 context/cancel；`Builder` 可被多 goroutine 并发调用 `Build/ValidateOutbound`（`-race` 测试）。
+- 服务器地址回退（`dial_fallback.go`，针对 0.2「握手失败不换地址」）：
+  - **做什么**：`Engine.DialContext` 在一次拨号失败后，对**同一个 tag** 再拨，最多 `maxDialAttempts = 3` 次；再拨时把本次拨号已经用作首选的服务器地址排到 DNS 回答末尾，于是下一次从没试过的地址开始。只换服务器地址：选路结果、引擎代、tag 都不变，runtime 的五个拨号入口（`DialWithRoute`/`DialNode`/`DialTag`/`DialChainCandidate`/`DialNodeAccess`）都经过这里，数据面与探测面行为一致。
+  - **怎么接进 sing-box**：`newBoxContext` 包一层 outbound 注册表，每个 outbound 构造时拿到的 `adapter.DNSRouter` 是 `orderedDNSRouter`（sing-box 在构造拨号器时从 ctx 取 router）；它只在拨号 ctx 带有本次拨号的记录时重排 `Lookup` 结果，其余查询（DoH 引导等）原样透传。覆盖只针对 `DNSRouter` 一个键、其余服务实时委托给 Box 注册表，不做快照（`box.New` 在创建 outbound 之后还会注册服务）。排序发生在 `Lookup` 之后，开不开 DNS 缓存都生效。
+  - **不改 spec**：没有新的 outbound 选项，`EngineSpec`/`EngineHash`/`BuilderVersion` 都不变，上线不触发额外重建。记录只活在一次拨号里，不拉黑地址、不写 DNS 缓存、不跨连接共享。
+  - **何时再拨**（全部满足）：outbound 类型在 `fallbackTypes`（`anytls`/`vless`/`vmess`/`trojan`/`shadowsocks`）；失败的那次确实解析过服务器域名，且回答里还有没当过首选的地址；ctx 未结束、引擎未关闭；距第一次尝试开始不超过 `dialRetryWindow = 5s`；错误不是本机发起的 TCP 连接失败（那说明 sing-box 已经把所有地址试过一遍）。不匹配错误文本——直连 AnyTLS 报 `failed to create session: EOF`，经中转报 `use of closed network connection`，Trojan 报裸 `EOF`。
+  - **为什么只有这几种类型**：它们的 `DialContext` 只和代理服务器交互，返回惰性流，目标站要到第一次写才接触，所以失败一定发生在到服务器这一段。`socks`/`http`/`hysteria2` 等在 `DialContext` 里就向目标发请求，错误可能是目标站的答复，换服务器地址没有意义。
+  - **边界**：只对 `DialContext` 返回的失败生效——不带 TLS 的 shadowsocks/vmess/vless 没有同步握手，坏地址要到首次读才暴露，回退帮不上；全部地址都坏、或只有一个地址时等同于没有回退；入口拨号本身没有超时，回退最多给一次拨号增加「5s 窗口内的失败尝试」。
+  - **链式**：记录按「tag + 服务器域名」区分，中转和落地同域名时互不影响。中转握手失败时 sing-box 自己会让落地换下一个地址并重拨中转，这次中转的解析同样被重排，所以可能在一次尝试内就恢复（`Attempts=1`）。
+  - **可观测**：`Builder.OnDialFallback` 上报换过地址的拨号（`DialFallback{Tag, Attempts, Recovered, Err, Switched}`）。`cmd/poold` 把每条写进进程 debug 日志；恢复成功的拨号另写一条持久日志 `outbound dial recovered after switching server address`（info），按「服务器域名 + 被换掉的地址」每 10 分钟至多一条并带期间次数（持久日志表没有清理，不能逐条写）。恢复成功的节点探测依然是 healthy，这条日志是「节点部分损坏」的唯一痕迹。
 
 ## 3. entry（`internal/entry`）
 
@@ -219,7 +230,7 @@ golangci-lint run ./internal/adapters/singbox/... ./internal/runtime/... ./inter
 
 覆盖要点：
 
-- singbox：FQDN 透传、链 detour 逐跳目标、`Engine.Close` 关闭直拨连接 + 关闭后拒拨、8 路并发 Build/Dial/Close（-race）、ValidateOutbound（有效/未知类型/字段类型错/空 tag/detour hop）、零 outbound 构建、重复 tag、取消上下文。
+- singbox：FQDN 透传、链 detour 逐跳目标、`Engine.Close` 关闭直拨连接 + 关闭后拒拨、8 路并发 Build/Dial/Close（-race）、ValidateOutbound（有效/未知类型/字段类型错/空 tag/detour hop）、零 outbound 构建、重复 tag、取消上下文。服务器地址回退（`dial_fallback_test.go`）：本地 AnyTLS/Trojan 服务监听 `127.0.0.2`/`127.0.0.3`，`127.0.0.4` 同端口「接受 TCP 后立即关闭」，一个可编排回答顺序的本地 UDP DNS 经 `EngineDNS` 接入，全部走真实 `Builder.Build`，不依赖任何外部域名——钉住 sing-box「握手失败不换地址」、换地址后第 2 次成功且坏地址只连 1 次、开 DNS 缓存仍成立、三地址两坏第 3 次成功、全坏时次数封顶、单地址/IP 字面量/无地址可连/超出时间窗/ctx 取消时不再拨、空闲会话复用不解析、链式落地与链式中转、socks 不参与。这些用例需要 Linux 的 `127.0.0.0/8` 回环别名，绑定不了时自动跳过。
 - runtime：BuildSpec 节点/候选 outbound/过滤/校验跳过/确定性、版本进入 hash、Policy/Health 不重建且快照隔离、认证端口、rotate/random/least_conn、无指定节点账号的 HRW 最小迁移与恢复、指定节点不可用时不回退、自动换绑 gate/通知（含系统端口）、Dial 路由与负载计数、Apply 失败保留旧 Engine 与事件、同 hash no-op、hash 与 `domain.EngineHash` 一致、drain 等待/空闲超时回收/活跃连接跨重建存活/在途拨号超时中止/手动引用计数、RequestReconcile 防抖单飞失败重试、非法 spec、Close 强关、状态 building/ready/empty。
 - entry：真实 loopback SOCKS5/HTTP CONNECT 认证表（无账号/有账号 × 匿名/正确/未知/错密码）、错口令 407 / SOCKS auth fail 且不拨号、无账号忽略凭据、不支持命令 0x07、HTTP 405、域名透传、实时策略（改密码/切匿名无需重启）、listener diff 不重启（Since 不变）、改端口/禁用/删除释放端口、端口占用错误 + 退避恢复、多 entry 单点失败互不影响、Close 释放端口与连接、5s→60s 退避序列、缺省端口 443、拨号失败错误码。
 - 节点自动访问：候选 tag 与 BuildSpec/EngineHash、候选选择与容差滞回、PathHealth 更新不重建、node 链候选探测、单次 timeout 保留候选（`internal/domain/node_chain_test.go`、`internal/app/node_chain_test.go`、`internal/runtime/node_chain_test.go`、`internal/app/node_access_*_test.go` 等）。

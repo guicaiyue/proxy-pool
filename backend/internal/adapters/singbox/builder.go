@@ -22,6 +22,7 @@ package singbox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"runtime/debug"
@@ -47,7 +48,40 @@ const (
 	BuilderVersion = "singbox-adapter/1"
 	// fallbackSingBoxVersion is used when build info lacks the module version.
 	fallbackSingBoxVersion = "v1.14.9"
+
+	// maxDialAttempts bounds one logical dial: the first attempt plus at most
+	// two more that start with a server address no earlier attempt used.
+	maxDialAttempts = 3
+	// dialRetryWindow is how long after the first attempt started a further
+	// attempt may still begin. The failure this fallback targets (a server
+	// address that accepts TCP and then drops the handshake) surfaces in well
+	// under a second; a dial that already burned seconds is a slow or dead
+	// server, and repeating it would multiply the caller's wait. Entry
+	// connections carry no deadline of their own, so without this bound three
+	// slow attempts could triple a dial. With it a dial costs at most the
+	// window plus one attempt.
+	dialRetryWindow = 5 * time.Second
 )
+
+// fallbackTypes lists the outbound types whose DialContext can only fail on
+// the way to the proxy server: whatever they do synchronously (TLS handshake,
+// AnyTLS session, multiplex session, v2ray transport) is with the server, and
+// the returned stream is lazy, so the destination is not contacted before the
+// first write. Types that issue the destination request inside DialContext
+// (socks, http, hysteria2, ...) are left out on purpose: their error may be
+// the destination's answer, which another server address cannot change.
+//
+// The fallback only sees failures DialContext returns. A plain-TCP
+// shadowsocks/vmess/vless outbound has no synchronous handshake, so a server
+// address that accepts TCP and then drops the stream still surfaces on the
+// first read, after the dial succeeded.
+var fallbackTypes = map[string]bool{
+	C.TypeAnyTLS:      true,
+	C.TypeVLESS:       true,
+	C.TypeVMess:       true,
+	C.TypeTrojan:      true,
+	C.TypeShadowsocks: true,
+}
 
 // includeMu serializes include.Context calls: include.InboundRegistry writes
 // package globals (e.g. naive.ConfigureHTTP3ListenerFunc) and is not safe for
@@ -81,12 +115,37 @@ func newBoxContext() (context.Context, context.CancelFunc) {
 	includeMu.Lock()
 	base := include.Context(context.Background())
 	includeMu.Unlock()
-	ctx := service.ExtendContext(base)
+	ctx := withOrderedOutbounds(service.ExtendContext(base))
 	return context.WithCancel(ctx)
 }
 
+// DialFallback describes one logical dial that moved to another server
+// address after a failure on the way to the proxy server (see
+// dial_fallback.go).
+type DialFallback struct {
+	Tag string
+	// Attempts is how many times the outbound was dialed. It is 1 when a
+	// chain switched a relay address inside a single attempt.
+	Attempts int
+	// Recovered is true when the dial succeeded in the end.
+	Recovered bool
+	// Err is the first failed attempt's error when Recovered (nil when no
+	// attempt failed as a whole), else the final error.
+	Err error
+	// Switched lists the addresses the dial moved away from. For a single
+	// outbound these are the addresses that accepted the connection and then
+	// failed the handshake. A chain re-resolves every hop that has no pooled
+	// session, so its list can include a hop that was not the one at fault.
+	Switched []DialStart
+}
+
 // Builder implements runtime.EngineBuilder on top of sing-box.
-type Builder struct{}
+type Builder struct {
+	// OnDialFallback, when set, is called after every dial that moved to
+	// another server address. It runs on the dialing goroutine and must not
+	// block.
+	OnDialFallback func(DialFallback)
+}
 
 var _ rt.EngineBuilder = (*Builder)(nil)
 
@@ -235,6 +294,11 @@ type Engine struct {
 	box     *box.Box
 	cancel  context.CancelFunc
 	dialers map[string]outboundDialer
+	// fallback marks the tags whose dial may be repeated with another server
+	// address (outbound type in fallbackTypes).
+	fallback       map[string]bool
+	retryWindow    time.Duration
+	onDialFallback func(DialFallback)
 
 	closed    atomic.Bool
 	closeOnce sync.Once
@@ -299,6 +363,7 @@ func (b *Builder) Build(ctx context.Context, spec domain.EngineSpec) (rt.Engine,
 		return nil, err
 	}
 	dialers := make(map[string]outboundDialer, len(parsed))
+	fallback := make(map[string]bool)
 	for _, ob := range parsed {
 		out, ok := bx.Outbound().Outbound(ob.Tag)
 		if !ok {
@@ -307,12 +372,18 @@ func (b *Builder) Build(ctx context.Context, spec domain.EngineSpec) (rt.Engine,
 			return nil, fmt.Errorf("outbound %q is not available after start", ob.Tag)
 		}
 		dialers[ob.Tag] = out
+		if fallbackTypes[ob.Type] {
+			fallback[ob.Tag] = true
+		}
 	}
 	return &Engine{
-		spec:    spec,
-		box:     bx,
-		cancel:  cancel,
-		dialers: dialers,
+		spec:           spec,
+		box:            bx,
+		cancel:         cancel,
+		dialers:        dialers,
+		fallback:       fallback,
+		retryWindow:    dialRetryWindow,
+		onDialFallback: b.OnDialFallback,
 	}, nil
 }
 
@@ -470,6 +541,12 @@ func (e *Engine) HasTag(tag string) bool {
 
 // DialContext dials dest through the tagged outbound. Hostnames stay Fqdn
 // (M.ParseSocksaddrHostPort) and are never resolved locally.
+//
+// For outbound types in fallbackTypes a failed attempt is repeated on the same
+// tag when it resolved the server name and the answer still holds an address
+// no attempt started with; the repeated attempt starts with that address.
+// The routing decision, the engine generation and the tag are those of the
+// first attempt: only the server address changes.
 func (e *Engine) DialContext(ctx context.Context, tag, network string, dest rt.Dest) (net.Conn, error) {
 	if e.closed.Load() {
 		return nil, fmt.Errorf("singbox: engine closed: %w", rt.ErrClosed)
@@ -481,7 +558,48 @@ func (e *Engine) DialContext(ctx context.Context, tag, network string, dest rt.D
 	if network == "" {
 		network = "tcp"
 	}
-	return d.DialContext(ctx, network, M.ParseSocksaddrHostPort(dest.Host, dest.Port))
+	destination := M.ParseSocksaddrHostPort(dest.Host, dest.Port)
+	if !e.fallback[tag] {
+		return d.DialContext(ctx, network, destination)
+	}
+	attempts := &dialAttempts{}
+	ctx = context.WithValue(ctx, dialAttemptsKey{}, attempts)
+	var firstErr error
+	started := time.Now()
+	for n := 1; ; n++ {
+		attempts.begin()
+		conn, err := d.DialContext(ctx, network, destination)
+		if err == nil {
+			e.reportFallback(DialFallback{Tag: tag, Attempts: n, Recovered: true, Err: firstErr, Switched: attempts.switched()})
+			return conn, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		if n >= maxDialAttempts || ctx.Err() != nil || e.closed.Load() ||
+			time.Since(started) > e.retryWindow || !attempts.worthRetrying() || connectFailed(err) {
+			e.reportFallback(DialFallback{Tag: tag, Attempts: n, Err: err, Switched: attempts.switched()})
+			return nil, err
+		}
+	}
+}
+
+// connectFailed reports whether err is a failed TCP connect made by this
+// process (the outbound's own server, or the first hop of a chain). sing-box
+// already walks every resolved address until one accepts TCP, so such an
+// error means none did and another attempt has nothing new to try. A later
+// hop's connect happens on the relay and never surfaces as this error.
+func connectFailed(err error) bool {
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
+// reportFallback reports a dial that was attempted more than once or switched
+// a server address; an ordinary single-attempt dial reports nothing.
+func (e *Engine) reportFallback(f DialFallback) {
+	if e.onDialFallback != nil && (f.Attempts > 1 || len(f.Switched) > 0) {
+		e.onDialFallback(f)
+	}
 }
 
 // Spec returns the canonical engine spec of this generation.
