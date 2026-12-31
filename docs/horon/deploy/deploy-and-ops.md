@@ -18,7 +18,7 @@ paths:
 ## 踩坑
 
 - 反代必须给 SSE 关缓冲并放长读超时（`docs/deploy.md:34-36`）。
-- **回滚跨数据库迁移（尤其 `0010` node_access 新三表）必须停容器后用升级前冷备份的整个 `data` 目录（含备份内 `-wal`/`-shm` 与 `blobs/`）整体替换数据目录，再切旧 tag 启动**，只换旧镜像/旧 tag 不够：新版只写新三表、`target_health('landing')` 与 `node_access_*` 设置键，旧 `chains` 三表与 `'chain'` 健康行冻结，旧二进制只读旧表/旧健康/旧 `auto_chain_*` 键且保存 settings 会丢 `node_access_*` 键；升级前也要先 `down` 冷备份整个 `data` 目录（`docs/deploy.md:91,158-164,219-223,234-262`）。
+- **第五步之后回滚到旧镜像必须停容器后用升级前冷备份的整个 `data` 目录（含备份内 `-wal`/`-shm` 与 `blobs/`）整体替换数据目录，再切旧 tag 启动**，只换旧镜像/旧 tag 不可行：第五步新二进制启动时一次性收敛 v10 库（删旧 `chains` 三表、`entries.mode`/`chain_id`、`accounts.target_chain_id` 与 `'chain'` 健康行，`schema_migrations` 只剩 `0001_init.sql`），v2026.12.31 及更早旧二进制 SQL 仍引用这些已删表/列，打不开新库；第五步二进制也只支持从 v10 库或基线库启动，pre-v10 老库会拒绝并报错提示先用 v2026.12.31。升级前必须先 `down` 冷备份整个 `data` 目录（`docs/deploy.md:91,158-164,219-223`）。
 - 旧 mihomo-pool 的运行态数据不读取、不兼容，升级用全新空数据目录（`docs/deploy.md:264`）。
 - 宿主机绑定挂载要先 `chown -R 65532:65532`，否则 SQLite 建库失败（`docs/deploy.md:168`）。
 

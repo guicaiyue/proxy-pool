@@ -14,7 +14,7 @@
 
 - 契约唯一源：`backend/api/openapi.yaml`；改后跑 `make gen-api` 与 `cd frontend && pnpm gen`，不要手改生成物。
 - 后端：`cmd/poold` 唯一装配；`internal/domain` 纯逻辑，`app` 用例，`runtime`/`entry`/`adapters/*` 分层由 `backend/tools/archtest` 强制；说明见 `docs/architecture.md`、`docs/data.md`、`docs/engine.md`。
-- 链路：只剩系统按落地节点维护的自动访问落地与路径（`node_access_landings` 行存在即纳管，主键 `landing_node_key`，无 `mode`/`managed`/`enabled`/`id`/`name`；路径表 `node_access_paths` 主键 `(landing_node_key, tag)`，每落地直连 `[L]` + 最多 3 个中转 `[R,L]`，内容 tag 为 `n:<L>`/`p:<R>/<L>`，只优化中转前缀、T1/T2/T3 分层调度），用户不可通过 API 创建、修改或删除，也没有 `/chains*` 接口（`/snapshot` 带轻量 `node_access_landings` 数组与 `counts.node_access_landings`）；节点详情用 `GET /nodes/{key}/access` 查看当前路径。端口只有过滤条件、策略（`rotate` 默认/`random`/`least_conn`）与可选 `failover`，账号只有可选的指定节点。历史设计见 `docs/plans/node-chain-optimization.md` 与 `docs/plans/entry-mode-removal.md`，当前表模型与迁移见 `docs/data.md` 和迁移 `0010`，API 以 `backend/api/openapi.yaml` 为准。
+- 链路：只剩系统按落地节点维护的自动访问落地与路径（`node_access_landings` 行存在即纳管，主键 `landing_node_key`，无 `mode`/`managed`/`enabled`/`id`/`name`；路径表 `node_access_paths` 主键 `(landing_node_key, tag)`，每落地直连 `[L]` + 最多 3 个中转 `[R,L]`，内容 tag 为 `n:<L>`/`p:<R>/<L>`，只优化中转前缀、T1/T2/T3 分层调度），用户不可通过 API 创建、修改或删除，也没有 `/chains*` 接口（`/snapshot` 带轻量 `node_access_landings` 数组与 `counts.node_access_landings`）；节点详情用 `GET /nodes/{key}/access` 查看当前路径。端口只有过滤条件、策略（`rotate` 默认/`random`/`least_conn`）与可选 `failover`，账号只有可选的指定节点。历史设计见 `docs/plans/node-chain-optimization.md` 与 `docs/plans/entry-mode-removal.md`，当前表模型与迁移见 `docs/data.md` 和单基线迁移 `migrations/0001_init.sql`（旧 v10 库由 `upgradeLegacySchema` 一次性收敛，更旧库不支持），API 以 `backend/api/openapi.yaml` 为准。
 - 前端：`apps/console`（路由 + features）与 `packages/{api-client,ui,config}`；features 只能通过 `index.ts` 对外。
 - 部署/CI/skill 见 `docs/deploy.md`；Agent skill 位于 `.dsh/skills/proxy-pool-ops/`，`pp` 只通过 HTTP API 操作。
 
@@ -24,7 +24,7 @@
 - 不提交 `.env`、`secrets/`、token 或运行态数据；根 compose 通过 `.env` 的 `POOL_ADMIN_TOKEN` 提供 token（不要用 0600 root 文件 secret，容器 65532 读不到）。
 - 不自行 `git commit/push`，除非用户明确要求；提交前跑相关门禁。
 - 旧目录 `bin/`、`configs/`、`runtime/`、`tests/`、`tools/`、`.local/`、`.venv/` 与 `dev-screens/` 是旧实现残留/验证截图，不是本分支代码；不要删除或纳入构建（`.gitignore`/`.dockerignore` 已处理）。
-- 数据库/设置变更必须兼容迁移；DNS 优先级为节点 > 第一个非空来源 > 全局 > local，变更需使 `EngineHash` 改变。
+- 数据库迁移只维护单一基线 `migrations/0001_init.sql`（新库直接建最终形状）加只兼容上一版的启动收敛逻辑，不再支持任意旧库升级；DNS 优先级为节点 > 第一个非空来源 > 全局 > local，变更需使 `EngineHash` 改变。
 
 ## 当前状态（2026-12-31）
 

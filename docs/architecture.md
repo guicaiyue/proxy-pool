@@ -41,8 +41,9 @@ tools/archtest           依赖方向 + 直接调用断言
 1. **Store 是唯一权威**：SQLite（WAL、单写连接 + 只读池、`busy_timeout=5000`、
   外键开）保存 settings、sources、source runs、source_nodes、nodes、entries、
    accounts、node_access_landings、node_access_paths、node_access_path_health、target_health、
-   node_profiles、node_reachability、zones、operations、events（旧 `chains`/`chain_candidates`/`chain_candidate_health`
-   三表自迁移 `0010` 后冻结保留、新代码不读写，第五步再删）。
+   node_profiles、node_reachability、zones、operations、events、logs、account_failover_switches 等。
+   迁移只有单一基线 `migrations/0001_init.sql`；v10 库启动时由 `upgradeLegacySchema` 一次性收敛到最终形状，
+   旧 `chains`/`chain_candidates`/`chain_candidate_health` 三表与 `entries.mode/chain_id` 等遗留列已删除。
    订阅原文按 sha256 存 `data/blobs/sha256/...`。
 2. **Source 刷新**（`app.SourceService.Refresh`）：抓取 → 转换 → 与上一轮
    source 节点做 diff → 节点数骤降（默认 `< prev * 0.6` 或 0）判为 suspect，

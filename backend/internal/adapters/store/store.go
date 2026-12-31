@@ -120,40 +120,14 @@ func Open(dataDir string, opts ...Option) (*Store, error) {
 		_ = writeDB.Close()
 		return nil, fmt.Errorf("store: ping write db: %w", err)
 	}
-	fixFilePerms(dbPath)
-	// Migrations up to 0008 run before ensureColumns. The legacy account
-	// target migration needs chains.mode/landing_node_key (added by
-	// ensureColumns), and 0009 deletes the manual chains those targets were
-	// converted from, so 0009 must run after the Go migration below.
-	if err := migrate(context.Background(), writeDB, legacyChainRemovalCutoff); err != nil {
+	// Fresh databases build the single baseline schema in migrate; databases
+	// that already applied version 1 skip it and are converged once by
+	// upgradeLegacySchema. Both run before the read pool is opened.
+	if err := migrate(context.Background(), writeDB); err != nil {
 		_ = writeDB.Close()
 		return nil, err
 	}
-	if err := ensureColumns(context.Background(), writeDB); err != nil {
-		_ = writeDB.Close()
-		return nil, err
-	}
-	if err := migrateLegacyChainAccountTargets(context.Background(), writeDB); err != nil {
-		_ = writeDB.Close()
-		return nil, err
-	}
-	if err := migrate(context.Background(), writeDB, 0); err != nil {
-		_ = writeDB.Close()
-		return nil, err
-	}
-	if err := migrateSourcesKindSchema(context.Background(), writeDB); err != nil {
-		_ = writeDB.Close()
-		return nil, err
-	}
-	// One-time legacy chain -> node-access tables copy. Runs after 0010 and
-	// before ensureIndexes / opening the read pool, while writeDB is still a
-	// single connection. Guarded by a settings marker committed in the same
-	// transaction as the copied rows so restarts never resurrect deleted data.
-	if err := migrateNodeAccessTables(context.Background(), writeDB); err != nil {
-		_ = writeDB.Close()
-		return nil, err
-	}
-	if err := ensureIndexes(context.Background(), writeDB); err != nil {
+	if err := upgradeLegacySchema(context.Background(), writeDB); err != nil {
 		_ = writeDB.Close()
 		return nil, err
 	}
@@ -400,16 +374,10 @@ func loadMigrations() ([]migrationFile, error) {
 	return files, nil
 }
 
-// legacyChainRemovalCutoff is the last SQL migration applied before
-// ensureColumns and migrateLegacyChainAccountTargets. Migration 0009 deletes
-// the manual chains (managed=0) whose exit/landing nodes the account-target
-// migration must read first, so it is applied by the second migrate call.
-const legacyChainRemovalCutoff = 8
-
-// migrate applies pending embedded migrations with version <= upTo (0 applies
-// all). Each file and its schema_migrations row commit atomically, and
+// migrate applies pending embedded migrations (only the single baseline file
+// remains). Each file and its schema_migrations row commit atomically, and
 // PRAGMA user_version records the highest version seen.
-func migrate(ctx context.Context, db *sql.DB, upTo int) error {
+func migrate(ctx context.Context, db *sql.DB) error {
 	files, err := loadMigrations()
 	if err != nil {
 		return err
@@ -445,9 +413,6 @@ func migrate(ctx context.Context, db *sql.DB, upTo int) error {
 	_ = rows.Close()
 
 	for _, f := range files {
-		if upTo > 0 && f.version > upTo {
-			continue
-		}
 		if f.version > maxVersion {
 			maxVersion = f.version
 		}
@@ -478,76 +443,8 @@ func migrate(ctx context.Context, db *sql.DB, upTo int) error {
 	return nil
 }
 
-// columnMigration describes one idempotently added column. SQLite cannot add
-// a column with IF NOT EXISTS, so ensureColumns checks PRAGMA table_info and
-// runs ALTER TABLE only for missing columns. That makes opening an old
-// database (or one that partially gained the columns) safe and repeatable.
-type columnMigration struct {
-	table  string
-	column string
-	ddl    string
-}
-
-var columnMigrations = []columnMigration{
-	{"nodes", "dns_servers", "ALTER TABLE nodes ADD COLUMN dns_servers TEXT NOT NULL DEFAULT '[]'"},
-	{"entries", "category_id", "ALTER TABLE entries ADD COLUMN category_id INTEGER REFERENCES entry_categories(id) ON DELETE SET NULL"},
-	{"entries", "system_slot", "ALTER TABLE entries ADD COLUMN system_slot TEXT NOT NULL DEFAULT ''"},
-	{"chains", "mode", "ALTER TABLE chains ADD COLUMN mode TEXT NOT NULL DEFAULT 'fixed'"},
-	{"chains", "filter", "ALTER TABLE chains ADD COLUMN filter TEXT NOT NULL DEFAULT '{}'"},
-	{"chains", "min_hops", "ALTER TABLE chains ADD COLUMN min_hops INTEGER NOT NULL DEFAULT 1"},
-	{"chains", "max_hops", "ALTER TABLE chains ADD COLUMN max_hops INTEGER NOT NULL DEFAULT 2"},
-	{"chains", "candidate_limit", "ALTER TABLE chains ADD COLUMN candidate_limit INTEGER NOT NULL DEFAULT 8"},
-	{"chains", "probe_url", "ALTER TABLE chains ADD COLUMN probe_url TEXT NOT NULL DEFAULT ''"},
-	{"chains", "landing_node_key", "ALTER TABLE chains ADD COLUMN landing_node_key TEXT NOT NULL DEFAULT ''"},
-	{"chains", "candidates_updated_at", "ALTER TABLE chains ADD COLUMN candidates_updated_at TEXT"},
-	{"chains", "managed", "ALTER TABLE chains ADD COLUMN managed INTEGER NOT NULL DEFAULT 0"},
-	{"chain_candidate_health", "recent_samples", "ALTER TABLE chain_candidate_health ADD COLUMN recent_samples TEXT NOT NULL DEFAULT '[]'"},
-	{"node_profiles", "latitude", "ALTER TABLE node_profiles ADD COLUMN latitude REAL"},
-	{"node_profiles", "longitude", "ALTER TABLE node_profiles ADD COLUMN longitude REAL"},
-	{"node_profiles", "network_type", "ALTER TABLE node_profiles ADD COLUMN network_type TEXT NOT NULL DEFAULT ''"},
-	{"node_profiles", "geo_source", "ALTER TABLE node_profiles ADD COLUMN geo_source TEXT NOT NULL DEFAULT ''"},
-	{"node_profiles", "hosting", "ALTER TABLE node_profiles ADD COLUMN hosting INTEGER NOT NULL DEFAULT 0"},
-	{"node_profiles", "proxy", "ALTER TABLE node_profiles ADD COLUMN proxy INTEGER NOT NULL DEFAULT 0"},
-	{"sources", "content", "ALTER TABLE sources ADD COLUMN content TEXT NOT NULL DEFAULT ''"},
-}
-
-// indexMigrations are indexes that depend on a column added by
-// columnMigrations, so they cannot live in an embedded migration file: that
-// migration runs before the column exists on an old database.
-var indexMigrations = []string{
-	"CREATE INDEX IF NOT EXISTS idx_entries_category ON entries (category_id)",
-	"CREATE UNIQUE INDEX IF NOT EXISTS idx_entries_system_slot ON entries (system_slot) WHERE system_slot <> ''",
-	// At most one managed node-access chain per landing node. Explicit node
-	// chains (managed=0) may share a landing and are outside this index.
-	"CREATE UNIQUE INDEX IF NOT EXISTS idx_chains_managed_landing ON chains (landing_node_key) WHERE managed = 1",
-}
-
-func ensureIndexes(ctx context.Context, db *sql.DB) error {
-	for _, ddl := range indexMigrations {
-		if _, err := db.ExecContext(ctx, ddl); err != nil {
-			return fmt.Errorf("store: create index: %w", err)
-		}
-	}
-	return nil
-}
-
-func ensureColumns(ctx context.Context, db *sql.DB) error {
-	for _, m := range columnMigrations {
-		has, err := tableHasColumn(ctx, db, m.table, m.column)
-		if err != nil {
-			return err
-		}
-		if has {
-			continue
-		}
-		if _, err := db.ExecContext(ctx, m.ddl); err != nil {
-			return fmt.Errorf("store: add column %s.%s: %w", m.table, m.column, err)
-		}
-	}
-	return nil
-}
-
-func tableHasColumn(ctx context.Context, db *sql.DB, table, column string) (bool, error) {
+// tableHasColumn reports whether table currently has the named column.
+func tableHasColumn(ctx context.Context, db dbtx, table, column string) (bool, error) {
 	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
 	if err != nil {
 		return false, fmt.Errorf("store: inspect table %s: %w", table, err)
@@ -566,71 +463,4 @@ func tableHasColumn(ctx context.Context, db *sql.DB, table, column string) (bool
 		}
 	}
 	return false, rows.Err()
-}
-
-// migrateLegacyChainAccountTargets is the account-target half of migration
-// 0008: fixed-chain targets move to the chain's exit node (the last stored
-// hop), node-chain targets move to the chain's fixed landing node (not the
-// read-only selected hops view), and auto-chain or dangling chain targets are
-// cleared. It runs after ensureColumns because chains.mode and
-// chains.landing_node_key are added there rather than by the SQL migrations,
-// so a fresh database does not have those columns while 0008 runs. The
-// statements are idempotent: after the first run no account has
-// target_kind='chain' or a non-null target_chain_id, so every later open is a
-// no-op.
-func migrateLegacyChainAccountTargets(ctx context.Context, db *sql.DB) error {
-	stmts := []string{
-		`UPDATE accounts
-		 SET target_kind = 'node',
-		     target_node_key = (
-		         SELECT json_extract(c.hops, '$[' || (json_array_length(c.hops) - 1) || ']')
-		         FROM chains c
-		         WHERE c.id = accounts.target_chain_id
-		     ),
-		     target_chain_id = NULL
-		 WHERE target_kind = 'chain'
-		   AND EXISTS (
-		       SELECT 1 FROM chains c
-		       WHERE c.id = accounts.target_chain_id
-		         AND c.mode = 'fixed'
-		         AND json_valid(c.hops)
-		         AND json_type(c.hops) = 'array'
-		         AND json_array_length(c.hops) > 0
-		         AND COALESCE(json_extract(c.hops, '$[' || (json_array_length(c.hops) - 1) || ']'), '') <> ''
-		   )`,
-		`UPDATE accounts
-		 SET target_kind = 'node',
-		     target_node_key = (
-		         SELECT TRIM(c.landing_node_key)
-		         FROM chains c
-		         WHERE c.id = accounts.target_chain_id
-		     ),
-		     target_chain_id = NULL
-		 WHERE target_kind = 'chain'
-		   AND EXISTS (
-		       SELECT 1 FROM chains c
-		       WHERE c.id = accounts.target_chain_id
-		         AND c.mode = 'node'
-		         AND TRIM(COALESCE(c.landing_node_key, '')) <> ''
-		   )`,
-		`UPDATE accounts
-		 SET target_kind = '',
-		     target_node_key = '',
-		     target_chain_id = NULL
-		 WHERE target_kind = 'chain' OR target_chain_id IS NOT NULL`,
-	}
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("store: begin legacy account target migration: %w", err)
-	}
-	for _, stmt := range stmts {
-		if _, err := tx.ExecContext(ctx, stmt); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("store: migrate legacy account targets: %w", err)
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("store: commit legacy account target migration: %w", err)
-	}
-	return nil
 }

@@ -238,7 +238,7 @@ func (s *Store) UpdateSource(ctx context.Context, id int64, expectRevision strin
 
 // DeleteSource removes a source, cascading state/runs/source_nodes, and
 // recomputes nodes that it provided. Nodes referenced by entries, accounts or
-// chains are kept but may fall back to another source's config.
+// node-access landings are kept but do not pin nodes.
 func (s *Store) DeleteSource(ctx context.Context, id int64, expectRevision string) error {
 	return s.inTxOrSelf(ctx, func(tx *Store) error {
 		row, err := tx.sourceRowByID(ctx, id)
@@ -769,9 +769,9 @@ func (s *Store) nodeReferences(ctx context.Context, key domain.NodeKey) (nodeRef
 	var refs nodeRefs
 	// Entries reference nodes only through filters (not hard per-node refs),
 	// so only accounts (node targets) are hard references. Managed
-	// node-access chains never pin a node in the catalog: a node that a source
-	// stops providing can disappear and the managed chain is cleaned up or its
-	// candidates pruned on the next refresh.
+	// node-access landings never pin a node in the catalog: a node that a source
+	// stops providing can disappear and the managed landing is cleaned up or its
+	// paths pruned on the next refresh.
 	rows, err := s.r.QueryContext(ctx, `SELECT id FROM accounts WHERE target_kind = 'node' AND target_node_key = ?`, string(key))
 	if err != nil {
 		return refs, mapDBErr(err)

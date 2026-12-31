@@ -1,14 +1,10 @@
--- 0001_init.sql — proxy-pool initial schema (SQLite).
+-- 0001_init.sql — proxy-pool baseline schema (SQLite).
 --
--- Timestamps are TEXT in fixed-width UTC form
--- "2006-01-02T15:04:05.000000000Z" so SQL ordering is chronological.
--- JSON columns hold compact JSON text. Secrets (source headers, account
--- passwords, settings pepper) live in dedicated columns and are never exposed
--- by list/get reads except through the explicit reveal/header accessors.
+-- Single baseline migration: creates a fresh database directly in the final
+-- schema. Databases from the v10 release (schema_migrations 1..10) already have
+-- version 1 recorded so this file is skipped and upgradeLegacySchema converges
+-- their schema once; databases older than v10 are not supported.
 
--- Control-plane settings: a single row keyed "control" holds the typed
--- settings document (including the node_key HMAC pepper). settings is kept as
--- a KV table so future keys can be added without migrations.
 CREATE TABLE settings (
     key        TEXT PRIMARY KEY,
     value      TEXT NOT NULL,
@@ -19,7 +15,7 @@ CREATE TABLE sources (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     name                TEXT NOT NULL UNIQUE,
     url                 TEXT NOT NULL,
-    kind                TEXT NOT NULL CHECK (kind IN ('url', 'file')),
+    kind                TEXT NOT NULL,
     enabled             INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
     schedule_interval_s INTEGER NOT NULL DEFAULT 0,
     priority            INTEGER NOT NULL DEFAULT 100,
@@ -35,7 +31,8 @@ CREATE TABLE sources (
     last_error          TEXT NOT NULL DEFAULT '',
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL,
-    revision            INTEGER NOT NULL DEFAULT 1
+    revision            INTEGER NOT NULL DEFAULT 1,
+    content             TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX idx_sources_priority ON sources (priority, id);
 
@@ -92,21 +89,24 @@ CREATE TABLE nodes (
     first_seen_at  TEXT NOT NULL,
     last_seen_at   TEXT NOT NULL,
     updated_at     TEXT NOT NULL,
-    revision       INTEGER NOT NULL DEFAULT 1
+    revision       INTEGER NOT NULL DEFAULT 1,
+    dns_servers    TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX idx_nodes_country ON nodes (country);
 CREATE INDEX idx_nodes_protocol ON nodes (protocol);
 CREATE INDEX idx_nodes_disabled ON nodes (disabled);
 
-CREATE TABLE chains (
+CREATE TABLE entry_categories (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     name       TEXT NOT NULL UNIQUE,
-    enabled    INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
-    hops       TEXT NOT NULL DEFAULT '[]',
+    system     INTEGER NOT NULL DEFAULT 0 CHECK (system IN (0, 1)),
+    sort_order INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     revision   INTEGER NOT NULL DEFAULT 1
 );
+CREATE UNIQUE INDEX idx_entry_categories_system
+    ON entry_categories (system) WHERE system = 1;
 
 CREATE TABLE entries (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -114,10 +114,11 @@ CREATE TABLE entries (
     listen_host    TEXT NOT NULL,
     port           INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
     enabled        INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
-    mode           TEXT NOT NULL CHECK (mode IN ('random', 'sticky', 'specify', 'chain')),
     strategy       TEXT NOT NULL DEFAULT '',
     filter         TEXT NOT NULL DEFAULT '{}',
-    chain_id       INTEGER REFERENCES chains(id) ON DELETE SET NULL,
+    category_id    INTEGER REFERENCES entry_categories(id) ON DELETE SET NULL,
+    system_slot    TEXT NOT NULL DEFAULT '',
+    failover       TEXT NOT NULL DEFAULT '',
     listener_state TEXT NOT NULL DEFAULT '',
     listener_error TEXT NOT NULL DEFAULT '',
     listener_since TEXT,
@@ -126,7 +127,8 @@ CREATE TABLE entries (
     revision       INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX idx_entries_port ON entries (port);
-CREATE INDEX idx_entries_chain ON entries (chain_id);
+CREATE INDEX idx_entries_category ON entries (category_id);
+CREATE UNIQUE INDEX idx_entries_system_slot ON entries (system_slot) WHERE system_slot <> '';
 
 CREATE TABLE accounts (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -134,9 +136,8 @@ CREATE TABLE accounts (
     username        TEXT NOT NULL,
     password        TEXT NOT NULL,
     enabled         INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
-    target_kind     TEXT NOT NULL DEFAULT '' CHECK (target_kind IN ('', 'node', 'chain')),
+    target_kind     TEXT NOT NULL DEFAULT '' CHECK (target_kind IN ('', 'node')),
     target_node_key TEXT NOT NULL DEFAULT '',
-    target_chain_id INTEGER REFERENCES chains(id) ON DELETE SET NULL,
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL,
     revision        INTEGER NOT NULL DEFAULT 1,
@@ -144,10 +145,24 @@ CREATE TABLE accounts (
 );
 CREATE INDEX idx_accounts_entry ON accounts (entry_id);
 CREATE INDEX idx_accounts_target_node ON accounts (target_node_key);
-CREATE INDEX idx_accounts_target_chain ON accounts (target_chain_id);
+
+CREATE TABLE account_failover_switches (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    entry_id     INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+    account_id   INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    old_node_key TEXT NOT NULL,
+    new_node_key TEXT NOT NULL,
+    reason       TEXT NOT NULL,
+    basis        TEXT NOT NULL DEFAULT '',
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX idx_account_failover_switches_account
+    ON account_failover_switches (account_id, id DESC);
+CREATE INDEX idx_account_failover_switches_entry
+    ON account_failover_switches (entry_id, id DESC);
 
 CREATE TABLE target_health (
-    target_kind    TEXT NOT NULL CHECK (target_kind IN ('node', 'chain')),
+    target_kind    TEXT NOT NULL CHECK (target_kind IN ('node', 'landing')),
     target_id      TEXT NOT NULL,
     state          TEXT NOT NULL DEFAULT 'unknown' CHECK (state IN ('unknown', 'healthy', 'degraded', 'down')),
     latency_ms     INTEGER,
@@ -173,7 +188,83 @@ CREATE TABLE node_profiles (
     purity_label         TEXT NOT NULL DEFAULT '',
     purity_factors       TEXT NOT NULL DEFAULT '[]',
     purity_rules_version TEXT NOT NULL DEFAULT '',
-    updated_at           TEXT NOT NULL
+    updated_at           TEXT NOT NULL,
+    latitude             REAL,
+    longitude            REAL,
+    network_type         TEXT NOT NULL DEFAULT '',
+    geo_source           TEXT NOT NULL DEFAULT '',
+    hosting              INTEGER NOT NULL DEFAULT 0,
+    proxy                INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE node_quality_state (
+    node_key            TEXT PRIMARY KEY REFERENCES nodes(node_key) ON DELETE CASCADE,
+    tier                INTEGER NOT NULL DEFAULT 2 CHECK (tier IN (1, 2, 3)),
+    quality_score       REAL NOT NULL DEFAULT 0,
+    purity_norm         REAL NOT NULL DEFAULT 0,
+    stability_norm      REAL NOT NULL DEFAULT 0,
+    bandwidth_mbps      REAL,
+    last_probe_at       TEXT,
+    last_tier_change_at TEXT,
+    reason              TEXT NOT NULL DEFAULT '',
+    updated_at          TEXT NOT NULL
+);
+CREATE INDEX idx_node_quality_state_tier ON node_quality_state(tier);
+
+CREATE TABLE node_reachability (
+    node_key     TEXT PRIMARY KEY REFERENCES nodes(node_key) ON DELETE CASCADE,
+    checked_at   TEXT NOT NULL,
+    status       TEXT NOT NULL CHECK (status IN ('pass', 'warn', 'fail', 'challenge', 'unknown')),
+    items        TEXT NOT NULL DEFAULT '[]',
+    exit_ip      TEXT NOT NULL DEFAULT '',
+    exit_country TEXT NOT NULL DEFAULT '',
+    updated_at   TEXT NOT NULL
+);
+
+CREATE TABLE node_access_landings (
+    landing_node_key TEXT PRIMARY KEY,
+    hops             TEXT NOT NULL DEFAULT '[]',
+    paths_updated_at TEXT,
+    revision         INTEGER NOT NULL DEFAULT 1,
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL
+);
+
+CREATE TABLE node_access_paths (
+    landing_node_key TEXT NOT NULL REFERENCES node_access_landings(landing_node_key) ON DELETE CASCADE,
+    relay_node_key   TEXT NOT NULL DEFAULT '',
+    hops             TEXT NOT NULL DEFAULT '[]',
+    tag              TEXT NOT NULL,
+    active           INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    PRIMARY KEY (landing_node_key, tag)
+);
+CREATE INDEX idx_node_access_paths_landing_active
+    ON node_access_paths (landing_node_key, active);
+CREATE INDEX idx_node_access_paths_relay
+    ON node_access_paths (relay_node_key);
+
+CREATE TABLE node_access_path_health (
+    landing_node_key    TEXT NOT NULL REFERENCES node_access_landings(landing_node_key) ON DELETE CASCADE,
+    tag                 TEXT NOT NULL,
+    state               TEXT NOT NULL DEFAULT 'unknown' CHECK (state IN ('unknown', 'healthy', 'degraded', 'down')),
+    latency_ms          INTEGER,
+    ewma_ms             REAL NOT NULL DEFAULT 0,
+    p95_ms              REAL NOT NULL DEFAULT 0,
+    jitter_ms           REAL NOT NULL DEFAULT 0,
+    success_count       INTEGER NOT NULL DEFAULT 0,
+    failure_count       INTEGER NOT NULL DEFAULT 0,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    sample_count        INTEGER NOT NULL DEFAULT 0,
+    last_error          TEXT NOT NULL DEFAULT '',
+    checked_at          TEXT,
+    stale               INTEGER NOT NULL DEFAULT 0 CHECK (stale IN (0, 1)),
+    source              TEXT NOT NULL DEFAULT '',
+    cooldown_until      TEXT,
+    updated_at          TEXT NOT NULL,
+    recent_samples      TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (landing_node_key, tag)
 );
 
 CREATE TABLE operations (

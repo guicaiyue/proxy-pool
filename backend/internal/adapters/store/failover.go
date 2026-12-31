@@ -109,7 +109,7 @@ func (s *Store) ApplyAccountFailoverSwitches(ctx context.Context, batch domain.F
 				return fmt.Errorf("%w: account %d new target node %q %s", domain.ErrConflict, req.AccountID, req.NewNodeKey, problem)
 			}
 			if _, err := tx.w.ExecContext(ctx,
-				`UPDATE accounts SET target_node_key=?, target_kind='node', target_chain_id=NULL, updated_at=?, revision=revision+1 WHERE id=? AND entry_id=?`,
+				`UPDATE accounts SET target_node_key=?, target_kind='node', updated_at=?, revision=revision+1 WHERE id=? AND entry_id=?`,
 				string(req.NewNodeKey), stamp, req.AccountID, batch.EntryID); err != nil {
 				return mapDBErr(err)
 			}

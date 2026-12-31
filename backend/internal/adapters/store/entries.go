@@ -130,9 +130,9 @@ func (s *Store) CreateEntry(ctx context.Context, entry domain.Entry) (domain.Ent
 	if ls.Since != nil {
 		since = fmtTime(*ls.Since)
 	}
-	res, err := s.w.ExecContext(ctx, `INSERT INTO entries (name, listen_host, port, enabled, mode, strategy, filter, system_slot, category_id, chain_id,
+	res, err := s.w.ExecContext(ctx, `INSERT INTO entries (name, listen_host, port, enabled, strategy, filter, system_slot, category_id,
 		listener_state, listener_error, listener_since, created_at, updated_at, revision, failover)
-		VALUES (?, ?, ?, ?, 'random', ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 1, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
 		entry.Name, entry.ListenHost, entry.Port, boolInt(entry.Enabled), string(entry.Strategy),
 		string(filterRaw), entry.SystemSlot, entry.CategoryID, string(ls.State), ls.Error, since, fmtTime(created), fmtTime(updated), failoverRaw)
 	if err != nil {
@@ -178,7 +178,7 @@ func (s *Store) UpdateEntry(ctx context.Context, id int64, expectRevision string
 		if err != nil {
 			return fmt.Errorf("%w: encode failover: %v", domain.ErrInvalid, err)
 		}
-		if _, err := tx.w.ExecContext(ctx, `UPDATE entries SET name=?, listen_host=?, port=?, enabled=?, mode='random', strategy=?, filter=?, category_id=?, chain_id=NULL, failover=?, updated_at=?, revision=? WHERE id=?`,
+		if _, err := tx.w.ExecContext(ctx, `UPDATE entries SET name=?, listen_host=?, port=?, enabled=?, strategy=?, filter=?, category_id=?, failover=?, updated_at=?, revision=? WHERE id=?`,
 			cur.Name, cur.ListenHost, cur.Port, boolInt(cur.Enabled), string(cur.Strategy),
 			string(filterRaw), cur.CategoryID, failoverRaw, fmtTime(updated), rev+1, id); err != nil {
 			return mapDBErr(err)
@@ -449,9 +449,9 @@ func (s *Store) CreateAccount(ctx context.Context, account domain.Account, passw
 		}
 		kind, nodeKey := targetColumns(account.Target)
 		ts := fmtTime(nowUTC())
-		res, err := tx.w.ExecContext(ctx, `INSERT INTO accounts (entry_id, username, password, enabled, target_kind, target_node_key, target_chain_id, created_at, updated_at, revision)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-			account.EntryID, account.Username, password, boolInt(account.Enabled), kind, nodeKey, nil, ts, ts)
+		res, err := tx.w.ExecContext(ctx, `INSERT INTO accounts (entry_id, username, password, enabled, target_kind, target_node_key, created_at, updated_at, revision)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+			account.EntryID, account.Username, password, boolInt(account.Enabled), kind, nodeKey, ts, ts)
 		if err != nil {
 			return mapDBErr(err)
 		}
@@ -520,7 +520,7 @@ func (s *Store) UpdateAccount(ctx context.Context, entryID, id int64, expectRevi
 			}
 		}
 		kind, nodeKey := targetColumns(cur.Target)
-		if _, err := tx.w.ExecContext(ctx, `UPDATE accounts SET username=?, enabled=?, target_kind=?, target_node_key=?, target_chain_id=NULL, updated_at=?, revision=? WHERE id=? AND entry_id=?`,
+		if _, err := tx.w.ExecContext(ctx, `UPDATE accounts SET username=?, enabled=?, target_kind=?, target_node_key=?, updated_at=?, revision=? WHERE id=? AND entry_id=?`,
 			cur.Username, boolInt(cur.Enabled), kind, nodeKey, fmtTime(nowUTC()), rev+1, id, entryID); err != nil {
 			return mapDBErr(err)
 		}

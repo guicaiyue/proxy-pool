@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"reflect"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -77,11 +76,11 @@ func TestNodeAccessTableExactColumnSets(t *testing.T) {
 		t.Fatalf("node_access_path_health columns = %v, want %v (18 cols)", got, wantHealth)
 	}
 
-	// Legacy tables remain present and untouched.
+	// Legacy chain tables do not exist in the baseline schema.
 	for _, legacy := range []string{"chains", "chain_candidates", "chain_candidate_health"} {
 		var n int
-		if err := st.writeDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, legacy).Scan(&n); err != nil || n != 1 {
-			t.Fatalf("legacy table %s missing: %d, %v", legacy, n, err)
+		if err := st.writeDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, legacy).Scan(&n); err != nil || n != 0 {
+			t.Fatalf("legacy table %s present: %d, %v", legacy, n, err)
 		}
 	}
 }
@@ -648,27 +647,8 @@ func TestSetNodeAccessLandingHealthAndDeleteLandingIsolation(t *testing.T) {
 	now := time.Date(2026, 12, 22, 7, 0, 0, 0, time.UTC)
 	checked := now.Add(-time.Minute)
 
-	// Legacy rows that must never be touched by new APIs.
-	insertLegacyChain(t, st.writeDB, "legacy-chain-for-iso", "node", string(landing), 1, "[]", nil, 1)
-	var legacyChainID int64
-	if err := st.writeDB.QueryRow(`SELECT id FROM chains WHERE name = 'legacy-chain-for-iso'`).Scan(&legacyChainID); err != nil {
-		t.Fatal(err)
-	}
-	legacyIDStr := strconv.FormatInt(legacyChainID, 10)
-	if _, err := st.writeDB.Exec(`INSERT INTO target_health (target_kind, target_id, state, latency_ms, checked_at, updated_at)
-		VALUES ('chain', ?, 'degraded', 111, ?, ?)`, legacyIDStr, fmtTime(checked), fmtTime(now)); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := st.writeDB.Exec(`INSERT INTO target_health (target_kind, target_id, state, latency_ms, checked_at, updated_at)
 		VALUES ('node', ?, 'healthy', 77, ?, ?)`, string(landing), fmtTime(checked), fmtTime(now)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.writeDB.Exec(`INSERT INTO chain_candidates (chain_id, slot, hops, path_key, active, created_at, updated_at)
-		VALUES (?, 0, '["nk_iso"]', 'legacy-pk', 1, ?, ?)`, legacyChainID, fmtTime(now), fmtTime(now)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.writeDB.Exec(`INSERT INTO chain_candidate_health (chain_id, path_key, state, updated_at)
-		VALUES (?, 'legacy-pk', 'healthy', ?)`, legacyChainID, fmtTime(now)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -744,27 +724,6 @@ func TestSetNodeAccessLandingHealthAndDeleteLandingIsolation(t *testing.T) {
 		t.Fatalf("explicit target_health('landing') delete failed: count=%d err=%v", landingTHCount, err)
 	}
 
-	// Legacy rows and health are 100% untouched.
-	var legacyChainRows, legacyCandRows, legacyCandHealthRows, legacyChainTH, nodeTH int
-	if err := st.writeDB.QueryRow(`SELECT COUNT(*) FROM chains WHERE id = ?`, legacyChainID).Scan(&legacyChainRows); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.writeDB.QueryRow(`SELECT COUNT(*) FROM chain_candidates WHERE chain_id = ?`, legacyChainID).Scan(&legacyCandRows); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.writeDB.QueryRow(`SELECT COUNT(*) FROM chain_candidate_health WHERE chain_id = ?`, legacyChainID).Scan(&legacyCandHealthRows); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.writeDB.QueryRow(`SELECT COUNT(*) FROM target_health WHERE target_kind = 'chain' AND target_id = ?`, legacyIDStr).Scan(&legacyChainTH); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.writeDB.QueryRow(`SELECT COUNT(*) FROM target_health WHERE target_kind = 'node' AND target_id = ?`, string(landing)).Scan(&nodeTH); err != nil {
-		t.Fatal(err)
-	}
-	if legacyChainRows != 1 || legacyCandRows != 1 || legacyCandHealthRows != 1 || legacyChainTH != 1 || nodeTH != 1 {
-		t.Fatalf("legacy data touched: chains=%d cands=%d chealth=%d chainTH=%d nodeTH=%d",
-			legacyChainRows, legacyCandRows, legacyCandHealthRows, legacyChainTH, nodeTH)
-	}
 	if err := st.DeleteNodeAccessLanding(ctx, landing, "1"); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("delete missing landing err = %v, want ErrNotFound", err)
 	}

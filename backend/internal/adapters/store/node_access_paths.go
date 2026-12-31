@@ -251,8 +251,7 @@ func (s *Store) replaceNodeAccessPathsTx(ctx context.Context, landing domain.Nod
 
 // DeleteNodeAccessLanding removes one landing (guarded by expectRevision),
 // its cascade-deleted paths and path health rows, and its explicit
-// target_health('landing', landing) row. Legacy chains rows and legacy
-// target_health('chain') rows are never touched.
+// target_health('landing', landing) row. Node target_health rows are untouched.
 func (s *Store) DeleteNodeAccessLanding(ctx context.Context, landing domain.NodeKey, expectRevision string) error {
 	return s.inTxOrSelf(ctx, func(tx *Store) error {
 		var rev int64
@@ -387,8 +386,7 @@ func (s *Store) ListAllNodeAccessPaths(ctx context.Context) (map[domain.NodeKey]
 }
 
 // GetNodeAccessPathHealth returns health snapshots for the landing's active
-// paths keyed by tag. Stage 1 returns map[string]domain.NodeAccessPathHealth
-// because domain.PathHealthIndex still maps to the legacy type.
+// paths keyed by tag (domain.PathHealthIndex).
 func (s *Store) GetNodeAccessPathHealth(ctx context.Context, landing domain.NodeKey) (domain.PathHealthIndex, error) {
 	var exists int
 	if err := s.r.QueryRowContext(ctx, `SELECT COUNT(*) FROM node_access_landings WHERE landing_node_key = ?`, string(landing)).Scan(&exists); err != nil {

@@ -35,4 +35,4 @@ paths:
 
 ## 关键变更
 
-- 步骤 3d（S2 契约 + S3 内部）：`chains`→`node_access_landings`、删 `Chain` schema、`chain_id`/`path_key`/`slot`/`candidates_updated_at` 退出接口与事件；切换事件改 `node.access_path_switched` 带 tag 字段；`managed` 从恒真标记变成「是否有配置行/是否走受管路径」的有实义布尔；设置对外键改 `node_access_*`（旧 `auto_chain_*` 只读回退、PATCH 拒收）。
+- 步骤 3d（S2 契约 + S3 内部）：`chains`→`node_access_landings`、删 `Chain` schema、`chain_id`/`path_key`/`slot`/`candidates_updated_at` 退出接口与事件；切换事件改 `node.access_path_switched` 带 tag 字段；`managed` 从恒真标记变成「是否有配置行/是否走受管路径」的有实义布尔；设置对外键改 `node_access_*`（DB 旧 `auto_chain_*` 在第五步后不再读取回退且启动收敛时清除、PATCH 拒收）。

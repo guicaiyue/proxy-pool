@@ -186,25 +186,6 @@ func decodeSettings(value string) (settingsDoc, error) {
 	if err := decodeUseNumber([]byte(value), &doc); err != nil {
 		return settingsDoc{}, err
 	}
-	// Legacy documents stored auto_chain_* keys. Fall back by key presence
-	// (*int pointer, NOT value != 0) so an explicit legacy 0 is preserved and
-	// a present new key always wins over the legacy key. Reads do not rewrite
-	// disk; the next settings write persists only the new node_access_* keys.
-	var keys struct {
-		NewTolerance    *int `json:"node_access_tolerance_ms"`
-		LegacyTolerance *int `json:"auto_chain_tolerance_ms"`
-		NewInterval     *int `json:"node_access_probe_interval_s"`
-		LegacyInterval  *int `json:"auto_chain_probe_interval_s"`
-	}
-	if err := decodeUseNumber([]byte(value), &keys); err != nil {
-		return settingsDoc{}, err
-	}
-	if keys.NewTolerance == nil && keys.LegacyTolerance != nil {
-		doc.NodeAccessToleranceMS = *keys.LegacyTolerance
-	}
-	if keys.NewInterval == nil && keys.LegacyInterval != nil {
-		doc.NodeAccessProbeIntervalS = *keys.LegacyInterval
-	}
 	normalizeProbeDoc(&doc)
 	return doc, nil
 }

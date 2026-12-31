@@ -2,98 +2,13 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"errors"
-	"os"
-	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
 
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
-
-func TestLegacyChainColumnsAndQualityMigration(t *testing.T) {
-	st, _ := openTestStore(t)
-	ctx := context.Background()
-	// Legacy chains rows and columns stay present until the step 5 cleanup.
-	for _, col := range []string{"landing_node_key", "candidates_updated_at"} {
-		has, err := tableHasColumn(ctx, st.writeDB, "chains", col)
-		if err != nil || !has {
-			t.Fatalf("chains.%s present = %v, %v", col, has, err)
-		}
-	}
-	has, err := tableHasColumn(ctx, st.writeDB, "nodes", "quality_score")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if has {
-		t.Fatal("quality state must live in node_quality_state, not nodes")
-	}
-	var table string
-	if err := st.writeDB.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name='node_quality_state'`).Scan(&table); err != nil {
-		t.Fatalf("node_quality_state missing: %v", err)
-	}
-	if err := ensureColumns(ctx, st.writeDB); err != nil {
-		t.Fatalf("ensureColumns not idempotent: %v", err)
-	}
-}
-
-func TestOpenOldChainDatabaseAddsLegacyNodeChainColumns(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "data")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	db, err := sql.Open("sqlite", sqliteDSN(filepath.Join(dir, DBFileName), writeParam))
-	if err != nil {
-		t.Fatal(err)
-	}
-	names := []string{"migrations/0001_init.sql", "migrations/0002_dns_geo.sql", "migrations/0003_auto_chain.sql"}
-	for _, name := range names {
-		body, err := migrationFS.ReadFile(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := db.Exec(string(body)); err != nil {
-			t.Fatalf("apply %s: %v", name, err)
-		}
-	}
-	if _, err := db.Exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)`); err != nil {
-		t.Fatal(err)
-	}
-	now := "2026-12-18T00:00:00.000000000Z"
-	for i, name := range names {
-		if _, err := db.Exec(`INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`, i+1, filepath.Base(name), now); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := db.Exec(`INSERT INTO chains (id, name, enabled, hops, created_at, updated_at, revision) VALUES (1, 'old', 1, '["nk_a"]', ?, ?, 1)`, now, now); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	st, err := Open(dir)
-	if err != nil {
-		t.Fatalf("Open old DB: %v", err)
-	}
-	defer func() { _ = st.Close() }()
-	ctx := context.Background()
-	var legacyRows int
-	if err := st.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM chains WHERE id = 1`).Scan(&legacyRows); err != nil || legacyRows != 0 {
-		t.Fatalf("legacy manual chain rows = %d, %v; want 0", legacyRows, err)
-	}
-	for _, col := range []string{"landing_node_key", "candidates_updated_at"} {
-		has, err := tableHasColumn(ctx, st.writeDB, "chains", col)
-		if err != nil || !has {
-			t.Fatalf("old DB upgraded chains.%s present = %v, %v", col, has, err)
-		}
-	}
-	var version int
-	if err := st.writeDB.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != schemaVersion(t) {
-		t.Fatalf("user_version = %d, %v", version, err)
-	}
-}
 
 func TestNodeAccessLandingCreateReadAndPathsTimestamp(t *testing.T) {
 	st, _ := openTestStore(t)

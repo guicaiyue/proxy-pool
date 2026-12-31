@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"reflect"
@@ -278,18 +277,17 @@ func TestApplyAccountFailoverSwitchesBatch(t *testing.T) {
 		}
 	}
 
-	// Persisted row: target kind is node, chain target is NULL, revision 2,
+	// Persisted row: target kind is node, target key updated, revision 2,
 	// updated_at is the batch timestamp.
 	var kind, nodeKey, updated string
-	var chainID sql.NullInt64
 	var rev int64
 	if err := st.writeDB.QueryRowContext(ctx,
-		`SELECT target_kind, target_node_key, target_chain_id, revision, updated_at FROM accounts WHERE id = ?`, alice.ID).
-		Scan(&kind, &nodeKey, &chainID, &rev, &updated); err != nil {
+		`SELECT target_kind, target_node_key, revision, updated_at FROM accounts WHERE id = ?`, alice.ID).
+		Scan(&kind, &nodeKey, &rev, &updated); err != nil {
 		t.Fatalf("read alice row: %v", err)
 	}
-	if kind != "node" || nodeKey != "nk_c" || chainID.Valid || rev != 2 || updated != fmtTime(at) {
-		t.Errorf("alice row = kind:%q key:%q chain:%v rev:%d updated:%q", kind, nodeKey, chainID, rev, updated)
+	if kind != "node" || nodeKey != "nk_c" || rev != 2 || updated != fmtTime(at) {
+		t.Errorf("alice row = kind:%q key:%q rev:%d updated:%q", kind, nodeKey, rev, updated)
 	}
 
 	// One history row per switch, readable newest-first.

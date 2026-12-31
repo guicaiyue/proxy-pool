@@ -68,7 +68,7 @@ type Store interface {
 	// ApplySourceRun applies the candidate nodes staged with the run to the
 	// catalog: it updates source-node references, recomputes the merged node
 	// config by source priority (smaller priority wins), protects nodes that
-	// are referenced by entries/accounts/chains, and deletes orphans. The run
+	// are referenced by accounts (or kept by source priority), and deletes orphans. The run
 	// must already be persisted with CandidateNodes.
 	ApplySourceRun(ctx context.Context, sourceID, runID int64) (SourceApplyResult, error)
 
@@ -109,8 +109,7 @@ type Store interface {
 	SetAccountPassword(ctx context.Context, entryID, id int64, password string) error
 	RevealAccountPassword(ctx context.Context, entryID, id int64) (string, error)
 
-	// Node access landings and paths (legacy chains tables are never read or
-	// written by these methods).
+	// Node access landings and paths.
 	ListNodeAccessLandings(ctx context.Context) ([]domain.NodeAccessLanding, error)
 	GetNodeAccessLanding(ctx context.Context, landing domain.NodeKey) (domain.NodeAccessLanding, error)
 	// CreateNodeAccessLandingWithPaths creates a landing and writes its initial

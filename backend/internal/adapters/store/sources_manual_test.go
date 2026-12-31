@@ -2,78 +2,56 @@ package store
 
 import (
 	"context"
-	"database/sql"
-	"os"
-	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
-// TestMigrateSourcesKindSchemaRebuildsCheckConstraint builds a legacy database
-// whose sources table still has 0001's CHECK (kind IN ('url', 'file')), inserts
-// a subscription source plus child run/source_nodes rows, and verifies Open:
-//   - drops the kind CHECK without disturbing child FK references;
-//   - backfills content=” for existing rows;
-//   - accepts kind='manual' rows with content and persists content updates;
-//   - is idempotent on a second Open.
-func TestMigrateSourcesKindSchemaRebuildsCheckConstraint(t *testing.T) {
+// TestManualSourceCRUDAndBaselineSchema verifies the baseline sources table has
+// no kind CHECK (url/file/manual accepted, validated in domain), preserves
+// child FK references on source_runs/source_nodes, and round-trips manual
+// content across reopen.
+func TestManualSourceCRUDAndBaselineSchema(t *testing.T) {
 	ctx := context.Background()
-	dir := filepath.Join(t.TempDir(), "data")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatalf("mkdir data dir: %v", err)
-	}
-	dbPath := filepath.Join(dir, DBFileName)
+	st, _ := openTestStore(t)
 
-	legacy, err := sql.Open("sqlite", sqliteDSN(dbPath, writeParam))
+	ddl, err := tableDDL(ctx, st.writeDB, "sources")
 	if err != nil {
-		t.Fatalf("open legacy db: %v", err)
+		t.Fatalf("sources DDL: %v", err)
 	}
-	legacy.SetMaxOpenConns(1)
-	if err := migrate(ctx, legacy, legacyChainRemovalCutoff); err != nil {
-		t.Fatalf("migrate legacy <=8: %v", err)
+	if strings.Contains(strings.ToLower(strings.Join(strings.Fields(ddl), "")), "check(kindin(") {
+		t.Fatalf("sources still has kind CHECK: %s", ddl)
 	}
-	if err := ensureColumns(ctx, legacy); err != nil {
-		t.Fatalf("ensureColumns legacy: %v", err)
+
+	legacy, err := st.CreateSource(ctx, domain.Source{
+		Name: "legacy-url", Kind: domain.SourceKindURL, URL: "https://example.com/sub",
+		Enabled: true, Schedule: domain.SourceSchedule{IntervalSeconds: 3600}, Priority: 0, Options: domain.DefaultSourceOptions(),
+	})
+	if err != nil {
+		t.Fatalf("CreateSource url: %v", err)
 	}
-	if err := migrate(ctx, legacy, 0); err != nil {
-		t.Fatalf("migrate legacy rest: %v", err)
+	legacyID := legacy.ID
+	if _, err := st.CreateSourceRun(ctx, domain.SourceRun{
+		SourceID: legacyID, State: domain.SourceRunApplied, Trigger: "manual",
+		StartedAt: time.Now().UTC(), NodeCount: 1,
+		CandidateNodes: []domain.NodeRecord{trec("nk_legacy", "L", "l.example", 443, "")},
+	}); err != nil {
+		t.Fatalf("CreateSourceRun: %v", err)
 	}
-	if _, err := legacy.ExecContext(ctx,
-		`INSERT INTO sources (name, url, kind, enabled, schedule_interval_s, priority, options, headers, created_at, updated_at, revision)
-		 VALUES ('legacy-url', 'https://example.com/sub', 'url', 1, 3600, 0, '{}', '{}', '2026-01-01T00:00:00.000000000Z', '2026-01-01T00:00:00.000000000Z', 1)`); err != nil {
-		t.Fatalf("insert legacy source: %v", err)
-	}
-	var legacyID int64
-	if err := legacy.QueryRowContext(ctx, `SELECT id FROM sources WHERE name='legacy-url'`).Scan(&legacyID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := legacy.ExecContext(ctx,
-		`INSERT INTO source_runs (source_id, state, trigger_kind, started_at, diff, skipped, updated_at)
-		 VALUES (?, 'applied', 'manual', '2026-01-01T00:00:00.000000000Z', '{}', '[]', '2026-01-01T00:00:00.000000000Z')`, legacyID); err != nil {
-		t.Fatalf("insert legacy run: %v", err)
-	}
-	if _, err := legacy.ExecContext(ctx,
+	if _, err := st.writeDB.ExecContext(ctx,
 		`INSERT INTO source_nodes (source_id, node_key, present, first_seen_at, last_seen_at)
 		 VALUES (?, 'nk_legacy', 1, '2026-01-01T00:00:00.000000000Z', '2026-01-01T00:00:00.000000000Z')`, legacyID); err != nil {
-		t.Fatalf("insert legacy source_nodes: %v", err)
+		t.Fatalf("insert source_nodes: %v", err)
 	}
-	if err := legacy.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	st, err := Open(dir)
-	if err != nil {
-		t.Fatalf("Open migrated db: %v", err)
-	}
-	defer func() { _ = st.Close() }()
 
 	src, err := st.CreateSource(ctx, domain.Source{
 		Name: "xirizhi-us", Kind: domain.SourceKindManual, Content: "- name: xirizhi-us\ntype: vless\n",
 		Enabled: true, Options: domain.DefaultSourceOptions(),
 	})
 	if err != nil {
-		t.Fatalf("CreateSource manual after rebuild: %v", err)
+		t.Fatalf("CreateSource manual: %v", err)
 	}
 	if src.Content != "- name: xirizhi-us\ntype: vless\n" || src.URL != "" {
 		t.Fatalf("unexpected manual source: %+v", src)
@@ -88,10 +66,9 @@ func TestMigrateSourcesKindSchemaRebuildsCheckConstraint(t *testing.T) {
 	}
 	runs, err := st.ListSourceRuns(ctx, legacyID, 10)
 	if err != nil || len(runs) != 1 {
-		t.Fatalf("legacy runs missing after rebuild: runs=%d err=%v", len(runs), err)
+		t.Fatalf("legacy runs missing: runs=%d err=%v", len(runs), err)
 	}
 
-	// Update content and verify revision/content roundtrip.
 	updated, err := st.UpdateSource(ctx, src.ID, src.Revision, func(s *domain.Source) error {
 		s.Content = "vless://uuid@172.245.22.18:45987"
 		return nil
@@ -99,17 +76,28 @@ func TestMigrateSourcesKindSchemaRebuildsCheckConstraint(t *testing.T) {
 	if err != nil || updated.Content != "vless://uuid@172.245.22.18:45987" {
 		t.Fatalf("UpdateSource content: updated=%+v err=%v", updated, err)
 	}
+	dir := st.Dir()
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
 
 	st2, err := Open(dir)
 	if err != nil {
-		t.Fatalf("second Open (idempotency): %v", err)
+		t.Fatalf("second Open: %v", err)
 	}
 	defer func() { _ = st2.Close() }()
 	again, err := st2.GetSource(ctx, src.ID)
 	if err != nil || again.Content != "vless://uuid@172.245.22.18:45987" || again.Kind != domain.SourceKindManual {
 		t.Fatalf("manual source not preserved after reopen: %+v err=%v", again, err)
+	}
+	var childRuns, childNodes int
+	if err := st2.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM source_runs WHERE source_id = ?`, legacyID).Scan(&childRuns); err != nil {
+		t.Fatal(err)
+	}
+	if err := st2.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM source_nodes WHERE source_id = ?`, legacyID).Scan(&childNodes); err != nil {
+		t.Fatal(err)
+	}
+	if childRuns != 1 || childNodes != 1 {
+		t.Fatalf("source child rows lost: runs=%d nodes=%d", childRuns, childNodes)
 	}
 }

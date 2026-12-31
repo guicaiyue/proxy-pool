@@ -194,7 +194,7 @@
   调度 job tick 为 T1/T2 10s、T3 900s（job 名 `node_chain_tier1/2/3` 保留）；每轮每落地最多探测 2 条路径（分层轮跳过样本够新的直连路径），失败路径按 cooldown 退避。
 - `GET /zones`、`PATCH /zones/{country}`（`{zone}`）、`POST /zones/sync`（202）。
 - `GET/PATCH /settings`：白名单键 + `If-Match` revision；响应不含任何密钥
-  （pepper 永不下发）。`node_access_tolerance_ms`（默认 50，范围 0..5000）控制节点自动路径切换滞回：当前候选仍可用且新最优分数没有超过容差时保持当前候选。`node_access_probe_interval_s`（默认 0，范围 0..86400，0 回退 `probe_interval_s`）只控制慢候选刷新间隔 `max(10 × d, 600s)` 与 legacy 全局样本 TTL（3 × d），**不是 T1/T2/T3 分层调度周期**；分层样本有效期按落地 tier 推导（`NodeAccessCandidateSampleTTL`）。PATCH 只接受 `node_access_*` 新键，旧 `auto_chain_*` 键返回 400 未知键错误（仅数据库 JSON 读取层双读兼容旧键）。
+  （pepper 永不下发）。`node_access_tolerance_ms`（默认 50，范围 0..5000）控制节点自动路径切换滞回：当前候选仍可用且新最优分数没有超过容差时保持当前候选。`node_access_probe_interval_s`（默认 0，范围 0..86400，0 回退 `probe_interval_s`）只控制慢候选刷新间隔 `max(10 × d, 600s)` 与 legacy 全局样本 TTL（3 × d），**不是 T1/T2/T3 分层调度周期**；分层样本有效期按落地 tier 推导（`NodeAccessCandidateSampleTTL`）。PATCH 只接受 `node_access_*` 新键，旧 `auto_chain_*` 键返回 400 未知键错误；数据库 JSON 读取层也不再回退旧键（`decodeSettings` 只读新键），旧库启动收敛时清除 `auto_chain_*`。
   - 探测地址：`probe_latency_urls`（心跳）与 `probe_ip_urls`（出口画像）各为 1–8 个有序
     http(s) 地址（去空白、按原顺序去重，必须含主机名）。**列表权威**，
     `probe_latency_url` / `probe_ip_url` 是各自列表首项的镜像；GET 总是返回非空列表与首项

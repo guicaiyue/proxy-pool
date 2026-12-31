@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -132,11 +131,21 @@ func TestOpenPermissionsPragmasAndSchema(t *testing.T) {
 	if _, err := st.readDB.ExecContext(ctx, `INSERT INTO settings (key, value, updated_at) VALUES ('x','y','z')`); err == nil {
 		t.Fatalf("read pool accepted a write")
 	}
-	for _, tbl := range []string{"schema_migrations", "settings", "sources", "source_runs", "source_nodes", "nodes", "chains", "chain_candidates", "chain_candidate_health", "node_quality_state", "entry_categories", "entries", "accounts", "target_health", "node_profiles", "operations", "events", "logs", "zones", "node_access_landings", "node_access_paths", "node_access_path_health"} {
+	for _, tbl := range []string{"schema_migrations", "settings", "sources", "source_runs", "source_nodes", "nodes", "node_quality_state", "entry_categories", "entries", "accounts", "target_health", "node_profiles", "operations", "events", "logs", "zones", "node_access_landings", "node_access_paths", "node_access_path_health", "node_reachability", "account_failover_switches"} {
 		var name string
 		if err := st.writeDB.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name=?`, tbl).Scan(&name); err != nil {
 			t.Errorf("table %s missing: %v", tbl, err)
 		}
+	}
+	for _, tbl := range []string{"chains", "chain_candidates", "chain_candidate_health"} {
+		var n int
+		if err := st.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, tbl).Scan(&n); err != nil || n != 0 {
+			t.Errorf("legacy table %s present: %d, %v", tbl, n, err)
+		}
+	}
+	var migrations int
+	if err := st.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 1 AND name = '0001_init.sql'`).Scan(&migrations); err != nil || migrations != 1 {
+		t.Fatalf("baseline schema_migrations row = %d, %v", migrations, err)
 	}
 }
 
@@ -176,7 +185,7 @@ func TestMigrationIdempotentAndSeedSettings(t *testing.T) {
 	if err := st2.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&n); err != nil || n != schemaVersion(t) {
 		t.Fatalf("schema_migrations count = %d, %v", n, err)
 	}
-	if err := migrate(ctx, st2.writeDB, 0); err != nil {
+	if err := migrate(ctx, st2.writeDB); err != nil {
 		t.Fatalf("re-migrate: %v", err)
 	}
 	if err := st2.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&n); err != nil || n != schemaVersion(t) {
@@ -785,15 +794,12 @@ func TestEntriesAccountsLandingAndZones(t *testing.T) {
 	if entry.Strategy != domain.StrategyRotate || entry.Revision != "1" || entry.Listener.State != domain.ListenerStopped {
 		t.Fatalf("created entry = %+v", entry)
 	}
-	// The deprecated mode/chain_id columns stay at the only values the new
-	// model allows.
-	var entryMode string
-	var entryChainID sql.NullInt64
-	if err := st.writeDB.QueryRowContext(ctx, `SELECT mode, chain_id FROM entries WHERE id = ?`, entry.ID).Scan(&entryMode, &entryChainID); err != nil {
-		t.Fatalf("read deprecated entry columns: %v", err)
-	}
-	if entryMode != "random" || entryChainID.Valid {
-		t.Fatalf("deprecated entry columns = mode %q chain_id %v, want random/NULL", entryMode, entryChainID)
+	// Legacy mode/chain_id columns are gone from entries.
+	for _, col := range []string{"mode", "chain_id"} {
+		has, err := tableHasColumn(ctx, st.writeDB, "entries", col)
+		if err != nil || has {
+			t.Fatalf("legacy entries.%s present = %v, %v", col, has, err)
+		}
 	}
 	if !reflect.DeepEqual(entry.Filter.Tags, []string{"a", "b"}) || !reflect.DeepEqual(entry.Filter.Countries, []string{"us"}) {
 		t.Fatalf("filter not normalized: %+v", entry.Filter)
@@ -868,9 +874,8 @@ func TestEntriesAccountsLandingAndZones(t *testing.T) {
 	if _, err := st.ListAccounts(ctx, 9999); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("ListAccounts missing entry err = %v", err)
 	}
-	// Landing delete leaves entries and accounts untouched: entries no longer
-	// reference legacy chains (the deprecated chain_id stays NULL) and accounts
-	// target landing nodes only.
+	// Landing delete leaves entries and accounts untouched: accounts target
+	// landing nodes only.
 	if err := st.DeleteNodeAccessLanding(ctx, "nk_b", "bad"); !errors.Is(err, domain.ErrPrecondition) {
 		t.Fatalf("landing delete stale err = %v", err)
 	}
@@ -878,11 +883,9 @@ func TestEntriesAccountsLandingAndZones(t *testing.T) {
 	if err := st.DeleteNodeAccessLanding(ctx, "nk_b", landingCur.Revision); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.writeDB.QueryRowContext(ctx, `SELECT mode, chain_id FROM entries WHERE id = ?`, entry.ID).Scan(&entryMode, &entryChainID); err != nil {
-		t.Fatalf("read deprecated entry columns after landing delete: %v", err)
-	}
-	if entryMode != "random" || entryChainID.Valid {
-		t.Fatalf("deprecated entry columns after landing delete = mode %q chain_id %v, want random/NULL", entryMode, entryChainID)
+	afterDelete, err := st.GetEntry(ctx, entry.ID)
+	if err != nil || afterDelete.Name != entry2.Name || afterDelete.Revision != entry2.Revision {
+		t.Fatalf("entry changed by landing delete = %+v, %v", afterDelete, err)
 	}
 	// A second landing and a node-target account survive a landing delete unchanged.
 	landingB, err := st.CreateNodeAccessLanding(ctx, domain.NodeAccessLanding{LandingNodeKey: "nk_b"})

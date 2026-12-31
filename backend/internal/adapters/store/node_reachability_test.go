@@ -2,10 +2,7 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"errors"
-	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -64,8 +61,7 @@ func TestNodeReachabilityMigration(t *testing.T) {
 			t.Fatalf("node_reachability.%s present = %v, %v", col, has, err)
 		}
 	}
-	// Opening an old database (without 0006) creates the empty table; no
-	// backfill is needed.
+	// A fresh baseline database creates the empty table with no backfill.
 	dir := t.TempDir()
 	st2, err := Open(dir)
 	if err != nil {
@@ -246,71 +242,5 @@ func TestNodeReachabilityValidation(t *testing.T) {
 	}
 	if raw != "[]" {
 		t.Fatalf("default items JSON = %q, want []", raw)
-	}
-}
-
-// An existing database upgraded from migration 0005 must gain the reachability
-// table on Open, with no backfill and no data loss, and be immediately usable.
-func TestNodeReachabilityMigrationOnExistingDatabase(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "data")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	db, err := sql.Open("sqlite", sqliteDSN(filepath.Join(dir, DBFileName), writeParam))
-	if err != nil {
-		t.Fatal(err)
-	}
-	names := []string{
-		"migrations/0001_init.sql", "migrations/0002_dns_geo.sql", "migrations/0003_auto_chain.sql",
-		"migrations/0004_node_quality.sql", "migrations/0005_entry_categories.sql",
-	}
-	for _, name := range names {
-		body, err := migrationFS.ReadFile(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := db.Exec(string(body)); err != nil {
-			t.Fatalf("apply %s: %v", name, err)
-		}
-	}
-	if _, err := db.Exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)`); err != nil {
-		t.Fatal(err)
-	}
-	now := "2026-12-18T00:00:00.000000000Z"
-	for i, name := range names {
-		if _, err := db.Exec(`INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`, i+1, filepath.Base(name), now); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := db.Exec(`INSERT INTO nodes (node_key, name, protocol, server, port, first_seen_at, last_seen_at, updated_at)
-		VALUES ('nk_old', 'old', 'trojan', 'old.example', 443, ?, ?, ?)`, now, now, now); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	st, err := Open(dir)
-	if err != nil {
-		t.Fatalf("Open upgraded DB: %v", err)
-	}
-	defer func() { _ = st.Close() }()
-	ctx := context.Background()
-	has, err := tableHasColumn(ctx, st.writeDB, "node_reachability", "exit_country")
-	if err != nil || !has {
-		t.Fatalf("node_reachability.exit_country present = %v, %v", has, err)
-	}
-	// The pre-existing node survived and can be checked right away; no backfill
-	// row was created for it.
-	if _, ok, err := st.GetNodeReachability(ctx, "nk_old"); err != nil || ok {
-		t.Fatalf("pre-existing node reachability = ok:%v err:%v, want no row", ok, err)
-	}
-	if err := st.PutNodeReachability(ctx, domain.NodeReachability{
-		NodeKey: "nk_old", CheckedAt: time.Now().UTC(), Status: domain.ReachabilityPass,
-	}); err != nil {
-		t.Fatalf("put on upgraded DB: %v", err)
-	}
-	if _, ok, err := st.GetNodeReachability(ctx, "nk_old"); err != nil || !ok {
-		t.Fatalf("get on upgraded DB = ok:%v err:%v", ok, err)
 	}
 }
