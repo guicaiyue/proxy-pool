@@ -24,4 +24,4 @@ paths:
 
 ## 关键变更
 
-- 第五步清理（2026-12-31 后）：将 `0001..0010` 折叠为单一基线 `0001_init.sql`，删除 `ensureColumns`/`ensureIndexes`/`columnMigrations`/`indexMigrations`/`migrateLegacyChainAccountTargets`/`migrateSourcesKindSchema`/`migrateNodeAccessTables` 与两段式 `upTo` 迁移；旧链数据在 v2026.12.31 已一次性搬进 `node_access_*`（旧三表冻结），第五步直接删旧三表而不再做搬迁；`decodeSettings` 去掉 `auto_chain_*` 双读回退。生产拷贝（455,622,656 B）实测收敛+VACUUM 约 1.20s、二次 Open 约 1.1ms、清理后 441,184,256 B。
+- 第五步（2026-12-31，`2ab1033`，已上线 `v2026.12.31-1`）：`0001..0010` 折叠为单基线 `0001_init.sql`；旧链遗留代码（`ensureColumns`/`ensureIndexes`/`columnMigrations`/`indexMigrations`/`migrateLegacyChainAccountTargets`/`migrateSourcesKindSchema`/`migrateNodeAccessTables`/两段式 `upTo`）与 `decodeSettings` 的 `auto_chain_*` 双读一并删除；旧三表直接 DROP（v2026.12.31 已把数据搬进 `node_access_*`）。生产拷贝实测收敛+VACUUM 约 1.2s、二次 Open 约 1.1ms。

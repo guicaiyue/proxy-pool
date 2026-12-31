@@ -31,4 +31,4 @@ paths:
 ## 关键变更
 
 - 历史：`3053311` 放开上限到 512 并修正到期判定；`0009` 删手动链。
-- 步骤 3d 未提交重构：「每落地一条链」改为 `node_access_landings`（落地行）+ `node_access_paths`（内容 tag 路径）模型，落地行存在即纳管；删除 `domain.Chain`/`ChainCandidate` 与 `__node_access__` 库内名；`Revision` 不 bump；锁合并为 `lockNodeAccessLanding`（按 landing）；FNV 槽位哈希输入改 landing；驱逐/分配 tie-break 改 landing 字典序；路径移除改软删 `active=0` 保留健康。原因：落地与路径解耦，消除链 id/slot/path_key 间接层，同时让被移除路径的健康历史可复用。
+- 步骤 3d（2026-12-31，`8019830`，已上线 `v2026.12.31`）：「每落地一条链」改为 `node_access_landings`（落地行）+ `node_access_paths`（内容 tag 路径）模型，落地行存在即纳管；删除 `domain.Chain`/`ChainCandidate` 与 `__node_access__` 库内名；`Revision` 不 bump；锁合并为 `lockNodeAccessLanding`（按 landing）；FNV 槽位哈希输入改 landing；驱逐/分配 tie-break 改 landing 字典序；路径移除改软删 `active=0` 保留健康。原因：落地与路径解耦，消除链 id/slot/path_key 间接层，同时让被移除路径的健康历史可复用。
