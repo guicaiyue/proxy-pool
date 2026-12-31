@@ -112,7 +112,7 @@ func New(deps Deps) (*App, error) {
 		bus:             bus,
 	}
 	nodeFlights := newNodeChainProbeCoordinator()
-	budgetGate := &nodeChainBudgetGate{}
+	budgetGate := &nodeAccessBudgetGate{}
 	a.Catalog = &CatalogService{clock: a.clock, store: a.store, bus: a.bus, engine: a.engine, nodeFlights: nodeFlights}
 	a.EngineService = &EngineService{clock: a.clock, store: a.store, bus: a.bus, engine: a.engine, catalog: a.Catalog}
 	a.Catalog.engineSvc = a.EngineService
@@ -127,13 +127,13 @@ func New(deps Deps) (*App, error) {
 	a.Operations = &OperationService{clock: a.clock, store: a.store, bus: a.bus}
 	a.Probes = &ProbeService{clock: a.clock, store: a.store, bus: a.bus, prober: a.prober, geo: a.geo, catalog: a.Catalog, nodeFlights: nodeFlights, logger: deps.Logger}
 	a.NodeAccess = newNodeAccessService(a.clock, a.store, a.bus, a.Catalog, a.engine, nodeFlights, budgetGate, deps.NodeAccessMaxLandings)
-	a.NodeAccess.SetChainProbeOutcome(func(ctx context.Context, chainID int64) (nodeAccessProbeOutcome, error) {
-		before := a.NodeAccess.chainSampleCount(ctx, chainID)
-		_, outcome, err := a.Probes.probeNodeChainWithOutcome(ctx, chainID)
+	a.NodeAccess.SetLandingProbeOutcome(func(ctx context.Context, landing domain.NodeKey) (nodeAccessProbeOutcome, error) {
+		before := a.NodeAccess.landingSampleCount(ctx, landing)
+		_, outcome, err := a.Probes.probeNodeAccessLandingWithOutcome(ctx, landing)
 		if err != nil {
 			return nodeAccessProbeOutcome{}, err
 		}
-		if a.NodeAccess.chainSampleCount(ctx, chainID) > before {
+		if a.NodeAccess.landingSampleCount(ctx, landing) > before {
 			return nodeAccessProbeOutcome{Probed: true}, nil
 		}
 		// Reused only means this call joined another flight; it does not prove

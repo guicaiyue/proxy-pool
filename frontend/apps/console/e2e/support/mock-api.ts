@@ -3,7 +3,7 @@ import {
   ACCOUNT_SECRET,
   FIXTURE_TIME,
   accountsFixture,
-  chainsFixture,
+  nodeAccessLandingsFixture,
   entriesFixture,
   engineFixture,
   health,
@@ -165,7 +165,7 @@ export class MockApi {
   readonly requests: RecordedRequest[] = [];
 
   entries: Schemas['Entry'][] = entriesFixture();
-  chains: Schemas['Chain'][] = chainsFixture();
+  nodeAccessLandings: Schemas['NodeAccessLanding'][] = nodeAccessLandingsFixture();
   nodeQuality: Record<string, NodeQualityFields> = nodeQualityFixtures();
   nodeAccess: Record<string, Schemas['NodeAccessView']> = nodeAccessFixtures();
   zones: Schemas['Zone'][] = zonesFixture();
@@ -1107,7 +1107,7 @@ export class MockApi {
     const counts: Schemas['CatalogCounts'] = {
       nodes: this.nodes.length,
       entries: this.entries.length,
-      chains: this.chains.length,
+      node_access_landings: this.nodeAccessLandings.length,
       sources: this.sources.length,
       zones: this.zones.length,
     };
@@ -1117,7 +1117,7 @@ export class MockApi {
       engine: this.engine,
       nodes: this.nodes,
       entries: this.entries,
-      chains: this.chains,
+      node_access_landings: this.nodeAccessLandings,
       zones: this.zones,
       counts,
     };
@@ -1128,7 +1128,7 @@ export class MockApi {
       {
         nodes: this.nodes.length,
         entries: this.entries.length,
-        chains: this.chains.length,
+        node_access_landings: this.nodeAccessLandings.length,
         sources: this.sources.length,
         zones: this.zones.length,
       },

@@ -186,10 +186,10 @@ func (c *manualClock) Advance(d time.Duration) {
 	c.mu.Unlock()
 }
 
-// e2eAdvanceToNodeChainDue advances the manual clock in tick steps until the
-// chain's deterministic slot matches and at least interval has elapsed since
+// e2eAdvanceToNodeAccessDue advances the manual clock in tick steps until the
+// landing's deterministic slot matches and at least interval has elapsed since
 // the given last probe start (zero time means never probed).
-func e2eAdvanceToNodeChainDue(clock *manualClock, chainID int64, interval, tick time.Duration, since time.Time) {
+func e2eAdvanceToNodeAccessDue(clock *manualClock, landing string, interval, tick time.Duration, since time.Time) {
 	slots := int(interval / tick)
 	if slots < 1 {
 		slots = 1
@@ -197,107 +197,114 @@ func e2eAdvanceToNodeChainDue(clock *manualClock, chainID int64, interval, tick 
 	for i := 0; i < 2*slots+4; i++ {
 		clock.Advance(tick)
 		now := clock.Now()
-		if !now.Before(since.Add(interval)) && domain.NodeChainProbeSlotMatches(chainID, interval, tick, now) {
+		if !now.Before(since.Add(interval)) && domain.NodeAccessProbeSlotMatches(domain.NodeKey(landing), interval, tick, now) {
 			return
 		}
 	}
-	panic("e2e: no due node-chain slot found")
+	panic("e2e: no due node-access slot found")
 }
 
 // e2eTickTierRoundsUntilProbed drives the manual clock one T2 tick at a time
 // and runs one tier round on every tick — the scheduler job loop's real shape.
-// It stops on the first tick that probed chainID and returns the per-chain
-// probe calls made on that tick (chainID first, then watch). Running every tick
-// matters because a tick that never ran leaves a chain due: the next tick
-// catches it up instead of waiting another interval.
-func e2eTickTierRoundsUntilProbed(t *testing.T, clock *manualClock, stack *e2eStack, counting *blockingCountingProber, chainID int64, watch ...int64) map[int64]int {
+// It stops on the first tick that probed the landing and returns the per-landing
+// probe calls made on that tick (the landing first, then watch). Running every
+// tick matters because a tick that never ran leaves a landing due: the next
+// tick catches it up instead of waiting another interval.
+func e2eTickTierRoundsUntilProbed(t *testing.T, clock *manualClock, stack *e2eStack, counting *blockingCountingProber, landing string, watch ...string) map[string]int {
 	t.Helper()
 	ctx := context.Background()
-	interval := domain.NodeChainTierInterval(domain.NodeTierT2)
-	tick := domain.NodeChainTierTick(domain.NodeTierT2)
-	ids := append([]int64{chainID}, watch...)
-	// A chain with no schedule anchor yet (first probe after a restart or a
+	interval := domain.NodeAccessTierInterval(domain.NodeTierT2)
+	tick := domain.NodeAccessTierTick(domain.NodeTierT2)
+	keys := append([]string{landing}, watch...)
+	// A landing with no schedule anchor yet (first probe after a restart or a
 	// baseline health seed) is due on its slot only once a full interval has
 	// elapsed, which can be the second slot within two intervals.
 	for i := 0; i < 2*int(interval/tick)+4; i++ {
 		clock.Advance(tick)
-		before := make(map[int64]int, len(ids))
-		for _, id := range ids {
-			before[id] = counting.chainCalls(id)
+		before := make(map[string]int, len(keys))
+		for _, key := range keys {
+			before[key] = counting.landingCalls(key)
 		}
 		if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT2); err != nil {
 			t.Fatalf("tier round tick %d: %v", i, err)
 		}
-		delta := make(map[int64]int, len(ids))
-		for _, id := range ids {
-			delta[id] = counting.chainCalls(id) - before[id]
+		delta := make(map[string]int, len(keys))
+		for _, key := range keys {
+			delta[key] = counting.landingCalls(key) - before[key]
 		}
-		if delta[chainID] > 0 {
+		if delta[landing] > 0 {
 			return delta
 		}
 	}
-	t.Fatalf("chain %d was not probed within one interval", chainID)
+	t.Fatalf("landing %s was not probed within one interval", landing)
 	return nil
 }
 
 // e2eAdvanceTicksToSlot advances the manual clock one T2 tick at a time and
-// runs one tier round on every tick that is not chainID's own slot, then stops
-// on chainID's slot tick without running a round there. The caller can start a
-// manual probe on that tick and hand the tier round a chain that is due.
-func e2eAdvanceTicksToSlot(t *testing.T, clock *manualClock, stack *e2eStack, chainID int64) {
+// runs one tier round on every tick that is not the landing's own slot, then
+// stops on the landing's slot tick without running a round there. The caller
+// can start a manual probe on that tick and hand the tier round a landing that
+// is due.
+func e2eAdvanceTicksToSlot(t *testing.T, clock *manualClock, stack *e2eStack, landing string) {
 	t.Helper()
 	ctx := context.Background()
-	interval := domain.NodeChainTierInterval(domain.NodeTierT2)
-	tick := domain.NodeChainTierTick(domain.NodeTierT2)
+	interval := domain.NodeAccessTierInterval(domain.NodeTierT2)
+	tick := domain.NodeAccessTierTick(domain.NodeTierT2)
 	for i := 0; i < 2*int(interval/tick)+4; i++ {
 		clock.Advance(tick)
-		if domain.NodeChainProbeSlotMatches(chainID, interval, tick, clock.Now()) {
+		if domain.NodeAccessProbeSlotMatches(domain.NodeKey(landing), interval, tick, clock.Now()) {
 			return
 		}
 		if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT2); err != nil {
 			t.Fatalf("tier round tick %d: %v", i, err)
 		}
 	}
-	t.Fatalf("no due slot found for chain %d", chainID)
+	t.Fatalf("no due slot found for landing %s", landing)
 }
 
-// countingProber wraps a real prober and counts candidate probe calls per
-// chain tag prefix so tests can assert which chains a tier job touched.
+// countingProber wraps a real prober and counts node-access path probe calls
+// per landing plus the exact probed path tags, so tests can assert which
+// landings a tier job touched and which path tags it dialed. Every path probe
+// (direct n:<L> and transit p:<R>/<L>) carries the landing in target.NodeKey
+// and the content tag in target.Tag.
 type countingProber struct {
-	inner     app.Prober
-	mu        sync.Mutex
-	chainTags map[string]int
+	inner       app.Prober
+	mu          sync.Mutex
+	landingTags map[domain.NodeKey]int
+	tagsByLand  map[domain.NodeKey][]string
 }
 
 func newCountingProber(inner app.Prober) *countingProber {
-	return &countingProber{inner: inner, chainTags: map[string]int{}}
+	return &countingProber{inner: inner, landingTags: map[domain.NodeKey]int{}, tagsByLand: map[domain.NodeKey][]string{}}
 }
 
 func (p *countingProber) Probe(ctx context.Context, target app.ProbeTarget, opts app.ProbeOptions) (app.ProbeOutcome, error) {
-	if target.Kind == app.ProbeTargetChainCandidate {
+	if target.Kind == app.ProbeTargetNodeAccessPath {
 		p.mu.Lock()
-		p.chainTags[target.Tag]++
+		p.landingTags[target.NodeKey]++
+		p.tagsByLand[target.NodeKey] = append(p.tagsByLand[target.NodeKey], target.Tag)
 		p.mu.Unlock()
 	}
 	return p.inner.Probe(ctx, target, opts)
 }
 
-func (p *countingProber) chainCalls(chainID int64) int {
-	prefix := fmt.Sprintf("ac:%d:", chainID)
+func (p *countingProber) landingCalls(landing string) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	total := 0
-	for tag, n := range p.chainTags {
-		if strings.HasPrefix(tag, prefix) {
-			total += n
-		}
-	}
-	return total
+	return p.landingTags[domain.NodeKey(landing)]
+}
+
+// tagsFor returns the path tags probed for one landing, in probe order.
+func (p *countingProber) tagsFor(landing string) []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.tagsByLand[domain.NodeKey(landing)]...)
 }
 
 func (p *countingProber) reset() {
 	p.mu.Lock()
-	p.chainTags = map[string]int{}
+	p.landingTags = map[domain.NodeKey]int{}
+	p.tagsByLand = map[domain.NodeKey][]string{}
 	p.mu.Unlock()
 }
 
@@ -423,31 +430,24 @@ func (e *env) waitOperationFinal(loc string) map[string]any {
 	return nil
 }
 
-// listCandidates reads the managed chain's candidates from the node access
-// view for its landing node. The removed /chains/{id}/candidates API is gone;
-// node access is the remaining read surface, so chain_id is added back for
-// assertions that identify the owning chain.
-func (e *env) listCandidates(chainID int64) []map[string]any {
+// listAccessCandidates reads one landing's candidates directly from
+// GET /nodes/{landing}/access and validates the candidate tag contract.
+func (e *env) listAccessCandidates(landing string) []map[string]any {
 	e.t.Helper()
-	snap := e.doOK(http.MethodGet, "/api/v1/snapshot", nil, nil, http.StatusOK)
-	rawChains, _ := snap["chains"].([]any)
-	landing := ""
-	for _, raw := range rawChains {
-		c := mustMap(e.t, raw, "snapshot chain")
-		if int64(mustNumber(e.t, c["id"], "chain.id")) == chainID {
-			landing, _ = c["landing_node_key"].(string)
-			break
-		}
-	}
-	if landing == "" {
-		e.t.Fatalf("chain %d not found in snapshot chains", chainID)
-	}
 	view := e.doOK(http.MethodGet, fmt.Sprintf("/api/v1/nodes/%s/access", landing), nil, nil, http.StatusOK)
 	rawItems, _ := view["candidates"].([]any)
 	out := make([]map[string]any, 0, len(rawItems))
 	for _, raw := range rawItems {
 		c := mustMap(e.t, raw, "candidate")
-		c["chain_id"] = float64(chainID)
+		for _, forbidden := range []string{"path_key", "chain_id", "slot"} {
+			if _, has := c[forbidden]; has {
+				e.t.Fatalf("candidate must not expose %q: %v", forbidden, c)
+			}
+		}
+		tag := mustString(e.t, c["tag"], "candidate.tag")
+		if !strings.HasPrefix(tag, "n:") && !strings.HasPrefix(tag, "p:") {
+			e.t.Fatalf("candidate tag %q is not a content tag (n:/p:)", tag)
+		}
 		out = append(out, c)
 	}
 	return out
@@ -472,16 +472,57 @@ func eventDataList(t *testing.T, e *env, eventType string) []map[string]any {
 	return out
 }
 
-func chainSwitchEvents(t *testing.T, e *env, chainID int64) []map[string]any {
+func chainSwitchEvents(t *testing.T, e *env, landing string) []map[string]any {
 	t.Helper()
 	out := make([]map[string]any, 0)
-	for _, data := range eventDataList(t, e, "chain.node_switched") {
-		id, ok := data["chain_id"].(float64)
-		if ok && int64(id) == chainID {
+	for _, data := range eventDataList(t, e, "node.access_path_switched") {
+		for _, key := range []string{"old_slot", "new_slot", "chain_id", "managed", "path_key", "old_path_key", "new_path_key"} {
+			if _, has := data[key]; has {
+				t.Fatalf("node.access_path_switched event must not carry %q: %v", key, data)
+			}
+		}
+		landingKey, ok := data["landing_node_key"].(string)
+		if !ok || landingKey == "" {
+			t.Fatalf("node.access_path_switched event missing non-empty string landing_node_key: %v", data)
+		}
+		if landingKey == landing {
 			out = append(out, data)
 		}
 	}
 	return out
+}
+
+// nodeAccessAssertSwitchEvent validates one node.access_path_switched payload
+// against the landing it names: the event must name the landing, its new_hops
+// must end at that landing, and new_tag must be the literal content tag of
+// new_hops (n:<L> or p:<R>/<L>).
+func nodeAccessAssertSwitchEvent(t *testing.T, sw map[string]any, landing string) {
+	t.Helper()
+	if sw["landing_node_key"] != landing {
+		t.Fatalf("switch event landing_node_key = %v, want %s", sw["landing_node_key"], landing)
+	}
+	hops := nodeAccessStrings(t, sw["new_hops"], "event.new_hops")
+	newTag, ok := sw["new_tag"].(string)
+	if !ok {
+		t.Fatalf("switch event new_tag must be a string: %v", sw)
+	}
+	if len(hops) == 0 {
+		if newTag != "" {
+			t.Fatalf("switch event with empty new_hops must have empty new_tag: %v", sw)
+		}
+		return
+	}
+	if hops[len(hops)-1] != landing {
+		t.Fatalf("landing %s switch event new_hops = %v, want last hop %s", landing, hops, landing)
+	}
+	keys := make([]domain.NodeKey, len(hops))
+	for i, h := range hops {
+		keys[i] = domain.NodeKey(h)
+	}
+	want := domain.PathTerminalTag(keys)
+	if newTag != want || (!strings.HasPrefix(newTag, "p:") && !strings.HasPrefix(newTag, "n:")) {
+		t.Fatalf("landing %s switch event new_tag = %q, want content tag %q from new_hops %v", landing, newTag, want, hops)
+	}
 }
 
 func nodeTierEvents(t *testing.T, e *env, nodeKey string) []map[string]any {
@@ -715,40 +756,49 @@ func TestNodeTierScheduling(t *testing.T) {
 		t.Fatalf("B tier events = %v, want one 2->3 health_down", bEvents)
 	}
 
-	// The chains the engine builds and the tier prober schedules are the managed
-	// node-access chains NodeAccessService maintains (one per eligible landing).
-	// Explicit chains have no reference source in the new model, so they are
-	// neither built nor probed.
+	// The paths the engine builds and the tier prober schedules belong to the
+	// node-access landings NodeAccessService maintains (one row per eligible
+	// landing). Nothing else builds or probes node-access paths.
 	engineBeforeDiscovery := e.doOK(http.MethodGet, "/api/v1/engine", nil, nil, http.StatusOK)
-	beforeChains := len(nodeAccessListChains(t, e, true))
+	beforeChains := len(nodeAccessListLandings(t, e))
 	if _, err := stack.app.NodeAccess.Reconcile(context.Background()); err != nil {
 		t.Fatalf("NodeAccess.Reconcile: %v", err)
 	}
-	managedChains := nodeAccessListChains(t, e, true)
+	managedChains := nodeAccessListLandings(t, e)
 	if len(managedChains) != 3 {
-		t.Fatalf("managed chains = %d, want 3 (H/M/B landings): %v", len(managedChains), managedChains)
+		t.Fatalf("managed landings = %d, want 3 (H/M/B landings): %v", len(managedChains), managedChains)
 	}
-	chainIDFor := func(landing string) int64 {
-		c := nodeAccessChainByLanding(t, managedChains, landing)
-		if c["managed"] != true {
-			t.Fatalf("chain for landing %s is not managed: %v", landing, c)
+	storedLandings, err := stack.store.ListNodeAccessLandings(context.Background())
+	if err != nil {
+		t.Fatalf("ListNodeAccessLandings: %v", err)
+	}
+	requireStored := func(landing string) {
+		if c := nodeAccessLandingByKey(t, managedChains, landing); c == nil {
+			t.Fatalf("landing %s missing from snapshot node_access_landings", landing)
 		}
-		return int64(mustNumber(t, c["id"], "managed chain id"))
+		for _, sc := range storedLandings {
+			if string(sc.LandingNodeKey) == landing {
+				return
+			}
+		}
+		t.Fatalf("stored node access landing %s missing", landing)
 	}
-	chainH, chainM, chainB := chainIDFor(keyH), chainIDFor(keyM), chainIDFor(keyB)
+	requireStored(keyH)
+	requireStored(keyM)
+	requireStored(keyB)
 	engineNow := e.waitEngineReady("")
 	if len(managedChains) > beforeChains && engineNow["hash"] == engineBeforeDiscovery["hash"] {
-		t.Fatalf("engine did not rebuild with managed node-access chains: before=%v after=%v", engineBeforeDiscovery, engineNow)
+		t.Fatalf("engine did not rebuild with node-access landings: before=%v after=%v", engineBeforeDiscovery, engineNow)
 	}
-	for _, cid := range []int64{chainH, chainM, chainB} {
-		cands := e.listCandidates(cid)
+	for _, landing := range []string{keyH, keyM, keyB} {
+		cands := e.listAccessCandidates(landing)
 		if len(cands) == 0 {
-			t.Fatalf("managed chain %d has no candidates", cid)
+			t.Fatalf("managed landing %s has no candidates", landing)
 		}
 	}
-	candidateSamples := func(chainID int64) float64 {
+	candidateSamples := func(landing string) float64 {
 		total := 0.0
-		for _, c := range e.listCandidates(chainID) {
+		for _, c := range e.listAccessCandidates(landing) {
 			h := mustMap(t, c["health"], "candidate.health")
 			total += mustNumber(t, h["sample_count"], "candidate sample_count")
 		}
@@ -756,59 +806,64 @@ func TestNodeTierScheduling(t *testing.T) {
 	}
 
 	// Tier-filtered probing through the app service. T1/T2 jobs tick every 10s
-	// and a chain is due only on its deterministic slot after its semantic
+	// and a landing is due only on its deterministic slot after its semantic
 	// period; advance the manual clock to the matching slot before each round.
 	ctx := context.Background()
-	t1Interval, t1Tick := domain.NodeChainTierInterval(domain.NodeTierT1), domain.NodeChainTierTick(domain.NodeTierT1)
-	t2Interval, t2Tick := domain.NodeChainTierInterval(domain.NodeTierT2), domain.NodeChainTierTick(domain.NodeTierT2)
+	t1Interval, t1Tick := domain.NodeAccessTierInterval(domain.NodeTierT1), domain.NodeAccessTierTick(domain.NodeTierT1)
+	t2Interval, t2Tick := domain.NodeAccessTierInterval(domain.NodeTierT2), domain.NodeAccessTierTick(domain.NodeTierT2)
+	// ProbeNode above already recorded full-timeout heartbeat samples on the
+	// direct candidates of M and B; the T1 tier assertion below checks that the
+	// T1 job itself adds nothing to non-T1 landings relative to this baseline.
+	mSamplesBeforeT1 := candidateSamples(keyM)
+	bSamplesBeforeT1 := candidateSamples(keyB)
 	counting.reset()
-	e2eAdvanceToNodeChainDue(clock, chainH, t1Interval, t1Tick, time.Time{})
+	e2eAdvanceToNodeAccessDue(clock, keyH, t1Interval, t1Tick, time.Time{})
 	if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT1); err != nil {
 		t.Fatalf("ProbeNodeChainsForTier(T1): %v", err)
 	}
 	tH := clock.Now()
-	if counting.chainCalls(chainH) == 0 {
-		t.Fatalf("T1 job did not probe T1 landing chain H")
+	if counting.landingCalls(keyH) == 0 {
+		t.Fatalf("T1 job did not probe T1 landing H")
 	}
-	if counting.chainCalls(chainM) != 0 || counting.chainCalls(chainB) != 0 {
-		t.Fatalf("T1 job probed non-T1 chains: M=%d B=%d", counting.chainCalls(chainM), counting.chainCalls(chainB))
+	if counting.landingCalls(keyM) != 0 || counting.landingCalls(keyB) != 0 {
+		t.Fatalf("T1 job probed non-T1 landings: M=%d B=%d", counting.landingCalls(keyM), counting.landingCalls(keyB))
 	}
-	if candidateSamples(chainH) <= 0 {
-		t.Fatalf("T1 chain H candidate health not updated")
+	if candidateSamples(keyH) <= 0 {
+		t.Fatalf("T1 landing H path health not updated")
 	}
-	if candidateSamples(chainM) != 0 || candidateSamples(chainB) != 0 {
-		t.Fatalf("T1 job wrote samples for M/B: M=%v B=%v", candidateSamples(chainM), candidateSamples(chainB))
+	if candidateSamples(keyM) != mSamplesBeforeT1 || candidateSamples(keyB) != bSamplesBeforeT1 {
+		t.Fatalf("T1 job wrote samples for M/B: before M=%v B=%v, after M=%v B=%v", mSamplesBeforeT1, bSamplesBeforeT1, candidateSamples(keyM), candidateSamples(keyB))
 	}
 
 	counting.reset()
-	e2eAdvanceToNodeChainDue(clock, chainM, t2Interval, t2Tick, time.Time{})
+	e2eAdvanceToNodeAccessDue(clock, keyM, t2Interval, t2Tick, time.Time{})
 	if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT2); err != nil {
 		t.Fatalf("ProbeNodeChainsForTier(T2): %v", err)
 	}
-	if counting.chainCalls(chainM) == 0 {
-		t.Fatalf("T2 job did not probe T2 landing chain M")
+	if counting.landingCalls(keyM) == 0 {
+		t.Fatalf("T2 job did not probe T2 landing M")
 	}
-	if counting.chainCalls(chainH) != 0 {
-		t.Fatalf("T2 job probed T1 chain H: %d", counting.chainCalls(chainH))
+	if counting.landingCalls(keyH) != 0 {
+		t.Fatalf("T2 job probed T1 landing H: %d", counting.landingCalls(keyH))
 	}
 	// Managed T3 landings run at the T2 cadence, so the T2 job probes B too.
-	if counting.chainCalls(chainB) == 0 {
-		t.Fatalf("T2 job did not probe the managed T3 landing chain B")
+	if counting.landingCalls(keyB) == 0 {
+		t.Fatalf("T2 job did not probe the managed T3 landing B")
 	}
-	if candidateSamples(chainM) <= 0 || candidateSamples(chainB) <= 0 {
-		t.Fatalf("T2 job candidate health not updated: M=%v B=%v", candidateSamples(chainM), candidateSamples(chainB))
+	if candidateSamples(keyM) <= 0 || candidateSamples(keyB) <= 0 {
+		t.Fatalf("T2 job candidate health not updated: M=%v B=%v", candidateSamples(keyM), candidateSamples(keyB))
 	}
 
 	counting.reset()
-	bSamplesBeforeT3 := candidateSamples(chainB)
+	bSamplesBeforeT3 := candidateSamples(keyB)
 	if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT3); err != nil {
 		t.Fatalf("ProbeNodeChainsForTier(T3): %v", err)
 	}
-	if counting.chainCalls(chainH) != 0 || counting.chainCalls(chainM) != 0 || counting.chainCalls(chainB) != 0 {
-		t.Fatalf("T3 job probed chains: H=%d M=%d B=%d", counting.chainCalls(chainH), counting.chainCalls(chainM), counting.chainCalls(chainB))
+	if counting.landingCalls(keyH) != 0 || counting.landingCalls(keyM) != 0 || counting.landingCalls(keyB) != 0 {
+		t.Fatalf("T3 job probed landings: H=%d M=%d B=%d", counting.landingCalls(keyH), counting.landingCalls(keyM), counting.landingCalls(keyB))
 	}
-	if got := candidateSamples(chainB); got != bSamplesBeforeT3 {
-		t.Fatalf("T3 job changed chain B samples: %v -> %v", bSamplesBeforeT3, got)
+	if got := candidateSamples(keyB); got != bSamplesBeforeT3 {
+		t.Fatalf("T3 job changed landing B samples: %v -> %v", bSamplesBeforeT3, got)
 	}
 
 	// Scheduler binds the tier prober and triggers tier-filtered work without
@@ -846,19 +901,19 @@ func TestNodeTierScheduling(t *testing.T) {
 		_ = sch.Stop(stopCtx)
 	}()
 	counting.reset()
-	e2eAdvanceToNodeChainDue(clock, chainH, t1Interval, t1Tick, tH)
+	e2eAdvanceToNodeAccessDue(clock, keyH, t1Interval, t1Tick, tH)
 	if !sch.Trigger("node_chain_tier1", 0) {
 		t.Fatalf("scheduler trigger node_chain_tier1 rejected")
 	}
 	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) && counting.chainCalls(chainH) == 0 {
+	for time.Now().Before(deadline) && counting.landingCalls(keyH) == 0 {
 		time.Sleep(20 * time.Millisecond)
 	}
-	if counting.chainCalls(chainH) == 0 {
-		t.Fatalf("scheduler tier1 trigger did not probe chain H")
+	if counting.landingCalls(keyH) == 0 {
+		t.Fatalf("scheduler tier1 trigger did not probe landing H")
 	}
-	if counting.chainCalls(chainM) != 0 || counting.chainCalls(chainB) != 0 {
-		t.Fatalf("scheduler tier1 trigger probed M/B: M=%d B=%d", counting.chainCalls(chainM), counting.chainCalls(chainB))
+	if counting.landingCalls(keyM) != 0 || counting.landingCalls(keyB) != 0 {
+		t.Fatalf("scheduler tier1 trigger probed M/B: M=%d B=%d", counting.landingCalls(keyM), counting.landingCalls(keyB))
 	}
 
 	// H: a single timeout must not demote T1; two low rounds demote to T2;
@@ -911,50 +966,52 @@ func TestNodeTierScheduling(t *testing.T) {
 	}
 
 	// After recovery H is T2 again, so the T2 tier job probes H and M on
-	// their own deterministic slots while still skipping the T3 chain. Walk
+	// their own deterministic slots while still skipping the T3 landing. Walk
 	// the 10s ticks until both T2 slots have been visited.
 	counting.reset()
-	for i := 0; i < 90 && (counting.chainCalls(chainH) == 0 || counting.chainCalls(chainM) == 0 || counting.chainCalls(chainB) == 0); i++ {
+	for i := 0; i < 90 && (counting.landingCalls(keyH) == 0 || counting.landingCalls(keyM) == 0 || counting.landingCalls(keyB) == 0); i++ {
 		clock.Advance(t2Tick)
 		if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT2); err != nil {
 			t.Fatalf("ProbeNodeChainsForTier(T2) after recovery: %v", err)
 		}
 	}
-	if counting.chainCalls(chainH) == 0 || counting.chainCalls(chainM) == 0 {
-		t.Fatalf("T2 job after H recovery did not probe H and M: H=%d M=%d", counting.chainCalls(chainH), counting.chainCalls(chainM))
+	if counting.landingCalls(keyH) == 0 || counting.landingCalls(keyM) == 0 {
+		t.Fatalf("T2 job after H recovery did not probe H and M: H=%d M=%d", counting.landingCalls(keyH), counting.landingCalls(keyM))
 	}
-	// B is a managed chain for a T3 landing, so it keeps the T2 cadence.
-	if counting.chainCalls(chainB) == 0 {
-		t.Fatalf("T2 job after H recovery did not probe managed T3 chain B")
+	// B is a T3 landing, so it keeps the T2 cadence.
+	if counting.landingCalls(keyB) == 0 {
+		t.Fatalf("T2 job after H recovery did not probe managed T3 landing B")
 	}
 }
 
-// blockingCountingProber wraps a real prober, counts candidate probes per
-// chain tag prefix, and can deterministically block candidate probes of one
-// chain until released.
+// blockingCountingProber wraps a real prober, counts node-access path probes
+// per landing and can deterministically block path probes of one landing until
+// released.
 type blockingCountingProber struct {
-	inner     app.Prober
-	mu        sync.Mutex
-	chainTags map[string]int
-	gateChain int64
-	gateStart chan struct{}
-	gateRel   chan struct{}
-	gateOnce  *sync.Once
+	inner       app.Prober
+	mu          sync.Mutex
+	landingTags map[domain.NodeKey]int
+	tagsByLand  map[domain.NodeKey][]string
+	gateLanding domain.NodeKey
+	gateStart   chan struct{}
+	gateRel     chan struct{}
+	gateOnce    *sync.Once
 }
 
 func newBlockingCountingProber(inner app.Prober) *blockingCountingProber {
-	return &blockingCountingProber{inner: inner, chainTags: map[string]int{}}
+	return &blockingCountingProber{inner: inner, landingTags: map[domain.NodeKey]int{}, tagsByLand: map[domain.NodeKey][]string{}}
 }
 
 func (p *blockingCountingProber) Probe(ctx context.Context, target app.ProbeTarget, opts app.ProbeOptions) (app.ProbeOutcome, error) {
 	p.mu.Lock()
-	if target.Kind == app.ProbeTargetChainCandidate {
-		p.chainTags[target.Tag]++
+	if target.Kind == app.ProbeTargetNodeAccessPath {
+		p.landingTags[target.NodeKey]++
+		p.tagsByLand[target.NodeKey] = append(p.tagsByLand[target.NodeKey], target.Tag)
 	}
 	var start chan struct{}
 	var rel chan struct{}
 	var once *sync.Once
-	if target.Kind == app.ProbeTargetChainCandidate && p.gateChain != 0 && target.ChainID == p.gateChain {
+	if target.Kind == app.ProbeTargetNodeAccessPath && p.gateLanding != "" && target.NodeKey == p.gateLanding {
 		start, rel, once = p.gateStart, p.gateRel, p.gateOnce
 	}
 	p.mu.Unlock()
@@ -965,30 +1022,31 @@ func (p *blockingCountingProber) Probe(ctx context.Context, target app.ProbeTarg
 	return p.inner.Probe(ctx, target, opts)
 }
 
-func (p *blockingCountingProber) chainCalls(chainID int64) int {
-	prefix := fmt.Sprintf("ac:%d:", chainID)
+func (p *blockingCountingProber) landingCalls(landing string) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	total := 0
-	for tag, n := range p.chainTags {
-		if strings.HasPrefix(tag, prefix) {
-			total += n
-		}
-	}
-	return total
+	return p.landingTags[domain.NodeKey(landing)]
+}
+
+// tagsFor returns the path tags probed for one landing, in probe order.
+func (p *blockingCountingProber) tagsFor(landing string) []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.tagsByLand[domain.NodeKey(landing)]...)
 }
 
 func (p *blockingCountingProber) reset() {
 	p.mu.Lock()
-	p.chainTags = map[string]int{}
+	p.landingTags = map[domain.NodeKey]int{}
+	p.tagsByLand = map[domain.NodeKey][]string{}
 	p.mu.Unlock()
 }
 
-func (p *blockingCountingProber) startGate(chainID int64) (started <-chan struct{}, release func()) {
+func (p *blockingCountingProber) startGate(landing string) (started <-chan struct{}, release func()) {
 	p.mu.Lock()
 	start := make(chan struct{})
 	rel := make(chan struct{})
-	p.gateChain = chainID
+	p.gateLanding = domain.NodeKey(landing)
 	p.gateStart = start
 	p.gateRel = rel
 	p.gateOnce = &sync.Once{}
@@ -996,7 +1054,7 @@ func (p *blockingCountingProber) startGate(chainID int64) (started <-chan struct
 	return start, func() {
 		close(rel)
 		p.mu.Lock()
-		p.gateChain = 0
+		p.gateLanding = ""
 		p.mu.Unlock()
 	}
 }
@@ -1088,136 +1146,187 @@ func TestNodeChainTierDueSelectiveAndEvents(t *testing.T) {
 	}
 	e.waitEngineReady("")
 
-	t2Interval, t2Tick := domain.NodeChainTierInterval(domain.NodeTierT2), domain.NodeChainTierTick(domain.NodeTierT2)
-	// The chains the engine builds and the tier prober schedules are the managed
-	// node-access chains NodeAccessService maintains (one per eligible landing).
-	// Explicit chains have no reference source in the new model, so they are
-	// neither built nor probed.
+	t2Interval, t2Tick := domain.NodeAccessTierInterval(domain.NodeTierT2), domain.NodeAccessTierTick(domain.NodeTierT2)
+	// The paths the engine builds and the tier prober schedules belong to the
+	// node-access landings NodeAccessService maintains (one row per eligible
+	// landing). Nothing else builds or probes node-access paths.
 	ctx := context.Background()
 	engineBeforeDiscovery := e.doOK(http.MethodGet, "/api/v1/engine", nil, nil, http.StatusOK)
-	beforeChains := len(nodeAccessListChains(t, e, true))
+	beforeChains := len(nodeAccessListLandings(t, e))
 	if _, err := stack.app.NodeAccess.Reconcile(ctx); err != nil {
 		t.Fatalf("NodeAccess.Reconcile: %v", err)
 	}
-	managedChains := nodeAccessListChains(t, e, true)
+	managedChains := nodeAccessListLandings(t, e)
 	if len(managedChains) != 5 {
-		t.Fatalf("managed chains = %d, want 5 (all eligible landings): %v", len(managedChains), managedChains)
+		t.Fatalf("managed landings = %d, want 5 (all eligible landings): %v", len(managedChains), managedChains)
 	}
-	byLanding := map[string]int64{}
-	for _, c := range managedChains {
-		if c["managed"] != true {
-			t.Fatalf("chain in managed list is not managed: %v", c)
-		}
-		byLanding[mustString(t, c["landing_node_key"], "chain.landing_node_key")] = int64(mustNumber(t, c["id"], "managed chain id"))
+	byLanding := map[string]bool{}
+	storedLandings, err := stack.store.ListNodeAccessLandings(ctx)
+	if err != nil {
+		t.Fatalf("ListNodeAccessLandings: %v", err)
 	}
-	chainA := byLanding[keyL1]
-	if chainA == 0 {
-		t.Fatalf("no managed chain for landing %s: %v", keyL1, managedChains)
+	for _, sc := range storedLandings {
+		byLanding[string(sc.LandingNodeKey)] = true
 	}
-	chainB, landingB := int64(0), ""
+	if len(byLanding) != len(managedChains) {
+		t.Fatalf("snapshot landings %d != stored landings %d", len(managedChains), len(byLanding))
+	}
+	if !byLanding[keyL1] {
+		t.Fatalf("no stored landing for landing %s: %v", keyL1, managedChains)
+	}
+	landingB := ""
 	for _, key := range []string{keyL2, keyT1, keyT2, keyT3} {
-		id := byLanding[key]
-		if id != 0 && domain.NodeChainProbeSlot(id, t2Interval, t2Tick) != domain.NodeChainProbeSlot(chainA, t2Interval, t2Tick) {
-			chainB, landingB = id, key
+		if byLanding[key] && domain.NodeAccessProbeSlot(domain.NodeKey(key), t2Interval, t2Tick) != domain.NodeAccessProbeSlot(domain.NodeKey(keyL1), t2Interval, t2Tick) {
+			landingB = key
 			break
 		}
 	}
-	if chainB == 0 {
-		t.Fatalf("no managed chain with a different T2 slot than chain A: %v", byLanding)
+	if landingB == "" {
+		t.Fatalf("no landing with a different T2 slot than landing %s: %v", keyL1, byLanding)
 	}
-	// A managed chain is force-due on its first probe (CheckedAt nil), which
-	// would bypass the deterministic slot assertions below. Give every managed
-	// chain a baseline check time so due-ness is driven by the slot only.
+	// A landing is force-due on its first probe (CheckedAt nil), which would
+	// bypass the deterministic slot assertions below. Give every landing a
+	// baseline check time so due-ness is driven by the slot only.
 	baseline := clock.Now()
-	for _, id := range byLanding {
-		if err := stack.store.SetChainHealth(ctx, id, domain.Health{State: domain.HealthUnknown, CheckedAt: &baseline}); err != nil {
-			t.Fatalf("set managed chain %d baseline health: %v", id, err)
+	for key := range byLanding {
+		if err := stack.store.SetNodeAccessLandingHealth(ctx, domain.NodeKey(key), domain.Health{State: domain.HealthUnknown, CheckedAt: &baseline}); err != nil {
+			t.Fatalf("set landing %s baseline health: %v", key, err)
 		}
 	}
-	candsA := e.listCandidates(chainA)
-	candsB := e.listCandidates(chainB)
+	candsA := e.listAccessCandidates(keyL1)
+	candsB := e.listAccessCandidates(landingB)
 	if len(candsA) != 4 || len(candsB) != 4 {
 		t.Fatalf("candidates = %d/%d, want 4/4 (managed candidate_limit 4)", len(candsA), len(candsB))
 	}
-	pathsA := map[string]int64{}
+	// The managed path set of a landing is content-addressed: the direct tag is
+	// literally n:<landing> and the three transit tags are literally
+	// p:<relay>/<landing>. No path_key/chain_id/slot keys may appear.
+	assertCandidateTags := func(landing string, cands []map[string]any) {
+		t.Helper()
+		directTag := domain.NodeOutboundTag(domain.NodeKey(landing))
+		transit := 0
+		seen := map[string]bool{}
+		for _, c := range cands {
+			for _, forbidden := range []string{"path_key", "chain_id", "slot"} {
+				if _, has := c[forbidden]; has {
+					t.Fatalf("landing %s candidate must not expose %q: %v", landing, forbidden, c)
+				}
+			}
+			tag := mustString(t, c["tag"], "candidate.tag")
+			if seen[tag] {
+				t.Fatalf("landing %s duplicate candidate tag %s", landing, tag)
+			}
+			seen[tag] = true
+			switch {
+			case tag == directTag:
+				if hops := nodeAccessStrings(t, c["hops"], "candidate.hops"); !sameStrings(hops, []string{landing}) {
+					t.Fatalf("landing %s direct candidate hops = %v, want [%s]", landing, hops, landing)
+				}
+			case strings.HasPrefix(tag, "p:") && strings.HasSuffix(tag, "/"+landing):
+				transit++
+				if hops := nodeAccessStrings(t, c["hops"], "candidate.hops"); len(hops) != 2 || hops[1] != landing || tag != "p:"+hops[0]+"/"+landing {
+					t.Fatalf("landing %s transit candidate tag %q does not match hops %v", landing, tag, hops)
+				}
+			default:
+				t.Fatalf("landing %s candidate tag %q is neither %s nor p:<relay>/%s", landing, tag, directTag, landing)
+			}
+		}
+		if !seen[directTag] {
+			t.Fatalf("landing %s candidates missing literal direct tag %s: %v", landing, directTag, cands)
+		}
+		if transit != domain.NodeAccessCandidateLimit-1 {
+			t.Fatalf("landing %s transit candidate tags = %d, want %d", landing, transit, domain.NodeAccessCandidateLimit-1)
+		}
+	}
+	assertCandidateTags(keyL1, candsA)
+	assertCandidateTags(landingB, candsB)
+	pathsA := map[string]bool{}
 	for _, c := range candsA {
-		pathsA[mustString(t, c["path_key"], "path_key")] = int64(mustNumber(t, c["slot"], "slot"))
+		if _, has := c["slot"]; has {
+			t.Fatalf("access candidate must not expose slot: %v", c)
+		}
+		pathsA[mustString(t, c["tag"], "tag")] = true
 	}
 	engineNow := e.waitEngineReady("")
 	if len(managedChains) > beforeChains && engineNow["hash"] == engineBeforeDiscovery["hash"] {
-		t.Fatalf("engine did not rebuild with managed node-access chains: before=%v after=%v", engineBeforeDiscovery, engineNow)
+		t.Fatalf("engine did not rebuild with node-access landings: before=%v after=%v", engineBeforeDiscovery, engineNow)
 	}
 	engineHash := mustString(t, engineNow["hash"], "engine.hash")
 
-	// Due round for chain A only: budget 2 probes out of 4 candidates. Drive
+	// Due round for landing L1 only: budget 2 probes out of 4 paths. Drive
 	// every tick with a round, as the scheduler job loop does, so no slot tick
-	// is skipped and no chain is left due from an unrun tick.
+	// is skipped and no landing is left due from an unrun tick.
 	counting.reset()
-	delta := e2eTickTierRoundsUntilProbed(t, clock, stack, counting, chainA, chainB)
-	if delta[chainA] != 2 {
-		t.Fatalf("chain A tier calls = %d, want 2 (budget 2 of 4 candidates)", delta[chainA])
+	delta := e2eTickTierRoundsUntilProbed(t, clock, stack, counting, keyL1, landingB)
+	if delta[keyL1] != 2 {
+		t.Fatalf("landing %s tier calls = %d, want 2 (budget 2 of 4 paths)", keyL1, delta[keyL1])
 	}
-	if delta[chainB] != 0 {
-		t.Fatalf("chain B probed at chain A's slot: %d", delta[chainB])
+	if delta[landingB] != 0 {
+		t.Fatalf("landing %s probed at landing %s's slot: %d", landingB, keyL1, delta[landingB])
 	}
 	// The first probe round evaluates selection immediately and emits the
-	// initial chain.node_switched event (not delayed to a later round).
-	eventsA := len(chainSwitchEvents(t, e, chainA))
+	// initial node.access_path_switched event (not delayed to a later round).
+	eventsA := len(chainSwitchEvents(t, e, keyL1))
 	if eventsA == 0 {
-		t.Fatal("chain A initial switch event was not emitted with the probe round")
+		t.Fatalf("landing %s initial switch event was not emitted with the probe round", keyL1)
 	}
-	for _, sw := range chainSwitchEvents(t, e, chainA) {
-		if hops := mustStringSlice(t, sw["new_hops"], "new_hops"); len(hops) > 0 && hops[len(hops)-1] != keyL1 {
-			t.Fatalf("chain A switch event new_hops = %v, want landing %s", hops, keyL1)
-		}
+	for _, sw := range chainSwitchEvents(t, e, keyL1) {
+		nodeAccessAssertSwitchEvent(t, sw, keyL1)
 	}
 	// Same clock tick again: not due -> no new dials.
 	if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT2); err != nil {
 		t.Fatalf("tier not-due round: %v", err)
 	}
-	if got := counting.chainCalls(chainA); got != 2 {
-		t.Fatalf("not-due round dialed chain A: %d", got)
+	if got := counting.landingCalls(keyL1); got != 2 {
+		t.Fatalf("not-due round dialed landing %s: %d", keyL1, got)
 	}
-	// Advance past the semantic interval to chain A's next slot: probes again.
-	delta = e2eTickTierRoundsUntilProbed(t, clock, stack, counting, chainA, chainB)
-	if delta[chainA] != 2 || counting.chainCalls(chainA) != 4 {
-		t.Fatalf("chain A second due round calls = %d (total %d), want 2/4", delta[chainA], counting.chainCalls(chainA))
+	// Advance past the semantic interval to landing L1's next slot: probes again.
+	delta = e2eTickTierRoundsUntilProbed(t, clock, stack, counting, keyL1, landingB)
+	if delta[keyL1] != 2 || counting.landingCalls(keyL1) != 4 {
+		t.Fatalf("landing %s second due round calls = %d (total %d), want 2/4", keyL1, delta[keyL1], counting.landingCalls(keyL1))
 	}
-	if delta[chainB] != 0 {
-		t.Fatalf("chain B probed at chain A's second slot: %d", delta[chainB])
+	if delta[landingB] != 0 {
+		t.Fatalf("landing %s probed at landing %s's second slot: %d", landingB, keyL1, delta[landingB])
 	}
-	// Chain B's slot probes only chain B.
-	delta = e2eTickTierRoundsUntilProbed(t, clock, stack, counting, chainB, chainA)
-	if delta[chainB] != 2 {
-		t.Fatalf("chain B due round calls = %d, want 2", delta[chainB])
+	// Landing B's slot probes only landing B.
+	delta = e2eTickTierRoundsUntilProbed(t, clock, stack, counting, landingB, keyL1)
+	if delta[landingB] != 2 {
+		t.Fatalf("landing %s due round calls = %d, want 2", landingB, delta[landingB])
 	}
-	if delta[chainA] != 0 {
-		t.Fatalf("chain A probed at chain B's slot: %d", delta[chainA])
+	if delta[keyL1] != 0 {
+		t.Fatalf("landing %s probed at landing %s's slot: %d", keyL1, landingB, delta[keyL1])
 	}
-	eventsB := len(chainSwitchEvents(t, e, chainB))
+	eventsB := len(chainSwitchEvents(t, e, landingB))
 	if eventsB == 0 {
-		t.Fatal("chain B initial switch event was not emitted with the probe round")
+		t.Fatalf("landing %s initial switch event was not emitted with the probe round", landingB)
 	}
 	// Candidate health updates never rebuild the engine or change slots/paths.
 	if eng := e.doOK(http.MethodGet, "/api/v1/engine", nil, nil, http.StatusOK); mustString(t, eng["hash"], "engine.hash") != engineHash {
 		t.Fatalf("candidate probes changed engine hash: %v -> %v", engineHash, eng["hash"])
 	}
-	for _, c := range e.listCandidates(chainA) {
-		pathKey := mustString(t, c["path_key"], "path_key")
-		if slot := int64(mustNumber(t, c["slot"], "slot")); pathsA[pathKey] != slot {
-			t.Fatalf("candidate slots changed: %s %d -> %d", pathKey, pathsA[pathKey], slot)
+	afterPaths := e.listAccessCandidates(keyL1)
+	if len(afterPaths) != len(pathsA) {
+		t.Fatalf("candidate count changed: %d -> %d", len(pathsA), len(afterPaths))
+	}
+	for _, c := range afterPaths {
+		pathKey := mustString(t, c["tag"], "tag")
+		if _, has := c["slot"]; has {
+			t.Fatalf("access candidate must not expose slot: %v", c)
+		}
+		if !pathsA[pathKey] {
+			t.Fatalf("candidate path set changed after probe rounds: new path %s not in %v", pathKey, pathsA)
 		}
 	}
-	if got := len(chainSwitchEvents(t, e, chainA)); got != eventsA {
-		t.Fatalf("chain A switch events after probe rounds = %d, want %d (no duplicate/delayed switch)", got, eventsA)
+	// Positive control: eventsA > 0 and eventsB > 0 above already proved
+	// chainSwitchEvents matches real events for these exact landing keys.
+	if got := len(chainSwitchEvents(t, e, keyL1)); got != eventsA {
+		t.Fatalf("landing %s switch events after probe rounds = %d, want %d (no duplicate/delayed switch)", keyL1, got, eventsA)
 	}
-	if got := len(chainSwitchEvents(t, e, chainB)); got != eventsB {
-		t.Fatalf("chain B switch events after probe rounds = %d, want %d", got, eventsB)
+	if got := len(chainSwitchEvents(t, e, landingB)); got != eventsB {
+		t.Fatalf("landing %s switch events after probe rounds = %d, want %d", landingB, got, eventsB)
 	}
-	for _, sw := range chainSwitchEvents(t, e, chainB) {
-		if hops := mustStringSlice(t, sw["new_hops"], "new_hops"); len(hops) > 0 && hops[len(hops)-1] != landingB {
-			t.Fatalf("chain B switch event new_hops = %v, want landing %s", hops, landingB)
-		}
+	for _, sw := range chainSwitchEvents(t, e, landingB) {
+		nodeAccessAssertSwitchEvent(t, sw, landingB)
 	}
 
 	// Degraded landing is still probed.
@@ -1226,38 +1335,53 @@ func TestNodeChainTierDueSelectiveAndEvents(t *testing.T) {
 	if state := nodeHealthState(t, e, keyL1); state != "degraded" {
 		t.Fatalf("landing L1 state after one failure = %q, want degraded", state)
 	}
-	before := counting.chainCalls(chainA)
-	delta = e2eTickTierRoundsUntilProbed(t, clock, stack, counting, chainA, chainB)
-	if delta[chainA] != 2 || counting.chainCalls(chainA) != before+2 {
-		t.Fatalf("degraded landing chain A calls = %d (total %d), want +2 budget from %d", delta[chainA], counting.chainCalls(chainA), before)
+	before := counting.landingCalls(keyL1)
+	delta = e2eTickTierRoundsUntilProbed(t, clock, stack, counting, keyL1, landingB)
+	if delta[keyL1] != 2 || counting.landingCalls(keyL1) != before+2 {
+		t.Fatalf("degraded landing %s calls = %d (total %d), want +2 budget from %d", keyL1, delta[keyL1], counting.landingCalls(keyL1), before)
 	}
-	// A managed chain keeps exploring transit when the landing's direct probe
-	// goes down. A non-due tick dials nothing and writes no candidate health;
-	// the chain's next slot still probes and records the failed samples.
+	// A node-access landing keeps exploring transit when the landing's direct
+	// probe goes down. A non-due tick dials nothing and writes no path health;
+	// the landing's next slot still probes and records the failed samples.
 	e.probeNode(keyL1, "e2e-sel-l1-fail-2")
 	e.probeNode(keyL1, "e2e-sel-l1-fail-3")
 	if state := nodeHealthState(t, e, keyL1); state != "down" {
 		t.Fatalf("landing L1 state after three failures = %q, want down", state)
 	}
-	before = counting.chainCalls(chainA)
+	before = counting.landingCalls(keyL1)
 	samplesBefore := map[string]float64{}
-	for _, c := range e.listCandidates(chainA) {
-		samplesBefore[mustString(t, c["path_key"], "path_key")] = mustNumber(t, mustMap(t, c["health"], "health")["sample_count"], "sample_count")
+	for _, c := range e.listAccessCandidates(keyL1) {
+		samplesBefore[mustString(t, c["tag"], "tag")] = mustNumber(t, mustMap(t, c["health"], "health")["sample_count"], "sample_count")
 	}
 	clock.Advance(t2Tick)
 	if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT2); err != nil {
 		t.Fatalf("tier non-due round on down landing: %v", err)
 	}
-	if got := counting.chainCalls(chainA); got != before {
-		t.Fatalf("non-due tick dialed down-landing chain A: %d, want unchanged %d", got, before)
+	if got := counting.landingCalls(keyL1); got != before {
+		t.Fatalf("non-due tick dialed down landing %s: %d, want unchanged %d", keyL1, got, before)
 	}
-	delta = e2eTickTierRoundsUntilProbed(t, clock, stack, counting, chainA, chainB)
-	if delta[chainA] != 2 {
-		t.Fatalf("down landing chain A calls = %d, want 2 (managed chain keeps exploring transit)", delta[chainA])
+	counting.reset()
+	delta = e2eTickTierRoundsUntilProbed(t, clock, stack, counting, keyL1, landingB)
+	// The 3 ProbeNode failures just recorded fresh full-timeout samples on the
+	// direct path [L1], so tier reuse skips [L1] and spends budget only on the
+	// remaining non-cooldown probeable transit path (1 dial, was direct+transit=2).
+	if delta[keyL1] != 1 {
+		t.Fatalf("down landing %s calls = %d, want 1 transit probe (path keeps exploring transit; fresh direct sample reused)", keyL1, delta[keyL1])
+	}
+	probedTags := counting.tagsFor(keyL1)
+	if len(probedTags) != 1 {
+		t.Fatalf("down landing %s probed tags = %v, want exactly one transit path tag", keyL1, probedTags)
+	}
+	directTag := domain.NodeOutboundTag(domain.NodeKey(keyL1))
+	if probedTags[0] == directTag {
+		t.Fatalf("down landing %s re-probed the fresh direct sample %s instead of a transit path", keyL1, directTag)
+	}
+	if !strings.HasPrefix(probedTags[0], "p:") || !strings.HasSuffix(probedTags[0], "/"+keyL1) {
+		t.Fatalf("down landing %s probed tag %q, want a transit p:<relay>/<landing> tag", keyL1, probedTags[0])
 	}
 	samplesChanged := false
-	for _, c := range e.listCandidates(chainA) {
-		pathKey := mustString(t, c["path_key"], "path_key")
+	for _, c := range e.listAccessCandidates(keyL1) {
+		pathKey := mustString(t, c["tag"], "tag")
 		if got := mustNumber(t, mustMap(t, c["health"], "health")["sample_count"], "sample_count"); got != samplesBefore[pathKey] {
 			samplesChanged = true
 		}
@@ -1267,14 +1391,14 @@ func TestNodeChainTierDueSelectiveAndEvents(t *testing.T) {
 	}
 
 	// Deterministic manual/tier overlap: the tier round must skip the
-	// in-flight chain without waiting or dialing; only the manual leader's
-	// budget is dialed. Advance to chain B's slot tick without running a round
-	// there, so the overlap starts with chain B due.
-	e2eAdvanceTicksToSlot(t, clock, stack, chainB)
-	started, release := counting.startGate(chainB)
+	// in-flight landing without waiting or dialing; only the manual leader's
+	// budget is dialed. Advance to landing B's slot tick without running a
+	// round there, so the overlap starts with landing B due.
+	e2eAdvanceTicksToSlot(t, clock, stack, landingB)
+	started, release := counting.startGate(landingB)
 	manualDone := make(chan error, 1)
 	go func() {
-		_, err := stack.app.Probes.ProbeNodeChain(ctx, chainB)
+		_, err := stack.app.Probes.ProbeNodeAccessLanding(ctx, domain.NodeKey(landingB))
 		manualDone <- err
 	}()
 	select {
@@ -1282,7 +1406,7 @@ func TestNodeChainTierDueSelectiveAndEvents(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("manual leader did not reach the prober")
 	}
-	callsWhileBlocked := counting.chainCalls(chainB)
+	callsWhileBlocked := counting.landingCalls(landingB)
 	tierDone := make(chan error, 1)
 	go func() { tierDone <- stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT2) }()
 	select {
@@ -1293,7 +1417,7 @@ func TestNodeChainTierDueSelectiveAndEvents(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("tier round waited on the in-flight manual probe")
 	}
-	if got := counting.chainCalls(chainB); got != callsWhileBlocked {
+	if got := counting.landingCalls(landingB); got != callsWhileBlocked {
 		t.Fatalf("overlap tier round dialed while manual in flight: %d -> %d", callsWhileBlocked, got)
 	}
 	release()
@@ -1306,13 +1430,13 @@ func TestNodeChainTierDueSelectiveAndEvents(t *testing.T) {
 		t.Fatal("manual overlap probe did not finish")
 	}
 	// The manual leader's budget is 2; the skipped tier round added none.
-	if got := counting.chainCalls(chainB); got != callsWhileBlocked+1 {
-		t.Fatalf("overlap total chain B calls = %d, want %d (leader budget only)", got, callsWhileBlocked+1)
+	if got := counting.landingCalls(landingB); got != callsWhileBlocked+1 {
+		t.Fatalf("overlap total landing %s calls = %d, want %d (leader budget only)", landingB, got, callsWhileBlocked+1)
 	}
 	if eng := e.doOK(http.MethodGet, "/api/v1/engine", nil, nil, http.StatusOK); mustString(t, eng["hash"], "engine.hash") != engineHash {
 		t.Fatalf("overlap probe changed engine hash: %v -> %v", engineHash, eng["hash"])
 	}
-	if got := len(chainSwitchEvents(t, e, chainB)); got != eventsB {
-		t.Fatalf("chain B switch events after overlap = %d, want %d", got, eventsB)
+	if got := len(chainSwitchEvents(t, e, landingB)); got != eventsB {
+		t.Fatalf("landing %s switch events after overlap = %d, want %d", landingB, got, eventsB)
 	}
 }

@@ -405,7 +405,7 @@ function CountsCard({
               [
                 ['nodes', '节点', diagnostics.counts.nodes],
                 ['entries', '条目', diagnostics.counts.entries],
-                ['chains', '链', diagnostics.counts.chains],
+                ['node_access_landings', '优化落地', diagnostics.counts.node_access_landings],
                 ['sources', '来源', diagnostics.counts.sources],
                 ['zones', '区域', diagnostics.counts.zones],
               ] as const

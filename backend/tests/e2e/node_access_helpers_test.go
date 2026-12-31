@@ -383,29 +383,48 @@ func nodeAccessWaitEntryRunning(t *testing.T, e *env, entryID int64) {
 	t.Fatalf("entry %d listener not running: %v", entryID, state)
 }
 
-// nodeAccessListChains reads the chains published in the snapshot. After the
-// chain management API was removed this is the only read path; only managed
-// node-access chains exist in the live model.
-func nodeAccessListChains(t *testing.T, e *env, _ bool) []map[string]any {
+// nodeAccessListLandings reads the lightweight node_access_landings published in
+// /snapshot (the only batch read path for managed landings). It asserts the
+// snapshot shape contract on every call.
+func nodeAccessListLandings(t *testing.T, e *env) []map[string]any {
 	t.Helper()
 	snap := e.doOK(http.MethodGet, "/api/v1/snapshot", nil, nil, http.StatusOK)
-	raw, _ := snap["chains"].([]any)
+	if _, has := snap["chains"]; has {
+		t.Fatalf("snapshot must not expose legacy chains key: %v", snap)
+	}
+	counts := mustMap(t, snap["counts"], "snapshot.counts")
+	if _, has := counts["chains"]; has {
+		t.Fatalf("snapshot counts must not expose chains key: %v", counts)
+	}
+	raw, ok := snap["node_access_landings"].([]any)
+	if !ok {
+		t.Fatalf("snapshot node_access_landings is not an array: %v", snap["node_access_landings"])
+	}
+	if int(mustNumber(t, counts["node_access_landings"], "counts.node_access_landings")) != len(raw) {
+		t.Fatalf("snapshot counts.node_access_landings = %v, want %d", counts["node_access_landings"], len(raw))
+	}
 	out := make([]map[string]any, 0, len(raw))
 	for i, item := range raw {
-		out = append(out, mustMap(t, item, fmt.Sprintf("chain[%d]", i)))
+		m := mustMap(t, item, fmt.Sprintf("node_access_landings[%d]", i))
+		for _, forbidden := range []string{"id", "name", "mode", "enabled", "managed", "candidates", "chain_id"} {
+			if _, has := m[forbidden]; has {
+				t.Fatalf("node_access_landings item must not expose %q: %v", forbidden, m)
+			}
+		}
+		out = append(out, m)
 	}
 	return out
 }
 
-// nodeAccessChainByLanding finds the chain of one landing node in a list.
-func nodeAccessChainByLanding(t *testing.T, chains []map[string]any, landing string) map[string]any {
+// nodeAccessLandingByKey finds the landing row of one landing node in a list.
+func nodeAccessLandingByKey(t *testing.T, landings []map[string]any, landing string) map[string]any {
 	t.Helper()
-	for _, c := range chains {
+	for _, c := range landings {
 		if key, _ := c["landing_node_key"].(string); key == landing {
 			return c
 		}
 	}
-	t.Fatalf("no chain with landing_node_key=%s in %v", landing, chains)
+	t.Fatalf("no landing with landing_node_key=%s in %v", landing, landings)
 	return nil
 }
 

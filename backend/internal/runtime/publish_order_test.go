@@ -160,8 +160,15 @@ func (s *publishOrderStore) ListEntries(context.Context) ([]domain.Entry, error)
 	return nil, nil
 }
 
-func (s *publishOrderStore) ListChains(context.Context) ([]domain.Chain, error) { return nil, nil }
-func (s *publishOrderStore) ListZones(context.Context) ([]domain.Zone, error)   { return nil, nil }
+func (s *publishOrderStore) ListZones(context.Context) ([]domain.Zone, error) { return nil, nil }
+
+func (s *publishOrderStore) ListNodeAccessLandings(context.Context) ([]domain.NodeAccessLanding, error) {
+	return nil, nil
+}
+
+func (s *publishOrderStore) ListAllNodeAccessPaths(context.Context) (map[domain.NodeKey][]domain.NodeAccessPath, error) {
+	return map[domain.NodeKey][]domain.NodeAccessPath{}, nil
+}
 func (s *publishOrderStore) ListSources(context.Context) ([]domain.Source, error) {
 	return nil, nil
 }

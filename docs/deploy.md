@@ -88,7 +88,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/v1/status
 - 日志：`journalctl -u proxy-pool -f`（JSON 行）。
 - 修改监听地址/日志级别：编辑 `/etc/proxy-pool/poold.env` 或 `ExecStart` 覆盖（注意 `EnvironmentFile` 中同名变量优先于单元里未写死的默认）。
 - 只想对局域网开放控制面：`--listen 0.0.0.0:8080` + 防火墙白名单/反向代理鉴权，但务必保留 Bearer token 且不要暴露到公网。
-- 升级：备份数据目录 → 替换 `/usr/local/bin/poold` → `systemctl restart proxy-pool`。迁移在启动时自动执行；回滚旧二进制必须同时恢复升级前的数据备份（旧版本读迁移后的库可能静默改变行为）。
+- 升级：先 `systemctl stop proxy-pool` **冷备份整个数据目录**（含 `pool.db` 及可能存在的 `pool.db-wal`/`pool.db-shm` 和 `blobs/`），再替换 `/usr/local/bin/poold` → `systemctl start proxy-pool`。迁移在启动时自动执行（含 `0010` 新节点访问三表与一次性数据搬迁）；**回滚旧二进制必须先停服务、用升级前冷备份的整个数据目录整体替换 `data`（含 WAL/SHM），再切回旧二进制启动，绝不能只换二进制**。
 
 ---
 
@@ -159,6 +159,7 @@ compose 的可参数化项（均可选）：`PROXY_POOL_IMAGE`（默认 `proxy-p
 export PROXY_POOL_IMAGE=ghcr.io/<owner>/proxy-pool
 export PROXY_POOL_TAG=<40-char-commit-sha>
 docker compose pull proxy-pool
+# 升级前如跨迁移（如 0010 node_access 新表），先 down 停容器并冷备份整个 data 卷目录（含 -wal/-shm）
 docker compose up -d proxy-pool
 ```
 
@@ -215,7 +216,10 @@ CI 合并为单文件 `.github/workflows/ci.yml`（旧 `backend.yml`/`web.yml` �
 - 构建参数：`VERSION`（`v*` tag 时为 tag 名；否则为完整 commit sha）、`COMMIT`（`git rev-parse HEAD` 完整 40 位）、`DATE`（`git show -s --format=%cI HEAD`）、`SOURCE_URL`（`${{ github.server_url }}/${{ github.repository }}`）；平台 `linux/amd64`；`CACHE_FROM=type=gha,scope=image`，非 PR 才写 `CACHE_TO=type=gha,mode=max,scope=image`。冒烟与构建使用同一组参数。
 - 权限：顶层 `contents: read`；`image` job 额外需要 `packages: write` 才能推 GHCR。
 - **无自动部署**：CI 只产出镜像；上线需人工执行（设置 `PROXY_POOL_IMAGE` / `PROXY_POOL_TAG` 后 `docker compose pull proxy-pool && docker compose up -d proxy-pool`），默认 `proxy-pool:dev` 不适用于 pull。
-- 回滚：把 `PROXY_POOL_TAG` 改回上一个完整的 40 位 sha，再 `docker compose pull proxy-pool && docker compose up -d proxy-pool`。若跨过数据库迁移，必须同时恢复升级前的数据备份；只换回旧镜像不够。
+- 回滚：把 `PROXY_POOL_TAG` 改回上一个完整的 40 位 sha 前，**若跨数据库迁移（尤其 `0010` 节点访问新三表），必须恢复升级前的数据备份，只换回旧镜像/旧 tag 不够**。节点访问落地/路径化后的新代码只写 `node_access_landings`/`node_access_paths`/`node_access_path_health`、`target_health('landing')` 和 `node_access_*` 设置键；旧 `chains`/`chain_candidates`/`chain_candidate_health` 三表与 `target_health('chain')` 行冻结在迁移时点，旧二进制只读这些旧表/`'chain'` 健康行/`auto_chain_*` JSON 键（且旧版保存设置会丢弃 JSON 里的 `node_access_*` 新键）。正确 SOP：
+  1. 升级前就在 `docker compose down` 停容器后**冷备份整个 `data` 目录/卷**（含 `pool.db` 与 `pool.db-wal`/`pool.db-shm`、`blobs/`）。
+  2. 回滚时先 `docker compose down` 停容器，**用该冷备份整个 `data` 目录整体替换数据目录**（恢复时也含备份内的 `-wal`/`-shm`；严禁只拷 `pool.db` 而留着新版产生的 `-wal`/`-shm` 混用），再 `chown -R 65532:65532 <data dir>`（如需）。
+  3. 最后把 `.env` 的 `PROXY_POOL_TAG` 改回旧 tag（上一个完整 40 位 sha）并 `docker compose up -d proxy-pool`，核对 `/readyz` 与 `/snapshot`（旧版返回 `chains` 数组）。
 - 分支保护 required checks：当前仓库未启用 branch protection；若以后启用，required checks 应设为 `check-build-config`、`check-go`、`check-web`、`image`（按需加 `e2e`），旧 `backend`/`web` workflow 的检查名称已不存在。
 
 ---
@@ -224,7 +228,7 @@ CI 合并为单文件 `.github/workflows/ci.yml`（旧 `backend.yml`/`web.yml` �
 
 数据目录内容（`POOL_DATA_DIR`，默认 `/var/lib/proxy-pool` 或 compose 卷 `proxy-pool-data`）：
 
-- `pool.db`：SQLite 唯一权威（settings、sources、source_runs/source_nodes、nodes、entries、accounts（密码可逆保存）、chains、target_health、node_profiles、operations、events、logs、zones、schema_migrations）。WAL + `synchronous=NORMAL`，`pool.db-wal`/`pool.db-shm` 是运行期伴随文件。
+- `pool.db`：SQLite 唯一权威（settings、sources、source_runs/source_nodes、nodes、entries、accounts（密码可逆保存）、node_access_landings、node_access_paths、node_access_path_health、target_health、node_profiles、operations、events、logs、zones、schema_migrations；旧 `chains`/`chain_candidates`/`chain_candidate_health` 三表自 `0010` 起冻结只留作回滚兼容，第五步再删）。WAL + `synchronous=NORMAL`，`pool.db-wal`/`pool.db-shm` 是运行期伴随文件。
 - **pepper 在 `pool.db` 的 settings 里**（首次启动随机生成）。`node_key` 由节点配置 + 以 pepper 为 key 的凭证 HMAC 派生；丢失/更换 pepper 会让所有节点 key 变化、旧 entry/account 目标失效。备份必须包含数据库本体。
 - 订阅原文 blob 存储（`data/blobs/sha256/...`）由 source 层后续接入，备份时一并覆盖整个数据目录即可。
 
@@ -251,8 +255,8 @@ docker compose start proxy-pool
 
 恢复：
 
-1. 停服务（`systemctl stop proxy-pool` / `docker compose stop proxy-pool`）。
-2. 清空数据目录（或新建卷），把备份的 `pool.db`（以及整个目录内容）还原回 `POOL_DATA_DIR`。
+1. 停服务（`systemctl stop proxy-pool` / `docker compose down` 停容器，确保无进程再写 SQLite/WAL）。
+2. 清空数据目录（或新建卷），把备份的整个目录内容整体还原回 `POOL_DATA_DIR`（不要只把旧 `pool.db` 盖进留着新版 `-wal`/`-shm` 的目录）。
 3. 修正属主与权限：systemd `chown -R proxy-pool:proxy-pool /var/lib/proxy-pool && chmod 700 /var/lib/proxy-pool`；Docker `chown -R 65532:65532 <data dir>`（命名卷内运行时容器用户已是 65532，通常无需额外操作）。
 4. 启动并核对 `GET /api/v1/status`、`/snapshot` 的 counts 与 entries 列表；再逐一检查条目 `listener.state`。
 5. 不要把 `-wal`/`-shm` 文件单独还原到数据库不匹配的目录；要么整目录一起还原，要么只还原一个已 checkpoint 的 `pool.db`（正常停机会自动合并 WAL）。

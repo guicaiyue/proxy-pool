@@ -283,17 +283,18 @@ describe('EventsPage', () => {
     expect(alert).toHaveTextContent('trace-events-1');
   });
 
-  it('knows chain.node_switched and node.tier_changed and exposes them in the filter', async () => {
+  it('knows node.access_path_switched and node.tier_changed and exposes them in the filter', async () => {
     server.use(
       mockHttp.get('/api/v1/events', ({ response }) =>
         response(200).json({
           items: [
             {
               seq: 2,
-              type: 'chain.node_switched',
+              type: 'node.access_path_switched',
               at: '2026-12-18T05:12:00Z',
               data: {
-                chain_id: 3,
+                old_tag: 'p:nk_a/nk_landing',
+                new_tag: 'n:nk_landing',
                 landing_node_key: 'nk_landing',
                 old_prefix: ['nk_a'],
                 new_prefix: [],
@@ -317,17 +318,17 @@ describe('EventsPage', () => {
         }),
       ),
     );
-    expect(KNOWN_EVENT_TYPES).toContain('chain.node_switched');
+    expect(KNOWN_EVENT_TYPES).toContain('node.access_path_switched');
     expect(KNOWN_EVENT_TYPES).toContain('node.tier_changed');
-    expect(eventTypeTone('chain.node_switched')).toBe('info');
+    expect(eventTypeTone('node.access_path_switched')).toBe('info');
     expect(eventTypeTone('node.tier_changed')).toBe('warning');
 
     await renderEventsPage();
     const list = await screen.findByRole('list', { name: '事件列表' });
-    expect(within(list).getByText('chain.node_switched')).toBeInTheDocument();
+    expect(within(list).getByText('node.access_path_switched')).toBeInTheDocument();
     expect(within(list).getByText('node.tier_changed')).toBeInTheDocument();
     expect(
-      screen.getByRole('option', { name: 'chain.node_switched' }),
+      screen.getByRole('option', { name: 'node.access_path_switched' }),
     ).toBeInTheDocument();
     expect(
       screen.getByRole('option', { name: 'node.tier_changed' }),

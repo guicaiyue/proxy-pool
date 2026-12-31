@@ -164,7 +164,7 @@ func (o Options) withDefaults() Options {
 	return o
 }
 
-// DefaultCandidateSampleTTL is three times the default node-chain probe
+// DefaultCandidateSampleTTL is three times the default node-access probe
 // interval (3 x 300s). The app overrides it from live settings.
 const DefaultCandidateSampleTTL = 15 * time.Minute
 
@@ -174,26 +174,20 @@ const DefaultCandidateSampleTTL = 15 * time.Minute
 const DefaultHealthSampleTTL = 15 * time.Minute
 
 // NodeTag is the outbound tag assigned to a node in the engine spec.
-func NodeTag(key domain.NodeKey) string { return "n:" + string(key) }
+func NodeTag(key domain.NodeKey) string { return domain.NodeOutboundTag(key) }
 
 // RouteDecision is the resolved route for one connection.
 type RouteDecision struct {
 	EntryID int64
-	// Tag is the engine outbound tag to dial (node tag or chain terminal tag).
+	// Tag is the engine outbound tag to dial: the content tag of the selected
+	// node-access path (n:<L> or p:<R>/<L>) or the plain node outbound tag.
 	Tag string
 	// Node is the chosen landing node: the strategy/hash pick, or the account's
 	// target node.
 	Node domain.NodeKey
-	// ChainID is the managed node-access chain used for the landing, 0 for a
-	// direct node outbound or an explicit-chain resolution.
-	ChainID int64
-	// CandidateSlot and PathKey identify the selected auto-chain candidate.
-	CandidateSlot int
-	PathKey       string
 	// Managed is true when the decision uses the transparent node-access path
-	// of a landing node rather than an explicitly referenced chain. Hops is
-	// the full path actually selected: [landing] for a direct fallback or the
-	// chosen candidate's hops.
+	// of a landing node. Hops is the full path actually selected: [landing] for
+	// a direct fallback or the chosen path's hops.
 	Managed bool
 	Hops    []domain.NodeKey
 }
@@ -202,12 +196,6 @@ type RouteDecision struct {
 // cannot race with the reconciler.
 func cloneEngineSpec(spec domain.EngineSpec) domain.EngineSpec {
 	out := spec
-	if spec.CandidatePaths != nil {
-		out.CandidatePaths = make(map[string]string, len(spec.CandidatePaths))
-		for k, v := range spec.CandidatePaths {
-			out.CandidatePaths[k] = v
-		}
-	}
 	if spec.Outbounds != nil {
 		out.Outbounds = make([]domain.OutboundSpec, len(spec.Outbounds))
 		for i, ob := range spec.Outbounds {

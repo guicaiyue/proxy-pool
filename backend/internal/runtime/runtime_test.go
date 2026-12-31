@@ -18,7 +18,7 @@ func buildInput(policy domain.PolicySnapshot, nodes ...domain.NodeConfig) app.En
 	return app.EngineInput{Revision: "rev1", Policy: policy, Nodes: nodes}
 }
 
-func TestBuildSpecNodesChainsAndValidation(t *testing.T) {
+func TestBuildSpecNodesPathsAndValidation(t *testing.T) {
 	b := newFakeBuilder()
 	b.validate = func(ob domain.OutboundSpec) error {
 		if ob.Type == "skip" {
@@ -37,25 +37,24 @@ func TestBuildSpecNodesChainsAndValidation(t *testing.T) {
 		Accounts: []domain.Account{
 			{ID: 1, EntryID: 2, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_a"}},
 		},
-		Chains: []domain.Chain{
-			// Enabled managed node-access chains are prebuilt; entries and
-			// accounts cannot reference chains anymore.
-			{ID: 7, Enabled: true, Mode: domain.ChainModeNode, LandingNodeKey: "nk_b", Managed: true, Candidates: []domain.ChainCandidate{
-				{ChainID: 7, Slot: 0, Hops: []domain.NodeKey{"nk_a", "nk_b"}, PathKey: "p7", Active: true},
-			}},
-			// An unmanaged node chain is not built (only managed chains remain).
-			{ID: 9, Enabled: true, Mode: domain.ChainModeNode, LandingNodeKey: "nk_b", Candidates: []domain.ChainCandidate{
-				{ChainID: 9, Slot: 0, Hops: []domain.NodeKey{"nk_a", "nk_b"}, PathKey: "p9", Active: true},
-			}},
-		},
+		// Node-access landing paths are prebuilt; entries and accounts cannot
+		// reference paths anymore.
+		NodeAccessLandings: []domain.NodeAccessLanding{{
+			LandingNodeKey: "nk_b",
+			Paths: []domain.NodeAccessPath{
+				testPath("nk_b", "nk_a", "nk_b"),
+				testPath("nk_b", "nk_c", "nk_b"),
+			},
+		}},
 	}
 	nodes := []domain.NodeConfig{
 		testNode("nk_a", "socks", "127.0.0.1", 1080),
 		testNode("nk_b", "socks", "127.0.0.2", 1081),
+		testNode("nk_c", "socks", "127.0.0.5", 1084),
 		testNode("nk_disabled", "socks", "127.0.0.3", 1082),
 		testNode("nk_bad", "skip", "127.0.0.4", 1083),
 	}
-	nodes[2].Disabled = true
+	nodes[3].Disabled = true
 
 	spec, err := m.BuildSpec(buildInput(policy, nodes...))
 	if err != nil {
@@ -70,7 +69,7 @@ func TestBuildSpecNodesChainsAndValidation(t *testing.T) {
 		tags = append(tags, ob.Tag)
 		byTag[ob.Tag] = ob
 	}
-	want := []string{"ac:7:0:0", "ac:7:0:1", "n:nk_a", "n:nk_b"}
+	want := []string{"n:nk_a", "n:nk_b", "n:nk_c", "p:nk_a/nk_b", "p:nk_c/nk_b"}
 	if len(tags) != len(want) {
 		t.Fatalf("tags = %v, want %v", tags, want)
 	}
@@ -85,8 +84,8 @@ func TestBuildSpecNodesChainsAndValidation(t *testing.T) {
 	if _, ok := byTag["n:nk_bad"]; ok {
 		t.Fatal("invalid node included")
 	}
-	if _, ok := byTag["ac:9:0:0"]; ok {
-		t.Fatal("unmanaged node chain included")
+	if hop1B := byTag["p:nk_c/nk_b"]; hop1B.Detour != NodeTag("nk_c") || hop1B.Server != "127.0.0.2" {
+		t.Fatalf("second landing path hop1 = %+v", hop1B)
 	}
 
 	a := byTag["n:nk_a"]
@@ -102,12 +101,11 @@ func TestBuildSpecNodesChainsAndValidation(t *testing.T) {
 	if a.Options["password"] != "secret" {
 		t.Fatalf("options lost: %+v", a.Options)
 	}
-	hop0 := byTag["ac:7:0:0"]
-	hop1 := byTag["ac:7:0:1"]
-	if hop0.Detour != "" {
-		t.Fatalf("hop0 detour = %q", hop0.Detour)
+	hop1 := byTag["p:nk_a/nk_b"]
+	if _, ok := byTag["p:nk_a"]; ok {
+		t.Fatal("hop0 dedicated outbound emitted")
 	}
-	if hop1.Detour != "ac:7:0:0" || hop1.Server != "127.0.0.2" || hop1.ServerPort != 1081 {
+	if hop1.Detour != "n:nk_a" || hop1.Server != "127.0.0.2" || hop1.ServerPort != 1081 {
 		t.Fatalf("hop1 = %+v", hop1)
 	}
 
@@ -570,8 +568,8 @@ func TestDialWithRouteReportsDecisionAndCountry(t *testing.T) {
 	if route.Country != "jp" {
 		t.Fatalf("route country = %q", route.Country)
 	}
-	if route.ChainID != 0 || route.PathKey != "" {
-		t.Fatalf("unexpected chain fields: %+v", route)
+	if route.Managed {
+		t.Fatalf("unexpected managed path fields: %+v", route)
 	}
 }
 

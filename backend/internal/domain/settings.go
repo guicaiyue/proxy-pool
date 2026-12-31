@@ -39,8 +39,8 @@ type Settings struct {
 	ProbeIntervalS            int      `json:"probe_interval_s"`
 	ProbeDownAfter            int      `json:"probe_down_after"`
 	ProbeRoundSuspectRatio    float64  `json:"probe_round_suspect_ratio"`
-	AutoChainToleranceMS      int      `json:"auto_chain_tolerance_ms"`
-	AutoChainProbeIntervalS   int      `json:"auto_chain_probe_interval_s"`
+	NodeAccessToleranceMS     int      `json:"node_access_tolerance_ms"`
+	NodeAccessProbeIntervalS  int      `json:"node_access_probe_interval_s"`
 	EngineDrainTimeoutS       int      `json:"engine_drain_timeout_s"`
 	DefaultSourceUserAgent    string   `json:"default_source_user_agent"`
 	DefaultSourceTimeoutMS    int      `json:"default_source_timeout_ms"`
@@ -68,7 +68,7 @@ func DefaultSettings() Settings {
 		ProbeIntervalS:            300,
 		ProbeDownAfter:            3,
 		ProbeRoundSuspectRatio:    0.8,
-		AutoChainToleranceMS:      50,
+		NodeAccessToleranceMS:     50,
 		EngineDrainTimeoutS:       30,
 		DefaultSourceUserAgent:    "proxy-pool/1.0",
 		DefaultSourceTimeoutMS:    20000,
@@ -114,11 +114,11 @@ func (s Settings) Validate() error {
 	if s.ProbeRoundSuspectRatio <= 0 || s.ProbeRoundSuspectRatio >= 1 {
 		return fmt.Errorf("%w: probe_round_suspect_ratio must be in (0,1)", ErrInvalid)
 	}
-	if s.AutoChainToleranceMS < 0 || s.AutoChainToleranceMS > 5000 {
-		return fmt.Errorf("%w: auto_chain_tolerance_ms must be 0..5000", ErrInvalid)
+	if s.NodeAccessToleranceMS < 0 || s.NodeAccessToleranceMS > 5000 {
+		return fmt.Errorf("%w: node_access_tolerance_ms must be 0..5000", ErrInvalid)
 	}
-	if s.AutoChainProbeIntervalS < 0 || s.AutoChainProbeIntervalS > 86400 {
-		return fmt.Errorf("%w: auto_chain_probe_interval_s must be 0..86400", ErrInvalid)
+	if s.NodeAccessProbeIntervalS < 0 || s.NodeAccessProbeIntervalS > 86400 {
+		return fmt.Errorf("%w: node_access_probe_interval_s must be 0..86400", ErrInvalid)
 	}
 	if s.EngineDrainTimeoutS < 1 || s.EngineDrainTimeoutS > 3600 {
 		return fmt.Errorf("%w: engine_drain_timeout_s must be 1..3600", ErrInvalid)

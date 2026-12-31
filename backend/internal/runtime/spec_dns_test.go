@@ -28,12 +28,10 @@ func TestBuildSpecDNSResolutionPerNode(t *testing.T) {
 
 	policy := domain.PolicySnapshot{
 		Entries: []domain.Entry{{ID: 1, Enabled: true}},
-		// An enabled managed node-access chain is built by BuildSpec.
-		Chains: []domain.Chain{{
-			ID: 7, Enabled: true, Mode: domain.ChainModeNode, LandingNodeKey: "nk_b", Managed: true,
-			Candidates: []domain.ChainCandidate{
-				{ChainID: 7, Slot: 0, Hops: []domain.NodeKey{"nk_a", "nk_b"}, PathKey: "p7", Active: true},
-			},
+		// A node-access landing path is built by BuildSpec.
+		NodeAccessLandings: []domain.NodeAccessLanding{{
+			LandingNodeKey: "nk_b",
+			Paths:          []domain.NodeAccessPath{testPath("nk_b", "nk_a", "nk_b")},
 		}},
 	}
 	nodes := []domain.NodeConfig{
@@ -82,8 +80,13 @@ func TestBuildSpecDNSResolutionPerNode(t *testing.T) {
 	}
 	checkResolver("n:nk_a", nodeDNS[0].Tag)
 	checkResolver("n:nk_b", global[0].Tag)
-	checkResolver("ac:7:0:0", nodeDNS[0].Tag)
-	checkResolver("ac:7:0:1", global[0].Tag)
+	checkResolver("p:nk_a/nk_b", global[0].Tag)
+	if _, ok := byTag["p:nk_a"]; ok {
+		t.Fatal("hop0 dedicated outbound emitted")
+	}
+	if byTag["p:nk_a/nk_b"].Detour != "n:nk_a" {
+		t.Fatalf("hop1 detour = %q, want n:nk_a", byTag["p:nk_a/nk_b"].Detour)
+	}
 
 	// Changing DNS settings or a node override changes the engine hash.
 	h1, err := domain.EngineHash(spec)

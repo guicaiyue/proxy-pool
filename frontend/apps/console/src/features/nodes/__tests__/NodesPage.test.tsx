@@ -248,9 +248,9 @@ const snapshotFixture: CatalogSnapshot = {
   engine: { hash: 'hash-1', state: 'ready', generation: 3, outbounds: 4, since: FIRST_SEEN },
   nodes: [tokyoBase, frankfurtBase, singaporeBase, londonBase],
   entries: [],
-  chains: [],
+  node_access_landings: [],
   zones: [],
-  counts: { nodes: 4, entries: 0, chains: 0, sources: 2, zones: 0 },
+  counts: { nodes: 4, entries: 0, node_access_landings: 0, sources: 2, zones: 0 },
 };
 
 function asNode(base: NodeBase, item: NodeStatusItem): Node {

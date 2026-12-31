@@ -18,8 +18,8 @@ func TestEffectivePathSingleHopReusesDirectEvidence(t *testing.T) {
 	limit, directLat, sampleLat := int64(500), int64(120), int64(280)
 
 	t.Run("one-hop without sample", func(t *testing.T) {
-		direct := nodeChainCandidate(41, 0, l, l)
-		p := nodeAccessPolicy(41, l, []domain.ChainCandidate{direct}, 0, nil)
+		direct := testPath(l, l)
+		p := nodeAccessPolicy(l, []domain.NodeAccessPath{direct})
 		p.Entries[1].Filter.MaxLatencyMS = &limit
 		p.Entries[1].SystemSlot = domain.SystemSlotJapan
 		m, _, _ := setupNodeAccessRuntime(t, p, Options{Now: func() time.Time { return now }})
@@ -28,6 +28,9 @@ func TestEffectivePathSingleHopReusesDirectEvidence(t *testing.T) {
 		ep := m.EffectivePaths()[l]
 		if !ep.Known || !ep.Usable || !ep.Managed || !ep.LatencyFresh || ep.LatencyMS == nil || *ep.LatencyMS != directLat {
 			t.Fatalf("effective path = %+v, want usable managed fresh %dms from direct route", ep, directLat)
+		}
+		if ep.Tag != "n:nk_l" {
+			t.Fatalf("effective path tag = %q, want direct content tag n:nk_l", ep.Tag)
 		}
 		if d, err := m.Decide(3, ""); err != nil || d.Node != l {
 			t.Fatalf("system JP decision = %+v, %v; want %s", d, err, l)
@@ -38,13 +41,13 @@ func TestEffectivePathSingleHopReusesDirectEvidence(t *testing.T) {
 	})
 
 	t.Run("candidate sample wins when fresh", func(t *testing.T) {
-		direct := nodeChainCandidate(41, 0, l, l)
-		p := nodeAccessPolicy(41, l, []domain.ChainCandidate{direct}, 0, nil)
+		direct := testPath(l, l)
+		p := nodeAccessPolicy(l, []domain.NodeAccessPath{direct})
 		p.Entries[1].Filter.MaxLatencyMS = &limit
 		p.Entries[1].SystemSlot = domain.SystemSlotJapan
 		m, _, _ := setupNodeAccessRuntime(t, p, Options{Now: func() time.Time { return now }})
 		m.SetHealth(domain.HealthIndex{l: {State: domain.HealthHealthy, CheckedAt: &now, LatencyMS: &directLat}})
-		m.SetPathHealth(domain.PathHealthIndex{direct.PathKey: candidateHealthAt(float64(sampleLat), now)})
+		m.SetPathHealth(domain.PathHealthIndex{direct.Tag: candidateHealthAt(float64(sampleLat), now)})
 
 		ep := m.EffectivePaths()[l]
 		if !ep.LatencyFresh || ep.LatencyMS == nil || *ep.LatencyMS != sampleLat {
@@ -56,8 +59,8 @@ func TestEffectivePathSingleHopReusesDirectEvidence(t *testing.T) {
 	})
 
 	t.Run("multi-hop never reuses direct latency", func(t *testing.T) {
-		via := nodeChainCandidate(41, 0, l, "nk_a", l)
-		p := nodeAccessPolicy(41, l, []domain.ChainCandidate{via}, 0, nil)
+		via := testPath(l, "nk_a", l)
+		p := nodeAccessPolicy(l, []domain.NodeAccessPath{via})
 		p.Entries[1].Filter.MaxLatencyMS = &limit
 		p.Entries[1].SystemSlot = domain.SystemSlotJapan
 		m, _, _ := setupNodeAccessRuntime(t, p, Options{Now: func() time.Time { return now }})
@@ -69,6 +72,9 @@ func TestEffectivePathSingleHopReusesDirectEvidence(t *testing.T) {
 		ep := m.EffectivePaths()[l]
 		if !ep.Managed || ep.LatencyFresh || ep.LatencyMS != nil {
 			t.Fatalf("multi-hop effective path = %+v, want managed but latency unknown (no direct reuse)", ep)
+		}
+		if ep.Tag != "p:nk_a/nk_l" {
+			t.Fatalf("multi-hop effective tag = %q, want p:nk_a/nk_l", ep.Tag)
 		}
 		if d, err := m.Decide(3, ""); err == nil || d.Node != "" {
 			t.Fatalf("system JP decision = %+v, %v; want no candidate while the transit path is unmeasured", d, err)

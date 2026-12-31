@@ -816,7 +816,7 @@ func TestConnectionsTrackRouteBytesAndClose(t *testing.T) {
 	policy.setEntry(1, false)
 	dialer := &testDialer{
 		echoAddr: echo,
-		route:    domain.DialRoute{NodeKey: "nk_hk", ChainID: 7, PathKey: "path-1", Tag: "c:7:2", Country: "hk"},
+		route:    domain.DialRoute{NodeKey: "nk_hk", Tag: "p:nk_r/nk_hk", Country: "hk", Managed: true, Hops: []domain.NodeKey{"nk_r", "nk_hk"}},
 	}
 	port := freePort(t)
 	m := startEntryManager(t, policy, dialer.dial, Options{}, testEntry(1, port, true))
@@ -846,7 +846,7 @@ func TestConnectionsTrackRouteBytesAndClose(t *testing.T) {
 	if tracked.ListenAddr != addr || tracked.ClientAddr == "" {
 		t.Fatalf("listen/client addr = %q/%q", tracked.ListenAddr, tracked.ClientAddr)
 	}
-	if tracked.Route.NodeKey != "nk_hk" || tracked.Route.ChainID != 7 || tracked.Route.Country != "hk" {
+	if tracked.Route.NodeKey != "nk_hk" || tracked.Route.Tag != "p:nk_r/nk_hk" || tracked.Route.Country != "hk" || !tracked.Route.Managed {
 		t.Fatalf("route = %+v", tracked.Route)
 	}
 	if !waitUntil(t, 2*time.Second, func() bool {

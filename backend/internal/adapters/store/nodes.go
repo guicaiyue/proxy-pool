@@ -652,31 +652,6 @@ func (s *Store) UpdateNodeHealth(ctx context.Context, key domain.NodeKey, mutate
 }
 
 // SetChainHealth stores the health record of a chain.
-func (s *Store) SetChainHealth(ctx context.Context, chainID int64, health domain.Health) error {
-	var exists int
-	if err := s.r.QueryRowContext(ctx, `SELECT COUNT(*) FROM chains WHERE id = ?`, chainID).Scan(&exists); err != nil {
-		return mapDBErr(err)
-	}
-	if exists == 0 {
-		return domain.ErrNotFound
-	}
-	return s.writeHealth(ctx, "chain", strconvInt64(chainID), health)
-}
-
-func (s *Store) chainHealth(ctx context.Context, chainID int64) (domain.Health, error) {
-	row := s.r.QueryRowContext(ctx, `SELECT `+healthCols+` FROM target_health WHERE target_kind = 'chain' AND target_id = ?`, strconvInt64(chainID))
-	h, _, err := scanHealth(row)
-	if errors.Is(err, sql.ErrNoRows) {
-		return domain.Health{State: domain.HealthUnknown}, nil
-	}
-	if err != nil {
-		return domain.Health{}, mapDBErr(err)
-	}
-	return normalizeHealth(h), nil
-}
-
-// Node profiles -------------------------------------------------------------
-
 const profileCols = `node_key, exit_ip, country, city, asn, org, latitude, longitude, network_type, geo_source,
 	hosting, proxy, purity_score, purity_label, purity_factors, purity_rules_version, updated_at`
 
@@ -786,5 +761,3 @@ func decodeCursor(cursor string) (string, error) {
 	}
 	return strings.TrimPrefix(s, "k:"), nil
 }
-
-func strconvInt64(n int64) string { return revisionString(n) }

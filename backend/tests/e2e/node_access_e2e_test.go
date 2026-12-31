@@ -246,27 +246,25 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 		// wait for that rebuild to load the new managed candidates.
 		e.waitEngineReady(baseHash)
 	}
-	managedChains := nodeAccessListChains(t, e, true)
+	managedChains := nodeAccessListLandings(t, e)
 	if len(managedChains) != 4 {
 		t.Fatalf("managed chains after all-eligible discovery = %d, want 4: %v", len(managedChains), managedChains)
 	}
 	for _, key := range []string{keyA, keyE1, keyE2, keyE3} {
-		if chain := nodeAccessChainByLanding(t, managedChains, key); chain == nil {
+		if chain := nodeAccessLandingByKey(t, managedChains, key); chain == nil {
 			t.Fatalf("managed chain for eligible landing %s missing: %v", key, managedChains)
 		}
 	}
-	managedE1 := nodeAccessChainByLanding(t, managedChains, keyE1)
-	managedE2 := nodeAccessChainByLanding(t, managedChains, keyE2)
-	managedE3 := nodeAccessChainByLanding(t, managedChains, keyE3)
-	chainE1ID := int64(mustNumber(t, managedE1["id"], "managed E1 chain id"))
-	chainE2ID := int64(mustNumber(t, managedE2["id"], "managed E2 chain id"))
-	chainE3ID := int64(mustNumber(t, managedE3["id"], "managed E3 chain id"))
+	managedE1 := nodeAccessLandingByKey(t, managedChains, keyE1)
+	managedE2 := nodeAccessLandingByKey(t, managedChains, keyE2)
+	managedE3 := nodeAccessLandingByKey(t, managedChains, keyE3)
 	nodeAccessAssertManagedChain(t, managedE1, keyE1)
 	nodeAccessAssertManagedChain(t, managedE2, keyE2)
 	nodeAccessAssertManagedChain(t, managedE3, keyE3)
-	nodeAccessAssertManagedCandidates(t, e.listCandidates(chainE1ID), keyE1, keyA)
-	nodeAccessAssertManagedCandidates(t, e.listCandidates(chainE2ID), keyE2, keyA)
-	nodeAccessAssertManagedCandidates(t, e.listCandidates(chainE3ID), keyE3, keyA)
+	_, transitTagE1 := nodeAccessAssertManagedCandidates(t, e.listAccessCandidates(keyE1), keyE1, keyA)
+	_, transitTagE2 := nodeAccessAssertManagedCandidates(t, e.listAccessCandidates(keyE2), keyE2, keyA)
+	_, transitTagE3 := nodeAccessAssertManagedCandidates(t, e.listAccessCandidates(keyE3), keyE3, keyA)
+	managedTransitTag := map[string]string{keyE1: transitTagE1, keyE2: transitTagE2, keyE3: transitTagE3}
 
 	// --- simulate a dead direct path: E1/E2 node health goes down ----------
 	// A landing whose direct probe is down must still be optimized through
@@ -298,7 +296,7 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	// E3 has a discovered chain but no measured candidate yet, so the ordinary
 	// landing decision falls back to direct and records runtime demand for it.
 	accessE3Initial := nodeAccessGet(t, e, keyE3)
-	e3InitPath, e3InitHops, _, e3InitTag := nodeAccessExpectedRoute(t, accessE3Initial, chainE3ID)
+	e3InitTag, e3InitHops := nodeAccessExpectedRoute(t, accessE3Initial)
 	echoBefore := echoHits.Load()
 	aBefore := upA.connects.Load()
 	e3DirectBefore := upE3Direct.connects.Load()
@@ -339,11 +337,14 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 		if hops := nodeAccessStrings(t, route["hops"], "route.hops"); !sameStrings(hops, e3InitHops) {
 			t.Fatalf("direct fallback route hops = %v, want %v", hops, e3InitHops)
 		}
-		if pk, _ := route["path_key"].(string); pk != e3InitPath {
-			t.Fatalf("direct fallback route path_key = %q, want %q", pk, e3InitPath)
+		if _, has := route["path_key"]; has {
+			t.Fatalf("route must not expose path_key: %v", route)
 		}
-		if route["chain_id"] == nil || int64(mustNumber(t, route["chain_id"], "route.chain_id")) != chainE3ID {
-			t.Fatalf("direct fallback route chain_id = %v, want %d", route["chain_id"], chainE3ID)
+		if _, has := route["chain_id"]; has {
+			t.Fatalf("route must not expose chain_id: %v", route)
+		}
+		if e3InitTag != "n:"+keyE3 {
+			t.Fatalf("expected initial content tag literal n:%s, got %s", keyE3, e3InitTag)
 		}
 		if route["tag"] != e3InitTag {
 			t.Fatalf("direct fallback route tag = %v, want %s", route["tag"], e3InitTag)
@@ -361,21 +362,21 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	if len(sync2.Created) != 0 || sync2.Managed != 4 {
 		t.Fatalf("reconcile #2 = created %v managed %d, want no new chain (E3 discovered before traffic)", sync2.Created, sync2.Managed)
 	}
-	managedChains = nodeAccessListChains(t, e, true)
+	managedChains = nodeAccessListLandings(t, e)
 	if len(managedChains) != 4 {
 		t.Fatalf("managed chains after reconcile #2 = %d, want 4: %v", len(managedChains), managedChains)
 	}
-	managedE3 = nodeAccessChainByLanding(t, managedChains, keyE3)
+	managedE3 = nodeAccessLandingByKey(t, managedChains, keyE3)
 	nodeAccessAssertManagedChain(t, managedE3, keyE3)
-	nodeAccessAssertManagedCandidates(t, e.listCandidates(chainE3ID), keyE3, keyA)
+	nodeAccessAssertManagedCandidates(t, e.listAccessCandidates(keyE3), keyE3, keyA)
 
 	// --- probe rounds: managed chains select A→E1, A→E2 and A→E3 -----------
 	// E1/E2 landings are node-health down, so the managed probe must still
 	// explore transit candidates and recover the landing with a fresh
 	// end-to-end sample. The loop also keeps the runtime E3 demand alive
 	// (TTL 15min) across the simulated probe time.
-	t2Tick := domain.NodeChainTierTick(domain.NodeTierT2)
-	ticksPerRound := int(domain.NodeChainTierInterval(domain.NodeTierT2) / t2Tick)
+	t2Tick := domain.NodeAccessTierTick(domain.NodeTierT2)
+	ticksPerRound := int(domain.NodeAccessTierInterval(domain.NodeTierT2) / t2Tick)
 	if ticksPerRound < 1 {
 		ticksPerRound = 1
 	}
@@ -423,34 +424,55 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 		t.Fatalf("managed candidate probes never reached the target /generate_204")
 	}
 
-	// Every managed selection transition is observable as a chain.node_switched
-	// event that names the fixed landing and the full selected path.
-	for _, tc := range []struct {
-		chainID int64
-		landing string
-	}{
-		{chainE1ID, keyE1},
-		{chainE2ID, keyE2},
-		{chainE3ID, keyE3},
-	} {
-		switches := chainSwitchEvents(t, e, tc.chainID)
+	// Every managed selection transition is observable as a
+	// node.access_path_switched event that names the fixed landing and the
+	// full selected path.
+	for _, landing := range []string{keyE1, keyE2, keyE3} {
+		switches := chainSwitchEvents(t, e, landing)
 		if len(switches) == 0 {
-			t.Fatalf("no chain.node_switched event for managed chain %d (landing %s)", tc.chainID, tc.landing)
+			t.Fatalf("no node.access_path_switched event for landing %s", landing)
 		}
 		for _, sw := range switches {
-			if sw["managed"] != true {
-				t.Fatalf("managed chain %d switch event managed = %v, want true: %v", tc.chainID, sw["managed"], sw)
+			for _, forbidden := range []string{"managed", "chain_id"} {
+				if _, has := sw[forbidden]; has {
+					t.Fatalf("switch event must not carry %s: %v", forbidden, sw)
+				}
 			}
-			if sw["landing_node_key"] != tc.landing {
-				t.Fatalf("managed chain %d switch event landing = %v, want %s", tc.chainID, sw["landing_node_key"], tc.landing)
+			newTag, isStr := sw["new_tag"].(string)
+			if !isStr {
+				t.Fatalf("switch event new_tag must be a string: %v", sw)
 			}
-			if hops := nodeAccessStrings(t, sw["new_hops"], "event.new_hops"); len(hops) > 0 && hops[len(hops)-1] != tc.landing {
-				t.Fatalf("managed chain %d switch event new_hops = %v, want last hop %s", tc.chainID, hops, tc.landing)
+			newHopsList := nodeAccessStrings(t, sw["new_hops"], "event.new_hops")
+			if len(newHopsList) == 0 {
+				if newTag != "" {
+					t.Fatalf("switch event with empty new_hops must have empty new_tag: %v", sw)
+				}
+			} else {
+				nk := make([]domain.NodeKey, len(newHopsList))
+				for i, h := range newHopsList {
+					nk[i] = domain.NodeKey(h)
+				}
+				if newTag != domain.PathTerminalTag(nk) || (!strings.HasPrefix(newTag, "p:") && !strings.HasPrefix(newTag, "n:")) {
+					t.Fatalf("switch event new_tag %q != content tag of new_hops %v", newTag, newHopsList)
+				}
+			}
+			if sw["landing_node_key"] != landing {
+				t.Fatalf("switch event landing = %v, want %s", sw["landing_node_key"], landing)
+			}
+			if hops := nodeAccessStrings(t, sw["new_hops"], "event.new_hops"); len(hops) > 0 && hops[len(hops)-1] != landing {
+				t.Fatalf("landing %s switch event new_hops = %v, want last hop %s", landing, hops, landing)
 			}
 		}
 		last := switches[len(switches)-1]
-		if hops := nodeAccessStrings(t, last["new_hops"], "last switch new_hops"); !sameStrings(hops, []string{keyA, tc.landing}) {
-			t.Fatalf("managed chain %d last switch new_hops = %v, want [%s %s]", tc.chainID, hops, keyA, tc.landing)
+		if hops := nodeAccessStrings(t, last["new_hops"], "last switch new_hops"); !sameStrings(hops, []string{keyA, landing}) {
+			t.Fatalf("landing %s last switch new_hops = %v, want [%s %s]", landing, hops, keyA, landing)
+		}
+		wantTag := managedTransitTag[landing]
+		if wantTag != "p:"+keyA+"/"+landing {
+			t.Fatalf("landing %s managed transit candidate tag = %q, want literal p:%s/%s", landing, wantTag, keyA, landing)
+		}
+		if last["new_tag"] != wantTag {
+			t.Fatalf("landing %s last switch new_tag = %v, want managed candidate tag %s", landing, last["new_tag"], wantTag)
 		}
 	}
 
@@ -459,7 +481,7 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	// =======================================================================
 
 	// --- node-bound alice → E1: direct unreachable, transit A→E1 works -----
-	e1CurrentPath, e1Hops, _, e1Tag := nodeAccessExpectedRoute(t, accessE1, chainE1ID)
+	e1Tag, e1Hops := nodeAccessExpectedRoute(t, accessE1)
 	if !sameStrings(e1Hops, []string{keyA, keyE1}) {
 		t.Fatalf("E1 current hops = %v, want [%s %s]", e1Hops, keyA, keyE1)
 	}
@@ -497,15 +519,13 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 		username: "alice",
 		managed:  true,
 		nodeKey:  keyE1,
-		chainID:  chainE1ID,
 		hops:     []string{keyA, keyE1},
-		pathKey:  e1CurrentPath,
 		tag:      e1Tag,
 	})
 	accessE1 = nodeAccessGet(t, e, keyE1)
-	current, direct, _ := nodeAccessAssertCommonView(t, accessE1, keyE1, chainE1ID, keyA)
-	if current["path_key"] != e1CurrentPath {
-		t.Fatalf("E1 access current.path_key = %v, want %s (route path_key)", current["path_key"], e1CurrentPath)
+	current, direct, _ := nodeAccessAssertCommonView(t, accessE1, keyE1, keyA)
+	if current["tag"] != e1Tag || current["tag"] != "p:"+keyA+"/"+keyE1 {
+		t.Fatalf("E1 access current.tag = %v, want literal p:%s/%s", current["tag"], keyA, keyE1)
 	}
 	if accessE1["reason_code"] != "direct_unavailable" {
 		t.Fatalf("E1 reason_code = %v, want direct_unavailable", accessE1["reason_code"])
@@ -527,7 +547,7 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	}
 
 	// --- node-bound bob → E2: same landing-isolation check ------------------
-	e2CurrentPath, e2Hops, _, e2Tag := nodeAccessExpectedRoute(t, accessE2, chainE2ID)
+	e2Tag, e2Hops := nodeAccessExpectedRoute(t, accessE2)
 	if !sameStrings(e2Hops, []string{keyA, keyE2}) {
 		t.Fatalf("E2 current hops = %v, want [%s %s]", e2Hops, keyA, keyE2)
 	}
@@ -565,18 +585,16 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 		username: "bob",
 		managed:  true,
 		nodeKey:  keyE2,
-		chainID:  chainE2ID,
 		hops:     []string{keyA, keyE2},
-		pathKey:  e2CurrentPath,
 		tag:      e2Tag,
 	})
 	if aliceRoute, bobRoute := mustMap(t, aliceConn["route"], "alice route"), mustMap(t, bobConn["route"], "bob route"); aliceRoute["node_key"] == bobRoute["node_key"] {
 		t.Fatalf("alice and bob routed to the same landing: %v / %v", aliceRoute, bobRoute)
 	}
 	accessE2 = nodeAccessGet(t, e, keyE2)
-	current, direct, _ = nodeAccessAssertCommonView(t, accessE2, keyE2, chainE2ID, keyA)
-	if current["path_key"] != e2CurrentPath {
-		t.Fatalf("E2 access current.path_key = %v, want %s", current["path_key"], e2CurrentPath)
+	current, direct, _ = nodeAccessAssertCommonView(t, accessE2, keyE2, keyA)
+	if current["tag"] != e2Tag || current["tag"] != "p:"+keyA+"/"+keyE2 {
+		t.Fatalf("E2 access current.tag = %v, want literal p:%s/%s", current["tag"], keyA, keyE2)
 	}
 	if accessE2["reason_code"] != "direct_unavailable" {
 		t.Fatalf("E2 reason_code = %v, want direct_unavailable", accessE2["reason_code"])
@@ -589,7 +607,7 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	}
 
 	// --- random → E3: managed path A→E3, direct slow but measurable --------
-	e3CurrentPath, e3Hops, _, e3Tag := nodeAccessExpectedRoute(t, accessE3, chainE3ID)
+	e3Tag, e3Hops := nodeAccessExpectedRoute(t, accessE3)
 	if !sameStrings(e3Hops, []string{keyA, keyE3}) {
 		t.Fatalf("E3 current hops = %v, want [%s %s]", e3Hops, keyA, keyE3)
 	}
@@ -623,13 +641,11 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 		username: "",
 		managed:  true,
 		nodeKey:  keyE3,
-		chainID:  chainE3ID,
 		hops:     []string{keyA, keyE3},
-		pathKey:  e3CurrentPath,
 		tag:      e3Tag,
 	})
 	accessE3 = nodeAccessGet(t, e, keyE3)
-	current, direct, _ = nodeAccessAssertCommonView(t, accessE3, keyE3, chainE3ID, keyA)
+	current, direct, _ = nodeAccessAssertCommonView(t, accessE3, keyE3, keyA)
 	if accessE3["reason_code"] != "transit_faster" {
 		t.Fatalf("E3 reason_code = %v, want transit_faster", accessE3["reason_code"])
 	}
@@ -681,9 +697,7 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 		username: "sticky-user",
 		managed:  true,
 		nodeKey:  keyE3,
-		chainID:  chainE3ID,
 		hops:     []string{keyA, keyE3},
-		pathKey:  e3CurrentPath,
 		tag:      e3Tag,
 	})
 
@@ -691,8 +705,8 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	if resp, body := e.do(http.MethodGet, "/api/v1/chains", nil, nil); resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("GET /api/v1/chains = %d, want 404: %s", resp.StatusCode, body)
 	}
-	if resp, body := e.do(http.MethodPatch, fmt.Sprintf("/api/v1/chains/%d", chainE3ID), map[string]any{"name": "x"}, nil); resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("PATCH /api/v1/chains/%d = %d, want 404: %s", chainE3ID, resp.StatusCode, body)
+	if resp, body := e.do(http.MethodPatch, "/api/v1/chains/1", map[string]any{"name": "x"}, nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("PATCH /api/v1/chains/1 = %d, want 404: %s", resp.StatusCode, body)
 	}
 
 	// Probe health writes never touched the node health (direct baseline).
@@ -730,8 +744,8 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	// Evidence summary for the acceptance record.
 	logRoute := func(name string, conn map[string]any) {
 		r := mustMap(t, conn["route"], "route "+name)
-		t.Logf("%s route: node_key=%v chain_id=%v managed=%v hops=%v path_key=%v tag=%v",
-			name, r["node_key"], r["chain_id"], r["managed"], r["hops"], r["path_key"], r["tag"])
+		t.Logf("%s route: node_key=%v managed=%v hops=%v tag=%v",
+			name, r["node_key"], r["managed"], r["hops"], r["tag"])
 	}
 	logRoute("alice", aliceConn)
 	logRoute("bob", bobConn)
@@ -774,22 +788,34 @@ func nodeAccessPathIs(view map[string]any, transit, landing, reason string) bool
 }
 
 // nodeAccessExpectedRoute derives the route a managed connection must carry
-// from the access view: current path key/hops and the terminal ac: tag built
-// from the selected candidate's slot.
-func nodeAccessExpectedRoute(t *testing.T, view map[string]any, chainID int64) (pathKey string, hops []string, slot int, tag string) {
+// from the access view: the content path tag and full hops of current. It
+// cross-checks tag against PathTerminalTag(hops) and against candidate tags.
+func nodeAccessExpectedRoute(t *testing.T, view map[string]any) (tag string, hops []string) {
 	t.Helper()
 	cur := mustMap(t, view["current"], "access.current")
-	pathKey = mustString(t, cur["path_key"], "current.path_key")
+	if _, has := cur["path_key"]; has {
+		t.Fatalf("current must not expose path_key: %v", cur)
+	}
+	tag = mustString(t, cur["tag"], "current.tag")
 	hops = nodeAccessStrings(t, cur["hops"], "current.hops")
+	keys := make([]domain.NodeKey, len(hops))
+	for i, h := range hops {
+		keys[i] = domain.NodeKey(h)
+	}
+	wantTag := domain.PathTerminalTag(keys)
+	if tag != wantTag || tag == "" {
+		t.Fatalf("current.tag = %q, want content tag %q from hops %v", tag, wantTag, hops)
+	}
 	for _, c := range nodeAccessMapItems(t, view["candidates"], "access.candidates") {
-		if pk, _ := c["path_key"].(string); pk == pathKey {
-			slot = int(mustNumber(t, c["slot"], "candidate.slot"))
-			tag = fmt.Sprintf("ac:%d:%d:%d", chainID, slot, len(hops)-1)
-			return pathKey, hops, slot, tag
+		if _, has := c["slot"]; has {
+			t.Fatalf("access candidate must not expose slot: %v", c)
+		}
+		if pk, _ := c["tag"].(string); pk == tag {
+			return tag, hops
 		}
 	}
-	t.Fatalf("selected path %s missing from access candidates: %v", pathKey, view["candidates"])
-	return "", nil, 0, ""
+	t.Fatalf("selected tag %s missing from access candidates: %v", tag, view["candidates"])
+	return "", nil
 }
 
 type nodeAccessRouteWant struct {
@@ -797,9 +823,7 @@ type nodeAccessRouteWant struct {
 	username string
 	managed  bool
 	nodeKey  string
-	chainID  int64
 	hops     []string
-	pathKey  string
 	tag      string
 }
 
@@ -820,63 +844,59 @@ func nodeAccessAssertRoute(t *testing.T, conn map[string]any, want nodeAccessRou
 	if route["node_key"] != want.nodeKey {
 		t.Fatalf("route.node_key = %v, want %s", route["node_key"], want.nodeKey)
 	}
-	if want.chainID > 0 {
-		if route["chain_id"] == nil || int64(mustNumber(t, route["chain_id"], "route.chain_id")) != want.chainID {
-			t.Fatalf("route.chain_id = %v, want %d", route["chain_id"], want.chainID)
-		}
-	} else if route["chain_id"] != nil {
-		t.Fatalf("route.chain_id = %v, want null", route["chain_id"])
+	if _, has := route["chain_id"]; has {
+		t.Fatalf("route must not expose chain_id: %v", route)
+	}
+	if _, has := route["path_key"]; has {
+		t.Fatalf("route must not expose path_key: %v", route)
 	}
 	if got := nodeAccessStrings(t, route["hops"], "route.hops"); !sameStrings(got, want.hops) {
 		t.Fatalf("route.hops = %v, want %v", got, want.hops)
-	}
-	if got, _ := route["path_key"].(string); got != want.pathKey {
-		t.Fatalf("route.path_key = %q, want %q", got, want.pathKey)
 	}
 	if route["tag"] != want.tag {
 		t.Fatalf("route.tag = %v, want %s", route["tag"], want.tag)
 	}
 }
 
-// nodeAccessAssertManagedChain checks the fixed shape of one managed chain.
+// nodeAccessAssertManagedChain checks the fixed lightweight NodeAccessLanding shape.
 func nodeAccessAssertManagedChain(t *testing.T, chain map[string]any, landing string) {
 	t.Helper()
-	if chain["managed"] != true {
-		t.Fatalf("chain managed = %v, want true: %v", chain["managed"], chain)
+	wantKeys := map[string]bool{"landing_node_key": true, "hops": true, "paths_updated_at": true, "revision": true, "health": true}
+	if len(chain) != len(wantKeys) {
+		t.Fatalf("landing object field count = %d (%v), want 5 fields", len(chain), chain)
 	}
-	if chain["mode"] != "node" || chain["enabled"] != true {
-		t.Fatalf("managed chain mode/enabled = %v/%v, want node/true", chain["mode"], chain["enabled"])
+	for k := range chain {
+		if !wantKeys[k] {
+			t.Fatalf("landing object has unexpected key %q: %v", k, chain)
+		}
+	}
+	for _, field := range []string{"id", "name", "mode", "enabled", "managed", "chain_id", "candidates_updated_at", "candidates", "filter", "min_hops", "max_hops", "candidate_limit", "probe_url"} {
+		if _, has := chain[field]; has {
+			t.Fatalf("landing object must not expose %q: %v", field, chain)
+		}
 	}
 	if chain["landing_node_key"] != landing {
-		t.Fatalf("managed chain landing = %v, want %s", chain["landing_node_key"], landing)
+		t.Fatalf("landing node_key = %v, want %s", chain["landing_node_key"], landing)
 	}
-	if name := mustString(t, chain["name"], "managed chain name"); name != "node-access:"+landing {
-		t.Fatalf("managed chain name = %q, want node-access:%s", name, landing)
+	if rev := mustString(t, chain["revision"], "landing revision"); rev == "" {
+		t.Fatalf("landing revision must be non-empty: %v", chain)
 	}
-	if chain["min_hops"] != float64(1) || chain["max_hops"] != float64(2) || chain["candidate_limit"] != float64(4) {
-		t.Fatalf("managed chain bounds = %v/%v/%v, want 1/2/4", chain["min_hops"], chain["max_hops"], chain["candidate_limit"])
+	if _, ok := chain["health"].(map[string]any); !ok {
+		t.Fatalf("landing health is not an object: %v", chain)
 	}
-	if chain["candidates_updated_at"] == nil {
-		t.Fatalf("managed chain missing candidates_updated_at: %v", chain)
-	}
-	filter := mustMap(t, chain["filter"], "managed chain filter")
-	for _, field := range []string{"countries", "protocols", "source_ids", "tags"} {
-		if n := nodeAccessArrayLen(t, filter[field], "filter."+field); n != 0 {
-			t.Fatalf("managed chain filter.%s = %v, want empty", field, filter[field])
-		}
+	if chain["paths_updated_at"] == nil {
+		t.Fatalf("landing missing paths_updated_at: %v", chain)
 	}
 }
 
-// nodeAccessAssertManagedCandidates checks that a managed chain has its four
-// candidates: the direct landing plus every other node as a one-hop prefix,
-// including the working transit [A, landing].
-func nodeAccessAssertManagedCandidates(t *testing.T, cands []map[string]any, landing, transit string) (directPathKey, transitPathKey string, transitSlot int) {
+// nodeAccessAssertManagedCandidates checks that a landing has its four
+// candidates with content tags: direct "n:"+landing and transit "p:"+relay+"/"+landing.
+func nodeAccessAssertManagedCandidates(t *testing.T, cands []map[string]any, landing, transit string) (directTag, transitTag string) {
 	t.Helper()
 	if len(cands) != 4 {
-		t.Fatalf("managed chain %s candidates = %d, want 4: %v", landing, len(cands), cands)
+		t.Fatalf("landing %s candidates = %d, want 4: %v", landing, len(cands), cands)
 	}
 	seenPath := map[string]bool{}
-	seenSlot := map[int64]bool{}
 	for _, c := range cands {
 		if c["active"] != true {
 			t.Fatalf("managed candidate not active: %v", c)
@@ -895,38 +915,44 @@ func nodeAccessAssertManagedCandidates(t *testing.T, cands []map[string]any, lan
 				}
 			}
 		}
-		pathKey := mustString(t, c["path_key"], "candidate.path_key")
-		slot := int64(mustNumber(t, c["slot"], "candidate.slot"))
-		if seenPath[pathKey] {
-			t.Fatalf("duplicate managed candidate path_key %s", pathKey)
+		for _, forbidden := range []string{"path_key", "chain_id", "slot"} {
+			if _, has := c[forbidden]; has {
+				t.Fatalf("candidate must not expose %q: %v", forbidden, c)
+			}
 		}
-		if seenSlot[slot] {
-			t.Fatalf("duplicate managed candidate slot %d", slot)
+		pathTag := mustString(t, c["tag"], "candidate.tag")
+		keys := make([]domain.NodeKey, len(hops))
+		for i, h := range hops {
+			keys[i] = domain.NodeKey(h)
 		}
-		seenPath[pathKey] = true
-		seenSlot[slot] = true
+		if pathTag != domain.PathTerminalTag(keys) {
+			t.Fatalf("candidate tag = %q, want PathTerminalTag(hops) %q", pathTag, domain.PathTerminalTag(keys))
+		}
+		if seenPath[pathTag] {
+			t.Fatalf("duplicate managed candidate tag %s", pathTag)
+		}
+		seenPath[pathTag] = true
 		if len(hops) == 1 {
-			directPathKey = pathKey
+			directTag = pathTag
 			continue
 		}
 		if hops[0] == transit {
-			transitPathKey = pathKey
-			transitSlot = int(slot)
+			transitTag = pathTag
 		}
 	}
-	if directPathKey == "" {
-		t.Fatalf("managed chain %s has no direct candidate: %v", landing, cands)
+	if directTag != "n:"+landing {
+		t.Fatalf("direct tag = %q, want literal n:%s", directTag, landing)
 	}
-	if transitPathKey == "" {
-		t.Fatalf("managed chain %s has no transit candidate [%s %s]: %v", landing, transit, landing, cands)
+	if transitTag != "p:"+transit+"/"+landing {
+		t.Fatalf("transit tag = %q, want literal p:%s/%s", transitTag, transit, landing)
 	}
-	return directPathKey, transitPathKey, transitSlot
+	return directTag, transitTag
 }
 
 // nodeAccessAssertCommonView validates the fields shared by every optimized
 // node-access view (state, current path, direct baseline, candidates) and
 // returns the current path, direct path and candidate list.
-func nodeAccessAssertCommonView(t *testing.T, view map[string]any, landing string, chainID int64, transit string) (current, direct map[string]any, candidates []map[string]any) {
+func nodeAccessAssertCommonView(t *testing.T, view map[string]any, landing string, transit string) (current, direct map[string]any, candidates []map[string]any) {
 	t.Helper()
 	if view["node_key"] != landing {
 		t.Fatalf("access node_key = %v, want %s", view["node_key"], landing)
@@ -940,14 +966,13 @@ func nodeAccessAssertCommonView(t *testing.T, view map[string]any, landing strin
 	if view["managed"] != true {
 		t.Fatalf("access managed = %v, want true", view["managed"])
 	}
-	if view["chain_id"] == nil || int64(mustNumber(t, view["chain_id"], "access.chain_id")) != chainID {
-		t.Fatalf("access chain_id = %v, want %d", view["chain_id"], chainID)
+	for _, forbidden := range []string{"chain_id", "chain_enabled", "candidates_updated_at"} {
+		if _, has := view[forbidden]; has {
+			t.Fatalf("access view must not expose %q: %v", forbidden, view)
+		}
 	}
-	if view["chain_enabled"] != true {
-		t.Fatalf("access chain_enabled = %v, want true", view["chain_enabled"])
-	}
-	if view["candidates_updated_at"] == nil {
-		t.Fatalf("access missing candidates_updated_at: %v", view)
+	if view["paths_updated_at"] == nil {
+		t.Fatalf("access missing paths_updated_at: %v", view)
 	}
 	if view["measured_at"] == nil {
 		t.Fatalf("access missing measured_at: %v", view)
@@ -1019,15 +1044,17 @@ func nodeAccessAssertCommonView(t *testing.T, view map[string]any, landing strin
 		if !sameStrings(cprefix, chops[:len(chops)-1]) {
 			t.Fatalf("access candidate prefix = %v, want %v", cprefix, chops[:len(chops)-1])
 		}
-		if _, ok := c["slot"].(float64); !ok {
-			t.Fatalf("access candidate slot is not a number: %v", c["slot"])
+		for _, forbidden := range []string{"slot", "path_key", "chain_id"} {
+			if _, has := c[forbidden]; has {
+				t.Fatalf("access candidate must not expose %s: %v", forbidden, c)
+			}
 		}
 		if _, ok := c["health"].(map[string]any); !ok {
 			t.Fatalf("access candidate health is not an object: %v", c["health"])
 		}
 		if c["selected"] == true {
 			selectedCount++
-			selectedPath = mustString(t, c["path_key"], "candidate.path_key")
+			selectedPath = mustString(t, c["tag"], "candidate.tag")
 		}
 		if len(chops) == 1 {
 			hasDirect = true
@@ -1035,22 +1062,19 @@ func nodeAccessAssertCommonView(t *testing.T, view map[string]any, landing strin
 			hasTransit = true
 		}
 	}
-	if selectedCount != 1 || selectedPath != mustString(t, current["path_key"], "current.path_key") {
-		t.Fatalf("selected candidates = %d (%q), want exactly current path %v", selectedCount, selectedPath, current["path_key"])
+	if mustString(t, current["tag"], "current.tag") != "p:"+transit+"/"+landing {
+		t.Fatalf("current.tag = %v, want literal p:%s/%s", current["tag"], transit, landing)
+	}
+	if mustString(t, direct["tag"], "direct.tag") != "n:"+landing {
+		t.Fatalf("direct.tag = %v, want literal n:%s", direct["tag"], landing)
+	}
+	if selectedCount != 1 || selectedPath != mustString(t, current["tag"], "current.tag") {
+		t.Fatalf("selected candidates = %d (%q), want exactly current tag %v", selectedCount, selectedPath, current["tag"])
 	}
 	if !hasDirect || !hasTransit {
 		t.Fatalf("access candidates missing direct or transit path: %v", candidates)
 	}
 	return current, direct, candidates
-}
-
-func nodeAccessArrayLen(t *testing.T, v any, what string) int {
-	t.Helper()
-	raw, ok := v.([]any)
-	if !ok {
-		t.Fatalf("%s is not an array: %#v", what, v)
-	}
-	return len(raw)
 }
 
 func sameNodeKeySet(keys []domain.NodeKey, want ...string) bool {

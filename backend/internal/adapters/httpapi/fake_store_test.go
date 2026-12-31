@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -40,10 +41,9 @@ type fakeStore struct {
 	accounts   map[int64]map[int64]*fakeAccount
 	accountSeq int64
 
-	chains          map[int64]*fakeChain
-	chainSeq        int64
-	candidates      map[int64][]domain.ChainCandidate
-	candidateHealth map[int64]domain.PathHealthIndex
+	nodeAccessLandings map[domain.NodeKey]*fakeNodeAccessLanding
+	nodeAccessPaths    map[domain.NodeKey][]domain.NodeAccessPath
+	nodeAccessHealth   map[domain.NodeKey]domain.PathHealthIndex
 
 	zones []domain.Zone
 
@@ -84,27 +84,28 @@ type fakeAccount struct {
 	rev      int
 }
 
-type fakeChain struct {
-	chain domain.Chain
-	rev   int
+type fakeNodeAccessLanding struct {
+	landing domain.NodeAccessLanding
+	health  domain.Health
+	rev     int
 }
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{
-		settings:        domain.DefaultSettings(),
-		sources:         make(map[int64]*fakeSource),
-		runs:            make(map[int64][]domain.SourceRun),
-		nodes:           make(map[domain.NodeKey]*fakeNode),
-		health:          make(map[domain.NodeKey]domain.Health),
-		profiles:        make(map[domain.NodeKey]domain.NodeProfile),
-		entries:         make(map[int64]*fakeEntry),
-		categories:      map[int64]*fakeCategory{1: {category: domain.EntryCategory{ID: 1, Name: domain.SystemCategoryLowLatencyName, System: true}, rev: 1}},
-		catSeq:          1,
-		accounts:        make(map[int64]map[int64]*fakeAccount),
-		chains:          make(map[int64]*fakeChain),
-		candidates:      make(map[int64][]domain.ChainCandidate),
-		candidateHealth: make(map[int64]domain.PathHealthIndex),
-		ops:             make(map[string]*domain.Operation),
+		settings:           domain.DefaultSettings(),
+		sources:            make(map[int64]*fakeSource),
+		runs:               make(map[int64][]domain.SourceRun),
+		nodes:              make(map[domain.NodeKey]*fakeNode),
+		health:             make(map[domain.NodeKey]domain.Health),
+		profiles:           make(map[domain.NodeKey]domain.NodeProfile),
+		entries:            make(map[int64]*fakeEntry),
+		categories:         map[int64]*fakeCategory{1: {category: domain.EntryCategory{ID: 1, Name: domain.SystemCategoryLowLatencyName, System: true}, rev: 1}},
+		catSeq:             1,
+		accounts:           make(map[int64]map[int64]*fakeAccount),
+		nodeAccessLandings: make(map[domain.NodeKey]*fakeNodeAccessLanding),
+		nodeAccessPaths:    make(map[domain.NodeKey][]domain.NodeAccessPath),
+		nodeAccessHealth:   make(map[domain.NodeKey]domain.PathHealthIndex),
+		ops:                make(map[string]*domain.Operation),
 	}
 }
 
@@ -729,324 +730,380 @@ func (f *fakeStore) RevealAccountPassword(_ context.Context, entryID, id int64) 
 	return rec.password, nil
 }
 
-// ---- chains ----
+// ---- node access landings and paths ----
 
-func (f *fakeStore) ListChains(context.Context) ([]domain.Chain, error) {
+func nodeAccessLandingView(rec *fakeNodeAccessLanding) domain.NodeAccessLanding {
+	l := rec.landing
+	l.Revision = strconv.FormatInt(int64(rec.rev), 10)
+	l.Hops = append([]domain.NodeKey(nil), l.Hops...)
+	if l.Hops == nil {
+		l.Hops = []domain.NodeKey{}
+	}
+	l.Health = rec.health
+	if l.Health.State == "" {
+		l.Health = domain.Health{State: domain.HealthUnknown}
+	}
+	l.Paths = nil
+	return l
+}
+
+func normalizeFakeNodeAccessPaths(landing domain.NodeKey, paths []domain.NodeAccessPath) ([]domain.NodeAccessPath, error) {
+	normalized := make([]domain.NodeAccessPath, len(paths))
+	seenTag := make(map[string]struct{}, len(paths))
+	for i, p := range paths {
+		if p.LandingNodeKey != "" && p.LandingNodeKey != landing {
+			return nil, fmt.Errorf("%w: path landing_node_key %q does not match landing %q", domain.ErrInvalid, p.LandingNodeKey, landing)
+		}
+		if err := domain.ValidateNodeAccessPath(landing, p.RelayNodeKey, p.Tag, p.Hops); err != nil {
+			return nil, err
+		}
+		if _, dup := seenTag[p.Tag]; dup {
+			return nil, fmt.Errorf("%w: duplicate path tag %q", domain.ErrInvalid, p.Tag)
+		}
+		seenTag[p.Tag] = struct{}{}
+		p.LandingNodeKey = landing
+		p.Active = true
+		p.Hops = append([]domain.NodeKey(nil), p.Hops...)
+		p.Health = domain.NodeAccessPathHealth{}
+		normalized[i] = p
+	}
+	return normalized, nil
+}
+
+func normalizeFakeNodeAccessPathHealth(health domain.NodeAccessPathHealth) (domain.NodeAccessPathHealth, error) {
+	if health.State == "" {
+		health.State = domain.HealthUnknown
+	}
+	if !health.State.Valid() {
+		return domain.NodeAccessPathHealth{}, fmt.Errorf("%w: invalid path health state %q", domain.ErrInvalid, health.State)
+	}
+	return health, nil
+}
+
+func nodeAccessPathHealthOrUnknown(health domain.PathHealthIndex, tag string) domain.NodeAccessPathHealth {
+	if h, ok := health[tag]; ok {
+		return h
+	}
+	return domain.NodeAccessPathHealth{State: domain.HealthUnknown}
+}
+
+// checkActiveNodeAccessPathLocked mirrors the production guard: the tag must
+// belong to an active path of the landing whose hops terminal tag matches.
+func (f *fakeStore) checkActiveNodeAccessPathLocked(landing domain.NodeKey, tag string) error {
+	for _, p := range f.nodeAccessPaths[landing] {
+		if !p.Active || p.Tag != tag {
+			continue
+		}
+		if domain.PathTerminalTag(p.Hops) != tag {
+			return fmt.Errorf("%w: path tag %q does not match hops", domain.ErrInvalid, tag)
+		}
+		return nil
+	}
+	return fmt.Errorf("%w: path %q is not active for landing %q", domain.ErrNotFound, tag, landing)
+}
+
+func (f *fakeStore) putNodeAccessPathHealthLocked(landing domain.NodeKey, tag string, health domain.NodeAccessPathHealth) {
+	if f.nodeAccessHealth[landing] == nil {
+		f.nodeAccessHealth[landing] = domain.PathHealthIndex{}
+	}
+	f.nodeAccessHealth[landing][tag] = health
+}
+
+func (f *fakeStore) ListNodeAccessLandings(context.Context) ([]domain.NodeAccessLanding, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	out := make([]domain.Chain, 0, len(f.chains))
-	for _, rec := range f.chains {
-		c := rec.chain
-		c.Revision = f.revString("chn", rec.rev)
-		out = append(out, c)
+	out := make([]domain.NodeAccessLanding, 0, len(f.nodeAccessLandings))
+	for _, rec := range f.nodeAccessLandings {
+		out = append(out, nodeAccessLandingView(rec))
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	sort.Slice(out, func(i, j int) bool { return out[i].LandingNodeKey < out[j].LandingNodeKey })
 	return out, nil
 }
 
-func (f *fakeStore) GetChain(_ context.Context, id int64) (domain.Chain, error) {
+func (f *fakeStore) GetNodeAccessLanding(_ context.Context, landing domain.NodeKey) (domain.NodeAccessLanding, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	rec, ok := f.chains[id]
+	rec, ok := f.nodeAccessLandings[landing]
 	if !ok {
-		return domain.Chain{}, domain.ErrNotFound
+		return domain.NodeAccessLanding{}, domain.ErrNotFound
 	}
-	c := rec.chain
-	c.Revision = f.revString("chn", rec.rev)
-	return c, nil
+	return nodeAccessLandingView(rec), nil
 }
 
-func (f *fakeStore) CreateChainWithCandidates(_ context.Context, chain domain.Chain, now time.Time, build func(domain.Chain) []domain.ChainCandidate) (domain.Chain, error) {
+func (f *fakeStore) CreateNodeAccessLandingWithPaths(_ context.Context, landing domain.NodeAccessLanding, now time.Time, build func(domain.NodeAccessLanding) []domain.NodeAccessPath) (domain.NodeAccessLanding, error) {
 	if now.IsZero() {
-		return domain.Chain{}, domain.ErrInvalid
+		return domain.NodeAccessLanding{}, fmt.Errorf("%w: paths refresh time must not be zero", domain.ErrInvalid)
+	}
+	landing = landing.Normalize()
+	if err := landing.Validate(); err != nil {
+		return domain.NodeAccessLanding{}, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.chainSeq++
-	chain.ID = f.chainSeq
-	rec := &fakeChain{chain: chain, rev: 1}
-	f.chains[chain.ID] = rec
-	chain.Revision = f.revString("chn", rec.rev)
-	rec.chain.Revision = chain.Revision
-	candidates := []domain.ChainCandidate{}
+	if _, exists := f.nodeAccessLandings[landing.LandingNodeKey]; exists {
+		return domain.NodeAccessLanding{}, domain.ErrConflict
+	}
+	landing.Revision = "1"
+	landing.CreatedAt = now
+	landing.UpdatedAt = now
+	landing.Health = domain.Health{State: domain.HealthUnknown}
+	rec := &fakeNodeAccessLanding{landing: landing, health: domain.Health{State: domain.HealthUnknown}, rev: 1}
+	paths := []domain.NodeAccessPath{}
 	if build != nil {
-		candidates = build(chain)
+		paths = build(nodeAccessLandingView(rec))
 	}
-	if err := f.replaceChainCandidatesLocked(chain.ID, candidates, &now); err != nil {
-		delete(f.chains, chain.ID)
-		f.chainSeq--
-		return domain.Chain{}, err
+	normalized, err := normalizeFakeNodeAccessPaths(landing.LandingNodeKey, paths)
+	if err != nil {
+		return domain.NodeAccessLanding{}, err
 	}
-	return rec.chain, nil
+	f.nodeAccessLandings[landing.LandingNodeKey] = rec
+	refreshedAt := now
+	if _, err := f.replaceNodeAccessPathsLocked(landing.LandingNodeKey, normalized, &refreshedAt, now); err != nil {
+		delete(f.nodeAccessLandings, landing.LandingNodeKey)
+		delete(f.nodeAccessPaths, landing.LandingNodeKey)
+		delete(f.nodeAccessHealth, landing.LandingNodeKey)
+		return domain.NodeAccessLanding{}, err
+	}
+	return nodeAccessLandingView(rec), nil
 }
 
-func (f *fakeStore) CreateChain(_ context.Context, chain domain.Chain) (domain.Chain, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.chainSeq++
-	chain.ID = f.chainSeq
-	rec := &fakeChain{chain: chain, rev: 1}
-	f.chains[chain.ID] = rec
-	chain.Revision = f.revString("chn", rec.rev)
-	return chain, nil
-}
-
-func (f *fakeStore) UpdateChain(_ context.Context, id int64, expectRevision string, mutate func(*domain.Chain) error) (domain.Chain, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	rec, ok := f.chains[id]
-	if !ok {
-		return domain.Chain{}, domain.ErrNotFound
+func (f *fakeStore) ReplaceNodeAccessPaths(_ context.Context, landing domain.NodeKey, expectRevision string, paths []domain.NodeAccessPath, refreshedAt *time.Time) (bool, error) {
+	normalized, err := normalizeFakeNodeAccessPaths(landing, paths)
+	if err != nil {
+		return false, err
 	}
-	cur := f.revString("chn", rec.rev)
-	if expectRevision != cur {
-		return domain.Chain{}, &domain.PreconditionError{Revision: cur}
-	}
-	c := rec.chain
-	if err := mutate(&c); err != nil {
-		return domain.Chain{}, err
-	}
-	rec.chain = c
-	rec.rev++
-	c.Revision = f.revString("chn", rec.rev)
-	return c, nil
-}
-
-func (f *fakeStore) DeleteChain(_ context.Context, id int64, expectRevision string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	rec, ok := f.chains[id]
-	if !ok {
-		return domain.ErrNotFound
-	}
-	cur := f.revString("chn", rec.rev)
-	if expectRevision != "" && expectRevision != cur {
-		return &domain.PreconditionError{Revision: cur}
-	}
-	delete(f.chains, id)
-	return nil
-}
-
-func (f *fakeStore) SetChainHealth(_ context.Context, chainID int64, health domain.Health) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	rec, ok := f.chains[chainID]
-	if !ok {
-		return domain.ErrNotFound
-	}
-	rec.chain.Health = health
-	return nil
-}
-
-func (f *fakeStore) ReplaceNodeChainCandidates(_ context.Context, chainID int64, expectRevision string, candidates []domain.ChainCandidate, refreshedAt *time.Time) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
 	if refreshedAt != nil && refreshedAt.IsZero() {
-		return domain.ErrInvalid
+		return false, fmt.Errorf("%w: paths refresh time must not be zero", domain.ErrInvalid)
 	}
-	rec, ok := f.chains[chainID]
-	if !ok {
-		return domain.ErrNotFound
-	}
-	cur := f.revString("chn", rec.rev)
-	if expectRevision != cur {
-		return &domain.PreconditionError{Revision: cur}
-	}
-	return f.replaceChainCandidatesLocked(chainID, candidates, refreshedAt)
-}
-
-func (f *fakeStore) ReplaceChainCandidates(_ context.Context, chainID int64, candidates []domain.ChainCandidate, refreshedAt *time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if refreshedAt != nil && refreshedAt.IsZero() {
-		return domain.ErrInvalid
+	rec, ok := f.nodeAccessLandings[landing]
+	if !ok {
+		return false, domain.ErrNotFound
 	}
-	return f.replaceChainCandidatesLocked(chainID, candidates, refreshedAt)
+	cur := strconv.FormatInt(int64(rec.rev), 10)
+	if cur != expectRevision {
+		return false, &domain.PreconditionError{Revision: cur}
+	}
+	return f.replaceNodeAccessPathsLocked(landing, normalized, refreshedAt, time.Now().UTC())
 }
 
-func (f *fakeStore) replaceChainCandidatesLocked(chainID int64, candidates []domain.ChainCandidate, refreshedAt *time.Time) error {
-	rec, ok := f.chains[chainID]
+// replaceNodeAccessPathsLocked reconciles the active path set of one landing:
+// incoming paths are upserted with active=true, previously active tags absent
+// from paths are soft-disabled keeping their health rows, and revision is never
+// bumped. It returns whether the active tag set changed.
+func (f *fakeStore) replaceNodeAccessPathsLocked(landing domain.NodeKey, paths []domain.NodeAccessPath, refreshedAt *time.Time, now time.Time) (bool, error) {
+	rec, ok := f.nodeAccessLandings[landing]
 	if !ok {
-		return domain.ErrNotFound
+		return false, domain.ErrNotFound
 	}
-	oldIDs := map[string]int64{}
-	for _, old := range f.candidates[chainID] {
-		oldIDs[old.PathKey] = old.ID
-	}
-	next := make([]domain.ChainCandidate, len(candidates))
-	nextID := int64(1)
-	for _, c := range f.candidates[chainID] {
-		if c.ID >= nextID {
-			nextID = c.ID + 1
+	old := f.nodeAccessPaths[landing]
+	oldTags := make([]string, 0, len(old))
+	oldByTag := make(map[string]domain.NodeAccessPath, len(old))
+	for _, p := range old {
+		oldByTag[p.Tag] = p
+		if p.Active {
+			oldTags = append(oldTags, p.Tag)
 		}
 	}
-	for i, c := range candidates {
-		c.ChainID = chainID
-		c.Active = true
-		c.Hops = append([]domain.NodeKey(nil), c.Hops...)
-		if id, ok := oldIDs[c.PathKey]; ok {
-			c.ID = id
+	newTags := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		newTags[p.Tag] = true
+	}
+	changed := len(oldTags) != len(newTags)
+	if !changed {
+		for _, tag := range oldTags {
+			if !newTags[tag] {
+				changed = true
+				break
+			}
+		}
+	}
+
+	byTag := make(map[string]domain.NodeAccessPath, len(old)+len(paths))
+	for _, p := range old {
+		if newTags[p.Tag] {
+			continue
+		}
+		if p.Active {
+			p.Active = false
+			p.UpdatedAt = now
+		}
+		byTag[p.Tag] = p
+	}
+	for _, p := range paths {
+		p.Active = true
+		if prev, ok := oldByTag[p.Tag]; ok {
+			p.CreatedAt = prev.CreatedAt
 		} else {
-			c.ID = nextID
-			nextID++
+			p.CreatedAt = now
 		}
-		next[i] = c
+		p.UpdatedAt = now
+		p.Health = domain.NodeAccessPathHealth{}
+		byTag[p.Tag] = p
 	}
-	f.candidates[chainID] = next
+	next := make([]domain.NodeAccessPath, 0, len(byTag))
+	for _, p := range byTag {
+		next = append(next, p)
+	}
+	sort.Slice(next, func(i, j int) bool { return next[i].Tag < next[j].Tag })
+	f.nodeAccessPaths[landing] = next
 	if refreshedAt != nil {
 		v := *refreshedAt
-		rec.chain.CandidatesUpdatedAt = &v
+		rec.landing.PathsUpdatedAt = &v
+		rec.landing.UpdatedAt = now
 	}
-	return nil
+	return changed, nil
 }
 
-func (f *fakeStore) UpdateChainWithCandidates(_ context.Context, id int64, expectRevision string, mutate func(*domain.Chain) error, refreshedAt *time.Time, build func(domain.Chain, []domain.ChainCandidate) []domain.ChainCandidate) (domain.Chain, error) {
-	if refreshedAt != nil && refreshedAt.IsZero() {
-		return domain.Chain{}, domain.ErrInvalid
-	}
+func (f *fakeStore) DeleteNodeAccessLanding(_ context.Context, landing domain.NodeKey, expectRevision string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	rec, ok := f.chains[id]
-	if !ok {
-		return domain.Chain{}, domain.ErrNotFound
-	}
-	cur := f.revString("chn", rec.rev)
-	if expectRevision != cur {
-		return domain.Chain{}, &domain.PreconditionError{Revision: cur}
-	}
-	oldChain := rec.chain
-	oldRev := rec.rev
-	c := oldChain
-	if err := mutate(&c); err != nil {
-		return domain.Chain{}, err
-	}
-	oldCandidates := make([]domain.ChainCandidate, 0, len(f.candidates[id]))
-	for _, cand := range f.candidates[id] {
-		cand.Hops = append([]domain.NodeKey(nil), cand.Hops...)
-		oldCandidates = append(oldCandidates, cand)
-	}
-	rec.chain = c
-	rec.rev++
-	c.Revision = f.revString("chn", rec.rev)
-	rec.chain = c
-	candidates := []domain.ChainCandidate{}
-	if build != nil {
-		candidates = build(c, oldCandidates)
-	}
-	if err := f.replaceChainCandidatesLocked(id, candidates, refreshedAt); err != nil {
-		rec.chain = oldChain
-		rec.rev = oldRev
-		return domain.Chain{}, err
-	}
-	return rec.chain, nil
-}
-
-func (f *fakeStore) ListChainCandidates(_ context.Context, chainID int64) ([]domain.ChainCandidate, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if _, ok := f.chains[chainID]; !ok {
-		return nil, domain.ErrNotFound
-	}
-	health := f.candidateHealth[chainID]
-	out := make([]domain.ChainCandidate, 0, len(f.candidates[chainID]))
-	for _, c := range f.candidates[chainID] {
-		c.Hops = append([]domain.NodeKey(nil), c.Hops...)
-		c.Health = domain.ChainCandidateHealth{State: domain.HealthUnknown}
-		if h, ok := health[c.PathKey]; ok {
-			c.Health = h
-		}
-		out = append(out, c)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Slot != out[j].Slot {
-			return out[i].Slot < out[j].Slot
-		}
-		return out[i].ID < out[j].ID
-	})
-	return out, nil
-}
-
-func (f *fakeStore) GetChainCandidateHealth(_ context.Context, chainID int64) (domain.PathHealthIndex, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if _, ok := f.chains[chainID]; !ok {
-		return nil, domain.ErrNotFound
-	}
-	out := domain.PathHealthIndex{}
-	for k, v := range f.candidateHealth[chainID] {
-		out[k] = v
-	}
-	return out, nil
-}
-
-func (f *fakeStore) SetChainCandidateHealth(_ context.Context, chainID int64, pathKey string, health domain.ChainCandidateHealth) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if _, ok := f.chains[chainID]; !ok {
-		return domain.ErrNotFound
-	}
-	found := false
-	for _, c := range f.candidates[chainID] {
-		if c.PathKey == pathKey {
-			found = true
-			break
-		}
-	}
-	if !found {
-		return domain.ErrNotFound
-	}
-	if f.candidateHealth[chainID] == nil {
-		f.candidateHealth[chainID] = domain.PathHealthIndex{}
-	}
-	f.candidateHealth[chainID][pathKey] = health
-	return nil
-}
-
-func (f *fakeStore) SetChainCandidateHealthBatch(_ context.Context, chainID int64, landing domain.NodeKey, health map[string]domain.ChainCandidateHealth) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	rec, ok := f.chains[chainID]
+	rec, ok := f.nodeAccessLandings[landing]
 	if !ok {
 		return domain.ErrNotFound
 	}
-	if rec.chain.Mode != domain.ChainModeNode {
-		return domain.ErrConflict
+	cur := strconv.FormatInt(int64(rec.rev), 10)
+	if cur != expectRevision {
+		return &domain.PreconditionError{Revision: cur}
 	}
-	if rec.chain.LandingNodeKey != landing {
-		return domain.ErrConflict
+	delete(f.nodeAccessLandings, landing)
+	delete(f.nodeAccessPaths, landing)
+	delete(f.nodeAccessHealth, landing)
+	return nil
+}
+
+func (f *fakeStore) SetNodeAccessLandingHealth(_ context.Context, landing domain.NodeKey, health domain.Health) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec, ok := f.nodeAccessLandings[landing]
+	if !ok {
+		return domain.ErrNotFound
 	}
-	normalized := make(map[string]domain.ChainCandidateHealth, len(health))
-	for pathKey, h := range health {
-		if h.State == "" {
-			h.State = domain.HealthUnknown
+	if health.State == "" {
+		health.State = domain.HealthUnknown
+	}
+	rec.health = health
+	return nil
+}
+
+func (f *fakeStore) ListNodeAccessPaths(_ context.Context, landing domain.NodeKey) ([]domain.NodeAccessPath, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.nodeAccessLandings[landing]; !ok {
+		return nil, domain.ErrNotFound
+	}
+	health := f.nodeAccessHealth[landing]
+	out := make([]domain.NodeAccessPath, 0, len(f.nodeAccessPaths[landing]))
+	for _, p := range f.nodeAccessPaths[landing] {
+		if !p.Active {
+			continue
 		}
-		if !h.State.Valid() {
-			return domain.ErrInvalid
-		}
-		found := false
-		for _, c := range f.candidates[chainID] {
-			if c.PathKey != pathKey || !c.Active {
+		cp := p
+		cp.Hops = append([]domain.NodeKey(nil), p.Hops...)
+		cp.Health = nodeAccessPathHealthOrUnknown(health, p.Tag)
+		out = append(out, cp)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Tag < out[j].Tag })
+	return out, nil
+}
+
+func (f *fakeStore) ListAllNodeAccessPaths(context.Context) (map[domain.NodeKey][]domain.NodeAccessPath, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[domain.NodeKey][]domain.NodeAccessPath)
+	for landing := range f.nodeAccessPaths {
+		health := f.nodeAccessHealth[landing]
+		paths := make([]domain.NodeAccessPath, 0)
+		for _, p := range f.nodeAccessPaths[landing] {
+			if !p.Active {
 				continue
 			}
-			if err := domain.ValidateNodeChainCandidate(chainID, landing, c.Hops); err != nil {
-				return err
-			}
-			if domain.NodeChainPathKey(chainID, landing, c.Hops) != pathKey {
-				return domain.ErrInvalid
-			}
-			found = true
-			break
+			cp := p
+			cp.Hops = append([]domain.NodeKey(nil), p.Hops...)
+			cp.Health = nodeAccessPathHealthOrUnknown(health, p.Tag)
+			paths = append(paths, cp)
 		}
-		if !found {
-			return domain.ErrNotFound
+		if len(paths) == 0 {
+			continue
 		}
-		normalized[pathKey] = h
+		sort.Slice(paths, func(i, j int) bool { return paths[i].Tag < paths[j].Tag })
+		out[landing] = paths
 	}
-	if f.candidateHealth[chainID] == nil {
-		f.candidateHealth[chainID] = domain.PathHealthIndex{}
+	return out, nil
+}
+
+func (f *fakeStore) GetNodeAccessPathHealth(_ context.Context, landing domain.NodeKey) (domain.PathHealthIndex, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.nodeAccessLandings[landing]; !ok {
+		return nil, domain.ErrNotFound
 	}
-	for pathKey, h := range normalized {
-		f.candidateHealth[chainID][pathKey] = h
+	health := f.nodeAccessHealth[landing]
+	out := domain.PathHealthIndex{}
+	for _, p := range f.nodeAccessPaths[landing] {
+		if !p.Active {
+			continue
+		}
+		if h, ok := health[p.Tag]; ok {
+			out[p.Tag] = h
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeStore) SetNodeAccessPathHealth(_ context.Context, landing domain.NodeKey, tag string, health domain.NodeAccessPathHealth) error {
+	if strings.TrimSpace(tag) == "" {
+		return fmt.Errorf("%w: path tag is required", domain.ErrInvalid)
+	}
+	normalized, err := normalizeFakeNodeAccessPathHealth(health)
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.nodeAccessLandings[landing]; !ok {
+		return domain.ErrNotFound
+	}
+	if err := f.checkActiveNodeAccessPathLocked(landing, tag); err != nil {
+		return err
+	}
+	f.putNodeAccessPathHealthLocked(landing, tag, normalized)
+	return nil
+}
+
+func (f *fakeStore) SetNodeAccessPathHealthBatch(_ context.Context, landing domain.NodeKey, health map[string]domain.NodeAccessPathHealth) error {
+	if strings.TrimSpace(string(landing)) == "" {
+		return fmt.Errorf("%w: landing_node_key is required", domain.ErrInvalid)
+	}
+	normalized := make(map[string]domain.NodeAccessPathHealth, len(health))
+	for tag, h := range health {
+		if strings.TrimSpace(tag) == "" {
+			return fmt.Errorf("%w: path tag is required", domain.ErrInvalid)
+		}
+		nh, err := normalizeFakeNodeAccessPathHealth(h)
+		if err != nil {
+			return err
+		}
+		normalized[tag] = nh
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.nodeAccessLandings[landing]; !ok {
+		return domain.ErrNotFound
+	}
+	tags := make([]string, 0, len(normalized))
+	for tag := range normalized {
+		tags = append(tags, tag)
+	}
+	sort.Strings(tags)
+	for _, tag := range tags {
+		if err := f.checkActiveNodeAccessPathLocked(landing, tag); err != nil {
+			return err
+		}
+	}
+	for tag, h := range normalized {
+		f.putNodeAccessPathHealthLocked(landing, tag, h)
 	}
 	return nil
 }

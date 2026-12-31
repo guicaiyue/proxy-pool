@@ -12,9 +12,9 @@ import (
 )
 
 // nodeAccessHealth builds one measured candidate health record.
-func nodeAccessHealth(ewma float64, checked time.Time) domain.ChainCandidateHealth {
+func nodeAccessHealth(ewma float64, checked time.Time) domain.NodeAccessPathHealth {
 	lat := int64(ewma)
-	return domain.ChainCandidateHealth{
+	return domain.NodeAccessPathHealth{
 		State:        domain.HealthHealthy,
 		LatencyMS:    &lat,
 		EWMAms:       ewma,
@@ -27,40 +27,36 @@ func nodeAccessHealth(ewma float64, checked time.Time) domain.ChainCandidateHeal
 	}
 }
 
-func nodeAccessCandidateKeys(cands []domain.ChainCandidate, landing domain.NodeKey) (direct string, transit []string) {
+func nodeAccessCandidateKeys(cands []domain.NodeAccessPath, landing domain.NodeKey) (direct string, transit []string) {
 	for _, c := range cands {
 		if len(c.Hops) == 1 && c.Hops[0] == landing {
-			direct = c.PathKey
+			direct = c.Tag
 			continue
 		}
 		if len(c.Hops) > 1 {
-			transit = append(transit, c.PathKey)
+			transit = append(transit, c.Tag)
 		}
 	}
 	return direct, transit
 }
 
-// nodeAccessSeedManagedChain creates one managed chain for landing with the
-// product candidate shape and returns the stored chain and its candidates.
-func nodeAccessSeedManagedChain(t *testing.T, store *memStore, landing domain.NodeKey, now time.Time) (domain.Chain, []domain.ChainCandidate) {
+// nodeAccessSeedManagedChain creates one managed landing row for landing with
+// the product path shape and returns the stored row and its paths.
+func nodeAccessSeedManagedChain(t *testing.T, store *memStore, landing domain.NodeKey, now time.Time) (domain.NodeAccessLanding, []domain.NodeAccessPath) {
 	t.Helper()
 	ctx := context.Background()
-	chain, err := store.CreateChain(ctx, nodeAccessManagedChain(landing))
+	relays := rankNodeChainRelays(store.configs, store.health)
+	row, err := store.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: landing}, now, func(l domain.NodeAccessLanding) []domain.NodeAccessPath {
+		return nodeAccessPathsFromRelays(l.LandingNodeKey, relays)
+	})
 	if err != nil {
-		t.Fatalf("CreateChain managed %s: %v", landing, err)
+		t.Fatalf("CreateNodeAccessLandingWithPaths %s: %v", landing, err)
 	}
-	if _, err := replaceNodeChainCandidates(ctx, store, chain, now); err != nil {
-		t.Fatalf("replace managed candidates %s: %v", landing, err)
-	}
-	chain, err = store.GetChain(ctx, chain.ID)
+	cands, err := store.ListNodeAccessPaths(ctx, landing)
 	if err != nil {
-		t.Fatalf("GetChain managed %s: %v", landing, err)
+		t.Fatalf("ListNodeAccessPaths %s: %v", landing, err)
 	}
-	cands, err := store.ListChainCandidates(ctx, chain.ID)
-	if err != nil {
-		t.Fatalf("ListChainCandidates managed %s: %v", landing, err)
-	}
-	return chain, cands
+	return row, cands
 }
 
 // TestNodeAccessReconcileCreatesSharedChainsAndPrunes covers the all-eligible
@@ -113,39 +109,33 @@ func TestNodeAccessReconcileCreatesSharedChainsAndPrunes(t *testing.T) {
 		t.Fatalf("created order = %v, want the two pinned landings first", res.Created)
 	}
 
-	all, err := store.ListChains(ctx)
+	all, err := store.ListNodeAccessLandings(ctx)
 	if err != nil {
-		t.Fatalf("ListChains: %v", err)
+		t.Fatalf("ListNodeAccessLandings: %v", err)
 	}
 	if len(all) != 4 {
-		t.Fatalf("managed chains = %d, want 4 (two accounts on nk_l share one)", len(all))
+		t.Fatalf("managed landings = %d, want 4 (two accounts on nk_l share one)", len(all))
 	}
-	for _, c := range all {
-		if !c.Managed || c.Mode != domain.ChainModeNode || !c.Enabled {
-			t.Fatalf("managed chain shape = %+v", c)
+	if got := nodeAccessOutboundCost(); got != 4 {
+		t.Fatalf("managed landing outbound cost = %d, want 4", got)
+	}
+	for _, l := range all {
+		if l.LandingNodeKey == "" {
+			t.Fatalf("managed landing shape = %+v", l)
 		}
-		if ChainDisplayName(c) != "node-access:"+string(c.LandingNodeKey) {
-			t.Fatalf("managed chain display name = %q", ChainDisplayName(c))
+		if l.PathsUpdatedAt == nil {
+			t.Fatalf("managed landing missing paths_updated_at: %+v", l)
 		}
-		if c.Name != nodeAccessInternalName(c.LandingNodeKey) {
-			t.Fatalf("managed chain internal name = %q", c.Name)
-		}
-		if c.MinHops != 1 || c.MaxHops != 2 || c.CandidateLimit != 4 {
-			t.Fatalf("managed chain bounds = %d/%d/%d, want 1/2/4", c.MinHops, c.MaxHops, c.CandidateLimit)
-		}
-		if c.CandidatesUpdatedAt == nil {
-			t.Fatalf("managed chain missing candidates_updated_at: %+v", c)
-		}
-		cands, err := store.ListChainCandidates(ctx, c.ID)
+		cands, err := store.ListNodeAccessPaths(ctx, l.LandingNodeKey)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if len(cands) != 4 {
-			t.Fatalf("managed chain %d candidates = %d, want 4", c.ID, len(cands))
+			t.Fatalf("managed landing %s paths = %d, want 4", l.LandingNodeKey, len(cands))
 		}
 		for _, cand := range cands {
-			if len(cand.Hops) == 0 || cand.Hops[len(cand.Hops)-1] != c.LandingNodeKey {
-				t.Fatalf("candidate hops = %v do not end at landing %s", cand.Hops, c.LandingNodeKey)
+			if len(cand.Hops) == 0 || cand.Hops[len(cand.Hops)-1] != l.LandingNodeKey {
+				t.Fatalf("path hops = %v do not end at landing %s", cand.Hops, l.LandingNodeKey)
 			}
 		}
 	}
@@ -279,13 +269,13 @@ func TestNodeAccessReconcileRuntimeDemandPriorityAndCap(t *testing.T) {
 	for _, k := range res.Capped {
 		capped[k] = true
 	}
-	all, err := store.ListChains(ctx)
+	all, err := store.ListNodeAccessLandings(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, c := range all {
-		if capped[c.LandingNodeKey] {
-			t.Fatalf("capped landing %s has a managed chain", c.LandingNodeKey)
+	for _, l := range all {
+		if capped[l.LandingNodeKey] {
+			t.Fatalf("capped landing %s has a managed landing row", l.LandingNodeKey)
 		}
 	}
 }
@@ -302,24 +292,27 @@ func TestNodeAccessViewStatesAndGain(t *testing.T) {
 	store.health["nk_a"] = domain.Health{State: domain.HealthHealthy}
 	store.health["nk_b"] = domain.Health{State: domain.HealthHealthy}
 	store.health["nk_c"] = domain.Health{State: domain.HealthHealthy}
-	store.settings.AutoChainToleranceMS = 50
+	store.settings.NodeAccessToleranceMS = 50
 	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Failover: &domain.EntryFailover{}}}
 	store.accounts[1] = []domain.Account{
 		{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}},
 	}
-	chain, cands := nodeAccessSeedManagedChain(t, store, "nk_l", now)
-	directKey, transits := nodeAccessCandidateKeys(cands, "nk_l")
-	if directKey == "" || len(transits) == 0 {
-		t.Fatalf("candidate shape missing direct/transit: direct=%q transit=%v", directKey, transits)
+	_, cands := nodeAccessSeedManagedChain(t, store, "nk_l", now)
+	directTag, transits := nodeAccessCandidateKeys(cands, "nk_l")
+	if directTag == "" || len(transits) == 0 {
+		t.Fatalf("candidate shape missing direct/transit: direct=%q transit=%v", directTag, transits)
 	}
-	transitKey := transits[0]
+	transitTag := transits[0]
+	if directTag != "n:nk_l" {
+		t.Fatalf("direct content tag = %q, want literal n:nk_l", directTag)
+	}
 
 	a, _ := newNodeProbeApp(t, store, newNodeFakeProber(), &fakeEngine{})
 
 	// 1) Optimized: direct 280ms, transit 40ms → transit selected, gain 240ms.
-	store.candidateHealth[chain.ID] = domain.PathHealthIndex{
-		directKey:  nodeAccessHealth(280, now),
-		transitKey: nodeAccessHealth(40, now),
+	store.pathHealth["nk_l"] = domain.PathHealthIndex{
+		directTag:  nodeAccessHealth(280, now),
+		transitTag: nodeAccessHealth(40, now),
 	}
 	view, err := a.NodeAccess.View(ctx, "nk_l")
 	if err != nil {
@@ -328,13 +321,13 @@ func TestNodeAccessViewStatesAndGain(t *testing.T) {
 	if view.State != NodeAccessStateOptimized || view.ReasonCode != NodeAccessReasonTransitFaster {
 		t.Fatalf("optimized state/reason = %s/%s", view.State, view.ReasonCode)
 	}
-	if !view.Managed || view.ChainID == nil || *view.ChainID != chain.ID || !view.Demand {
+	if !view.Managed || !view.Demand {
 		t.Fatalf("optimized view metadata = %+v", view)
 	}
-	if view.Current == nil || view.Current.PathKey != transitKey || !view.Current.Selected || view.Current.Direct {
+	if view.Current == nil || view.Current.Tag != transitTag || !view.Current.Selected || view.Current.Direct {
 		t.Fatalf("optimized current = %+v, want selected transit", view.Current)
 	}
-	if view.Direct == nil || view.Direct.PathKey != directKey || !view.Direct.Direct {
+	if view.Direct == nil || view.Direct.Tag != directTag || !view.Direct.Direct {
 		t.Fatalf("optimized direct = %+v, want direct baseline", view.Direct)
 	}
 	if view.GainMS == nil || *view.GainMS != 240 {
@@ -350,8 +343,8 @@ func TestNodeAccessViewStatesAndGain(t *testing.T) {
 	for _, c := range view.Candidates {
 		if c.Selected {
 			selectedCount++
-			if c.PathKey != transitKey {
-				t.Fatalf("selected candidate = %s, want %s", c.PathKey, transitKey)
+			if c.Tag != transitTag {
+				t.Fatalf("selected candidate tag = %s, want %s", c.Tag, transitTag)
 			}
 		}
 	}
@@ -360,9 +353,9 @@ func TestNodeAccessViewStatesAndGain(t *testing.T) {
 	}
 
 	// 2) Direct faster: direct 40ms, transit 100ms → current direct, no gain.
-	store.candidateHealth[chain.ID] = domain.PathHealthIndex{
-		directKey:  nodeAccessHealth(40, now),
-		transitKey: nodeAccessHealth(100, now),
+	store.pathHealth["nk_l"] = domain.PathHealthIndex{
+		directTag:  nodeAccessHealth(40, now),
+		transitTag: nodeAccessHealth(100, now),
 	}
 	view, err = a.NodeAccess.View(ctx, "nk_l")
 	if err != nil {
@@ -371,7 +364,7 @@ func TestNodeAccessViewStatesAndGain(t *testing.T) {
 	if view.State != NodeAccessStateDirect || view.ReasonCode != NodeAccessReasonDirectFaster {
 		t.Fatalf("direct-faster state/reason = %s/%s", view.State, view.ReasonCode)
 	}
-	if view.Current == nil || view.Current.PathKey != directKey {
+	if view.Current == nil || view.Current.Tag != directTag {
 		t.Fatalf("direct-faster current = %+v", view.Current)
 	}
 	if view.GainMS != nil || view.GainPercent != nil {
@@ -385,17 +378,17 @@ func TestNodeAccessViewStatesAndGain(t *testing.T) {
 	// Use a current selection from the runtime source so the dwell state is
 	// visible to the view: current direct, transit much faster but still within
 	// the dwell window.
-	rtEngine := &nodeAccessViewEngine{fakeEngine: &fakeEngine{}, chainID: chain.ID, currentPathKey: directKey, ready: map[string]bool{directKey: true, transitKey: true}}
+	rtEngine := &nodeAccessViewEngine{fakeEngine: &fakeEngine{}, landing: "nk_l", currentTag: directTag, ready: map[string]bool{directTag: true, transitTag: true}}
 	a2, _ := newNodeProbeApp(t, store, newNodeFakeProber(), rtEngine)
-	store.candidateHealth[chain.ID] = domain.PathHealthIndex{
-		directKey:  nodeAccessHealth(280, now),
-		transitKey: nodeAccessHealth(40, now),
+	store.pathHealth["nk_l"] = domain.PathHealthIndex{
+		directTag:  nodeAccessHealth(280, now),
+		transitTag: nodeAccessHealth(40, now),
 	}
 	view, err = a2.NodeAccess.View(ctx, "nk_l")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view.Current == nil || view.Current.PathKey != directKey {
+	if view.Current == nil || view.Current.Tag != directTag {
 		t.Fatalf("runtime-current view current = %+v, want runtime direct", view.Current)
 	}
 	if view.State != NodeAccessStateDirect || view.ReasonCode != NodeAccessReasonWithinToleranceOrDwell {
@@ -407,12 +400,12 @@ func TestNodeAccessViewStatesAndGain(t *testing.T) {
 
 	// 4) Direct failed (degraded failure sample) while transit is current:
 	// reason is direct_unavailable, not direct_unmeasured; gain stays null.
-	failed := domain.ChainCandidateHealth{
+	failed := domain.NodeAccessPathHealth{
 		State: domain.HealthDegraded, FailureCount: 1, ConsecutiveFailures: 1, SampleCount: 1, CheckedAt: &now,
 	}
-	store.candidateHealth[chain.ID] = domain.PathHealthIndex{
-		directKey:  failed,
-		transitKey: nodeAccessHealth(40, now),
+	store.pathHealth["nk_l"] = domain.PathHealthIndex{
+		directTag:  failed,
+		transitTag: nodeAccessHealth(40, now),
 	}
 	view, err = a.NodeAccess.View(ctx, "nk_l")
 	if err != nil {
@@ -420,7 +413,7 @@ func TestNodeAccessViewStatesAndGain(t *testing.T) {
 	}
 	// Runtime source reports no current selection so the pure selector picks
 	// the measured transit path even though the direct node health is usable.
-	rtEngine.currentPathKey = ""
+	rtEngine.currentTag = ""
 	if view.State != NodeAccessStateOptimized || view.ReasonCode != NodeAccessReasonDirectUnavailable {
 		t.Fatalf("direct-failed state/reason = %s/%s, want optimized/direct_unavailable", view.State, view.ReasonCode)
 	}
@@ -430,9 +423,9 @@ func TestNodeAccessViewStatesAndGain(t *testing.T) {
 
 	// 5) Node down and all candidate paths failed: unavailable.
 	store.health["nk_l"] = domain.Health{State: domain.HealthDown}
-	store.candidateHealth[chain.ID] = domain.PathHealthIndex{
-		directKey:  failed,
-		transitKey: {State: domain.HealthDown, FailureCount: 3, ConsecutiveFailures: 3, SampleCount: 3, CheckedAt: &now},
+	store.pathHealth["nk_l"] = domain.PathHealthIndex{
+		directTag:  failed,
+		transitTag: {State: domain.HealthDown, FailureCount: 3, ConsecutiveFailures: 3, SampleCount: 3, CheckedAt: &now},
 	}
 	view, err = a.NodeAccess.View(ctx, "nk_l")
 	if err != nil {
@@ -448,8 +441,8 @@ func TestNodeAccessViewStatesAndGain(t *testing.T) {
 	// 6) Pending engine: candidates exist but no candidate outbound tag is ready
 	// in the active generation while the engine reports a pending rebuild.
 	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
-	store.candidateHealth[chain.ID] = domain.PathHealthIndex{}
-	pending := &nodeAccessViewEngine{fakeEngine: &fakeEngine{}, chainID: chain.ID, pending: true, ready: map[string]bool{}}
+	store.pathHealth["nk_l"] = domain.PathHealthIndex{}
+	pending := &nodeAccessViewEngine{fakeEngine: &fakeEngine{}, landing: "nk_l", pending: true, ready: map[string]bool{}}
 	a3, _ := newNodeProbeApp(t, store, newNodeFakeProber(), pending)
 	view, err = a3.NodeAccess.View(ctx, "nk_l")
 	if err != nil {
@@ -520,24 +513,24 @@ func TestNodeAccessViewStatesAndGain(t *testing.T) {
 }
 
 // nodeAccessViewEngine is a fake engine that also reports live node-access
-// runtime state for one managed chain.
+// runtime state for one landing.
 type nodeAccessViewEngine struct {
 	*fakeEngine
-	chainID        int64
-	currentPathKey string
-	pending        bool
-	ready          map[string]bool
+	landing    domain.NodeKey
+	currentTag string
+	pending    bool
+	ready      map[string]bool
 }
 
-func (e *nodeAccessViewEngine) NodeAccessRuntimeView(chainID int64) NodeAccessRuntimeView {
-	if chainID != e.chainID {
+func (e *nodeAccessViewEngine) NodeAccessRuntimeView(landing domain.NodeKey) NodeAccessRuntimeView {
+	if landing != e.landing {
 		return NodeAccessRuntimeView{CandidateReady: map[string]bool{}}
 	}
 	ready := make(map[string]bool, len(e.ready))
 	for k, v := range e.ready {
 		ready[k] = v
 	}
-	return NodeAccessRuntimeView{CurrentPathKey: e.currentPathKey, CandidateReady: ready, Pending: e.pending}
+	return NodeAccessRuntimeView{CurrentTag: e.currentTag, CandidateReady: ready, Pending: e.pending}
 }
 
 // TestNodeAccessManagedProbeRecoversDownLanding covers the probe semantics:
@@ -556,10 +549,10 @@ func TestNodeAccessManagedProbeRecoversDownLanding(t *testing.T) {
 	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Failover: &domain.EntryFailover{}}}
 	store.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}}}
 	clock := &fixedClock{now: time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)}
-	chain, cands := nodeAccessSeedManagedChain(t, store, "nk_l", clock.now)
+	_, cands := nodeAccessSeedManagedChain(t, store, "nk_l", clock.now)
 	prober := newNodeFakeProber()
 	for _, c := range cands {
-		tag := domain.ChainCandidateTerminalTag(chain.ID, c.Slot, len(c.Hops))
+		tag := domain.PathTerminalTag(c.Hops)
 		if len(c.Hops) == 1 {
 			prober.outcomes[tag] = ProbeOutcome{OK: false, Error: "timeout", At: clock.now}
 			continue
@@ -582,7 +575,7 @@ func TestNodeAccessManagedProbeRecoversDownLanding(t *testing.T) {
 	if prober.callCount() != 2 {
 		t.Fatalf("T2 job probed %d candidates, want 2 (budget)", prober.callCount())
 	}
-	idx, err := store.GetChainCandidateHealth(ctx, chain.ID)
+	idx, err := store.GetNodeAccessPathHealth(ctx, "nk_l")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -599,7 +592,7 @@ func TestNodeAccessManagedProbeRecoversDownLanding(t *testing.T) {
 	if successes == 0 {
 		t.Fatalf("no transit candidate got a healthy sample: %+v", idx)
 	}
-	stored, err := store.GetChain(ctx, chain.ID)
+	stored, err := store.GetNodeAccessLanding(ctx, "nk_l")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -628,10 +621,10 @@ func TestNodeAccessManagedProbeInfraSkipDoesNotAdvanceDue(t *testing.T) {
 	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Failover: &domain.EntryFailover{}}}
 	store.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}}}
 	clock := &fixedClock{now: time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)}
-	chain, cands := nodeAccessSeedManagedChain(t, store, "nk_l", clock.now)
+	_, cands := nodeAccessSeedManagedChain(t, store, "nk_l", clock.now)
 	prober := newNodeFakeProber()
 	for _, c := range cands {
-		prober.outcomes[domain.ChainCandidateTerminalTag(chain.ID, c.Slot, len(c.Hops))] = ProbeOutcome{
+		prober.outcomes[domain.PathTerminalTag(c.Hops)] = ProbeOutcome{
 			OK: false, Error: "runtime: target unavailable: target_unavailable: outbound not available", At: clock.now,
 		}
 	}
@@ -644,10 +637,10 @@ func TestNodeAccessManagedProbeInfraSkipDoesNotAdvanceDue(t *testing.T) {
 	if firstCalls != 2 {
 		t.Fatalf("first round probes = %d, want 2", firstCalls)
 	}
-	if idx, _ := store.GetChainCandidateHealth(ctx, chain.ID); len(idx) != 0 {
+	if idx, _ := store.GetNodeAccessPathHealth(ctx, "nk_l"); len(idx) != 0 {
 		t.Fatalf("infra skips wrote candidate health: %+v", idx)
 	}
-	stored, _ := store.GetChain(ctx, chain.ID)
+	stored, _ := store.GetNodeAccessLanding(ctx, "nk_l")
 	if stored.Health.CheckedAt != nil {
 		t.Fatalf("infra-only round stamped chain health: %+v", stored.Health)
 	}
@@ -660,13 +653,13 @@ func TestNodeAccessManagedProbeInfraSkipDoesNotAdvanceDue(t *testing.T) {
 	}
 	// Now the tags exist: one successful round writes health and advances due.
 	for _, c := range cands {
-		prober.outcomes[domain.ChainCandidateTerminalTag(chain.ID, c.Slot, len(c.Hops))] = ProbeOutcome{OK: true, LatencyMS: 80, At: clock.now}
+		prober.outcomes[domain.PathTerminalTag(c.Hops)] = ProbeOutcome{OK: true, LatencyMS: 80, At: clock.now}
 	}
 	if err := a.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierNormal); err != nil {
 		t.Fatal(err)
 	}
 	afterSuccess := prober.callCount()
-	stored, _ = store.GetChain(ctx, chain.ID)
+	stored, _ = store.GetNodeAccessLanding(ctx, "nk_l")
 	if stored.Health.CheckedAt == nil {
 		t.Fatalf("successful round did not stamp chain health: %+v", stored.Health)
 	}
@@ -697,7 +690,7 @@ func TestNodeAccessReconcileRestartGraceAndLRU(t *testing.T) {
 	}
 	// 64 managed chains from a previous process, no candidates, no demand.
 	for i := 0; i < testNodeAccessMaxLandings; i++ {
-		if _, err := store.CreateChain(ctx, nodeAccessManagedChain(domain.NodeKey(fmt.Sprintf("nk_%03d", i)))); err != nil {
+		if _, err := store.CreateNodeAccessLanding(ctx, domain.NodeAccessLanding{LandingNodeKey: domain.NodeKey(fmt.Sprintf("nk_%03d", i))}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -759,7 +752,7 @@ func TestNodeAccessReconcileRestartGraceAndLRU(t *testing.T) {
 	if view.ReasonCode != NodeAccessReasonBackoff || view.WaitingReason != NodeAccessWaitBackoff {
 		t.Fatalf("reclaimed view = %+v, want backoff/backoff", view)
 	}
-	if view.ChainID != nil || view.Managed {
+	if view.Managed {
 		t.Fatalf("reclaimed landing still has a chain: %+v", view)
 	}
 	// After the backoff expires, rotation advances again: the older
@@ -862,9 +855,9 @@ func TestNodeAccessReconcilePublishFailureRetries(t *testing.T) {
 	if !res.Refreshed || len(res.Created) != 0 || res.Managed != 4 {
 		t.Fatalf("retry reconcile = %+v, want publish-only retry", res)
 	}
-	all, err := base.ListChains(ctx)
+	all, err := base.ListNodeAccessLandings(ctx)
 	if err != nil || len(all) != 4 {
-		t.Fatalf("managed chains after retry = %d err=%v, want 4", len(all), err)
+		t.Fatalf("managed landings after retry = %d err=%v, want 4", len(all), err)
 	}
 }
 

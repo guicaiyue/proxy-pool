@@ -31,8 +31,10 @@
 ### 快照与状态
 
 - `GET /api/v1/snapshot`：`{revision, generated_at, engine, nodes[NodeBase],
-  entries, chains, zones, counts}`，不含健康/画像；`chains` 只含系统维护的
-  managed node 访问链（只读视图，没有创建/修改/删除接口）；`ETag: W/"catalog-<rev>"`。
+  entries, node_access_landings, zones, counts}`，节点项不含健康/画像（`node_access_landings` 项自带落地聚合 `health`）；`node_access_landings`
+  是轻量落地视图（每项仅 `landing_node_key`、`hops`、`paths_updated_at`、`revision`、`health`），
+  `counts.node_access_landings` 同步返回落地数量（`/status`、`/diagnostics` 的 `counts` 同此键）；
+  `ETag: W/"catalog-<rev>"`。
 - `GET /api/v1/node-status`：`{revision, items:[{node_key, health, profile}]}`，
   独立 ETag；画像未知为 null。
 - `GET /api/v1/status`、`GET /api/v1/engine`、`GET /api/v1/diagnostics`：
@@ -63,26 +65,28 @@
   `NodeAccessView`。字段：`node_key`、`state`（`optimized|direct|unmeasured|unavailable|disabled`）、
   `reason_code`（`transit_faster|direct_faster|direct_unmeasured|transit_unmeasured|
   within_tolerance_or_dwell|direct_unavailable|landing_unavailable|no_usable_path|
-  pending_engine|not_demanded|no_candidates|cap_exceeded|budget_exhausted|disabled`）、
-  `detail`（人类可读中文说明）、`demand`（任意端口上启用账号指定且未禁用的节点，或最近使用过的落地）、`managed`、`chain_id`（可空）、`chain_enabled`、
-  `candidates_updated_at`（可空）、`current`（`NodeAccessPath`，服务端按实际选路状态给出
-  当前新连接使用的路径）、`direct`（直连候选 `[L]` 的测量）、`gain_ms`/`gain_percent`
+  pending_engine|not_demanded|no_candidates|cap_exceeded|budget_exhausted|disabled|
+  direct_within_limit|queued|backoff|no_source`；`not_demanded` 为保留枚举、符合探索条件的节点不再发出）、
+  `detail`（人类可读中文说明）、`demand`（任意端口上启用账号指定且未禁用的节点，或最近使用过的落地）、`managed`（该落地是否存在 `node_access_landings` 自动路径配置行，不是恒真标记）、
+  `paths_updated_at`（可空，最近一次路径集合成功刷新时间）、`current`（`NodeAccessPath`，服务端按实际选路状态给出
+  当前新连接使用的路径）、`direct`（直连路径 `[L]` 的测量）、`gain_ms`/`gain_percent`
   （直连基线延迟 - 当前路径延迟；仅直连与当前**两侧都满足近期成功样本**——`state=healthy`、
-  `success_count>0`、正延迟、非 stale、`checked_at` 在调度层有效期 `NodeChainCandidateSampleTTL` 内（T1 180s、T2 900s、managed T3 按 T2 900s）、同目标同口径——
+  `success_count>0`、正延迟、非 stale、`checked_at` 在调度层有效期 `NodeAccessCandidateSampleTTL` 内（T1 180s、T2 900s、落地 T3 按 T2 900s）、同目标同口径——
   时计算，否则双 `null`；失败/degraded、显式 stale、过期样本会让 `reason_code` 退为
   `direct_unavailable`/`direct_unmeasured` 且 `detail` 说明不可比/过期原因）、`candidates[]`
-  （`NodeAccessCandidate`：`path_key/hops/prefix/slot/active/selected/health`，`health`
-  复用 `ChainCandidateHealth`；过期样本按有效期展示 `stale=true`）、`measured_at`（当前
-  路径最近测量时间）。`NodeAccessPath` 字段：`path_key/hops/prefix/direct/selected/latency_ms/
+  （`NodeAccessCandidate`：`tag/hops/prefix/active/selected/health`，`tag` 为内容路径 tag
+  （直连 `n:<landing>`、中转 `p:<relay>/<landing>`），`health` 复用 `NodeAccessPathHealth`；
+  过期样本按有效期展示 `stale=true`）、`measured_at`（当前
+  路径最近测量时间）。`NodeAccessPath` 字段：`tag/hops/prefix/direct/selected/latency_ms/
   ewma_ms/p95_ms/state/sample_count/success_count/failure_count/stale/checked_at/source`。
   `current` 来自 runtime 下一次连接预测（`NodeAccessRuntimeView` 与真实路由共用同一只读选择函数；读取不写选择状态、不发事件、不登记需求），
   无状态时回退同一纯选择函数；前端不自行重算最佳路径，也不用所有候选最小值冒充当前
   路径延迟；未探测、不可用、未切换原因必须区分，不显示 0 或“最快”。节点不存在返回
-  404；节点存在但尚未被需求时仍返回 200（`state`/`reason_code` 说明，如 `not_demanded`）；
+  404；节点存在但尚未建立自动路径行时仍返回 200（`state`/`reason_code`/`waiting_reason` 说明，如 `queued`/`no_source`/`cap_exceeded`）；
   进程未装配节点访问能力返回 503 `target_unavailable`。
 - AI 入口可达性（按需、只读，不写健康/画像/质量/路径健康，不参与选路与周期 sweep）：
-  检测经该节点**当前有效路径**（有 managed node 链时用其选中的终端 tag，否则用 `n:`
-  直连 tag，经 runtime `DialNodeAccess` 或等价接口）。
+  检测经该节点**当前有效路径**（该落地有可用自动路径时用其选中内容 tag，否则用 `n:`
+  直连 tag，经 runtime `DialNodeAccess`）。
   - `GET /nodes/{key}/reachability` → 200 `{node_key, checked_at, status, items[],
     stale, stale_reason}`。`status` 为 `pass|warn|fail|challenge|unknown`：内置目标
     全部 pass 才汇总 pass，否则取最差（`challenge > fail > warn > unknown`，缺项按
@@ -149,7 +153,7 @@
   `exit_ip`/`exit_country`、质量层级、逐服务证据（`services`）与 `source_missing`；候选行按
   有效路径延迟升序，未测节点排后。开启 `failover` 时 `failover_preview` 给出逐账号预计结果与
   `switch/keep/degraded/waiting_data/unavailable` 计数，预览不消费名额、不落盘。
-  `items` 的健康门禁与实际选路共用同一个 `reachable` 覆盖：端口在落地 managed node 链
+  `items` 的健康门禁与实际选路共用同一个 `reachable` 覆盖：落地有自动路径配置且其候选路径
   有独立有效端到端样本时，落地直连 `down` 仍可入选；延迟、质量层级、IP 版本等其它过滤轴
   照常生效，不替换落地；候选视图因此与实际拨号一致。
   视图与质量字段（均为必填）：`view_source`（`runtime|store`，优先用运行时已发布的节点路由、
@@ -180,16 +184,17 @@
 
 ### 分区、设置、操作
 
-- 链路没有管理 API：`/chains*` 已删除。`GET /snapshot` 的 `chains` 仍返回系统维护的
-  managed node 访问链（`mode=node`、`managed=true`、`landing_node_key`、`filter={}`、
-  `min_hops=1`、`max_hops=2`、`candidate_limit=4`），只读且不可创建/修改/删除；
-  节点访问详情用 `GET /nodes/{key}/access`，链路切换事件为 `chain.node_switched`
-  （payload 含 `landing_node_key`）。node 链候选探测语义周期为落地节点 tier 的
-  60s/300s/900s（managed 链在落地 T3 时按 T2 中频调度、新建首轮不受槽位/到期限制），
-  调度 job tick 为 T1/T2 10s、T3 900s；每轮每链最多探测 2 个候选，失败候选按 cooldown 退避。
+- 链路没有管理 API：`/chains*` 已删除。`GET /snapshot` 的 `node_access_landings` 返回系统维护的
+  自动访问落地轻量列表（无 `id`/`name`/`mode`/`enabled`/`managed`/`candidates` 字段），不可创建/修改/删除；
+  节点访问详情用 `GET /nodes/{key}/access`，路径切换事件为 `node.access_path_switched`
+  （payload 含 `landing_node_key`、`old_tag`/`new_tag`、`old_hops`/`new_hops`、`old_prefix`/`new_prefix`、
+  `old_state`/`new_state`、`reason`、`tolerance_ms`，不含 `chain_id`/`managed`/`*_path_key`/`slot`；历史库里的旧 `chain.node_switched` 行不改写；`node.access_measured` 的 data 仅含
+  `node_key` 与 `measured_at`）。落地路径探测语义周期为落地节点调度 tier 的
+  60s/300s/900s（落地 T3 按 T2 中频调度、新建首轮（无落地聚合 `CheckedAt`）不受槽位/到期限制），
+  调度 job tick 为 T1/T2 10s、T3 900s（job 名 `node_chain_tier1/2/3` 保留）；每轮每落地最多探测 2 条路径（分层轮跳过样本够新的直连路径），失败路径按 cooldown 退避。
 - `GET /zones`、`PATCH /zones/{country}`（`{zone}`）、`POST /zones/sync`（202）。
 - `GET/PATCH /settings`：白名单键 + `If-Match` revision；响应不含任何密钥
-  （pepper 永不下发）。`auto_chain_tolerance_ms`（默认 50，范围 0..5000）控制 managed node 访问路径切换滞回：当前候选仍可用且新最优分数没有超过容差时保持当前候选。`auto_chain_probe_interval_s`（默认 0，范围 0..86400）是 node 链候选慢刷新周期的基础间隔（慢刷新为 `max(10 × 间隔, 600s)`，0 复用 `probe_interval_s`）；键名为兼容保留，路径样本有效期按落地 tier 的调度周期推导（T1 180s、T2 900s、managed T3 按 T2 900s）。
+  （pepper 永不下发）。`node_access_tolerance_ms`（默认 50，范围 0..5000）控制节点自动路径切换滞回：当前候选仍可用且新最优分数没有超过容差时保持当前候选。`node_access_probe_interval_s`（默认 0，范围 0..86400，0 回退 `probe_interval_s`）只控制慢候选刷新间隔 `max(10 × d, 600s)` 与 legacy 全局样本 TTL（3 × d），**不是 T1/T2/T3 分层调度周期**；分层样本有效期按落地 tier 推导（`NodeAccessCandidateSampleTTL`）。PATCH 只接受 `node_access_*` 新键，旧 `auto_chain_*` 键返回 400 未知键错误（仅数据库 JSON 读取层双读兼容旧键）。
   - 探测地址：`probe_latency_urls`（心跳）与 `probe_ip_urls`（出口画像）各为 1–8 个有序
     http(s) 地址（去空白、按原顺序去重，必须含主机名）。**列表权威**，
     `probe_latency_url` / `probe_ip_url` 是各自列表首项的镜像；GET 总是返回非空列表与首项
@@ -197,12 +202,12 @@
     与列表一起提交返回 400 `validation_failed`（`errors[].path` 为该组列表键）；只改其它
     设置时保留原列表。`probe_timeout_ms`（默认 8000，范围 500..60000）是心跳与画像**各自**
     的总预算，不是单目标超时。
-- `Node` 增加只读可选字段 `quality_tier`（1/2/3）、`quality_score`、`quality_reason`、`quality_updated_at`、`next_probe_at`；事件包含 `chain.node_switched`（managed 路径切换）与 `node.tier_changed`。
+- `Node` 增加只读可选字段 `quality_tier`（1/2/3）、`quality_score`、`quality_reason`、`quality_updated_at`、`next_probe_at`；事件包含 `node.access_path_switched`（落地路径切换）与 `node.tier_changed`。
 - `GET /operations/{id}`、`GET /operations?state=&kind=`。
 
 ### 连接（进程内）
 
-- `GET /connections`：`items` 按「进行中优先、时间倒序」返回，附 `active` 计数；每项含 `host/port`、`protocol`（socks5/http）、`listen_addr/client_addr`、`username`、`entry_id`、`route`（`node_key/chain_id/path_key/tag/country`，2026-12-25 另含可选 `managed`：是否走了 managed node 链路径；`hops`：完整节点路径，直连回退为 `[L]`）、`bytes_up/down`（客户端→目标 / 目标→客户端）、`state`（active/closed）、`started_at/closed_at`、`error`。连接记录反映建立时的路径；`GET /nodes/{key}/access` 的 `current` 反映当前选择，两者语义不同。全部在内存里，重启清空；关闭记录最多留最近 200 条，不走 SSE。
+- `GET /connections`：`items` 按「进行中优先、时间倒序」返回，附 `active` 计数；每项含 `host/port`、`protocol`（socks5/http）、`listen_addr/client_addr`、`username`、`entry_id`、`route`（必填 `node_key/tag/country`，其中 `tag` 为实际拨号的内容 tag（`n:<L>`/`p:<R>/<L>`）；`managed` 仅在走了自动路径（为 true）时返回；`hops` 非空时返回：完整节点路径，直连回退为 `[L]`）、`bytes_up/down`（客户端→目标 / 目标→客户端）、`state`（active/closed）、`started_at/closed_at`、`error`。连接记录反映建立时的路径；`GET /nodes/{key}/access` 的 `current` 反映当前选择，两者语义不同。全部在内存里，重启清空；关闭记录最多留最近 200 条，不走 SSE。
 - `POST /connections/{id}/close`：关闭一条活动连接（同时关闭客户端侧，让 relay 退出）；未知 id 返回 404，已关闭返回 409。
 
 ### 事件与流
@@ -215,7 +220,7 @@
   - 事件：`engine.rebuilt`、`engine.build_failed`、`source.run_finished`、
     `source.suspect`、`node.catalog_changed`、`node.health_changed`、
     `node.profile_updated`、`node.reachability_checked`、`node.tier_changed`、`entry.listener_changed`、
-    `chain.node_switched`、`operation.updated`、
+    `node.access_path_switched`、`operation.updated`、
     `probe.sweep_finished`、`settings.changed`、`stream.gap`、`log`。
   - `log` 无 id 不重放；持久事件的 `data` 是完整 `Event` JSON
     `{seq,type,at,data}`，`stream.gap` 的 `data` 是 `{latest_seq,window}`。

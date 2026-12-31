@@ -230,25 +230,12 @@ export function entriesFixture(): Schemas['Entry'][] {
   ];
 }
 
-export const CHAIN_IDS = {
-  managed: 4,
-} as const;
-
-export function chainsFixture(): Schemas['Chain'][] {
+export function nodeAccessLandingsFixture(): Schemas['NodeAccessLanding'][] {
   return [
     {
-      id: CHAIN_IDS.managed,
-      name: 'node-access:nk_healthy',
-      enabled: true,
-      hops: [],
-      mode: 'node',
       landing_node_key: NODE_KEYS.healthy,
-      managed: true,
-      filter: { countries: [], protocols: [], source_ids: [], tags: [] },
-      min_hops: 1,
-      max_hops: 2,
-      candidate_limit: 4,
-      candidates_updated_at: FIXTURE_TIME,
+      hops: [NODE_KEYS.unknown, NODE_KEYS.healthy],
+      paths_updated_at: FIXTURE_TIME,
       revision: 'c4',
       health: healthyHealth(40),
     },
@@ -437,8 +424,8 @@ export function settingsFixture(): Schemas['Settings'] {
       'http://ip-api.com/batch?fields=status,message,query,countryCode,city,lat,lon,timezone,isp,org,as,asname,proxy,hosting,mobile',
     probe_geo_fallback_url: 'https://ipwho.is/{ip}',
     probe_geo_ttl_s: 21600,
-    auto_chain_tolerance_ms: 50,
-    auto_chain_probe_interval_s: 0,
+    node_access_tolerance_ms: 50,
+    node_access_probe_interval_s: 0,
     log_level: 'info',
   };
 }
@@ -486,8 +473,8 @@ export function operationFixture(overrides: Partial<Schemas['Operation']> = {}):
 }
 
 export function nodeAccessHealthFixture(
-  overrides: Partial<Schemas['ChainCandidateHealth']> = {},
-): Schemas['ChainCandidateHealth'] {
+  overrides: Partial<Schemas['NodeAccessPathHealth']> = {},
+): Schemas['NodeAccessPathHealth'] {
   return {
     state: 'healthy',
     latency_ms: 40,
@@ -509,7 +496,7 @@ export function nodeAccessHealthFixture(
   };
 }
 
-export function unmeasuredNodeAccessHealth(): Schemas['ChainCandidateHealth'] {
+export function unmeasuredNodeAccessHealth(): Schemas['NodeAccessPathHealth'] {
   return nodeAccessHealthFixture({
     state: 'unknown',
     latency_ms: null,
@@ -529,7 +516,7 @@ export function nodeAccessPathFixture(
   overrides: Partial<Schemas['NodeAccessPath']> = {},
 ): Schemas['NodeAccessPath'] {
   return {
-    path_key: 'node-4-1',
+    tag: `p:${NODE_KEYS.unknown}/${NODE_KEYS.healthy}`,
     hops: [NODE_KEYS.unknown, NODE_KEYS.healthy],
     prefix: [NODE_KEYS.unknown],
     direct: false,
@@ -552,10 +539,9 @@ export function nodeAccessCandidateFixture(
   overrides: Partial<Schemas['NodeAccessCandidate']> = {},
 ): Schemas['NodeAccessCandidate'] {
   return {
-    path_key: 'node-4-1',
+    tag: `p:${NODE_KEYS.unknown}/${NODE_KEYS.healthy}`,
     hops: [NODE_KEYS.unknown, NODE_KEYS.healthy],
     prefix: [NODE_KEYS.unknown],
-    slot: 1,
     active: true,
     selected: false,
     health: nodeAccessHealthFixture(),
@@ -573,9 +559,7 @@ export function nodeAccessFixture(
     detail: '该节点尚未被普通端口或指定端口使用，保持直连',
     demand: false,
     managed: false,
-    chain_id: null,
-    chain_enabled: false,
-    candidates_updated_at: null,
+    paths_updated_at: null,
     current: null,
     direct: null,
     gain_ms: null,
@@ -602,7 +586,7 @@ export function nodeAccessFixture(
  */
 export function nodeAccessFixtures(): Record<string, Schemas['NodeAccessView']> {
   const healthyDirectPath = nodeAccessPathFixture({
-    path_key: 'node-4-0',
+    tag: `n:${NODE_KEYS.healthy}`,
     hops: [NODE_KEYS.healthy],
     prefix: [],
     direct: true,
@@ -614,7 +598,7 @@ export function nodeAccessFixtures(): Record<string, Schemas['NodeAccessView']> 
     success_count: 4,
   });
   const healthyTransitPath = nodeAccessPathFixture({
-    path_key: 'node-4-1',
+    tag: `p:${NODE_KEYS.unknown}/${NODE_KEYS.healthy}`,
     hops: [NODE_KEYS.unknown, NODE_KEYS.healthy],
     prefix: [NODE_KEYS.unknown],
     direct: false,
@@ -626,7 +610,7 @@ export function nodeAccessFixtures(): Record<string, Schemas['NodeAccessView']> 
     success_count: 5,
   });
   const unknownDirectPath = nodeAccessPathFixture({
-    path_key: 'node-5-0',
+    tag: `n:${NODE_KEYS.unknown}`,
     hops: [NODE_KEYS.unknown],
     prefix: [],
     direct: true,
@@ -638,7 +622,7 @@ export function nodeAccessFixtures(): Record<string, Schemas['NodeAccessView']> 
     success_count: 3,
   });
   const t3DirectPath = nodeAccessPathFixture({
-    path_key: 'node-6-0',
+    tag: `n:${NODE_KEYS.t3}`,
     hops: [NODE_KEYS.t3],
     prefix: [],
     direct: true,
@@ -660,9 +644,7 @@ export function nodeAccessFixtures(): Record<string, Schemas['NodeAccessView']> 
       detail: '中转快于直连，当前经 nk_unknown 中转',
       demand: true,
       managed: true,
-      chain_id: CHAIN_IDS.managed,
-      chain_enabled: true,
-      candidates_updated_at: FIXTURE_TIME,
+      paths_updated_at: FIXTURE_TIME,
       current: healthyTransitPath,
       direct: healthyDirectPath,
       gain_ms: 240,
@@ -670,10 +652,9 @@ export function nodeAccessFixtures(): Record<string, Schemas['NodeAccessView']> 
       measured_at: FIXTURE_TIME,
       candidates: [
         nodeAccessCandidateFixture({
-          path_key: 'node-4-0',
+          tag: `n:${NODE_KEYS.healthy}`,
           hops: [NODE_KEYS.healthy],
           prefix: [],
-          slot: 0,
           health: nodeAccessHealthFixture({
             latency_ms: 280,
             ewma_ms: 280,
@@ -683,8 +664,7 @@ export function nodeAccessFixtures(): Record<string, Schemas['NodeAccessView']> 
           }),
         }),
         nodeAccessCandidateFixture({
-          path_key: 'node-4-1',
-          slot: 1,
+          tag: `p:${NODE_KEYS.unknown}/${NODE_KEYS.healthy}`,
           selected: true,
           health: nodeAccessHealthFixture({
             latency_ms: 40,
@@ -693,10 +673,9 @@ export function nodeAccessFixtures(): Record<string, Schemas['NodeAccessView']> 
           }),
         }),
         nodeAccessCandidateFixture({
-          path_key: 'node-4-2',
+          tag: `p:${NODE_KEYS.t3}/${NODE_KEYS.healthy}`,
           hops: [NODE_KEYS.t3, NODE_KEYS.healthy],
           prefix: [NODE_KEYS.t3],
-          slot: 2,
           health: unmeasuredNodeAccessHealth(),
         }),
       ],
@@ -708,9 +687,7 @@ export function nodeAccessFixtures(): Record<string, Schemas['NodeAccessView']> 
       detail: '中转路径尚未测量，暂用直连',
       demand: true,
       managed: true,
-      chain_id: 5,
-      chain_enabled: true,
-      candidates_updated_at: FIXTURE_TIME,
+      paths_updated_at: FIXTURE_TIME,
       current: unknownDirectPath,
       direct: unknownDirectPath,
       gain_ms: null,
@@ -718,10 +695,9 @@ export function nodeAccessFixtures(): Record<string, Schemas['NodeAccessView']> 
       measured_at: FIXTURE_TIME,
       candidates: [
         nodeAccessCandidateFixture({
-          path_key: 'node-5-0',
+          tag: `n:${NODE_KEYS.unknown}`,
           hops: [NODE_KEYS.unknown],
           prefix: [],
-          slot: 0,
           selected: true,
           health: nodeAccessHealthFixture({
             latency_ms: 180,
@@ -732,10 +708,9 @@ export function nodeAccessFixtures(): Record<string, Schemas['NodeAccessView']> 
           }),
         }),
         nodeAccessCandidateFixture({
-          path_key: 'node-5-1',
+          tag: `p:${NODE_KEYS.healthy}/${NODE_KEYS.unknown}`,
           hops: [NODE_KEYS.healthy, NODE_KEYS.unknown],
           prefix: [NODE_KEYS.healthy],
-          slot: 1,
           health: unmeasuredNodeAccessHealth(),
         }),
       ],
@@ -747,9 +722,7 @@ export function nodeAccessFixtures(): Record<string, Schemas['NodeAccessView']> 
       detail: '落地节点直连不可用且无可用中转路径',
       demand: true,
       managed: true,
-      chain_id: 6,
-      chain_enabled: true,
-      candidates_updated_at: FIXTURE_TIME,
+      paths_updated_at: FIXTURE_TIME,
       current: null,
       direct: t3DirectPath,
       gain_ms: null,
@@ -757,10 +730,9 @@ export function nodeAccessFixtures(): Record<string, Schemas['NodeAccessView']> 
       measured_at: null,
       candidates: [
         nodeAccessCandidateFixture({
-          path_key: 'node-6-0',
+          tag: `n:${NODE_KEYS.t3}`,
           hops: [NODE_KEYS.t3],
           prefix: [],
-          slot: 0,
           health: nodeAccessHealthFixture({
             state: 'down',
             latency_ms: null,
@@ -775,10 +747,9 @@ export function nodeAccessFixtures(): Record<string, Schemas['NodeAccessView']> 
           }),
         }),
         nodeAccessCandidateFixture({
-          path_key: 'node-6-1',
+          tag: `p:${NODE_KEYS.healthy}/${NODE_KEYS.t3}`,
           hops: [NODE_KEYS.healthy, NODE_KEYS.t3],
           prefix: [NODE_KEYS.healthy],
-          slot: 1,
           health: unmeasuredNodeAccessHealth(),
         }),
       ],
@@ -790,9 +761,7 @@ export function nodeAccessFixtures(): Record<string, Schemas['NodeAccessView']> 
       detail: '节点已禁用，不参与自动路径优化',
       demand: false,
       managed: false,
-      chain_id: null,
-      chain_enabled: false,
-      candidates_updated_at: null,
+      paths_updated_at: null,
       current: null,
       direct: null,
       gain_ms: null,

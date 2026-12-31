@@ -3,20 +3,19 @@ package store
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
-
-	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
 // TestMigration0009RemovesManualChainsKeepsManagedData builds a database at
 // schema version 8 with the Go-added chain columns already present (the state
 // immediately before migration 0009), seeds one manual chain and one managed
 // chain with candidates, candidate health and target health, then opens it and
-// checks that only the manual chain's data is removed.
+// checks that only the manual chain's data is removed. The legacy managed rows
+// stay intact and are copied once into the node-access tables by migration
+// 0010's Go pass.
 func TestMigration0009RemovesManualChainsKeepsManagedData(t *testing.T) {
 	ctx := context.Background()
 	dir := filepath.Join(t.TempDir(), "data")
@@ -109,18 +108,31 @@ func TestMigration0009RemovesManualChainsKeepsManagedData(t *testing.T) {
 	if err := st.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 9`).Scan(&migrations); err != nil || migrations != 1 {
 		t.Fatalf("schema_migrations 9 = %d, %v; want 1", migrations, err)
 	}
-	if _, err := st.GetChain(ctx, manualChainID); !errors.Is(err, domain.ErrNotFound) {
-		t.Fatalf("manual chain still present: %v", err)
+	var manualChains int
+	if err := st.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM chains WHERE id = ?`, manualChainID).Scan(&manualChains); err != nil || manualChains != 0 {
+		t.Fatalf("manual chain rows = %d, %v; want 0", manualChains, err)
 	}
-	managed, err := st.GetChain(ctx, managedChainID)
-	if err != nil || !managed.Managed || managed.LandingNodeKey != "nk_l" {
-		t.Fatalf("managed chain = %+v, %v", managed, err)
+	var managedFlag int
+	var managedLanding string
+	if err := st.writeDB.QueryRowContext(ctx, `SELECT managed, landing_node_key FROM chains WHERE id = ?`, managedChainID).Scan(&managedFlag, &managedLanding); err != nil || managedFlag != 1 || managedLanding != "nk_l" {
+		t.Fatalf("managed chain row = managed %d landing %q, %v; want 1/nk_l", managedFlag, managedLanding, err)
 	}
-	if cands, err := st.ListChainCandidates(ctx, managedChainID); err != nil || len(cands) != 1 {
-		t.Fatalf("managed candidates = %+v, %v", cands, err)
+	var managedCands, managedHealth int
+	if err := st.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM chain_candidates WHERE chain_id = ?`, managedChainID).Scan(&managedCands); err != nil || managedCands != 1 {
+		t.Fatalf("managed candidate rows = %d, %v; want 1", managedCands, err)
 	}
-	if idx, err := st.GetChainCandidateHealth(ctx, managedChainID); err != nil || len(idx) != 1 {
-		t.Fatalf("managed candidate health = %+v, %v", idx, err)
+	if err := st.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM chain_candidate_health WHERE chain_id = ?`, managedChainID).Scan(&managedHealth); err != nil || managedHealth != 1 {
+		t.Fatalf("managed candidate health rows = %d, %v; want 1", managedHealth, err)
+	}
+	// Migration 0010 copies the surviving node chain into the node-access
+	// tables once; legacy rows are only read, never modified or deleted.
+	var version10 int
+	if err := st.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 10`).Scan(&version10); err != nil || version10 != 1 {
+		t.Fatalf("schema_migrations 10 = %d, %v; want 1", version10, err)
+	}
+	var migratedLandings int
+	if err := st.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM node_access_landings WHERE landing_node_key = 'nk_l'`).Scan(&migratedLandings); err != nil || migratedLandings != 1 {
+		t.Fatalf("migrated landings = %d, %v; want 1", migratedLandings, err)
 	}
 	var manualCands, manualHealth, manualTarget, managedTarget, nodeTarget int
 	if err := st.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM chain_candidates WHERE chain_id = ?`, manualChainID).Scan(&manualCands); err != nil {
@@ -154,10 +166,14 @@ func TestMigration0009RemovesManualChainsKeepsManagedData(t *testing.T) {
 		t.Fatalf("reopen: %v", err)
 	}
 	defer func() { _ = reopened.Close() }()
-	if _, err := reopened.GetChain(ctx, managedChainID); err != nil {
-		t.Fatalf("managed chain after reopen: %v", err)
+	var reopenedChains, reopenedCands, reopenedLandings int
+	if err := reopened.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM chains WHERE id = ?`, managedChainID).Scan(&reopenedChains); err != nil || reopenedChains != 1 {
+		t.Fatalf("managed chain rows after reopen = %d, %v; want 1", reopenedChains, err)
 	}
-	if cands, err := reopened.ListChainCandidates(ctx, managedChainID); err != nil || len(cands) != 1 {
-		t.Fatalf("managed candidates after reopen = %+v, %v", cands, err)
+	if err := reopened.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM chain_candidates WHERE chain_id = ?`, managedChainID).Scan(&reopenedCands); err != nil || reopenedCands != 1 {
+		t.Fatalf("managed candidate rows after reopen = %d, %v; want 1", reopenedCands, err)
+	}
+	if err := reopened.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM node_access_landings WHERE landing_node_key = 'nk_l'`).Scan(&reopenedLandings); err != nil || reopenedLandings != 1 {
+		t.Fatalf("migrated landings after reopen = %d, %v; want 1", reopenedLandings, err)
 	}
 }

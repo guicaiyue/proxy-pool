@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"testing"
@@ -9,27 +10,27 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
-// TestNodeAccessEndpointAndManagedChainAPI covers the HTTP surface of the
+// TestNodeAccessEndpointAndManagedLandingAPI covers the HTTP surface of the
 // automatic node-access feature: the read-only access view, default hiding of
-// managed chains, and the guards that keep managed chains system-maintained.
-func TestNodeAccessEndpointAndManagedChainAPI(t *testing.T) {
+// managed landings, and the guards that keep managed paths system-maintained.
+func TestNodeAccessEndpointAndManagedLandingAPI(t *testing.T) {
 	env := newNodeChainEnv(t)
 	seedHealthyNode(env.store, "nk_l", "US")
 	seedHealthyNode(env.store, "nk_a", "JP")
 	now := env.clock.Now()
 
 	env.store.mu.Lock()
-	env.store.chains[1] = &fakeChain{chain: domain.Chain{
-		ID: 1, Name: "node-access:nk_l", Enabled: true, Mode: domain.ChainModeNode,
-		LandingNodeKey: "nk_l", MinHops: 1, MaxHops: 2, CandidateLimit: 4, Managed: true,
-	}, rev: 1}
-	env.store.candidates[1] = []domain.ChainCandidate{
-		{ID: 1, ChainID: 1, Slot: 0, Hops: []domain.NodeKey{"nk_l"}, PathKey: "nk_l", Active: true},
-		{ID: 2, ChainID: 1, Slot: 1, Hops: []domain.NodeKey{"nk_a", "nk_l"}, PathKey: "nk_a>nk_l", Active: true},
+	env.store.nodeAccessLandings["nk_l"] = &fakeNodeAccessLanding{
+		landing: domain.NodeAccessLanding{LandingNodeKey: "nk_l", PathsUpdatedAt: &now},
+		rev:     1,
 	}
-	env.store.candidateHealth[1] = domain.PathHealthIndex{
-		"nk_l":      measuredHealth(280, now),
-		"nk_a>nk_l": measuredHealth(40, now),
+	env.store.nodeAccessPaths["nk_l"] = []domain.NodeAccessPath{
+		{LandingNodeKey: "nk_l", Hops: []domain.NodeKey{"nk_l"}, Tag: "n:nk_l", Active: true},
+		{LandingNodeKey: "nk_l", RelayNodeKey: "nk_a", Hops: []domain.NodeKey{"nk_a", "nk_l"}, Tag: "p:nk_a/nk_l", Active: true},
+	}
+	env.store.nodeAccessHealth["nk_l"] = domain.PathHealthIndex{
+		"n:nk_l":      measuredHealth(280, now),
+		"p:nk_a/nk_l": measuredHealth(40, now),
 	}
 	env.store.mu.Unlock()
 
@@ -42,11 +43,23 @@ func TestNodeAccessEndpointAndManagedChainAPI(t *testing.T) {
 	if view["node_key"] != "nk_l" || view["state"] != "optimized" || view["reason_code"] != "transit_faster" {
 		t.Fatalf("access state = %v/%v/%v", view["node_key"], view["state"], view["reason_code"])
 	}
-	if view["managed"] != true || view["demand"] != false || mustNumber(t, view["chain_id"], "chain_id") != 1 {
-		t.Fatalf("access managed/demand/chain_id = %v/%v/%v", view["managed"], view["demand"], view["chain_id"])
+	if view["managed"] != true || view["demand"] != false {
+		t.Fatalf("access managed/demand = %v/%v", view["managed"], view["demand"])
+	}
+	if _, has := view["chain_id"]; has {
+		t.Fatalf("access view must not expose chain_id: %v", view)
+	}
+	if _, has := view["chain_enabled"]; has {
+		t.Fatalf("access view must not expose chain_enabled: %v", view)
+	}
+	if _, has := view["candidates_updated_at"]; has {
+		t.Fatalf("access view must not expose candidates_updated_at: %v", view)
+	}
+	if view["paths_updated_at"] == nil || view["paths_updated_at"] == "" {
+		t.Fatalf("access view paths_updated_at missing: %v", view)
 	}
 	current := mustMap(t, view["current"], "current")
-	if current["path_key"] != "nk_a>nk_l" || current["direct"] != false || current["selected"] != true {
+	if current["tag"] != "p:nk_a/nk_l" || current["direct"] != false || current["selected"] != true {
 		t.Fatalf("access current = %v", current)
 	}
 	if hops := nodeAccessStrings(t, current["hops"], "current.hops"); !sameStrings(hops, []string{"nk_a", "nk_l"}) {
@@ -56,7 +69,7 @@ func TestNodeAccessEndpointAndManagedChainAPI(t *testing.T) {
 		t.Fatalf("access current prefix = %v", prefix)
 	}
 	direct := mustMap(t, view["direct"], "direct")
-	if direct["path_key"] != "nk_l" || direct["direct"] != true {
+	if direct["tag"] != "n:nk_l" || direct["direct"] != true {
 		t.Fatalf("access direct = %v", direct)
 	}
 	gain := mustNumber(t, view["gain_ms"], "gain_ms")
@@ -85,15 +98,71 @@ func TestNodeAccessEndpointAndManagedChainAPI(t *testing.T) {
 	selected := 0
 	for _, raw := range candidates {
 		c := mustMap(t, raw, "candidate")
+		for _, forbidden := range []string{"slot", "path_key"} {
+			if _, has := c[forbidden]; has {
+				t.Fatalf("access candidate must not expose %s: %v", forbidden, c)
+			}
+		}
+		if c["tag"] == "n:nk_l" {
+			if mustMap(t, c["health"], "candidate.health")["state"] != "healthy" {
+				t.Fatalf("candidate health = %v", c["health"])
+			}
+		}
 		if c["selected"] == true {
 			selected++
-			if c["path_key"] != "nk_a>nk_l" {
-				t.Fatalf("selected candidate = %v", c["path_key"])
+			if c["tag"] != "p:nk_a/nk_l" {
+				t.Fatalf("selected candidate = %v", c["tag"])
 			}
 		}
 	}
 	if selected != 1 {
 		t.Fatalf("selected candidates = %d, want 1", selected)
+	}
+
+	// Snapshot must expose lightweight NodeAccessLanding rows, not Chain rows.
+	resp, body = env.do(http.MethodGet, "/api/v1/snapshot", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET snapshot = %d %s", resp.StatusCode, body)
+	}
+	snap := decodeMap(t, body)
+	if _, has := snap["chains"]; has {
+		t.Fatalf("snapshot must not expose chains key: %v", snap)
+	}
+	counts := mustMap(t, snap["counts"], "snapshot.counts")
+	if _, has := counts["chains"]; has {
+		t.Fatalf("snapshot counts must not expose chains: %v", counts)
+	}
+	if mustNumber(t, counts["node_access_landings"], "counts.node_access_landings") != 1 {
+		t.Fatalf("snapshot node_access_landings count = %v, want 1", counts)
+	}
+	landings, _ := snap["node_access_landings"].([]any)
+	if len(landings) != 1 {
+		t.Fatalf("snapshot node_access_landings = %v", snap["node_access_landings"])
+	}
+	landingObj := mustMap(t, landings[0], "landing")
+	wantLandingKeys := map[string]bool{"landing_node_key": true, "hops": true, "revision": true, "health": true, "paths_updated_at": true}
+	if len(landingObj) != len(wantLandingKeys) {
+		t.Fatalf("landing field set = %v, want 5 fields", landingObj)
+	}
+	for k := range landingObj {
+		if !wantLandingKeys[k] {
+			t.Fatalf("unexpected landing key %q in %v", k, landingObj)
+		}
+	}
+	if landingObj["landing_node_key"] != "nk_l" || landingObj["paths_updated_at"] == nil {
+		t.Fatalf("landing row = %v", landingObj)
+	}
+	landingJSON, err := json.Marshal(nodeAccessLandingToGen(domain.NodeAccessLanding{
+		LandingNodeKey: "nk_l", PathsUpdatedAt: &now,
+	}))
+	if err != nil {
+		t.Fatalf("marshal landing: %v", err)
+	}
+	mappedLanding := decodeMap(t, landingJSON)
+	for k := range mappedLanding {
+		if !wantLandingKeys[k] {
+			t.Fatalf("nodeAccessLandingToGen emitted %q: %v", k, mappedLanding)
+		}
 	}
 
 	// Unknown node → 404; the endpoint never creates any state.
@@ -102,10 +171,11 @@ func TestNodeAccessEndpointAndManagedChainAPI(t *testing.T) {
 		t.Fatalf("GET unknown node access = %d %s, want 404", resp.StatusCode, body)
 	}
 	env.store.mu.Lock()
-	_, createdByView := env.store.chains[99]
+	_, createdByView := env.store.nodeAccessLandings["nk_missing"]
+	landingCount := len(env.store.nodeAccessLandings)
 	env.store.mu.Unlock()
-	if createdByView {
-		t.Fatal("access view created a chain")
+	if createdByView || landingCount != 1 {
+		t.Fatalf("access view created a landing: missing=%v count=%d, want 1 seeded landing", createdByView, landingCount)
 	}
 
 	// --- chain management API is gone --------------------------------------
@@ -165,17 +235,17 @@ func TestNodeAccessMeasureEndpoint(t *testing.T) {
 	seedHealthyNode(env.store, "nk_a", "JP")
 	now := env.clock.Now()
 	env.store.mu.Lock()
-	env.store.chains[1] = &fakeChain{chain: domain.Chain{
-		ID: 1, Name: "node-access:nk_l", Enabled: true, Mode: domain.ChainModeNode,
-		LandingNodeKey: "nk_l", MinHops: 1, MaxHops: 2, CandidateLimit: 4, Managed: true,
-	}, rev: 1}
-	env.store.candidates[1] = []domain.ChainCandidate{
-		{ID: 1, ChainID: 1, Slot: 0, Hops: []domain.NodeKey{"nk_l"}, PathKey: "nk_l", Active: true},
-		{ID: 2, ChainID: 1, Slot: 1, Hops: []domain.NodeKey{"nk_a", "nk_l"}, PathKey: "nk_a>nk_l", Active: true},
+	env.store.nodeAccessLandings["nk_l"] = &fakeNodeAccessLanding{
+		landing: domain.NodeAccessLanding{LandingNodeKey: "nk_l", PathsUpdatedAt: &now},
+		rev:     1,
 	}
-	env.store.candidateHealth[1] = domain.PathHealthIndex{
-		"nk_l":      measuredHealth(280, now),
-		"nk_a>nk_l": measuredHealth(40, now),
+	env.store.nodeAccessPaths["nk_l"] = []domain.NodeAccessPath{
+		{LandingNodeKey: "nk_l", Hops: []domain.NodeKey{"nk_l"}, Tag: "n:nk_l", Active: true},
+		{LandingNodeKey: "nk_l", RelayNodeKey: "nk_a", Hops: []domain.NodeKey{"nk_a", "nk_l"}, Tag: "p:nk_a/nk_l", Active: true},
+	}
+	env.store.nodeAccessHealth["nk_l"] = domain.PathHealthIndex{
+		"n:nk_l":      measuredHealth(280, now),
+		"p:nk_a/nk_l": measuredHealth(40, now),
 	}
 	env.store.mu.Unlock()
 
@@ -209,8 +279,11 @@ func TestNodeAccessMeasureEndpoint(t *testing.T) {
 	if view["node_key"] != "nk_l" || view["managed"] != true || view["state"] != "optimized" {
 		t.Fatalf("measure view = %v, want managed optimized nk_l", view)
 	}
-	if chainID := mustNumber(t, view["chain_id"], "view.chain_id"); chainID != 1 {
-		t.Fatalf("measure view chain_id = %v, want 1", chainID)
+	if _, has := view["chain_id"]; has {
+		t.Fatalf("measure view must not expose chain_id: %v", view)
+	}
+	if view["paths_updated_at"] == nil {
+		t.Fatalf("measure view missing paths_updated_at: %v", view)
 	}
 
 	// nk_a has no managed chain and no source: the operation still succeeds and
@@ -233,9 +306,9 @@ func TestNodeAccessMeasureEndpoint(t *testing.T) {
 	}
 }
 
-func measuredHealth(ms float64, at time.Time) domain.ChainCandidateHealth {
+func measuredHealth(ms float64, at time.Time) domain.NodeAccessPathHealth {
 	lat := int64(ms)
-	return domain.ChainCandidateHealth{
+	return domain.NodeAccessPathHealth{
 		State: domain.HealthHealthy, LatencyMS: &lat, EWMAms: ms, P95ms: ms,
 		SampleCount: 5, SuccessCount: 5, CheckedAt: &at, UpdatedAt: at, Source: "active",
 	}

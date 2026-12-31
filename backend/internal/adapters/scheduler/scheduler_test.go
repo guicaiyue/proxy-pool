@@ -679,7 +679,7 @@ func TestNodeChainTierProbeSuccessDoesNotPublishBusLog(t *testing.T) {
 	if logs := bus.snapshot(); len(logs) != 0 {
 		t.Fatalf("successful tier probe published %d bus logs: %+v", len(logs), logs)
 	}
-	if !strings.Contains(debugBuf.String(), "node-chain tier probe finished") {
+	if !strings.Contains(debugBuf.String(), "node-access tier probe finished") {
 		t.Fatalf("debug logger missing tier success line: %s", debugBuf.String())
 	}
 
@@ -693,7 +693,7 @@ func TestNodeChainTierProbeSuccessDoesNotPublishBusLog(t *testing.T) {
 	if len(logs) != 1 {
 		t.Fatalf("failed tier probe bus logs = %d, want 1", len(logs))
 	}
-	if logs[0].Level != "warn" || logs[0].Message != "node-chain tier probe failed" {
+	if logs[0].Level != "warn" || logs[0].Message != "node-access tier probe failed" {
 		t.Fatalf("failed tier probe log = %+v", logs[0])
 	}
 	if logs[0].Attrs["error"] != "probe chain failed" {

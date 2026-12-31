@@ -147,7 +147,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Catalog snapshot (nodes, entries, chains, zones; no health/profile) */
+        /** Catalog snapshot (nodes, entries, node_access_landings, zones; no health/profile) */
         get: operations["getSnapshot"];
         put?: never;
         post?: never;
@@ -1411,36 +1411,16 @@ export interface components {
             username: string;
             password: string;
         };
-        Chain: {
-            /** Format: int64 */
-            id: number;
-            name: string;
-            enabled: boolean;
-            /** @description Read-only view of the currently selected path (may be empty). Node-chain paths always end at landing_node_key. Candidate generation uses candidate_limit with min_hops..max_hops, and the outbound budget always reserves candidate_limit x max_hops regardless of the selected hops length. */
+        NodeAccessLanding: {
+            /** @description Fixed landing node key of this node-access landing. */
+            landing_node_key: string;
+            /** @description Read-only view of the currently predicted selected path (empty array when no path is selected). */
             hops: string[];
             /**
-             * @description System-maintained node-access chains optimize the transit prefix while keeping landing_node_key fixed.
-             * @enum {string}
-             */
-            mode?: "node";
-            /** @description Fixed final hop of a node chain. Immutable after creation. */
-            landing_node_key?: string;
-            /** @description Read-only. True for a system-maintained managed node-access chain of an ordinary landing node. Managed chains are not user-manageable through the API. */
-            managed: boolean;
-            /**
              * Format: date-time
-             * @description When the candidate set was last refreshed. Read-only.
+             * @description When the path set for this landing was last successfully refreshed.
              */
-            candidates_updated_at?: string;
-            filter?: components["schemas"]["Filter"];
-            /** @description Defaults to 1. */
-            min_hops?: number;
-            /** @description Defaults to 2. */
-            max_hops?: number;
-            /** @description Defaults to 8. Node chains accept 2..16. */
-            candidate_limit?: number;
-            /** @description Optional per-chain probe URL; empty uses the global probe_latency_url. */
-            probe_url?: string;
+            paths_updated_at?: string | null;
             revision: string;
             health: components["schemas"]["Health"];
         };
@@ -1460,16 +1440,13 @@ export interface components {
             detail?: string;
             /** @description True when the landing is demanded by an enabled account node target or recently used by entry traffic. */
             demand: boolean;
-            /** @description Whether a managed node-access chain exists for this node. */
+            /** @description Whether an automatic node-access path configuration row currently exists for this landing. */
             managed?: boolean;
             /**
-             * Format: int64
-             * @description ID of the managed node-access chain, null when none exists.
+             * Format: date-time
+             * @description When the candidate path set of this landing was last successfully refreshed.
              */
-            chain_id?: number | null;
-            chain_enabled?: boolean;
-            /** Format: date-time */
-            candidates_updated_at?: string | null;
+            paths_updated_at?: string | null;
             /** @description The path a new connection would use right now, as reported by the runtime's current selection state (or the same pure selection function when the runtime has not evaluated it yet). Null when no managed path is selected. */
             current?: components["schemas"]["NodeAccessPath"] | null;
             /** @description Measurement of the direct candidate path (hops=[landing]). */
@@ -1510,7 +1487,8 @@ export interface components {
             transit_measured: number;
         };
         NodeAccessPath: {
-            path_key: string;
+            /** @description Content path tag (direct n:<landing>, transit p:<relay>/<landing>); also the engine outbound tag. */
+            tag: string;
             hops: string[];
             /** @description Transit prefix; an empty array means the direct landing. */
             prefix: string[];
@@ -1530,22 +1508,22 @@ export interface components {
             source?: string;
         };
         NodeAccessCandidate: {
-            path_key: string;
+            /** @description Content path tag (direct n:<landing>, transit p:<relay>/<landing>). */
+            tag: string;
             hops: string[];
             prefix: string[];
-            slot: number;
             active: boolean;
             selected: boolean;
-            health: components["schemas"]["ChainCandidateHealth"];
+            health: components["schemas"]["NodeAccessPathHealth"];
         };
-        ChainCandidateSample: {
+        NodeAccessPathSample: {
             /** Format: date-time */
             at: string;
             /** Format: int64 */
             latency_ms: number;
             ok: boolean;
         };
-        ChainCandidateHealth: {
+        NodeAccessPathHealth: {
             state: components["schemas"]["HealthState"];
             /** Format: int64 */
             latency_ms: number | null;
@@ -1566,7 +1544,7 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
             /** @description Recent successful and failed probe samples in chronological order. */
-            recent_samples?: components["schemas"]["ChainCandidateSample"][];
+            recent_samples?: components["schemas"]["NodeAccessPathSample"][];
         };
         /** @enum {string} */
         SourceKind: "url" | "file" | "manual";
@@ -1745,12 +1723,12 @@ export interface components {
             probe_geo_fallback_url: string;
             probe_geo_ttl_s: number;
             /**
-             * @description Hysteresis in milliseconds before switching a managed node-access path to a faster candidate. The setting name is kept for compatibility.
+             * @description Hysteresis in milliseconds (0..5000, default 50) before switching a node-access path to a faster candidate.
              * @default 50
              */
-            auto_chain_tolerance_ms: number;
-            /** @description Base node-chain probe interval in seconds used for path-health stale windows and slow candidate refresh; defaults to 0 (0 reuses probe_interval_s). The setting name is kept for compatibility. */
-            auto_chain_probe_interval_s?: number;
+            node_access_tolerance_ms: number;
+            /** @description Slow path candidate refresh base interval in seconds (0..86400, default 0 reuses probe_interval_s). Controls only the slow candidate refresh interval max(10*d, 600s) and the legacy global sample TTL, not the T1/T2/T3 tier periods. */
+            node_access_probe_interval_s?: number;
             /** @enum {string} */
             log_level: "debug" | "info" | "warn" | "error";
         };
@@ -1780,10 +1758,10 @@ export interface components {
             probe_geo_url?: string;
             probe_geo_fallback_url?: string;
             probe_geo_ttl_s?: number;
-            /** @description Hysteresis in milliseconds before switching a managed node-access path to a faster candidate. */
-            auto_chain_tolerance_ms?: number;
-            /** @description Base node-chain probe interval in seconds used for path-health stale windows and slow candidate refresh. */
-            auto_chain_probe_interval_s?: number;
+            /** @description Hysteresis in milliseconds (0..5000, default 50) before switching a node-access path to a faster candidate. */
+            node_access_tolerance_ms?: number;
+            /** @description Slow path candidate refresh base interval in seconds (0..86400, default 0 reuses probe_interval_s). Controls only max(10*d, 600s) slow refresh and legacy global sample TTL, not T1/T2/T3 tier periods. */
+            node_access_probe_interval_s?: number;
             /** @enum {string} */
             log_level?: "debug" | "info" | "warn" | "error";
         };
@@ -1802,7 +1780,8 @@ export interface components {
         CatalogCounts: {
             nodes: number;
             entries: number;
-            chains: number;
+            /** @description Number of node access landing configuration rows. */
+            node_access_landings: number;
             sources: number;
             zones: number;
         };
@@ -1813,7 +1792,7 @@ export interface components {
             engine: components["schemas"]["EngineStatus"];
             nodes: components["schemas"]["NodeBase"][];
             entries: components["schemas"]["Entry"][];
-            chains: components["schemas"]["Chain"][];
+            node_access_landings: components["schemas"]["NodeAccessLanding"][];
             zones: components["schemas"]["Zone"][];
             counts: components["schemas"]["CatalogCounts"];
         };
@@ -1906,12 +1885,7 @@ export interface components {
         ConnectionState: "active" | "closed";
         DialRoute: {
             node_key: string;
-            /**
-             * Format: int64
-             * @description Null when the connection did not route through a chain.
-             */
-            chain_id: number | null;
-            path_key: string;
+            /** @description Outbound tag actually dialed, also the content path tag (p:<relay>/<landing> for optimized transit, n:<node_key> for direct node access, or a regular node tag). */
             tag: string;
             /** @description Effective exit country (configured, else measured) at dial time. */
             country: string;

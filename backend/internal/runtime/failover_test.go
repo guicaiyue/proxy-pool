@@ -21,9 +21,9 @@ func failoverNodeConfigs() []domain.NodeConfig {
 }
 
 // candidateHealthAt is candidateHealth with a controllable sample timestamp.
-func candidateHealthAt(ewma float64, at time.Time) domain.ChainCandidateHealth {
+func candidateHealthAt(ewma float64, at time.Time) domain.NodeAccessPathHealth {
 	lat := int64(ewma)
-	return domain.ChainCandidateHealth{
+	return domain.NodeAccessPathHealth{
 		State:        domain.HealthHealthy,
 		LatencyMS:    &lat,
 		EWMAms:       ewma,
@@ -62,7 +62,7 @@ func failoverSpecifyPolicy(target domain.NodeKey, failover *domain.EntryFailover
 // still usable.
 func TestEffectivePathsDirectUsableAndFreshLatency(t *testing.T) {
 	base := time.Unix(1_700_000_000, 0).UTC()
-	clock := &nodeChainClock{now: base}
+	clock := &nodeAccessClock{now: base}
 	p := domain.PolicySnapshot{
 		Entries: []domain.Entry{{ID: 1, Enabled: true, Strategy: domain.StrategyRotate}},
 		Nodes: []domain.NodeRoute{
@@ -73,7 +73,7 @@ func TestEffectivePathsDirectUsableAndFreshLatency(t *testing.T) {
 		},
 	}
 	nodes := append(failoverNodeConfigs(), testNode("nk_off", "socks", "127.0.0.4", 1083))
-	m, _ := setupNodeChainRuntime(t, p, nodes, Options{Now: clock.Now})
+	m, _ := setupNodeAccessManager(t, p, nodes, Options{Now: clock.Now})
 
 	fast, slow := int64(120), int64(250)
 	old := base.Add(-20 * time.Minute)
@@ -143,28 +143,28 @@ func TestEffectivePathsDirectUsableAndFreshLatency(t *testing.T) {
 }
 
 // TestEffectivePathsDirectDownUsesManagedCandidate pins the managed half: a
-// landing whose direct probe is down but whose managed node-access chain
-// selects a fresh candidate reports Known/Usable/Managed with the path key and
-// the candidate sample latency.
+// landing whose direct probe is down but whose node-access landing selects a
+// fresh path reports Known/Usable/Managed with the path content tag and the
+// path sample latency.
 func TestEffectivePathsDirectDownUsesManagedCandidate(t *testing.T) {
 	base := time.Unix(1_700_000_000, 0).UTC()
-	clock := &nodeChainClock{now: base}
+	clock := &nodeAccessClock{now: base}
 	l := domain.NodeKey("nk_l")
-	via := nodeChainCandidate(41, 0, l, "nk_a", l)
-	direct := nodeChainCandidate(41, 1, l, l)
-	p := nodeAccessPolicy(41, l, []domain.ChainCandidate{via, direct}, 0, nil)
+	via := testPath(l, "nk_a", l)
+	direct := testPath(l, l)
+	p := nodeAccessPolicy(l, []domain.NodeAccessPath{via, direct})
 	m, _, _ := setupNodeAccessRuntime(t, p, Options{Now: clock.Now})
 
 	m.SetHealth(domain.HealthIndex{l: {State: domain.HealthDown}})
 	m.SetPathHealth(domain.PathHealthIndex{
-		via.PathKey:    candidateHealthAt(40, base),
-		direct.PathKey: {State: domain.HealthDown, FailureCount: 3, ConsecutiveFailures: 3, CheckedAt: &base},
+		via.Tag:    candidateHealthAt(40, base),
+		direct.Tag: {State: domain.HealthDown, FailureCount: 3, ConsecutiveFailures: 3, CheckedAt: &base},
 	})
 	eff := m.EffectivePaths()
 
 	ep := eff[l]
-	if !ep.Known || !ep.Usable || !ep.Managed || ep.PathKey != via.PathKey {
-		t.Fatalf("managed effective = %+v, want known usable managed %s", ep, via.PathKey)
+	if !ep.Known || !ep.Usable || !ep.Managed || ep.Tag != "p:nk_a/nk_l" {
+		t.Fatalf("managed effective = %+v, want known usable managed tag p:nk_a/nk_l", ep)
 	}
 	if ep.LatencyMS == nil || *ep.LatencyMS != 40 || !ep.LatencyFresh || ep.CheckedAt == nil || !ep.CheckedAt.Equal(base) {
 		t.Fatalf("managed latency = %+v, want fresh 40 ms at %v", ep, base)
@@ -176,7 +176,7 @@ func TestEffectivePathsDirectDownUsesManagedCandidate(t *testing.T) {
 	}
 	// Computing the effective paths must not mutate node-access selection
 	// state (the runtime view is read-only).
-	if _, current := m.CurrentNodeChainPath(41); current {
+	if _, current := m.CurrentNodeAccessPath(l); current {
 		t.Fatal("effective-path computation mutated node-access selection state")
 	}
 }
@@ -246,7 +246,7 @@ func TestServiceIndexFiltersRandomAndStickyCandidates(t *testing.T) {
 		testNode("nk_b", "socks", "127.0.0.2", 1081),
 		testNode("nk_stale", "socks", "127.0.0.3", 1082),
 	}
-	m, _ := setupNodeChainRuntime(t, p, nodes, Options{})
+	m, _ := setupNodeAccessManager(t, p, nodes, Options{})
 	m.SetHealth(domain.HealthIndex{
 		"nk_a":     {State: domain.HealthHealthy},
 		"nk_b":     {State: domain.HealthHealthy},
@@ -302,7 +302,7 @@ func TestServiceIndexFiltersRandomAndStickyCandidates(t *testing.T) {
 // when the gate allows.
 func TestSpecifyFailoverGateBlocksBeforeDialing(t *testing.T) {
 	p := failoverSpecifyPolicy("nk_a", &domain.EntryFailover{RankBy: domain.FailoverRankLatency})
-	m, b := setupNodeChainRuntime(t, p, failoverNodeConfigs(), Options{})
+	m, b := setupNodeAccessManager(t, p, failoverNodeConfigs(), Options{})
 	eng := b.lastEngine()
 	m.SetHealth(domain.HealthIndex{
 		"nk_a": {State: domain.HealthHealthy},
@@ -362,7 +362,7 @@ func TestSpecifyFailoverGateBlocksBeforeDialing(t *testing.T) {
 // without a failover policy and a system entry with a node-bound account both
 // ignore published gates, never consult the notifier, and dial their committed
 // target. Failover applies to every entry that publishes a failover policy, and
-// chain targets no longer exist, so the former "failover entry with a chain
+// path targets no longer exist, so the former "failover entry with a chain
 // target ignores the gate" case cannot be expressed under the new model.
 func TestSpecifyWithoutFailoverIgnoresGate(t *testing.T) {
 	p := domain.PolicySnapshot{
@@ -379,7 +379,7 @@ func TestSpecifyWithoutFailoverIgnoresGate(t *testing.T) {
 			{ID: 2, EntryID: 8, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_a"}},
 		},
 	}
-	m, _ := setupNodeChainRuntime(t, p, failoverNodeConfigs(), Options{})
+	m, _ := setupNodeAccessManager(t, p, failoverNodeConfigs(), Options{})
 	m.SetHealth(domain.HealthIndex{
 		"nk_a": {State: domain.HealthHealthy},
 		"nk_b": {State: domain.HealthHealthy},
@@ -424,7 +424,7 @@ func TestSpecifyWithoutFailoverIgnoresGate(t *testing.T) {
 func TestFailoverNotifierRetryRoutesCommittedTarget(t *testing.T) {
 	t.Run("gate update inside callback", func(t *testing.T) {
 		p := failoverSpecifyPolicy("nk_a", &domain.EntryFailover{})
-		m, b := setupNodeChainRuntime(t, p, failoverNodeConfigs(), Options{})
+		m, b := setupNodeAccessManager(t, p, failoverNodeConfigs(), Options{})
 		eng := b.lastEngine()
 		m.SetHealth(domain.HealthIndex{
 			"nk_a": {State: domain.HealthHealthy},
@@ -464,7 +464,7 @@ func TestFailoverNotifierRetryRoutesCommittedTarget(t *testing.T) {
 
 	t.Run("unusable path update inside callback", func(t *testing.T) {
 		p := failoverSpecifyPolicy("nk_a", &domain.EntryFailover{})
-		m, b := setupNodeChainRuntime(t, p, failoverNodeConfigs(), Options{})
+		m, b := setupNodeAccessManager(t, p, failoverNodeConfigs(), Options{})
 		eng := b.lastEngine()
 		m.SetHealth(domain.HealthIndex{
 			"nk_a": {State: domain.HealthDown},
@@ -494,7 +494,7 @@ func TestFailoverNotifierRetryRoutesCommittedTarget(t *testing.T) {
 
 	t.Run("still blocked after retry", func(t *testing.T) {
 		p := failoverSpecifyPolicy("nk_a", &domain.EntryFailover{})
-		m, b := setupNodeChainRuntime(t, p, failoverNodeConfigs(), Options{})
+		m, b := setupNodeAccessManager(t, p, failoverNodeConfigs(), Options{})
 		eng := b.lastEngine()
 		m.SetHealth(domain.HealthIndex{
 			"nk_a": {State: domain.HealthDown},
@@ -529,7 +529,7 @@ func TestFailoverNotifierRetryRoutesCommittedTarget(t *testing.T) {
 func TestFailoverNotifierFalseReturnsTargetUnavailable(t *testing.T) {
 	t.Run("gate blocked", func(t *testing.T) {
 		p := failoverSpecifyPolicy("nk_a", &domain.EntryFailover{})
-		m, b := setupNodeChainRuntime(t, p, failoverNodeConfigs(), Options{})
+		m, b := setupNodeAccessManager(t, p, failoverNodeConfigs(), Options{})
 		eng := b.lastEngine()
 		m.SetHealth(domain.HealthIndex{
 			"nk_a": {State: domain.HealthHealthy},
@@ -560,7 +560,7 @@ func TestFailoverNotifierFalseReturnsTargetUnavailable(t *testing.T) {
 
 	t.Run("target path unusable", func(t *testing.T) {
 		p := failoverSpecifyPolicy("nk_a", &domain.EntryFailover{})
-		m, b := setupNodeChainRuntime(t, p, failoverNodeConfigs(), Options{})
+		m, b := setupNodeAccessManager(t, p, failoverNodeConfigs(), Options{})
 		eng := b.lastEngine()
 		m.SetHealth(domain.HealthIndex{
 			"nk_a": {State: domain.HealthDown},
@@ -593,9 +593,9 @@ func TestFailoverNotifierFalseReturnsTargetUnavailable(t *testing.T) {
 // routing view reports the current value.
 func TestObservationGenerationIncrementsOnPublications(t *testing.T) {
 	base := time.Unix(1_700_000_000, 0).UTC()
-	clock := &nodeChainClock{now: base}
+	clock := &nodeAccessClock{now: base}
 	p := failoverSpecifyPolicy("nk_a", &domain.EntryFailover{})
-	m, _ := setupNodeChainRuntime(t, p, failoverNodeConfigs(), Options{Now: clock.Now})
+	m, _ := setupNodeAccessManager(t, p, failoverNodeConfigs(), Options{Now: clock.Now})
 
 	gen := m.ObservationGeneration()
 	bump := func(name string) {
@@ -640,16 +640,16 @@ func TestObservationGenerationIncrementsOnPublications(t *testing.T) {
 // selection does not.
 func TestObservationGenerationBumpsOnNodeAccessSelectionChange(t *testing.T) {
 	base := time.Unix(1_700_000_000, 0).UTC()
-	clock := &nodeChainClock{now: base}
+	clock := &nodeAccessClock{now: base}
 	l := domain.NodeKey("nk_l")
-	via := nodeChainCandidate(41, 0, l, "nk_a", l)
-	direct := nodeChainCandidate(41, 1, l, l)
-	p := nodeAccessPolicy(41, l, []domain.ChainCandidate{via, direct}, 0, nil)
+	via := testPath(l, "nk_a", l)
+	direct := testPath(l, l)
+	p := nodeAccessPolicy(l, []domain.NodeAccessPath{via, direct})
 	m, _, _ := setupNodeAccessRuntime(t, p, Options{Now: clock.Now})
 	m.SetHealth(domain.HealthIndex{l: {State: domain.HealthDown}})
 	m.SetPathHealth(domain.PathHealthIndex{
-		via.PathKey:    candidateHealthAt(40, base),
-		direct.PathKey: {State: domain.HealthDown, FailureCount: 3, ConsecutiveFailures: 3, CheckedAt: &base},
+		via.Tag:    candidateHealthAt(40, base),
+		direct.Tag: {State: domain.HealthDown, FailureCount: 3, ConsecutiveFailures: 3, CheckedAt: &base},
 	})
 
 	before := m.ObservationGeneration()
@@ -658,8 +658,8 @@ func TestObservationGenerationBumpsOnNodeAccessSelectionChange(t *testing.T) {
 		t.Fatalf("first decision: %v", err)
 	}
 	_ = conn.Close()
-	if route.NodeKey != l || route.PathKey != via.PathKey {
-		t.Fatalf("first decision route = %+v, want managed %s", route, via.PathKey)
+	if route.NodeKey != l || route.Tag != domain.PathTerminalTag(via.Hops) {
+		t.Fatalf("first decision route = %+v, want managed tag p:nk_a/nk_l", route)
 	}
 	if after := m.ObservationGeneration(); after <= before {
 		t.Fatalf("selection change did not advance the generation: %d -> %d", before, after)
@@ -671,8 +671,8 @@ func TestObservationGenerationBumpsOnNodeAccessSelectionChange(t *testing.T) {
 		t.Fatalf("second decision: %v", err)
 	}
 	_ = conn.Close()
-	if route.PathKey != via.PathKey {
-		t.Fatalf("second decision route = %+v, want kept %s", route, via.PathKey)
+	if route.Tag != domain.PathTerminalTag(via.Hops) {
+		t.Fatalf("second decision route = %+v, want kept tag p:nk_a/nk_l", route)
 	}
 	if after := m.ObservationGeneration(); after != before {
 		t.Fatalf("unchanged selection advanced the generation: %d -> %d", before, after)

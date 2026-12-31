@@ -94,8 +94,8 @@ type nodeAccessLanding struct {
 	LastAttempt     time.Time
 	BackoffUntil    time.Time
 	Seen            bool
-	HasChain        bool
-	Chain           *domain.Chain
+	HasLanding      bool
+	Landing         *domain.NodeAccessLanding
 	Effective       domain.EffectivePathObservation
 	Fallback        domain.EffectivePathObservation
 	DirectMS        int64
@@ -106,7 +106,7 @@ type nodeAccessLanding struct {
 	Outbound        bool
 	ServiceEntry    *domain.ServiceIndexEntry
 	ServiceEvidence map[string]domain.ServiceObservation
-	Candidates      []domain.ChainCandidate
+	Paths           []domain.NodeAccessPath
 	Now             time.Time
 	LastUsed        time.Time
 }
@@ -234,14 +234,14 @@ func nodeAccessPortSignature(port nodeAccessPort) string {
 
 // nodeAccessSnapshot is the immutable input of one scheduling pass.
 type nodeAccessSnapshot struct {
-	Now              time.Time
-	Ports            []nodeAccessPort
-	Landings         map[domain.NodeKey]*nodeAccessLanding
-	Order            []domain.NodeKey
-	Assessments      map[nodeAccessPair]nodeAccessAssessment
-	Chains           []domain.Chain
-	ManagedByLanding map[domain.NodeKey]domain.Chain
-	Budget           int
+	Now          time.Time
+	Ports        []nodeAccessPort
+	Landings     map[domain.NodeKey]*nodeAccessLanding
+	Order        []domain.NodeKey
+	Assessments  map[nodeAccessPair]nodeAccessAssessment
+	Rows         []domain.NodeAccessLanding
+	LandingByKey map[domain.NodeKey]domain.NodeAccessLanding
+	Budget       int
 	// MaxLandings is the managed-chain count bound of this pass. Zero means
 	// NodeAccessMaxLandings.
 	MaxLandings int
@@ -302,7 +302,7 @@ type nodeAccessAllocation struct {
 	Order     []domain.NodeKey
 	Waiting   map[domain.NodeKey]nodeAccessWaiting
 	WaitOrder []domain.NodeKey
-	Delete    []int64
+	Delete    []domain.NodeKey
 	Released  map[domain.NodeKey]bool
 	Awards    []nodeAccessAward
 }
@@ -372,18 +372,19 @@ func nodeAccessExitSignature(n *nodeAccessLanding) string {
 }
 
 // nodeAccessChainEffective reports whether the current effective path is
-// actually produced by the managed chain's selected candidate. Without that,
-// removing the chain cannot change the path and retention must not claim it.
+// actually produced by a materialized path of the landing's node-access row.
+// Without that, removing the landing row cannot change the path and retention
+// must not claim it.
 func nodeAccessChainEffective(n *nodeAccessLanding) bool {
-	if n == nil || n.Chain == nil {
+	if n == nil || n.Landing == nil {
 		return false
 	}
 	ep := n.Effective
 	if !ep.Known || !ep.Usable || !ep.LatencyFresh || ep.LatencyMS == nil || !ep.Managed {
 		return false
 	}
-	for _, c := range n.Candidates {
-		if c.PathKey == ep.PathKey {
+	for _, c := range n.Paths {
+		if c.Tag == ep.Tag {
 			return true
 		}
 	}
@@ -485,16 +486,16 @@ func nodeAccessPortServed(port nodeAccessPort, snap *nodeAccessSnapshot) bool {
 }
 
 type nodeAccessCandidateState struct {
-	landing    *nodeAccessLanding
-	chain      *domain.Chain // primary non-structural chain
-	structural *domain.Chain // primary structural chain (delete then create)
-	extra      []domain.Chain
-	cost       int
-	created    time.Time
-	inDwell    bool
-	hard       bool
-	required   bool
-	pending    bool
+	landing *nodeAccessLanding
+	// row is the existing node_access_landings row for this landing (nil when
+	// the landing is not currently materialized).
+	row      *domain.NodeAccessLanding
+	cost     int
+	created  time.Time
+	inDwell  bool
+	hard     bool
+	required bool
+	pending  bool
 	// pendingUntil is the latest protection deadline over every pending pair
 	// of this landing. The union protects the landing while any pair is still
 	// inside its verification window; a single expired pair cannot release it.
@@ -505,50 +506,36 @@ type nodeAccessCandidateState struct {
 	servicePending bool
 }
 
-// nodeAccessPlanInputs derives per-landing states from the snapshot. It is
-// deterministic: every iteration over a map goes through snap.Order.
-func nodeAccessPlanStates(snap *nodeAccessSnapshot) (map[domain.NodeKey]*nodeAccessCandidateState, map[int64]bool, map[domain.NodeKey]domain.Chain) {
-	structural := map[int64]bool{}
-	primaryByLanding := map[domain.NodeKey]domain.Chain{}
-	extraByLanding := map[domain.NodeKey][]domain.Chain{}
-	// The first managed chain in stored order is the primary one; any other
-	// managed chain for the same landing is an extra that must be removed.
-	for _, c := range snap.Chains {
-		// Only managed chains belong to the node-access decision. Explicit
-		// node chains are owned by the user and share only the outbound budget.
-		if !c.Managed {
+// nodeAccessPlanStates derives per-landing states from the snapshot.
+// Deterministic: every iteration over a map goes through snap.Order. Returns
+// states by landing key, structural (orphan / non-explorable) landing keys to
+// delete unconditionally, and the primary landing row per landing key.
+// node_access_landings has PK landing_node_key, so duplicate rows per landing
+// are impossible; rows whose landing is absent from snap.Landings are marked
+// structural for cleanup.
+func nodeAccessPlanStates(snap *nodeAccessSnapshot) (map[domain.NodeKey]*nodeAccessCandidateState, map[domain.NodeKey]bool, map[domain.NodeKey]domain.NodeAccessLanding) {
+	structural := map[domain.NodeKey]bool{}
+	rowByLanding := map[domain.NodeKey]domain.NodeAccessLanding{}
+	for _, l := range snap.Rows {
+		if l.LandingNodeKey == "" {
 			continue
 		}
-		if c.Mode != domain.ChainModeNode || !c.Enabled {
-			structural[c.ID] = true
+		if _, ok := snap.Landings[l.LandingNodeKey]; !ok {
+			structural[l.LandingNodeKey] = true
 			continue
 		}
-		if _, ok := snap.Landings[c.LandingNodeKey]; !ok {
-			structural[c.ID] = true
-			continue
-		}
-		if _, exists := primaryByLanding[c.LandingNodeKey]; !exists {
-			primaryByLanding[c.LandingNodeKey] = c
-		} else {
-			extraByLanding[c.LandingNodeKey] = append(extraByLanding[c.LandingNodeKey], c)
+		if _, exists := rowByLanding[l.LandingNodeKey]; !exists {
+			rowByLanding[l.LandingNodeKey] = l
 		}
 	}
-	// Chains that are structurally invalid but were selected as primary still
-	// occupy the primary slot until deleted.
 	states := make(map[domain.NodeKey]*nodeAccessCandidateState, len(snap.Order))
 	for _, key := range snap.Order {
 		n := snap.Landings[key]
-		state := &nodeAccessCandidateState{landing: n, cost: nodeChainOutboundCost(nodeAccessManagedChain(key))}
-		if c, ok := primaryByLanding[key]; ok {
-			cc := c
-			if structural[c.ID] {
-				state.structural = &cc
-			} else {
-				state.chain = &cc
-				state.cost = nodeChainOutboundCost(c)
-			}
+		state := &nodeAccessCandidateState{landing: n, cost: nodeAccessOutboundCost()}
+		if l, ok := rowByLanding[key]; ok {
+			ll := l
+			state.row = &ll
 		}
-		state.extra = extraByLanding[key]
 		state.created = snap.Progress.ManagedSince[key]
 		if state.created.IsZero() {
 			state.created = snap.Now
@@ -589,7 +576,7 @@ func nodeAccessPlanStates(snap *nodeAccessSnapshot) (map[domain.NodeKey]*nodeAcc
 		}
 		states[key] = state
 	}
-	return states, structural, primaryByLanding
+	return states, structural, rowByLanding
 }
 
 func nodeAccessWaitFor(managedCount, maxLandings, used, budget, cost int) nodeAccessWaitReason {
@@ -617,20 +604,11 @@ func planNodeAccessAllocation(snap *nodeAccessSnapshot, progress nodeAccessProgr
 	maxLandings := snap.landingCap()
 	states, structural, _ := nodeAccessPlanStates(snap)
 
-	// Delete every structural chain, every extra managed chain for a landing,
-	// and every primary chain whose landing is not selected by the planner.
-	selected := map[int64]bool{}
-	// First, record structural and extra chains as unconditional deletes.
-	for _, c := range snap.Chains {
-		if structural[c.ID] {
-			alloc.Delete = append(alloc.Delete, c.ID)
-		}
-	}
-	for _, key := range snap.Order {
-		st := states[key]
-		for _, c := range st.extra {
-			alloc.Delete = append(alloc.Delete, c.ID)
-		}
+	// Delete every structural (orphan) landing row and every landing row whose
+	// landing is not selected by the planner. Delete holds landing keys.
+	selected := map[domain.NodeKey]bool{}
+	for key := range structural {
+		alloc.Delete = append(alloc.Delete, key)
 	}
 
 	managedCount := 0
@@ -655,8 +633,8 @@ func planNodeAccessAllocation(snap *nodeAccessSnapshot, progress nodeAccessProgr
 		}
 		alloc.Order = append(alloc.Order, st.landing.Key)
 		admit(st.cost)
-		if st.chain != nil {
-			selected[st.chain.ID] = true
+		if st.row != nil {
+			selected[st.landing.Key] = true
 		}
 	}
 	markWait := func(st *nodeAccessCandidateState) {
@@ -683,13 +661,13 @@ func planNodeAccessAllocation(snap *nodeAccessSnapshot, progress nodeAccessProgr
 	// removeSelected releases a previously selected non-hard chain and keeps
 	// it out of the rest of this pass.
 	removeSelected := func(st *nodeAccessCandidateState) bool {
-		if st.chain == nil {
+		if st.row == nil {
 			return false
 		}
-		if !selected[st.chain.ID] {
+		if !selected[st.landing.Key] {
 			return false
 		}
-		delete(selected, st.chain.ID)
+		delete(selected, st.landing.Key)
 		managedCount--
 		used -= st.cost
 		if g, ok := alloc.Target[st.landing.Key]; ok {
@@ -712,7 +690,7 @@ func planNodeAccessAllocation(snap *nodeAccessSnapshot, progress nodeAccessProgr
 	hardExisting := make([]*nodeAccessCandidateState, 0)
 	for _, key := range snap.Order {
 		st := states[key]
-		if st.chain != nil && st.hard {
+		if st.row != nil && st.hard {
 			hardExisting = append(hardExisting, st)
 		}
 	}
@@ -725,7 +703,7 @@ func planNodeAccessAllocation(snap *nodeAccessSnapshot, progress nodeAccessProgr
 		if !na.LastUsed.Equal(nb.LastUsed) {
 			return na.LastUsed.After(nb.LastUsed)
 		}
-		return a.chain.ID < b.chain.ID
+		return a.landing.Key < b.landing.Key
 	})
 	for _, st := range hardExisting {
 		if fits(st.cost) {
@@ -742,7 +720,7 @@ func planNodeAccessAllocation(snap *nodeAccessSnapshot, progress nodeAccessProgr
 	hardNew := make([]*nodeAccessCandidateState, 0)
 	for _, key := range snap.Order {
 		st := states[key]
-		if st.chain != nil || st.structural != nil {
+		if st.row != nil || structural[st.landing.Key] {
 			continue
 		}
 		if st.landing.Pinned || st.landing.InFlight > 0 {
@@ -796,7 +774,7 @@ func planNodeAccessAllocation(snap *nodeAccessSnapshot, progress nodeAccessProgr
 	dwellList := make([]*nodeAccessCandidateState, 0)
 	for _, key := range snap.Order {
 		st := states[key]
-		if st.chain == nil {
+		if st.row == nil {
 			continue
 		}
 		if st.hard {
@@ -817,7 +795,7 @@ func planNodeAccessAllocation(snap *nodeAccessSnapshot, progress nodeAccessProgr
 			if !a.landing.EffectiveAt.Equal(b.landing.EffectiveAt) {
 				return a.landing.EffectiveAt.After(b.landing.EffectiveAt)
 			}
-			return a.chain.ID < b.chain.ID
+			return a.landing.Key < b.landing.Key
 		})
 	}
 	sortByUsefulAt(pendingList)
@@ -827,7 +805,7 @@ func planNodeAccessAllocation(snap *nodeAccessSnapshot, progress nodeAccessProgr
 		if !a.created.Equal(b.created) {
 			return a.created.Before(b.created)
 		}
-		return a.chain.ID < b.chain.ID
+		return a.landing.Key < b.landing.Key
 	})
 	for _, st := range pendingList {
 		if fits(st.cost) {
@@ -872,7 +850,7 @@ func planNodeAccessAllocation(snap *nodeAccessSnapshot, progress nodeAccessProgr
 	donorPending := make([]*nodeAccessCandidateState, 0)
 	for _, key := range snap.Order {
 		st := states[key]
-		if st.chain == nil || st.hard || !selected[st.chain.ID] || st.inDwell {
+		if st.row == nil || st.hard || !selected[st.landing.Key] || st.inDwell {
 			continue
 		}
 		// A pending landing is an ordinary donor only after every pending
@@ -892,7 +870,7 @@ func planNodeAccessAllocation(snap *nodeAccessSnapshot, progress nodeAccessProgr
 			if !a.landing.EffectiveAt.Equal(b.landing.EffectiveAt) {
 				return a.landing.EffectiveAt.Before(b.landing.EffectiveAt)
 			}
-			return a.chain.ID < b.chain.ID
+			return a.landing.Key < b.landing.Key
 		})
 	}
 	sortDonor(donorOptimization)
@@ -919,7 +897,7 @@ func planNodeAccessAllocation(snap *nodeAccessSnapshot, progress nodeAccessProgr
 			return true
 		}
 		if fits(st.cost) {
-			addTarget(st, nodeAccessReasonDemand, st.chain != nil)
+			addTarget(st, nodeAccessReasonDemand, st.row != nil)
 			return true
 		}
 		if !allowRelease {
@@ -930,13 +908,13 @@ func planNodeAccessAllocation(snap *nodeAccessSnapshot, progress nodeAccessProgr
 		releasableCount := 0
 		releasableCost := 0
 		for _, st2 := range donorOptimization {
-			if st2.chain != nil && selected[st2.chain.ID] {
+			if st2.row != nil && selected[st2.landing.Key] {
 				releasableCount++
 				releasableCost += st2.cost
 			}
 		}
 		for _, st2 := range donorPending {
-			if st2.chain != nil && selected[st2.chain.ID] {
+			if st2.row != nil && selected[st2.landing.Key] {
 				releasableCount++
 				releasableCost += st2.cost
 			}
@@ -949,7 +927,7 @@ func planNodeAccessAllocation(snap *nodeAccessSnapshot, progress nodeAccessProgr
 				return false
 			}
 		}
-		addTarget(st, nodeAccessReasonDemand, st.chain != nil)
+		addTarget(st, nodeAccessReasonDemand, st.row != nil)
 		return true
 	}
 	// portProposal picks one landing for an empty port. Only chainless (or
@@ -960,7 +938,7 @@ func planNodeAccessAllocation(snap *nodeAccessSnapshot, progress nodeAccessProgr
 		candidates := make([]*nodeAccessCandidateState, 0)
 		for _, key := range snap.Order {
 			st := states[key]
-			if st.chain != nil {
+			if st.row != nil {
 				continue
 			}
 			if _, ok := alloc.Waiting[key]; ok {
@@ -1127,7 +1105,7 @@ func planNodeAccessAllocation(snap *nodeAccessSnapshot, progress nodeAccessProgr
 		return na.Key < nb.Key
 	})
 	for _, st := range rotation {
-		if st.chain != nil {
+		if st.row != nil {
 			if fits(st.cost) {
 				addTarget(st, nodeAccessReasonRotation, true)
 			} else {
@@ -1145,14 +1123,14 @@ func planNodeAccessAllocation(snap *nodeAccessSnapshot, progress nodeAccessProgr
 		grantEmptyPort(port, nil)
 	}
 
-	// Delete every primary chain whose landing is not in the target set.
+	// Delete every landing row whose landing is not in the target set.
 	for _, key := range snap.Order {
 		st := states[key]
-		if st.chain == nil {
+		if st.row == nil {
 			continue
 		}
-		if !selected[st.chain.ID] {
-			alloc.Delete = append(alloc.Delete, st.chain.ID)
+		if !selected[st.landing.Key] {
+			alloc.Delete = append(alloc.Delete, st.landing.Key)
 		}
 	}
 	sort.Slice(alloc.Delete, func(i, j int) bool { return alloc.Delete[i] < alloc.Delete[j] })

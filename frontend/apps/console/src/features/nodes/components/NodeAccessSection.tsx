@@ -277,7 +277,7 @@ function CandidateRow({ candidate }: { candidate: NodeAccessCandidate }) {
   const health = candidate.health;
   return (
     <li
-      data-access-candidate={candidate.path_key}
+      data-access-candidate={candidate.tag}
       data-selected={selected ? 'true' : 'false'}
       className={
         selected
@@ -335,12 +335,7 @@ function AccessView({ view }: { view: NodeAccessView }) {
   const current = view.current ?? null;
   const direct = view.direct ?? null;
   const candidates = view.candidates ?? [];
-  const chainText =
-    typeof view.chain_id === 'number'
-      ? `#${view.chain_id}（${view.chain_enabled ? '已启用' : '已停用'}）`
-      : view.managed
-        ? '已创建（未启用）'
-        : '未创建';
+  const chainText = view.managed ? '已纳入自动优化' : '未纳入自动优化';
   const waitingReason = view.waiting_reason ?? null;
   const waitingDetail = waitingDetailText(view);
 
@@ -440,12 +435,12 @@ function AccessView({ view }: { view: NodeAccessView }) {
             {gainText(view)}
           </span>,
         )}
-        {detailRow('自动优化链', <span>{chainText}</span>)}
+        {detailRow('自动路径状态', <span>{chainText}</span>)}
         {detailRow(
-          '候选刷新',
+          '路径刷新',
           <span>
-            {view.candidates_updated_at
-              ? formatTimestamp(view.candidates_updated_at)
+            {view.paths_updated_at
+              ? formatTimestamp(view.paths_updated_at)
               : '尚未刷新'}
           </span>,
         )}
@@ -497,9 +492,9 @@ function AccessView({ view }: { view: NodeAccessView }) {
           </p>
         ) : (
           <ul className="space-y-1.5">
-            {candidates.map((candidate, index) => (
+            {candidates.map((candidate) => (
               <CandidateRow
-                key={candidate.path_key || `slot-${candidate.slot}-${index}`}
+                key={candidate.tag}
                 candidate={candidate}
               />
             ))}

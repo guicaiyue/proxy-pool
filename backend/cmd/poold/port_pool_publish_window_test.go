@@ -32,13 +32,13 @@ func (s *portPoolPublishWindowStore) ApplyAccountFailoverSwitches(ctx context.Co
 	return r, err
 }
 
-func (s *portPoolPublishWindowStore) ListChains(ctx context.Context) ([]domain.Chain, error) {
+func (s *portPoolPublishWindowStore) ListNodeAccessLandings(ctx context.Context) ([]domain.NodeAccessLanding, error) {
 	if s.pause.Swap(false) {
 		s.pauseCount.Add(1)
 		close(s.paused)
 		<-s.release
 	}
-	return s.Store.ListChains(ctx)
+	return s.Store.ListNodeAccessLandings(ctx)
 }
 
 // TestPortPoolPublishWindowKeepsSwitchedAccountGated drives the real SQLite

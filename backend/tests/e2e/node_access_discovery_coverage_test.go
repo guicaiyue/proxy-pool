@@ -31,7 +31,7 @@ func TestNodeAccessLocal300Coverage(t *testing.T) {
 // and publish engine generations. The old optimization-only retention stopped
 // after the first 64 landings. The test lowers the managed-landing cap to 64
 // so the rotation path stays covered: the production default is what the
-// outbound budget holds (512), which fits all 300 landings in one pass.
+// outbound budget holds (1024), which fits all 300 landings in one pass.
 func nodeAccessRunLocal300Coverage(t *testing.T, fresh bool) {
 	var echoHits, latencyHits atomic.Int64
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -158,21 +158,16 @@ func nodeAccessRunLocal300Coverage(t *testing.T, fresh bool) {
 			if tick%15 != 2 {
 				continue
 			}
-			chains, err := stack.store.ListChains(ctx)
+			landings, err := stack.store.ListNodeAccessLandings(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, c := range chains {
-				if c.Managed {
-					seen[c.LandingNodeKey] = true
-				}
+			for _, l := range landings {
+				seen[l.LandingNodeKey] = true
 			}
 
-			for _, c := range chains {
-				if !c.Managed {
-					continue
-				}
-				rows, err := stack.store.ListChainCandidates(ctx, c.ID)
+			for _, l := range landings {
+				rows, err := stack.store.ListNodeAccessPaths(ctx, l.LandingNodeKey)
 				if errors.Is(err, domain.ErrNotFound) {
 					continue
 				}
@@ -181,7 +176,7 @@ func nodeAccessRunLocal300Coverage(t *testing.T, fresh bool) {
 				}
 				for _, v := range rows {
 					if len(v.Hops) > 1 && v.Health.SuccessCount > 0 {
-						measured[c.LandingNodeKey] = true
+						measured[l.LandingNodeKey] = true
 					}
 				}
 			}

@@ -71,13 +71,8 @@ func connectionToGen(c domain.Connection) gen.Connection {
 func dialRouteToGen(r domain.DialRoute) gen.DialRoute {
 	out := gen.DialRoute{
 		NodeKey: string(r.NodeKey),
-		PathKey: r.PathKey,
 		Tag:     r.Tag,
 		Country: r.Country,
-	}
-	if r.ChainID > 0 {
-		v := r.ChainID
-		out.ChainId = &v
 	}
 	if r.Managed {
 		v := true

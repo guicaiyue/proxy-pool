@@ -1056,7 +1056,7 @@ def _human_operation_result(lines, result):
     if isinstance(result, dict):
         health = result.get("health")
         if isinstance(health, dict):
-            for key in ("node_key", "chain_id", "mode"):
+            for key in ("node_key", "landing_node_key"):
                 if key in result:
                     add_kv(lines, "result." + key, result.get(key))
             for key in ("state", "latency_ms", "last_error"):
@@ -1065,13 +1065,6 @@ def _human_operation_result(lines, result):
             candidates = result.get("candidates")
             if isinstance(candidates, list):
                 add_kv(lines, "result.candidates", len(candidates))
-            return
-        candidates = result.get("candidates")
-        if isinstance(candidates, list) and "chain_id" in result:
-            add_kv(lines, "result.chain_id", result.get("chain_id"))
-            if "mode" in result:
-                add_kv(lines, "result.mode", result.get("mode"))
-            add_kv(lines, "result.candidates", len(candidates))
             return
         if "ok" in result or "entry_id" in result:
             for key in ("entry_id", "ok", "latency_ms", "error"):

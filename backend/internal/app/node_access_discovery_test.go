@@ -102,14 +102,8 @@ func TestNodeAccessCapRotationKeepsPinnedBinding(t *testing.T) {
 	if !nodeAccessKeySetEqual(first.Capped, "nk_064", "nk_065") {
 		t.Fatalf("first capped = %v, want nk_064 and nk_065", first.Capped)
 	}
-	pinnedChainID := int64(0)
-	for _, c := range store.chains {
-		if c.Managed && c.LandingNodeKey == "nk_000" {
-			pinnedChainID = c.ID
-		}
-	}
-	if pinnedChainID == 0 {
-		t.Fatal("pinned landing nk_000 has no managed chain after first pass")
+	if _, err := store.GetNodeAccessLanding(ctx, "nk_000"); err != nil {
+		t.Fatalf("pinned landing nk_000 has no managed row after first pass: %v", err)
 	}
 
 	// Dwell expires, and recent traffic arrives for landings 060..065: 064/065
@@ -137,103 +131,14 @@ func TestNodeAccessCapRotationKeepsPinnedBinding(t *testing.T) {
 	if !nodeAccessKeySetEqual(second.Capped, "nk_058", "nk_059") {
 		t.Fatalf("second capped = %v, want the evicted background landings nk_058/nk_059", second.Capped)
 	}
-	foundPinned := false
-	for _, c := range store.chains {
-		if c.ID == pinnedChainID && c.Managed && c.LandingNodeKey == "nk_000" {
-			foundPinned = true
-		}
-	}
-	if !foundPinned {
-		t.Fatalf("pinned managed chain %d was removed by cap rotation", pinnedChainID)
+	if _, err := store.GetNodeAccessLanding(ctx, "nk_000"); err != nil {
+		t.Fatalf("pinned landing nk_000 was removed by cap rotation: %v", err)
 	}
 	if got := store.entries[0]; got.ID != 1 || !got.Enabled {
 		t.Fatalf("pinned entry changed during rotation: %+v", got)
 	}
 	if acc := store.accounts[1][0]; acc.Target == nil || acc.Target.NodeKey != "nk_000" {
 		t.Fatalf("pinned account target changed during rotation: %+v", acc)
-	}
-}
-
-// TestNodeAccessExplicitChainsNoLongerConsumeBudget pins the new model: an
-// explicit node chain is no longer referenced by an entry or account, so it no
-// longer reserves shared budget and every eligible landing gets its managed
-// chain; releasing an explicit chain therefore changes nothing.
-func TestNodeAccessExplicitChainsNoLongerConsumeBudget(t *testing.T) {
-	ctx := context.Background()
-	store := newMemStore()
-	store.configs = []domain.NodeConfig{
-		{Key: "nk_exp", Name: "explicit-landing", Protocol: "vless", Server: "exp.example", Port: 443, Country: "JP"},
-	}
-	const landings = 10
-	for i := 0; i < landings; i++ {
-		key := domain.NodeKey(fmt.Sprintf("nk_%03d", i))
-		store.configs = append(store.configs, domain.NodeConfig{
-			Key: key, Name: string(key), Protocol: "vless", Server: string(key) + ".example",
-			Port: 443, Country: "JP", SourceIDs: []int64{1},
-		})
-		lat := int64(100)
-		store.health[key] = domain.Health{State: domain.HealthHealthy, LatencyMS: &lat}
-	}
-	// 63 explicit chains of cost 64 (16 candidates x 4 hops) would have
-	// consumed 4032 of the 4096 shared budget when entries could reference
-	// them; they are unreferenced now and reserve nothing.
-	const explicitRefs = 63
-	for i := 0; i < explicitRefs; i++ {
-		_, err := store.CreateChain(ctx, domain.Chain{
-			Name: fmt.Sprintf("explicit-%02d", i), Enabled: true, Mode: domain.ChainModeNode,
-			LandingNodeKey: "nk_exp", MinHops: 1, MaxHops: 4, CandidateLimit: 16,
-		})
-		if err != nil {
-			t.Fatalf("CreateChain %d: %v", i, err)
-		}
-	}
-	a, _ := newNodeProbeApp(t, store, newNodeFakeProber(), &fakeEngine{})
-
-	first, err := a.NodeAccess.Reconcile(ctx)
-	if err != nil {
-		t.Fatalf("first Reconcile: %v", err)
-	}
-	if first.Eligible != landings || first.Managed != landings || len(first.Created) != landings {
-		t.Fatalf("first reconcile = %+v, want %d eligible and managed", first, landings)
-	}
-	if !nodeAccessKeySetEqual(first.Created, "nk_000", "nk_001", "nk_002", "nk_003", "nk_004", "nk_005", "nk_006", "nk_007", "nk_008", "nk_009") {
-		t.Fatalf("first created = %v, want every background landing by key", first.Created)
-	}
-	if len(first.OverBudget) != 0 {
-		t.Fatalf("first over_budget = %v, want none: explicit chains reserve no budget", first.OverBudget)
-	}
-	view, err := a.NodeAccess.View(ctx, "nk_008")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !view.Managed || view.WaitingReason == NodeAccessWaitBudget {
-		t.Fatalf("nk_008 view = %+v, want managed chain and no budget wait", view)
-	}
-	if view.LastAttemptAt == nil {
-		t.Fatal("nk_008 created chain has no last_attempt_at")
-	}
-
-	// Releasing one explicit chain reserves no budget either way, so the next
-	// pass creates nothing and reports no over-budget landing.
-	for i := range store.chains {
-		if !store.chains[i].Managed {
-			store.chains = append(store.chains[:i], store.chains[i+1:]...)
-			break
-		}
-	}
-	second, err := a.NodeAccess.Reconcile(ctx)
-	if err != nil {
-		t.Fatalf("second Reconcile: %v", err)
-	}
-	if second.Managed != landings || len(second.OverBudget) != 0 || len(second.Created) != 0 {
-		t.Fatalf("second reconcile = %+v, want all %d landings already managed and nothing created", second, landings)
-	}
-	view, err = a.NodeAccess.View(ctx, "nk_008")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !view.Managed || view.WaitingReason == NodeAccessWaitBudget {
-		t.Fatalf("nk_008 after release = %+v, want managed chain and no budget wait", view)
 	}
 }
 
@@ -251,10 +156,10 @@ func TestNodeAccessMeasureNowAndWake(t *testing.T) {
 		}
 		a, _ := newNodeProbeApp(t, store, newNodeFakeProber(), &fakeEngine{})
 		var mu sync.Mutex
-		var probed []int64
-		a.NodeAccess.SetChainProber(func(ctx context.Context, id int64) (bool, error) {
+		var probed []domain.NodeKey
+		a.NodeAccess.SetLandingProber(func(ctx context.Context, landing domain.NodeKey) (bool, error) {
 			mu.Lock()
-			probed = append(probed, id)
+			probed = append(probed, landing)
 			mu.Unlock()
 			return true, nil
 		})
@@ -272,8 +177,21 @@ func TestNodeAccessMeasureNowAndWake(t *testing.T) {
 		if !res.Created || !res.Managed || !res.Probed {
 			t.Fatalf("MeasureNow result = %+v, want created/managed/probed", res)
 		}
-		if res.View.ChainID == nil || !res.View.Managed {
+		if !res.View.Managed {
 			t.Fatalf("MeasureNow view = %+v, want managed chain", res.View)
+		}
+		landingsAfterFirst, err := store.ListNodeAccessLandings(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundLandingRow := false
+		for _, l := range landingsAfterFirst {
+			if l.LandingNodeKey == "nk_l" {
+				foundLandingRow = true
+			}
+		}
+		if !foundLandingRow {
+			t.Fatal("expected stored landing row for nk_l")
 		}
 		if res.View.LastAttemptAt == nil || !res.View.LastAttemptAt.Equal(a.NodeAccess.clock.Now()) {
 			t.Fatalf("MeasureNow last_attempt_at = %v, want now", res.View.LastAttemptAt)
@@ -283,10 +201,10 @@ func TestNodeAccessMeasureNowAndWake(t *testing.T) {
 				res.View.QueuedCount, res.View.UntestedCount)
 		}
 		mu.Lock()
-		got := append([]int64(nil), probed...)
+		got := append([]domain.NodeKey(nil), probed...)
 		mu.Unlock()
-		if len(got) != 1 || got[0] != *res.View.ChainID {
-			t.Fatalf("probed chains = %v, want [%d]", got, *res.View.ChainID)
+		if len(got) != 1 || got[0] != "nk_l" {
+			t.Fatalf("probed landings = %v, want [nk_l]", got)
 		}
 
 		// A second measure reuses the chain (no new chain) and still probes.
@@ -297,8 +215,12 @@ func TestNodeAccessMeasureNowAndWake(t *testing.T) {
 		if again.Created || !again.Managed || !again.Probed {
 			t.Fatalf("second MeasureNow = %+v, want existing chain + probe", again)
 		}
-		if again.View.ChainID == nil || *again.View.ChainID != *res.View.ChainID {
-			t.Fatalf("second MeasureNow changed chain id: %v -> %v", res.View.ChainID, again.View.ChainID)
+		landingsAfterSecond, err := store.ListNodeAccessLandings(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !again.View.Managed || len(landingsAfterSecond) != len(landingsAfterFirst) {
+			t.Fatalf("second MeasureNow changed landing set: %d -> %d", len(landingsAfterFirst), len(landingsAfterSecond))
 		}
 
 		// Disabled node: no chain, no probe, disabled view.
@@ -354,13 +276,13 @@ func TestNodeAccessMeasureNowAndWake(t *testing.T) {
 		a.NodeAccess.Wake()
 		deadline := time.Now().Add(3 * time.Second)
 		for {
-			chains, err := store.ListChains(ctx)
+			landings, err := store.ListNodeAccessLandings(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
 			found := false
-			for _, c := range chains {
-				if c.Managed && c.LandingNodeKey == "nk_065" {
+			for _, l := range landings {
+				if l.LandingNodeKey == "nk_065" {
 					found = true
 				}
 			}
@@ -372,18 +294,18 @@ func TestNodeAccessMeasureNowAndWake(t *testing.T) {
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
-		chains, err := store.ListChains(ctx)
+		landings, err := store.ListNodeAccessLandings(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
 		managed := 0
-		for _, c := range chains {
-			if c.Managed {
+		for _, l := range landings {
+			if l.LandingNodeKey != "" {
 				managed++
 			}
 		}
 		if managed != testNodeAccessMaxLandings {
-			t.Fatalf("managed chains after boost = %d, want cap %d", managed, testNodeAccessMaxLandings)
+			t.Fatalf("managed landings after boost = %d, want cap %d", managed, testNodeAccessMaxLandings)
 		}
 	})
 }
@@ -441,27 +363,27 @@ func TestNodeAccessPinnedAndBoostPreemptDwell(t *testing.T) {
 
 	t.Run("measure now boost", func(t *testing.T) {
 		store, _, a, _ := newFixture(t)
-		a.NodeAccess.SetChainProber(func(ctx context.Context, id int64) (bool, error) { return true, nil })
+		a.NodeAccess.SetLandingProber(func(ctx context.Context, landing domain.NodeKey) (bool, error) { return true, nil })
 		// No clock advance: MeasureNow must still create and probe nk_065.
 		res, err := a.NodeAccess.MeasureNow(ctx, "nk_065")
 		if err != nil {
 			t.Fatalf("MeasureNow: %v", err)
 		}
-		if !res.Created || !res.Managed || !res.Probed || res.View.ChainID == nil {
+		if !res.Created || !res.Managed || !res.Probed || !res.View.Managed {
 			t.Fatalf("MeasureNow on capped dwelling batch = %+v, want created/managed/probed", res)
 		}
-		chains, err := store.ListChains(ctx)
+		landings, err := store.ListNodeAccessLandings(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
 		managed := 0
 		found := false
-		for _, c := range chains {
-			if c.Managed {
+		for _, l := range landings {
+			if l.LandingNodeKey != "" {
 				managed++
-				if c.LandingNodeKey == "nk_065" {
-					found = true
-				}
+			}
+			if l.LandingNodeKey == "nk_065" {
+				found = true
 			}
 		}
 		if managed != testNodeAccessMaxLandings || !found {
@@ -503,13 +425,13 @@ func TestEntryCandidatesCountsPathTypesAndNegativeAdmission(t *testing.T) {
 		Loaded: true, Nodes: routes, Health: health, Outbounds: outbounds,
 		Effective: map[domain.NodeKey]domain.EffectivePathObservation{
 			// nk_a: fresh transit path inside the limit → admitted, path_type transit.
-			"nk_a": {Known: true, Usable: true, Managed: true, Transit: true, PathKey: "via-a", LatencyMS: ms(40), LatencyFresh: true},
+			"nk_a": {Known: true, Usable: true, Managed: true, Transit: true, Tag: "p:nk_a_relay/nk_a", LatencyMS: ms(40), LatencyFresh: true},
 			// nk_b: fresh transit path over the limit → counted over_limit, not admitted.
-			"nk_b": {Known: true, Usable: true, Managed: true, Transit: true, PathKey: "via-b", LatencyMS: ms(150), LatencyFresh: true},
+			"nk_b": {Known: true, Usable: true, Managed: true, Transit: true, Tag: "p:nk_b_relay/nk_b", LatencyMS: ms(150), LatencyFresh: true},
 			// nk_c: only a historical (stale) low latency exists → to_explore, not admitted.
-			"nk_c": {Known: true, Usable: true, Managed: true, Transit: true, PathKey: "via-c", LatencyMS: ms(20), LatencyFresh: false},
+			"nk_c": {Known: true, Usable: true, Managed: true, Transit: true, Tag: "p:nk_c_relay/nk_c", LatencyMS: ms(20), LatencyFresh: false},
 			// nk_p: evaluated path exists but engine tags are not ready → excluded.
-			"nk_p": {Known: true, Usable: false, Managed: true, Transit: true, PathKey: "via-p", LatencyMS: ms(30), LatencyFresh: true},
+			"nk_p": {Known: true, Usable: false, Managed: true, Transit: true, Tag: "p:nk_p_relay/nk_p", LatencyMS: ms(30), LatencyFresh: true},
 			// nk_l: filters out by country (US); its fast path must not count.
 			"nk_l": {Known: true, Usable: true, LatencyMS: ms(10), LatencyFresh: true},
 		},
@@ -598,46 +520,30 @@ func nodeAccessKeySetEqual(got []domain.NodeKey, want ...string) bool {
 	return true
 }
 
-// TestPushNodeChainPathHealthManagedPublishesMeasuredEvent: a managed node
-// chain's probe round publishes node.access_measured (so candidate views and
-// SSE refresh without polling) and reports the landing and refresh time; an
-// explicit node chain never publishes that discovery event.
-func TestPushNodeChainPathHealthManagedPublishesMeasuredEvent(t *testing.T) {
+// TestPushNodeAccessPathHealthManagedPublishesMeasuredEvent: a node chain's
+// probe round publishes node.access_measured (so candidate views and SSE
+// refresh without polling) and reports the landing and refresh time.
+func TestPushNodeAccessPathHealthManagedPublishesMeasuredEvent(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	landing := domain.NodeKey("nk_l")
-	create := func(managed bool, name string) (domain.Chain, []domain.ChainCandidate) {
-		t.Helper()
-		chain, err := store.CreateChain(ctx, domain.Chain{
-			Name: name, Enabled: true, Mode: domain.ChainModeNode, LandingNodeKey: landing,
-			MinHops: 1, MaxHops: 2, CandidateLimit: 4, Managed: managed,
-		})
-		if err != nil {
-			t.Fatalf("CreateChain %s: %v", name, err)
-		}
-		hops := []domain.NodeKey{"nk_a", landing}
-		cands := []domain.ChainCandidate{{
-			ChainID: chain.ID, Slot: 0, Hops: hops,
-			PathKey: domain.NodeChainPathKey(chain.ID, landing, hops), Active: true,
-		}}
-		if err := store.ReplaceChainCandidates(ctx, chain.ID, cands, nil); err != nil {
-			t.Fatalf("ReplaceChainCandidates %s: %v", name, err)
-		}
-		if err := store.SetChainCandidateHealthBatch(ctx, chain.ID, landing, map[string]domain.ChainCandidateHealth{
-			cands[0].PathKey: {State: domain.HealthHealthy, EWMAms: 80, Source: "probe"},
-		}); err != nil {
-			t.Fatalf("SetChainCandidateHealthBatch %s: %v", name, err)
-		}
-		return chain, cands
+	clock := &fixedClock{now: time.Date(2026, 12, 19, 3, 0, 0, 0, time.UTC)}
+	paths := []domain.NodeAccessPath{testPath(landing, "nk_a", landing)}
+	if _, err := store.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: landing}, clock.now, func(l domain.NodeAccessLanding) []domain.NodeAccessPath {
+		return paths
+	}); err != nil {
+		t.Fatalf("CreateNodeAccessLandingWithPaths: %v", err)
 	}
-	managedChain, _ := create(true, "node-access:nk_l")
-	explicitChain, _ := create(false, "explicit-node")
+	if err := store.SetNodeAccessPathHealthBatch(ctx, landing, map[string]domain.NodeAccessPathHealth{
+		paths[0].Tag: {State: domain.HealthHealthy, EWMAms: 80, Source: "probe"},
+	}); err != nil {
+		t.Fatalf("SetNodeAccessPathHealthBatch: %v", err)
+	}
 
 	engine := &updatingPushEngine{basePushEngine: &basePushEngine{
-		transitions: map[int64]NodeChainSelectionTransition{},
+		transitions: map[domain.NodeKey]NodeAccessSelectionTransition{},
 	}}
 	bus := &captureBus{}
-	clock := &fixedClock{now: time.Date(2026, 12, 19, 3, 0, 0, 0, time.UTC)}
 	a, err := New(Deps{Clock: clock, Store: store, Engine: engine, Bus: bus, NodeAccessMaxLandings: testNodeAccessMaxLandings})
 	if err != nil {
 		t.Fatal(err)
@@ -648,26 +554,25 @@ func TestPushNodeChainPathHealthManagedPublishesMeasuredEvent(t *testing.T) {
 	// deterministic.
 	a.Catalog.nodeAccess = nil
 
-	if err := a.Catalog.PushNodeChainPathHealth(ctx, managedChain.ID); err != nil {
-		t.Fatalf("PushNodeChainPathHealth(managed): %v", err)
+	if err := a.Catalog.PushNodeAccessPathHealth(ctx, landing); err != nil {
+		t.Fatalf("PushNodeAccessPathHealth(managed): %v", err)
 	}
 	events := bus.snapshot()
 	if len(events) != 1 || events[0].Type != domain.EventNodeAccessMeasured {
 		t.Fatalf("managed push events = %+v, want one %s", events, domain.EventNodeAccessMeasured)
 	}
 	evt := events[0]
-	if evt.Data["chain_id"] != managedChain.ID || evt.Data["node_key"] != string(landing) || evt.Data["managed"] != true {
-		t.Fatalf("measured event data = %+v, want chain %d landing %s managed true", evt.Data, managedChain.ID, landing)
+	if evt.Data["node_key"] != string(landing) {
+		t.Fatalf("measured event node_key = %+v, want %s", evt.Data, landing)
 	}
-	at, ok := evt.Data["candidates_updated_at"].(time.Time)
+	for _, forbidden := range []string{"chain_id", "managed", "candidates_updated_at"} {
+		if _, has := evt.Data[forbidden]; has {
+			t.Fatalf("measured event must not carry %s: %+v", forbidden, evt.Data)
+		}
+	}
+	at, ok := evt.Data["measured_at"].(time.Time)
 	if !ok || !at.Equal(clock.now) {
-		t.Fatalf("candidates_updated_at = %v, want %v", evt.Data["candidates_updated_at"], clock.now)
+		t.Fatalf("measured_at = %v, want %v", evt.Data["measured_at"], clock.now)
 	}
 
-	if err := a.Catalog.PushNodeChainPathHealth(ctx, explicitChain.ID); err != nil {
-		t.Fatalf("PushNodeChainPathHealth(explicit): %v", err)
-	}
-	if events = bus.snapshot(); len(events) != 1 {
-		t.Fatalf("explicit chain push published discovery event: %+v", events)
-	}
 }

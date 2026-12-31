@@ -8,7 +8,7 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
-func TestUpdatePathHealthMergesWithoutDroppingOtherChains(t *testing.T) {
+func TestUpdatePathHealthMergesWithoutDroppingOtherPaths(t *testing.T) {
 	b := newFakeBuilder()
 	m := newTestManager(t, b, Options{})
 	applyBase(t, m)
@@ -49,7 +49,7 @@ func TestUpdatePathHealthMergesWithoutDroppingOtherChains(t *testing.T) {
 		t.Fatalf("input mutation leaked into runtime: %+v", got)
 	}
 	lat := int64(77)
-	got["node-c"] = domain.ChainCandidateHealth{State: domain.HealthHealthy, EWMAms: 777, LatencyMS: &lat}
+	got["node-c"] = domain.NodeAccessPathHealth{State: domain.HealthHealthy, EWMAms: 777, LatencyMS: &lat}
 	if again := m.PathHealth(); again["node-c"].EWMAms != 10 || again["node-c"].LatencyMS == nil || *again["node-c"].LatencyMS != 10 {
 		t.Fatalf("returned snapshot mutation leaked into runtime: %+v", again)
 	}

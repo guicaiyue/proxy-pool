@@ -26,7 +26,7 @@ const engineFixture: EngineStatus = {
 const countsFixture: components['schemas']['CatalogCounts'] = {
   nodes: 10,
   entries: 2,
-  chains: 1,
+  node_access_landings: 1,
   sources: 3,
   zones: 4,
 };
@@ -164,6 +164,7 @@ describe('DiagnosticsPage', () => {
     ).toBeInTheDocument();
 
     expect(screen.getByTestId('diagnostics-count-nodes')).toHaveTextContent('10');
+    expect(screen.getByTestId('diagnostics-count-node_access_landings')).toHaveTextContent('1');
     expect(screen.getByTestId('diagnostics-count-sources')).toHaveTextContent('3');
     expect(screen.getByText(/总 10 · healthy 8/)).toBeInTheDocument();
 

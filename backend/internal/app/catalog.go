@@ -16,24 +16,24 @@ import (
 
 // CatalogCounts are the resource counts in /snapshot.
 type CatalogCounts struct {
-	Nodes   int `json:"nodes"`
-	Entries int `json:"entries"`
-	Chains  int `json:"chains"`
-	Sources int `json:"sources"`
-	Zones   int `json:"zones"`
+	Nodes              int `json:"nodes"`
+	Entries            int `json:"entries"`
+	NodeAccessLandings int `json:"node_access_landings"`
+	Sources            int `json:"sources"`
+	Zones              int `json:"zones"`
 }
 
 // CatalogView is the /snapshot payload backing structure. It contains no
 // health or exit profile.
 type CatalogView struct {
-	Revision    string
-	GeneratedAt time.Time
-	Engine      EngineStatus
-	Nodes       []domain.NodeBase
-	Entries     []domain.Entry
-	Chains      []domain.Chain
-	Zones       []domain.Zone
-	Counts      CatalogCounts
+	Revision           string
+	GeneratedAt        time.Time
+	Engine             EngineStatus
+	Nodes              []domain.NodeBase
+	Entries            []domain.Entry
+	NodeAccessLandings []domain.NodeAccessLanding
+	Zones              []domain.Zone
+	Counts             CatalogCounts
 }
 
 // NodeStatusItem pairs one node with its health and exit profile.
@@ -195,20 +195,23 @@ func (c *CatalogService) buildPolicyRound(ctx context.Context) (domain.PolicySna
 		return accounts[i].ID < accounts[j].ID
 	})
 
-	chains, err := c.store.ListChains(ctx)
+	landings, err := c.store.ListNodeAccessLandings(ctx)
 	if err != nil {
 		return domain.PolicySnapshot{}, nil, mapStoreErr(err)
 	}
-	sort.Slice(chains, func(i, j int) bool { return chains[i].ID < chains[j].ID })
-	for i := range chains {
-		if chains[i].Mode != domain.ChainModeNode {
-			continue
-		}
-		candidates, err := c.store.ListChainCandidates(ctx, chains[i].ID)
+	sort.Slice(landings, func(i, j int) bool { return landings[i].LandingNodeKey < landings[j].LandingNodeKey })
+	if len(landings) > 0 {
+		allPaths, err := c.store.ListAllNodeAccessPaths(ctx)
 		if err != nil {
 			return domain.PolicySnapshot{}, nil, mapStoreErr(err)
 		}
-		chains[i].Candidates = candidates
+		for i := range landings {
+			paths := allPaths[landings[i].LandingNodeKey]
+			if paths == nil {
+				paths = []domain.NodeAccessPath{}
+			}
+			landings[i].Paths = paths
+		}
 	}
 
 	zones, err := c.store.ListZones(ctx)
@@ -225,12 +228,12 @@ func (c *CatalogService) buildPolicyRound(ctx context.Context) (domain.PolicySna
 	sort.Slice(routes, func(i, j int) bool { return routes[i].Key < routes[j].Key })
 
 	snap := domain.PolicySnapshot{
-		GeneratedAt: c.clock.Now(),
-		Entries:     entries,
-		Accounts:    accounts,
-		Chains:      chains,
-		Zones:       zones,
-		Nodes:       routes,
+		GeneratedAt:        c.clock.Now(),
+		Entries:            entries,
+		Accounts:           accounts,
+		NodeAccessLandings: landings,
+		Zones:              zones,
+		Nodes:              routes,
 	}
 	rev, err := policyRevision(snap)
 	if err != nil {
@@ -258,7 +261,7 @@ func (c *CatalogService) Snapshot(ctx context.Context) (CatalogView, error) {
 	if err != nil {
 		return CatalogView{}, err
 	}
-	if err := c.populateNodeChainView(ctx, snap.Chains, snap.Nodes); err != nil {
+	if err := c.populateNodeAccessLandingView(ctx, snap.NodeAccessLandings, snap.Nodes); err != nil {
 		return CatalogView{}, err
 	}
 	nodes, err := listAllNodes(ctx, c.store)
@@ -278,35 +281,28 @@ func (c *CatalogService) Snapshot(ctx context.Context) (CatalogView, error) {
 		bases = append(bases, n.NodeBase)
 	}
 	return CatalogView{
-		Revision:    snap.Revision,
-		GeneratedAt: snap.GeneratedAt,
-		Engine:      engine,
-		Nodes:       bases,
-		Entries:     snap.Entries,
-		Chains:      snap.Chains,
-		Zones:       snap.Zones,
+		Revision:           snap.Revision,
+		GeneratedAt:        snap.GeneratedAt,
+		Engine:             engine,
+		Nodes:              bases,
+		Entries:            snap.Entries,
+		NodeAccessLandings: snap.NodeAccessLandings,
+		Zones:              snap.Zones,
 		Counts: CatalogCounts{
-			Nodes:   len(nodes),
-			Entries: len(snap.Entries),
-			Chains:  len(snap.Chains),
-			Sources: len(sources),
-			Zones:   len(snap.Zones),
+			Nodes:              len(nodes),
+			Entries:            len(snap.Entries),
+			NodeAccessLandings: len(snap.NodeAccessLandings),
+			Sources:            len(sources),
+			Zones:              len(snap.Zones),
 		},
 	}, nil
 }
 
-// populateNodeChainView fills the read-only selected Hops view of managed
-// node chains in snapshot responses. It uses the same selection rule as the
-// runtime.
-func (c *CatalogService) populateNodeChainView(ctx context.Context, chains []domain.Chain, routes []domain.NodeRoute) error {
-	needsSelection := false
-	for _, ch := range chains {
-		if ch.Mode == domain.ChainModeNode {
-			needsSelection = true
-			break
-		}
-	}
-	if !needsSelection {
+// populateNodeAccessLandingView fills the read-only selected Hops view of
+// node access landings in snapshot responses using the same stateless
+// selection rule as the runtime (without mutating dwell state).
+func (c *CatalogService) populateNodeAccessLandingView(ctx context.Context, landings []domain.NodeAccessLanding, routes []domain.NodeRoute) error {
+	if len(landings) == 0 {
 		return nil
 	}
 	health, err := c.store.GetHealthIndex(ctx)
@@ -318,13 +314,13 @@ func (c *CatalogService) populateNodeChainView(ctx context.Context, chains []dom
 		return mapStoreErr(err)
 	}
 	now := c.clock.Now()
-	nodeStaleAfter := nodeChainSampleTTLs(ctx, c.store, chains)
-	for i := range chains {
-		if chains[i].Mode != domain.ChainModeNode {
+	ttls := nodeAccessSampleTTLs(ctx, c.store, landings)
+	for i := range landings {
+		if landings[i].LandingNodeKey == "" {
 			continue
 		}
-		staleAfter := nodeStaleAfter[chains[i].ID]
-		chains[i].Hops = selectNodeAccessHopsAt(chains[i].Candidates, pathHealthFromCandidates(chains[i].Candidates), routes, health, now, settings.AutoChainToleranceMS, staleAfter)
+		staleAfter := ttls[landings[i].LandingNodeKey]
+		landings[i].Hops = selectNodeAccessHopsAt(landings[i].LandingNodeKey, landings[i].Paths, pathHealthFromCandidates(landings[i].Paths), routes, health, now, settings.NodeAccessToleranceMS, staleAfter)
 	}
 	return nil
 }
@@ -393,17 +389,17 @@ func (c *CatalogService) NodeStatus(ctx context.Context) (NodeStatusView, error)
 // Refresh publishes the new policy and health to the runtime and reconciles the
 // engine. It is safe to call after any policy or catalog change.
 func (c *CatalogService) Refresh(ctx context.Context) error {
-	// Invalidate reusable node-chain probe results before any early return so
-	// catalog/node changes are never masked by a stale 5s result. A slow
-	// candidate refresh triggered by a probe leader exempts its own flight via
-	// the coordinator generation.
+	// Invalidate reusable node-access probe results before any early return so
+	// catalog/node changes are never masked by a stale 5s result. Slow
+	// candidate refreshes run as one batch before a tier round dispatches its
+	// probes, so no in-flight probe needs an exemption here.
 	c.nodeFlights.forgetAll(c.clock.Now())
 	if c.engine == nil {
 		return nil
 	}
 	// Refresh node-chain candidates when the node catalog changed. This does
 	// not call Refresh recursively; the current pass publishes the result.
-	c.refreshNodeChainCandidatesForCatalog(ctx)
+	c.refreshNodeAccessPathsForCatalog(ctx)
 	if err := c.publishCurrentPolicy(ctx); err != nil {
 		return err
 	}
@@ -416,7 +412,7 @@ func (c *CatalogService) Refresh(ctx context.Context) error {
 	_ = c.pushHealth(ctx)
 	_ = c.pushQuality(ctx)
 	// Publish path health/tolerance before reconciling so the builder sees the
-	// latest policy, but defer node-chain selection evaluation until after the
+	// latest policy, but defer node-access selection evaluation until after the
 	// reconcile so a synchronous rebuild has the new outbound tags in place.
 	_ = c.pushPathHealthState(ctx, false)
 	var reconcileErr error
@@ -469,7 +465,7 @@ func (c *CatalogService) notifyFailoverRetest() {
 //
 // The three concerns are independent: health, quality and path health each run
 // to completion, so a quality-table failure never skips path health, the
-// auto-chain tolerance update or node-chain selection evaluation. Each failure
+// auto-chain tolerance update or node-access selection evaluation. Each failure
 // gets a rate-limited warning (and one recovery entry when it works again); the
 // errors are reported together once every step ran. Probe rounds (single node
 // and sweep) call this and ignore the returned error: the warnings are how they
@@ -533,7 +529,7 @@ func (c *CatalogService) pushQuality(ctx context.Context) error {
 // concern. evaluate=false only publishes (Refresh defers the evaluation until
 // after the reconcile).
 func (c *CatalogService) pushPathHealthState(ctx context.Context, evaluate bool) error {
-	err := c.pushAutoChainRuntimeStateWithEval(ctx, evaluate)
+	err := c.pushNodeAccessPathStateWithEval(ctx, evaluate)
 	if err != nil {
 		c.noteFailure(ctx, concernPath, err)
 		return err
@@ -833,22 +829,22 @@ func (c *CatalogService) PushPathHealth(ctx context.Context) error {
 	if c.engine == nil {
 		return nil
 	}
-	err := c.pushAutoChainRuntimeState(ctx)
+	err := c.pushNodeAccessPathState(ctx)
 	c.notifyFailover()
 	return err
 }
 
-// PushNodeChainPathHealth publishes one node chain's candidate health to the
-// runtime incrementally (preserving other chains' entries) and evaluates only
-// that chain's selection, publishing chain.node_switched on a real transition.
-// It never rebuilds the engine, never performs a full catalog push and never
-// triggers a reconcile. Runtimes without incremental merge fall back to one
-// full path-health push without evaluating all chains.
-func (c *CatalogService) PushNodeChainPathHealth(ctx context.Context, chainID int64) error {
+// PushNodeAccessPathHealth publishes one landing's active path health to the
+// runtime incrementally (preserving other landings' entries) and evaluates
+// only that landing's selection, publishing node.access_path_switched on a
+// real transition. It never rebuilds the engine or triggers a reconcile.
+// Runtimes without incremental merge fall back to one full path-health push
+// without evaluating all landings.
+func (c *CatalogService) PushNodeAccessPathHealth(ctx context.Context, landing domain.NodeKey) error {
 	if c.engine == nil {
 		return nil
 	}
-	health, err := c.store.GetChainCandidateHealth(ctx, chainID)
+	health, err := c.store.GetNodeAccessPathHealth(ctx, landing)
 	if err != nil {
 		return mapStoreErr(err)
 	}
@@ -856,20 +852,18 @@ func (c *CatalogService) PushNodeChainPathHealth(ctx context.Context, chainID in
 		if len(health) > 0 {
 			updater.UpdatePathHealth(health)
 		}
-	} else if err := c.pushAutoChainRuntimeStateWithEval(ctx, false); err != nil {
+	} else if err := c.pushNodeAccessPathStateWithEval(ctx, false); err != nil {
 		return err
 	}
-	c.evaluateNodeChainSelection(ctx, chainID)
-	// A managed chain's probe round just wrote new candidate samples: notify
-	// candidate views and wake account evaluation/service retesting without
-	// requiring a UI poll. The probe still holds its per-chain lock here, so
-	// these notifications are asynchronous and never reconcile synchronously.
-	if chain, cerr := c.store.GetChain(ctx, chainID); cerr == nil && chain.Managed && chain.Mode == domain.ChainModeNode {
+	c.evaluateNodeAccessSelection(ctx, landing)
+	// A probe round just wrote new path samples: notify candidate views and
+	// wake account evaluation/service retesting without requiring a UI poll.
+	// The probe still holds its per-landing lock here, so these notifications
+	// are asynchronous and never reconcile synchronously.
+	if _, cerr := c.store.GetNodeAccessLanding(ctx, landing); cerr == nil {
 		publish(ctx, c.bus, c.clock, domain.EventNodeAccessMeasured, map[string]any{
-			"chain_id":              chain.ID,
-			"node_key":              string(chain.LandingNodeKey),
-			"managed":               true,
-			"candidates_updated_at": c.clock.Now(),
+			"node_key":    string(landing),
+			"measured_at": c.clock.Now(),
 		})
 		c.notifyFailover()
 		c.notifyFailoverRetest()
@@ -880,56 +874,121 @@ func (c *CatalogService) PushNodeChainPathHealth(ctx context.Context, chainID in
 	return nil
 }
 
-func (c *CatalogService) pushAutoChainRuntimeState(ctx context.Context) error {
-	return c.pushAutoChainRuntimeStateWithEval(ctx, true)
-}
-
-// collectPathHealth gathers the candidate health of every node chain into one
-// flat index. Other chain modes carry no candidate health.
-func (c *CatalogService) collectPathHealth(ctx context.Context, chains []domain.Chain) (domain.PathHealthIndex, error) {
-	index := domain.PathHealthIndex{}
-	for _, ch := range chains {
-		if ch.Mode != domain.ChainModeNode {
+// PushNodeAccessPathHealthBatch is the bounded batch counterpart of
+// PushNodeAccessPathHealth for sweep-reused direct candidates: one bulk read
+// of paths/health, one incremental UpdatePathHealth merge (or one fallback
+// state push), per-landing selection evaluation and node.access_measured
+// events, and exactly one failover/retest/node-access wake for the batch.
+func (c *CatalogService) PushNodeAccessPathHealthBatch(ctx context.Context, landings []domain.NodeKey) error {
+	if c == nil || c.engine == nil || len(landings) == 0 {
+		return nil
+	}
+	seen := make(map[domain.NodeKey]bool, len(landings))
+	list := make([]domain.NodeKey, 0, len(landings))
+	for _, landing := range landings {
+		if landing == "" || seen[landing] {
 			continue
 		}
-		health, err := c.store.GetChainCandidateHealth(ctx, ch.ID)
-		if err != nil {
-			return nil, mapStoreErr(err)
+		seen[landing] = true
+		list = append(list, landing)
+	}
+	if len(list) == 0 {
+		return nil
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i] < list[j] })
+
+	allPaths, err := c.store.ListAllNodeAccessPaths(ctx)
+	if err != nil {
+		return mapStoreErr(err)
+	}
+	health := make(domain.PathHealthIndex)
+	for _, landing := range list {
+		for _, cand := range allPaths[landing] {
+			if cand.Active {
+				health[cand.Tag] = cand.Health
+			}
 		}
-		for k, v := range health {
-			index[k] = v
+	}
+	if updater, ok := c.engine.(PathHealthUpdater); ok {
+		if len(health) > 0 {
+			updater.UpdatePathHealth(health)
+		}
+	} else if err := c.pushNodeAccessPathStateWithEval(ctx, false); err != nil {
+		return err
+	}
+	if evaluator, ok := c.engine.(NodeAccessSelectionEvaluator); ok {
+		for _, landing := range list {
+			c.publishNodeAccessSelectionTransition(ctx, evaluator, landing)
+		}
+	}
+	now := c.clock.Now()
+	for _, landing := range list {
+		publish(ctx, c.bus, c.clock, domain.EventNodeAccessMeasured, map[string]any{
+			"node_key":    string(landing),
+			"measured_at": now,
+		})
+	}
+	c.notifyFailover()
+	c.notifyFailoverRetest()
+	c.wakeNodeAccess()
+	return nil
+}
+
+func (c *CatalogService) pushNodeAccessPathState(ctx context.Context) error {
+	return c.pushNodeAccessPathStateWithEval(ctx, true)
+}
+
+// collectPathHealth gathers active path health of all landings into one flat
+// index keyed by path content tag via a single ListAllNodeAccessPaths query.
+func (c *CatalogService) collectPathHealth(ctx context.Context) (domain.PathHealthIndex, error) {
+	allPaths, err := c.store.ListAllNodeAccessPaths(ctx)
+	if err != nil {
+		return nil, mapStoreErr(err)
+	}
+	index := domain.PathHealthIndex{}
+	for _, paths := range allPaths {
+		for _, cand := range paths {
+			if cand.Active {
+				index[cand.Tag] = cand.Health
+			}
 		}
 	}
 	return index, nil
 }
 
-func (c *CatalogService) pushAutoChainRuntimeStateWithEval(ctx context.Context, evaluate bool) error {
+func (c *CatalogService) pushNodeAccessPathStateWithEval(ctx context.Context, evaluate bool) error {
 	if c.engine == nil {
 		return nil
 	}
-	chains, err := c.store.ListChains(ctx)
+	landings, err := c.store.ListNodeAccessLandings(ctx)
 	if err != nil {
 		return mapStoreErr(err)
 	}
-	index, err := c.collectPathHealth(ctx, chains)
-	if err != nil {
-		return err
+	// Skip the ListAllNodeAccessPaths batch query entirely when there are no
+	// landings, while still pushing an empty non-nil index to clear runtime
+	// path health.
+	index := domain.PathHealthIndex{}
+	if len(landings) > 0 {
+		index, err = c.collectPathHealth(ctx)
+		if err != nil {
+			return err
+		}
 	}
 	if setter, ok := c.engine.(PathHealthSetter); ok {
 		setter.SetPathHealth(index)
 	}
 	if settings, err := c.store.GetSettings(ctx); err == nil {
-		if setter, ok := c.engine.(AutoChainToleranceSetter); ok {
-			setter.SetAutoChainTolerance(settings.AutoChainToleranceMS)
+		if setter, ok := c.engine.(NodeAccessToleranceSetter); ok {
+			setter.SetNodeAccessTolerance(settings.NodeAccessToleranceMS)
 		}
 		if setter, ok := c.engine.(CandidateSampleTTLSetter); ok {
 			setter.SetCandidateSampleTTL(3 * nodeChainProbeInterval(settings))
 		}
 	}
-	// Ask the runtime to re-evaluate node-chain selection after the new policy,
+	// Ask the runtime to re-evaluate node-access selection after the new policy,
 	// health and path health are visible. Only real transitions publish events.
 	if evaluate {
-		c.evaluateNodeChainSelections(ctx, chains)
+		c.evaluateNodeAccessSelections(ctx, landings)
 	}
 	return nil
 }
@@ -938,25 +997,25 @@ func (c *CatalogService) evaluateNodeChainSelectionsForStore(ctx context.Context
 	if c.engine == nil {
 		return
 	}
-	if _, ok := c.engine.(NodeChainSelectionEvaluator); !ok {
+	if _, ok := c.engine.(NodeAccessSelectionEvaluator); !ok {
 		return
 	}
-	chains, err := c.store.ListChains(ctx)
+	landings, err := c.store.ListNodeAccessLandings(ctx)
 	if err != nil {
 		return
 	}
-	c.evaluateNodeChainSelections(ctx, chains)
+	c.evaluateNodeAccessSelections(ctx, landings)
 }
 
-// NodeChainHops returns the current read-only selected path of a node chain
-// using the same stateless selection rule as the snapshot/chain views. The
-// boolean reports whether the chain exists and uses node mode.
-func (c *CatalogService) NodeChainHops(ctx context.Context, chainID int64) ([]domain.NodeKey, bool) {
-	chain, err := c.store.GetChain(ctx, chainID)
-	if err != nil || chain.Mode != domain.ChainModeNode {
+// NodeAccessHops returns the current read-only selected path of a landing
+// using the same stateless selection rule as the snapshot view. The boolean
+// reports whether the landing row exists.
+func (c *CatalogService) NodeAccessHops(ctx context.Context, landing domain.NodeKey) ([]domain.NodeKey, bool) {
+	l, err := c.store.GetNodeAccessLanding(ctx, landing)
+	if err != nil {
 		return nil, false
 	}
-	candidates, err := c.store.ListChainCandidates(ctx, chainID)
+	paths, err := c.store.ListNodeAccessPaths(ctx, landing)
 	if err != nil {
 		return nil, true
 	}
@@ -972,32 +1031,20 @@ func (c *CatalogService) NodeChainHops(ctx context.Context, chainID int64) ([]do
 	if err != nil {
 		return nil, true
 	}
-	var hops []domain.NodeKey
 	now := c.clock.Now()
-	staleAfter := nodeChainSampleTTLs(ctx, c.store, []domain.Chain{chain})[chain.ID]
-	hops = selectNodeAccessHopsAt(candidates, pathHealthFromCandidates(candidates), nodeRoutesFromConfigs(configs), health, now, settings.AutoChainToleranceMS, staleAfter)
+	staleAfter := nodeAccessSampleTTLs(ctx, c.store, []domain.NodeAccessLanding{l})[l.LandingNodeKey]
+	hops := selectNodeAccessHopsAt(l.LandingNodeKey, paths, pathHealthFromCandidates(paths), nodeRoutesFromConfigs(configs), health, now, settings.NodeAccessToleranceMS, staleAfter)
 	return hops, true
 }
 
-// refreshNodeChainCandidatesForCatalog regenerates candidates for enabled
-// node chains when the node catalog fingerprint changed. Candidate sets are
-// stable for the same node catalog, so this converges after one pass. Each
-// successful replacement commits the candidates and the catalog clock's
-// refresh time in one transaction; a failed chain leaves the fingerprint
-// unrecorded so the next Refresh retries it.
-func (c *CatalogService) refreshNodeChainCandidatesForCatalog(ctx context.Context) {
-	chains, err := c.store.ListChains(ctx)
-	if err != nil {
-		return
-	}
-	hasNode := false
-	for _, ch := range chains {
-		if ch.Mode == domain.ChainModeNode {
-			hasNode = true
-			break
-		}
-	}
-	if !hasNode {
+// refreshNodeAccessPathsForCatalog regenerates active paths for node
+// access landings when the node catalog fingerprint changed. Path sets are
+// stable for the same node catalog, so this converges after one pass. A
+// failed landing leaves the fingerprint unrecorded so the next Refresh
+// retries it.
+func (c *CatalogService) refreshNodeAccessPathsForCatalog(ctx context.Context) {
+	landings, err := c.store.ListNodeAccessLandings(ctx)
+	if err != nil || len(landings) == 0 {
 		return
 	}
 	configs, err := c.store.ListNodeConfigs(ctx)
@@ -1010,13 +1057,18 @@ func (c *CatalogService) refreshNodeChainCandidatesForCatalog(ctx context.Contex
 	if fp == c.nodeCatalogFP {
 		return
 	}
+	health, err := c.store.GetHealthIndex(ctx)
+	if err != nil {
+		return
+	}
+	relays := rankNodeChainRelays(configs, health)
 	hadErr := false
 	now := c.clock.Now()
-	for _, ch := range chains {
-		if ch.Mode != domain.ChainModeNode || !ch.Enabled {
+	for _, l := range landings {
+		if l.LandingNodeKey == "" {
 			continue
 		}
-		if _, err := replaceNodeChainCandidates(ctx, c.store, ch, now); err != nil {
+		if _, err := replaceNodeAccessPathsWithSnapshot(ctx, c.store, l, relays, now); err != nil {
 			hadErr = true
 		}
 	}

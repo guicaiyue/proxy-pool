@@ -164,7 +164,7 @@ func TestPortPoolNodeAccessPathMeasurementKeepsBindingAndRoute(t *testing.T) {
 	if sync1.Eligible != 3 {
 		t.Fatalf("NodeAccess.Reconcile eligible = %d, want all 3 enabled source-backed landings", sync1.Eligible)
 	}
-	if nodeAccessChainByLanding(t, nodeAccessListChains(t, e, true), keyL) == nil {
+	if nodeAccessLandingByKey(t, nodeAccessListLandings(t, e), keyL) == nil {
 		t.Fatalf("NodeAccess.Reconcile created = %v, want managed chain for %s", sync1.Created, keyL)
 	}
 	e.waitEngineReady("")
@@ -212,8 +212,8 @@ func TestPortPoolNodeAccessPathMeasurementKeepsBindingAndRoute(t *testing.T) {
 
 	// Real T2 probe scheduling with the manual clock: the first managed probe
 	// measures the candidates, then the transit A→L path becomes current.
-	t2Tick := domain.NodeChainTierTick(domain.NodeTierT2)
-	ticksPerRound := int(domain.NodeChainTierInterval(domain.NodeTierT2) / t2Tick)
+	t2Tick := domain.NodeAccessTierTick(domain.NodeTierT2)
+	ticksPerRound := int(domain.NodeAccessTierInterval(domain.NodeTierT2) / t2Tick)
 	if ticksPerRound < 1 {
 		ticksPerRound = 1
 	}
@@ -272,8 +272,8 @@ func TestPortPoolNodeAccessPathMeasurementKeepsBindingAndRoute(t *testing.T) {
 	if got := accountTargetNode(t, listFailoverAccounts(t, e, entryID)[0]); got != keyL {
 		t.Fatalf("account target after managed traffic = %q, want %s", got, keyL)
 	}
-	t.Logf("pre route managed=%v node=%v; post route managed=%v hops=%v path_key=%v; account target=%s",
-		preRoute["managed"], preRoute["node_key"], postRoute["managed"], postRoute["hops"], postRoute["path_key"], keyL)
+	t.Logf("pre route managed=%v node=%v; post route managed=%v hops=%v tag=%v; account target=%s",
+		preRoute["managed"], preRoute["node_key"], postRoute["managed"], postRoute["hops"], postRoute["tag"], keyL)
 }
 
 // latestPoolConnection returns the newest connection record for one entry and

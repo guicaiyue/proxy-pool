@@ -128,7 +128,7 @@ paths:
   /api/v1/snapshot:
     get:
       operationId: getSnapshot
-      summary: Catalog snapshot (nodes, entries, chains, zones; no health/profile)
+      summary: Catalog snapshot (nodes, entries, node_access_landings, zones; no health/profile)
       responses:
         '200':
           description: Catalog snapshot
@@ -2773,61 +2773,25 @@ components:
           type: string
         password:
           type: string
-    Chain:
+    NodeAccessLanding:
       type: object
-      required: [id, name, enabled, hops, revision, health, managed]
+      required: [landing_node_key, hops, revision, health]
       properties:
-        id:
-          type: integer
-          format: int64
-        name:
+        landing_node_key:
           type: string
-        enabled:
-          type: boolean
+          description: Fixed landing node key of this node-access landing.
         hops:
           type: array
           minItems: 0
-          maxItems: 4
+          maxItems: 2
           items:
             type: string
-          description: Read-only view of the currently selected path (may be empty). Node-chain paths always end at landing_node_key. Candidate generation uses candidate_limit with min_hops..max_hops, and the outbound budget always reserves candidate_limit x max_hops regardless of the selected hops length.
-        mode:
-          type: string
-          enum: [node]
-          description: System-maintained node-access chains optimize the transit prefix while keeping landing_node_key fixed.
-        landing_node_key:
-          type: string
-          description: Fixed final hop of a node chain. Immutable after creation.
-        managed:
-          type: boolean
-          description: >
-            Read-only. True for a system-maintained managed node-access chain
-            of an ordinary landing node. Managed chains are not user-manageable
-            through the API.
-        candidates_updated_at:
+          description: Read-only view of the currently predicted selected path (empty array when no path is selected).
+        paths_updated_at:
           type: string
           format: date-time
-          description: When the candidate set was last refreshed. Read-only.
-        filter:
-          $ref: '#/components/schemas/Filter'
-        min_hops:
-          type: integer
-          minimum: 1
-          maximum: 4
-          description: Defaults to 1.
-        max_hops:
-          type: integer
-          minimum: 1
-          maximum: 4
-          description: Defaults to 2.
-        candidate_limit:
-          type: integer
-          minimum: 2
-          maximum: 32
-          description: Defaults to 8. Node chains accept 2..16.
-        probe_url:
-          type: string
-          description: Optional per-chain probe URL; empty uses the global probe_latency_url.
+          nullable: true
+          description: When the path set for this landing was last successfully refreshed.
         revision:
           type: string
         health:
@@ -2892,18 +2856,12 @@ components:
             or recently used by entry traffic.
         managed:
           type: boolean
-          description: Whether a managed node-access chain exists for this node.
-        chain_id:
-          type: integer
-          format: int64
-          nullable: true
-          description: ID of the managed node-access chain, null when none exists.
-        chain_enabled:
-          type: boolean
-        candidates_updated_at:
+          description: Whether an automatic node-access path configuration row currently exists for this landing.
+        paths_updated_at:
           type: string
           format: date-time
           nullable: true
+          description: When the candidate path set of this landing was last successfully refreshed.
         current:
           allOf:
             - $ref: '#/components/schemas/NodeAccessPath'
@@ -2990,10 +2948,11 @@ components:
           description: Number of transit candidates with a fresh sample.
     NodeAccessPath:
       type: object
-      required: [path_key, hops, prefix, direct]
+      required: [tag, hops, prefix, direct]
       properties:
-        path_key:
+        tag:
           type: string
+          description: Content path tag (direct n:<landing>, transit p:<relay>/<landing>); also the engine outbound tag.
         hops:
           type: array
           items:
@@ -3035,10 +2994,11 @@ components:
           type: string
     NodeAccessCandidate:
       type: object
-      required: [path_key, hops, prefix, slot, active, selected, health]
+      required: [tag, hops, prefix, active, selected, health]
       properties:
-        path_key:
+        tag:
           type: string
+          description: Content path tag (direct n:<landing>, transit p:<relay>/<landing>).
         hops:
           type: array
           items:
@@ -3047,15 +3007,13 @@ components:
           type: array
           items:
             type: string
-        slot:
-          type: integer
         active:
           type: boolean
         selected:
           type: boolean
         health:
-          $ref: '#/components/schemas/ChainCandidateHealth'
-    ChainCandidateSample:
+          $ref: '#/components/schemas/NodeAccessPathHealth'
+    NodeAccessPathSample:
       type: object
       required: [at, latency_ms, ok]
       properties:
@@ -3067,7 +3025,7 @@ components:
           format: int64
         ok:
           type: boolean
-    ChainCandidateHealth:
+    NodeAccessPathHealth:
       type: object
       required:
         - state
@@ -3127,7 +3085,7 @@ components:
           type: array
           maxItems: 20
           items:
-            $ref: '#/components/schemas/ChainCandidateSample'
+            $ref: '#/components/schemas/NodeAccessPathSample'
           description: Recent successful and failed probe samples in chronological order.
     SourceKind:
       type: string
@@ -3483,7 +3441,7 @@ components:
         - probe_geo_url
         - probe_geo_fallback_url
         - probe_geo_ttl_s
-        - auto_chain_tolerance_ms
+        - node_access_tolerance_ms
         - log_level
       properties:
         revision:
@@ -3550,17 +3508,17 @@ components:
           type: string
         probe_geo_ttl_s:
           type: integer
-        auto_chain_tolerance_ms:
+        node_access_tolerance_ms:
           type: integer
           minimum: 0
           maximum: 5000
           default: 50
-          description: Hysteresis in milliseconds before switching a managed node-access path to a faster candidate. The setting name is kept for compatibility.
-        auto_chain_probe_interval_s:
+          description: Hysteresis in milliseconds (0..5000, default 50) before switching a node-access path to a faster candidate.
+        node_access_probe_interval_s:
           type: integer
           minimum: 0
           maximum: 86400
-          description: Base node-chain probe interval in seconds used for path-health stale windows and slow candidate refresh; defaults to 0 (0 reuses probe_interval_s). The setting name is kept for compatibility.
+          description: Slow path candidate refresh base interval in seconds (0..86400, default 0 reuses probe_interval_s). Controls only the slow candidate refresh interval max(10*d, 600s) and the legacy global sample TTL, not the T1/T2/T3 tier periods.
         log_level:
           type: string
           enum: [debug, info, warn, error]
@@ -3630,16 +3588,16 @@ components:
           type: string
         probe_geo_ttl_s:
           type: integer
-        auto_chain_tolerance_ms:
+        node_access_tolerance_ms:
           type: integer
           minimum: 0
           maximum: 5000
-          description: Hysteresis in milliseconds before switching a managed node-access path to a faster candidate.
-        auto_chain_probe_interval_s:
+          description: Hysteresis in milliseconds (0..5000, default 50) before switching a node-access path to a faster candidate.
+        node_access_probe_interval_s:
           type: integer
           minimum: 0
           maximum: 86400
-          description: Base node-chain probe interval in seconds used for path-health stale windows and slow candidate refresh.
+          description: Slow path candidate refresh base interval in seconds (0..86400, default 0 reuses probe_interval_s). Controls only max(10*d, 600s) slow refresh and legacy global sample TTL, not T1/T2/T3 tier periods.
         log_level:
           type: string
           enum: [debug, info, warn, error]
@@ -3667,21 +3625,22 @@ components:
           type: string
     CatalogCounts:
       type: object
-      required: [nodes, entries, chains, sources, zones]
+      required: [nodes, entries, node_access_landings, sources, zones]
       properties:
         nodes:
           type: integer
         entries:
           type: integer
-        chains:
+        node_access_landings:
           type: integer
+          description: Number of node access landing configuration rows.
         sources:
           type: integer
         zones:
           type: integer
     CatalogSnapshot:
       type: object
-      required: [revision, generated_at, engine, nodes, entries, chains, zones, counts]
+      required: [revision, generated_at, engine, nodes, entries, node_access_landings, zones, counts]
       properties:
         revision:
           type: string
@@ -3698,10 +3657,10 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Entry'
-        chains:
+        node_access_landings:
           type: array
           items:
-            $ref: '#/components/schemas/Chain'
+            $ref: '#/components/schemas/NodeAccessLanding'
         zones:
           type: array
           items:
@@ -3869,19 +3828,13 @@ components:
       enum: [active, closed]
     DialRoute:
       type: object
-      required: [node_key, chain_id, path_key, tag, country]
+      required: [node_key, tag, country]
       properties:
         node_key:
           type: string
-        chain_id:
-          type: integer
-          format: int64
-          nullable: true
-          description: Null when the connection did not route through a chain.
-        path_key:
-          type: string
         tag:
           type: string
+          description: Outbound tag actually dialed, also the content path tag (p:<relay>/<landing> for optimized transit, n:<node_key> for direct node access, or a regular node tag).
         country:
           type: string
           description: Effective exit country (configured, else measured) at dial time.

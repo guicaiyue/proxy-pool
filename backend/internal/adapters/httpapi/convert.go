@@ -252,7 +252,7 @@ func listenerToGen(l domain.ListenerStatus) gen.ListenerStatus {
 }
 
 // entryFilterToGen renders the entry filter, including the entry-only latency
-// gate that the shared chain filter does not carry.
+// gate that the shared filter does not carry.
 func entryFilterToGen(f domain.Filter) gen.EntryFilter {
 	base := filterToGen(f)
 	out := gen.EntryFilter{
@@ -681,61 +681,36 @@ func accountTargetToGen(t *domain.AccountTarget) *gen.AccountTarget {
 	return &gen.AccountTarget{NodeKey: string(t.NodeKey)}
 }
 
-func chainToGen(c domain.Chain) gen.Chain {
-	hops := make([]string, 0, len(c.Hops))
-	for _, h := range c.Hops {
+// nodeAccessLandingToGen renders one node-access landing row of the snapshot:
+// the fixed landing node, the selected hops view, the path-refresh time and the
+// landing's own health. Materialized paths are intentionally not part of the
+// snapshot.
+func nodeAccessLandingToGen(l domain.NodeAccessLanding) gen.NodeAccessLanding {
+	hops := make([]string, 0, len(l.Hops))
+	for _, h := range l.Hops {
 		hops = append(hops, string(h))
 	}
-	mode := gen.ChainMode(c.Mode)
-	if mode == "" || !mode.Valid() {
-		mode = gen.ChainModeNode
+	return gen.NodeAccessLanding{
+		LandingNodeKey: string(l.LandingNodeKey),
+		Hops:           hops,
+		PathsUpdatedAt: l.PathsUpdatedAt,
+		Revision:       l.Revision,
+		Health:         healthToGen(l.Health),
 	}
-	filter := filterToGen(c.Filter)
-	out := gen.Chain{
-		Id:       c.ID,
-		Name:     app.ChainDisplayName(c),
-		Enabled:  c.Enabled,
-		Hops:     hops,
-		Revision: c.Revision,
-		Health:   healthToGen(c.Health),
-		Mode:     &mode,
-		Filter:   &filter,
-		Managed:  c.Managed,
-	}
-	if c.MinHops > 0 {
-		v := c.MinHops
-		out.MinHops = &v
-	}
-	if c.MaxHops > 0 {
-		v := c.MaxHops
-		out.MaxHops = &v
-	}
-	if c.CandidateLimit > 0 {
-		v := c.CandidateLimit
-		out.CandidateLimit = &v
-	}
-	if c.ProbeURL != "" {
-		v := c.ProbeURL
-		out.ProbeUrl = &v
-	}
-	if c.LandingNodeKey != "" {
-		v := string(c.LandingNodeKey)
-		out.LandingNodeKey = &v
-	}
-	out.CandidatesUpdatedAt = c.CandidatesUpdatedAt
-	return out
 }
 
-func chainCandidateHealthToGen(h domain.ChainCandidateHealth) gen.ChainCandidateHealth {
+// nodeAccessPathHealthToGen maps one path's rolling health snapshot, keeping
+// the recent sample window the P95/score inputs depend on.
+func nodeAccessPathHealthToGen(h domain.NodeAccessPathHealth) gen.NodeAccessPathHealth {
 	state := gen.HealthState(h.State)
 	if state == "" || !state.Valid() {
 		state = gen.HealthStateUnknown
 	}
-	var recentSamples *[]gen.ChainCandidateSample
+	var recentSamples *[]gen.NodeAccessPathSample
 	if len(h.RecentSamples) > 0 {
-		samples := make([]gen.ChainCandidateSample, 0, len(h.RecentSamples))
+		samples := make([]gen.NodeAccessPathSample, 0, len(h.RecentSamples))
 		for _, s := range h.RecentSamples {
-			samples = append(samples, gen.ChainCandidateSample{
+			samples = append(samples, gen.NodeAccessPathSample{
 				At:        s.At,
 				LatencyMs: s.LatencyMS,
 				Ok:        s.OK,
@@ -743,7 +718,7 @@ func chainCandidateHealthToGen(h domain.ChainCandidateHealth) gen.ChainCandidate
 		}
 		recentSamples = &samples
 	}
-	return gen.ChainCandidateHealth{
+	return gen.NodeAccessPathHealth{
 		State:               state,
 		LatencyMs:           h.LatencyMS,
 		EwmaMs:              float32(h.EWMAms),
@@ -773,12 +748,23 @@ func nodeKeySlice(keys []domain.NodeKey) []string {
 	return out
 }
 
+// nodeAccessTag returns the content tag of a node-access path. The DTO carries
+// the persisted tag; an empty one falls back to the terminal outbound tag of
+// the hops here (the only place the fallback lives) so a path is never emitted
+// without an identity.
+func nodeAccessTag(tag string, hops []domain.NodeKey) string {
+	if tag != "" {
+		return tag
+	}
+	return domain.PathTerminalTag(hops)
+}
+
 func nodeAccessPathToGen(p app.NodeAccessPath) gen.NodeAccessPath {
 	out := gen.NodeAccessPath{
-		PathKey: p.PathKey,
-		Hops:    nodeKeySlice(p.Hops),
-		Prefix:  nodeKeySlice(p.Prefix),
-		Direct:  p.Direct,
+		Tag:    nodeAccessTag(p.Tag, p.Hops),
+		Hops:   nodeKeySlice(p.Hops),
+		Prefix: nodeKeySlice(p.Prefix),
+		Direct: p.Direct,
 	}
 	selected := p.Selected
 	out.Selected = &selected
@@ -809,22 +795,21 @@ func nodeAccessPathToGen(p app.NodeAccessPath) gen.NodeAccessPath {
 
 func nodeAccessToGen(v app.NodeAccessView) gen.NodeAccessView {
 	out := gen.NodeAccessView{
-		NodeKey:             string(v.NodeKey),
-		State:               gen.NodeAccessViewState(v.State),
-		ReasonCode:          gen.NodeAccessViewReasonCode(v.ReasonCode),
-		Demand:              v.Demand,
-		ChainId:             v.ChainID,
-		CandidatesUpdatedAt: v.CandidatesUpdatedAt,
-		GainMs:              float32Ptr(v.GainMS),
-		GainPercent:         float32Ptr(v.GainPercent),
-		MeasuredAt:          v.MeasuredAt,
-		Stale:               v.Stale,
-		LastAttemptAt:       v.LastAttemptAt,
-		QueuedCount:         v.QueuedCount,
-		UntestedCount:       v.UntestedCount,
-		TransitBestMs:       v.TransitBestMS,
-		TransitMeasured:     v.TransitMeasured,
-		Candidates:          make([]gen.NodeAccessCandidate, 0, len(v.Candidates)),
+		NodeKey:         string(v.NodeKey),
+		State:           gen.NodeAccessViewState(v.State),
+		ReasonCode:      gen.NodeAccessViewReasonCode(v.ReasonCode),
+		Demand:          v.Demand,
+		PathsUpdatedAt:  v.PathsUpdatedAt,
+		GainMs:          float32Ptr(v.GainMS),
+		GainPercent:     float32Ptr(v.GainPercent),
+		MeasuredAt:      v.MeasuredAt,
+		Stale:           v.Stale,
+		LastAttemptAt:   v.LastAttemptAt,
+		QueuedCount:     v.QueuedCount,
+		UntestedCount:   v.UntestedCount,
+		TransitBestMs:   v.TransitBestMS,
+		TransitMeasured: v.TransitMeasured,
+		Candidates:      make([]gen.NodeAccessCandidate, 0, len(v.Candidates)),
 	}
 	if !out.State.Valid() {
 		out.State = gen.NodeAccessViewStateUnmeasured
@@ -845,8 +830,6 @@ func nodeAccessToGen(v app.NodeAccessView) gen.NodeAccessView {
 	}
 	managed := v.Managed
 	out.Managed = &managed
-	enabled := v.ChainEnabled
-	out.ChainEnabled = &enabled
 	if v.Current != nil {
 		p := nodeAccessPathToGen(*v.Current)
 		out.Current = &p
@@ -857,13 +840,12 @@ func nodeAccessToGen(v app.NodeAccessView) gen.NodeAccessView {
 	}
 	for _, c := range v.Candidates {
 		out.Candidates = append(out.Candidates, gen.NodeAccessCandidate{
-			PathKey:  c.PathKey,
+			Tag:      nodeAccessTag(c.Tag, c.Hops),
 			Hops:     nodeKeySlice(c.Hops),
 			Prefix:   nodeKeySlice(c.Prefix),
-			Slot:     c.Slot,
 			Active:   c.Active,
 			Selected: c.Selected,
-			Health:   chainCandidateHealthToGen(c.Health),
+			Health:   nodeAccessPathHealthToGen(c.Health),
 		})
 	}
 	return out
@@ -1009,7 +991,7 @@ func settingsToGen(s domain.Settings) gen.Settings {
 	}
 	latencyURLs := probeURLsToGen(s.ProbeLatencyURLs, s.ProbeLatencyURL, domain.DefaultSettings().ProbeLatencyURL)
 	ipURLs := probeURLsToGen(s.ProbeIPURLs, s.ProbeIPURL, domain.DefaultSettings().ProbeIPURL)
-	autoChainProbeIntervalS := s.AutoChainProbeIntervalS
+	nodeAccessProbeIntervalS := s.NodeAccessProbeIntervalS
 	return gen.Settings{
 		Revision:                  s.Revision,
 		ProbeLatencyUrl:           latencyURLs[0],
@@ -1033,8 +1015,8 @@ func settingsToGen(s domain.Settings) gen.Settings {
 		ProbeGeoUrl:               s.ProbeGeoURL,
 		ProbeGeoFallbackUrl:       s.ProbeGeoFallbackURL,
 		ProbeGeoTtlS:              s.ProbeGeoTTLS,
-		AutoChainToleranceMs:      s.AutoChainToleranceMS,
-		AutoChainProbeIntervalS:   &autoChainProbeIntervalS,
+		NodeAccessToleranceMs:     s.NodeAccessToleranceMS,
+		NodeAccessProbeIntervalS:  &nodeAccessProbeIntervalS,
 		LogLevel:                  level,
 	}
 }
@@ -1382,11 +1364,11 @@ func settingsPatchToMap(in gen.SettingsPatch) map[string]any {
 	if in.ProbeGeoTtlS != nil {
 		m["probe_geo_ttl_s"] = *in.ProbeGeoTtlS
 	}
-	if in.AutoChainToleranceMs != nil {
-		m["auto_chain_tolerance_ms"] = *in.AutoChainToleranceMs
+	if in.NodeAccessToleranceMs != nil {
+		m["node_access_tolerance_ms"] = *in.NodeAccessToleranceMs
 	}
-	if in.AutoChainProbeIntervalS != nil {
-		m["auto_chain_probe_interval_s"] = *in.AutoChainProbeIntervalS
+	if in.NodeAccessProbeIntervalS != nil {
+		m["node_access_probe_interval_s"] = *in.NodeAccessProbeIntervalS
 	}
 	if in.LogLevel != nil {
 		m["log_level"] = string(*in.LogLevel)

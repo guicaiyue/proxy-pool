@@ -25,7 +25,7 @@ func (e *qualityPushEngine) SetQuality(index domain.QualityIndex) {
 }
 
 // statePushEngine records every cheap runtime-state push (health, quality, path
-// health, tolerance) plus the node-chain selection evaluations, so a test can
+// health, tolerance) plus the node-access selection evaluations, so a test can
 // assert which concerns actually reached the runtime when one of them fails.
 type statePushEngine struct {
 	*fakeEngine
@@ -73,7 +73,7 @@ func (e *statePushEngine) pathPushed() int {
 	return e.pathPushes
 }
 
-func (e *statePushEngine) SetAutoChainTolerance(toleranceMS int) {
+func (e *statePushEngine) SetNodeAccessTolerance(toleranceMS int) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.tolerance = toleranceMS
@@ -86,11 +86,11 @@ func (e *statePushEngine) tolerancePushed() int {
 	return e.tolerancePushes
 }
 
-func (e *statePushEngine) EvaluateNodeChainSelection(int64) (NodeChainSelectionTransition, bool) {
+func (e *statePushEngine) EvaluateNodeAccessSelection(domain.NodeKey) (NodeAccessSelectionTransition, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.chainEvaluations++
-	return NodeChainSelectionTransition{}, false
+	return NodeAccessSelectionTransition{}, false
 }
 
 func (e *statePushEngine) chainEvaluationCount() int {
@@ -394,7 +394,7 @@ func TestQualitySnapshotSurvivesReadFailure(t *testing.T) {
 
 // TestProbeNodeKeepsPathHealthWhenQualityFails pins the single-node probe entry
 // point: the probe still applies health and the runtime-state push still updates
-// path health, so a broken quality table cannot silently freeze chain routing.
+// path health, so a broken quality table cannot silently freeze node-access routing.
 func TestProbeNodeKeepsPathHealthWhenQualityFails(t *testing.T) {
 	start := time.Date(2026, 12, 24, 3, 0, 0, 0, time.UTC)
 	clock := newManualClock(start)
@@ -477,7 +477,7 @@ func TestSweepKeepsPathHealthWhenQualityFails(t *testing.T) {
 // TestRefreshRunsEveryStepWhenQualityFails pins the catalog refresh entry point:
 // a quality-table failure does not fail the refresh (it is only a read-only
 // snapshot; routing keeps the last one), but path health, the tolerance update
-// and the node-chain selection evaluation still run, the engine is still
+// and the node-access selection evaluation still run, the engine is still
 // reconciled, and the failure is recorded in the durable log.
 func TestRefreshRunsEveryStepWhenQualityFails(t *testing.T) {
 	start := time.Date(2026, 12, 24, 5, 0, 0, 0, time.UTC)
@@ -488,9 +488,9 @@ func TestRefreshRunsEveryStepWhenQualityFails(t *testing.T) {
 	base.quality = map[domain.NodeKey]domain.NodeQualityState{
 		"nk_a": {NodeKey: "nk_a", Tier: domain.NodeTierHigh, UpdatedAt: start},
 	}
-	// A node-mode chain (disabled, so no candidate refresh work) makes the
-	// selection evaluation observable.
-	base.chains = []domain.Chain{{ID: 7, Mode: domain.ChainModeNode, Enabled: false}}
+	// An existing landing row (with no paths, so no candidate refresh work)
+	// makes the selection evaluation observable.
+	base.landings = []domain.NodeAccessLanding{{LandingNodeKey: "nk_a", Revision: "1"}}
 	store := &qualityFailMemStore{memStore: base}
 	store.setFailRead(errors.New("database is locked"))
 	engine := &statePushEngine{fakeEngine: &fakeEngine{}}
@@ -512,7 +512,7 @@ func TestRefreshRunsEveryStepWhenQualityFails(t *testing.T) {
 		t.Fatalf("tolerance pushes during refresh = %d, want 1", engine.tolerancePushed())
 	}
 	if engine.chainEvaluationCount() != 1 {
-		t.Fatalf("node-chain evaluations during refresh = %d, want 1", engine.chainEvaluationCount())
+		t.Fatalf("node-access evaluations during refresh = %d, want 1", engine.chainEvaluationCount())
 	}
 	if engine.applyCalls != 1 {
 		t.Fatalf("engine applies during refresh = %d, want 1", engine.applyCalls)
@@ -786,8 +786,11 @@ func (s *probePublishStore) ListAccounts(context.Context, int64) ([]domain.Accou
 	return nil, nil
 }
 
-func (s *probePublishStore) ListChainCandidates(context.Context, int64) ([]domain.ChainCandidate, error) {
+func (s *probePublishStore) ListNodeAccessPaths(context.Context, domain.NodeKey) ([]domain.NodeAccessPath, error) {
 	return nil, nil
+}
+func (s *probePublishStore) ListAllNodeAccessPaths(context.Context) (map[domain.NodeKey][]domain.NodeAccessPath, error) {
+	return map[domain.NodeKey][]domain.NodeAccessPath{}, nil
 }
 
 func (s *probePublishStore) ListZones(context.Context) ([]domain.Zone, error) {

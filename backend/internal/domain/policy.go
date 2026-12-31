@@ -12,13 +12,13 @@ type Zone struct {
 // PolicySnapshot is the cheap control-plane snapshot. Policy changes replace
 // it atomically; they never require rebuilding the engine box.
 type PolicySnapshot struct {
-	Revision    string      `json:"revision"`
-	GeneratedAt time.Time   `json:"generated_at"`
-	Entries     []Entry     `json:"entries"`
-	Accounts    []Account   `json:"accounts"`
-	Chains      []Chain     `json:"chains"`
-	Zones       []Zone      `json:"zones"`
-	Nodes       []NodeRoute `json:"nodes"`
+	Revision           string              `json:"revision"`
+	GeneratedAt        time.Time           `json:"generated_at"`
+	Entries            []Entry             `json:"entries"`
+	Accounts           []Account           `json:"accounts"`
+	NodeAccessLandings []NodeAccessLanding `json:"node_access_landings"`
+	Zones              []Zone              `json:"zones"`
+	Nodes              []NodeRoute         `json:"nodes"`
 }
 
 // EntryByID looks up an entry in the snapshot.
@@ -31,14 +31,14 @@ func (p PolicySnapshot) EntryByID(id int64) (Entry, bool) {
 	return Entry{}, false
 }
 
-// ChainByID looks up a chain in the snapshot.
-func (p PolicySnapshot) ChainByID(id int64) (Chain, bool) {
-	for _, c := range p.Chains {
-		if c.ID == id {
-			return c, true
+// NodeAccessLandingByKey looks up a landing in the snapshot by its node key.
+func (p PolicySnapshot) NodeAccessLandingByKey(landing NodeKey) (NodeAccessLanding, bool) {
+	for _, l := range p.NodeAccessLandings {
+		if l.LandingNodeKey != "" && l.LandingNodeKey == landing {
+			return l, true
 		}
 	}
-	return Chain{}, false
+	return NodeAccessLanding{}, false
 }
 
 // AccountsForEntry returns the accounts of one entry.

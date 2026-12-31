@@ -26,7 +26,7 @@ const engineFixture: components['schemas']['EngineStatus'] = {
 const countsFixture: components['schemas']['CatalogCounts'] = {
   nodes: 10,
   entries: 2,
-  chains: 1,
+  node_access_landings: 1,
   sources: 3,
   zones: 4,
 };
@@ -135,7 +135,7 @@ const snapshotFixture: CatalogSnapshot = {
       updated_at: '2026-12-18T05:01:00Z',
     },
   ],
-  chains: [],
+  node_access_landings: [],
   zones: [],
   counts: countsFixture,
 };
@@ -255,6 +255,7 @@ describe('OverviewPage', () => {
     expect(screen.getByText('entry-b')).toBeInTheDocument();
     expect(screen.getByTestId('count-nodes')).toHaveTextContent('10');
     expect(screen.getByTestId('count-entries')).toHaveTextContent('2');
+    expect(screen.getByTestId('count-node_access_landings')).toHaveTextContent('1');
     expect(screen.getByTestId('count-sources')).toHaveTextContent('3');
     expect(screen.getByTestId('count-zones')).toHaveTextContent('4');
     expect(

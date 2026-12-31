@@ -32,11 +32,11 @@ func (s *portPoolPublishStore) ApplyAccountFailoverSwitches(ctx context.Context,
 	return r, err
 }
 
-func (s *portPoolPublishStore) ListChains(ctx context.Context) ([]domain.Chain, error) {
+func (s *portPoolPublishStore) ListNodeAccessLandings(ctx context.Context) ([]domain.NodeAccessLanding, error) {
 	if s.fail.Load() {
 		return nil, errors.New("injected policy read failure")
 	}
-	return s.Store.ListChains(ctx)
+	return s.Store.ListNodeAccessLandings(ctx)
 }
 
 type portPoolPublishClock struct{}

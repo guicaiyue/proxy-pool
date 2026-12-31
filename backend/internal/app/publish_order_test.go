@@ -19,8 +19,9 @@ import (
 
 // orderLockStore pauses one read of the publisher under test so the test can
 // check whether the publication lock is held at that read. pauseAt selects the
-// read; pauseChainCall selects the 1-based ListChains call (0 = never), which
-// lets a test stop after a policy publish has finished and inside a state push.
+// read; pauseChainCall selects the 1-based ListNodeAccessLandings call (0 =
+// never), which lets a test stop after a policy publish has finished and inside
+// a state push.
 type orderLockStore struct {
 	*memStore
 
@@ -100,17 +101,17 @@ func (s *orderLockStore) GetHealthIndex(ctx context.Context) (domain.HealthIndex
 	return health, nil
 }
 
-func (s *orderLockStore) ListChains(ctx context.Context) ([]domain.Chain, error) {
+func (s *orderLockStore) ListNodeAccessLandings(ctx context.Context) ([]domain.NodeAccessLanding, error) {
 	s.chainCalls++
 	call := s.chainCalls
-	chains, err := s.memStore.ListChains(ctx)
+	landings, err := s.memStore.ListNodeAccessLandings(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if s.pauseChainCall > 0 && call == s.pauseChainCall {
 		s.holdUntilReleased()
 	}
-	return chains, nil
+	return landings, nil
 }
 
 // lockFree reports whether the publication lock is free right now. When it is,
@@ -221,9 +222,9 @@ func TestPublishOrderLockReleasedOutsidePublication(t *testing.T) {
 
 	t.Run("publish-policy-before-path-health", func(t *testing.T) {
 		store := newOrderLockStore()
-		// ListChains call 1 is buildPolicyRound inside the publish; call 2 is
-		// pushAutoChainRuntimeStateWithEval in the path-health push that runs
-		// after the publish returned.
+		// ListNodeAccessLandings call 1 is buildPolicyRound inside the
+		// publish; call 2 is pushNodeAccessPathStateWithEval in the
+		// path-health push that runs after the publish returned.
 		store.pauseChainCall = 2
 		a := newOrderLockApp(t, store, &fakeEngine{})
 

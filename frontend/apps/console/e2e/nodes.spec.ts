@@ -109,13 +109,13 @@ test.describe('节点页', () => {
       '节省 240 ms · 86%',
     );
     await expect(
-      accessSection.locator('[data-access-candidate="node-4-1"]'),
+      accessSection.locator('[data-access-candidate="p:nk_unknown/nk_healthy"]'),
     ).toContainText('当前选中');
     await expect(
-      accessSection.locator('[data-access-candidate="node-4-1"]'),
+      accessSection.locator('[data-access-candidate="p:nk_unknown/nk_healthy"]'),
     ).toContainText('EWMA 40 ms · P95 44 ms');
     const unmeasuredCandidate = accessSection.locator(
-      '[data-access-candidate="node-4-2"]',
+      '[data-access-candidate="p:nk_t3/nk_healthy"]',
     );
     await expect(unmeasuredCandidate).toContainText('未测');
     await expect(unmeasuredCandidate).not.toContainText('0 ms');
@@ -145,7 +145,7 @@ test.describe('节点页', () => {
     await expect(unknownAccess.getByTestId('node-access-gain')).toHaveText(
       '暂无可比数据',
     );
-    const neverMeasured = unknownAccess.locator('[data-access-candidate="node-5-1"]');
+    const neverMeasured = unknownAccess.locator('[data-access-candidate="p:nk_healthy/nk_unknown"]');
     await expect(neverMeasured).toContainText('未测');
     await expect(neverMeasured).not.toContainText('0 ms');
     await expect(unknownAccess).not.toContainText('最快');
@@ -191,9 +191,7 @@ test.describe('节点页', () => {
       detail: '引擎构建中，候选出站尚未就绪，暂按直连处理',
       demand: true,
       managed: true,
-      chain_id: 5,
-      chain_enabled: true,
-      candidates_updated_at: null,
+      paths_updated_at: null,
       current: null,
       direct: null,
       gain_ms: null,
@@ -201,10 +199,9 @@ test.describe('节点页', () => {
       measured_at: null,
       candidates: [
         nodeAccessCandidateFixture({
-          path_key: 'node-5-1',
+          tag: 'p:nk_healthy/nk_unknown',
           hops: [NODE_KEYS.healthy, NODE_KEYS.unknown],
           prefix: [NODE_KEYS.healthy],
-          slot: 1,
           health: unmeasuredNodeAccessHealth(),
         }),
       ],
@@ -222,7 +219,7 @@ test.describe('节点页', () => {
       '未测量（仍按直连）',
     );
     await expect(access.getByTestId('node-access-gain')).toHaveText('暂无可比数据');
-    const pendingCandidate = access.locator('[data-access-candidate="node-5-1"]');
+    const pendingCandidate = access.locator('[data-access-candidate="p:nk_healthy/nk_unknown"]');
     await expect(pendingCandidate).toContainText('未测');
     await expect(pendingCandidate).not.toContainText('0 ms');
   });

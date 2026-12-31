@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -10,16 +11,16 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
-func schedulerObs(ms int64, at time.Time, managed bool, pathKey string) domain.EffectivePathObservation {
+func schedulerObs(ms int64, at time.Time, managed bool, tag string) domain.EffectivePathObservation {
 	v := ms
 	return domain.EffectivePathObservation{
 		Known: true, Usable: true, Managed: managed, LatencyFresh: true,
-		LatencyMS: &v, CheckedAt: &at, PathKey: pathKey,
+		LatencyMS: &v, CheckedAt: &at, Tag: tag,
 	}
 }
 
-func schedulerTransitObs(ms int64, at time.Time, pathKey string) domain.EffectivePathObservation {
-	ep := schedulerObs(ms, at, true, pathKey)
+func schedulerTransitObs(ms int64, at time.Time, tag string) domain.EffectivePathObservation {
+	ep := schedulerObs(ms, at, true, tag)
 	ep.Transit = true
 	return ep
 }
@@ -45,48 +46,30 @@ func schedulerRefreshServices(rt *nodeAccessRoutingEngine, at time.Time) {
 	}
 }
 
-func schedulerChainForLanding(t *testing.T, st *memStore, landing domain.NodeKey) domain.Chain {
-	t.Helper()
-	chains, err := st.ListChains(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, c := range chains {
-		if c.Managed && c.Mode == domain.ChainModeNode && c.LandingNodeKey == landing {
-			return c
-		}
-	}
-	t.Fatalf("no managed chain for landing %s", landing)
-	return domain.Chain{}
-}
-
+// schedulerChainCount reports how many landing rows exist for landing (0 or 1
+// under the landing_node_key primary key).
 func schedulerChainCount(t *testing.T, st *memStore, landing domain.NodeKey) int {
 	t.Helper()
-	chains, err := st.ListChains(context.Background())
-	if err != nil {
+	if _, err := st.GetNodeAccessLanding(context.Background(), landing); err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return 0
+		}
 		t.Fatal(err)
 	}
-	n := 0
-	for _, c := range chains {
-		if c.Managed && c.Mode == domain.ChainModeNode && c.LandingNodeKey == landing {
-			n++
-		}
-	}
-	return n
+	return 1
 }
 
 func schedulerMarkOptimization(t *testing.T, st *memStore, rt *nodeAccessRoutingEngine, landing domain.NodeKey, directMS, effectiveMS int64, at time.Time) {
 	t.Helper()
-	chain := schedulerChainForLanding(t, st, landing)
-	cands, err := st.ListChainCandidates(context.Background(), chain.ID)
+	paths, err := st.ListNodeAccessPaths(context.Background(), landing)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cands) == 0 {
-		t.Fatalf("chain %d for %s has no candidates", chain.ID, landing)
+	if len(paths) == 0 {
+		t.Fatalf("landing %s has no paths", landing)
 	}
 	rt.view.Direct[landing] = schedulerObs(directMS, at, false, "")
-	rt.view.Effective[landing] = schedulerObs(effectiveMS, at, true, cands[0].PathKey)
+	rt.view.Effective[landing] = schedulerObs(effectiveMS, at, true, paths[0].Tag)
 }
 
 // TestNodeAccessEmptyPoolsShareOneReleasableSlot pins the empty-port
@@ -107,7 +90,7 @@ func TestNodeAccessEmptyPoolsShareOneReleasableSlot(t *testing.T) {
 		st := newMemStore()
 		rt := &nodeAccessRoutingEngine{fakeEngine: &fakeEngine{}}
 		a, clock := newNodeProbeApp(t, st, newNodeFakeProber(), rt)
-		a.NodeAccess.SetChainProber(func(context.Context, int64) (bool, error) { return true, nil })
+		a.NodeAccess.SetLandingProber(func(context.Context, domain.NodeKey) (bool, error) { return true, nil })
 		now := clock.now
 		rt.view = RoutingView{
 			Loaded: true, Health: domain.HealthIndex{}, Outbounds: map[domain.NodeKey]bool{},
@@ -202,8 +185,8 @@ func TestNodeAccessEmptyPoolsShareOneReleasableSlot(t *testing.T) {
 		// Seed the single releasable optimization chain for nk_063 and mark it
 		// as out of its dwell so it is an eligible donor.
 		donor := domain.NodeKey(fmt.Sprintf("nk_%03d", pinned))
-		if _, err := st.CreateChainWithCandidates(ctx, nodeAccessManagedChain(donor), now, func(c domain.Chain) []domain.ChainCandidate {
-			return buildNodeChainCandidates(c, st.configs, st.health)
+		if _, err := st.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: donor}, now, func(l domain.NodeAccessLanding) []domain.NodeAccessPath {
+			return nodeAccessPathsFromRelays(l.LandingNodeKey, rankNodeChainRelays(st.configs, st.health))
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -290,7 +273,7 @@ func TestNodeAccessEmptyPoolsShareOneReleasableSlot(t *testing.T) {
 		st := newMemStore()
 		rt := &nodeAccessRoutingEngine{fakeEngine: &fakeEngine{}}
 		a, clock := newNodeProbeApp(t, st, newNodeFakeProber(), rt)
-		a.NodeAccess.SetChainProber(func(context.Context, int64) (bool, error) { return true, nil })
+		a.NodeAccess.SetLandingProber(func(context.Context, domain.NodeKey) (bool, error) { return true, nil })
 		now := clock.now
 		rt.view = RoutingView{
 			Loaded: true, Health: domain.HealthIndex{}, Outbounds: map[domain.NodeKey]bool{},
@@ -334,8 +317,8 @@ func TestNodeAccessEmptyPoolsShareOneReleasableSlot(t *testing.T) {
 			st.accounts[100] = append(st.accounts[100], domain.Account{ID: int64(i + 1), EntryID: 100, Username: fmt.Sprintf("u%d", i), Enabled: true, Target: &domain.AccountTarget{NodeKey: domain.NodeKey(fmt.Sprintf("nk_%03d", i))}})
 		}
 		donor := domain.NodeKey(fmt.Sprintf("nk_%03d", pinned))
-		if _, err := st.CreateChainWithCandidates(ctx, nodeAccessManagedChain(donor), now, func(c domain.Chain) []domain.ChainCandidate {
-			return buildNodeChainCandidates(c, st.configs, st.health)
+		if _, err := st.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: donor}, now, func(l domain.NodeAccessLanding) []domain.NodeAccessPath {
+			return nodeAccessPathsFromRelays(l.LandingNodeKey, rankNodeChainRelays(st.configs, st.health))
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -565,7 +548,7 @@ func TestNodeAccessPendingChallengeWindowAndUnknownAdmission(t *testing.T) {
 		via["nk_064"] = 70
 		improved["nk_064"] = true
 		setDiscoveryTransitSamples(t, st, rt, now, via, improved)
-		rt.view.Effective["nk_064"] = schedulerObs(70, now, true, schedulerFirstCandidatePath(t, st, "nk_064"))
+		rt.view.Effective["nk_064"] = schedulerObs(70, now, true, schedulerFirstPathTag(t, st, "nk_064"))
 		res, err = a.NodeAccess.Reconcile(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -613,7 +596,7 @@ func TestNodeAccessPendingChallengeWindowAndUnknownAdmission(t *testing.T) {
 		via["nk_064"] = 70
 		improved["nk_064"] = true
 		setDiscoveryTransitSamples(t, st, rt, now, via, improved)
-		rt.view.Effective["nk_064"] = schedulerObs(70, now, true, schedulerFirstCandidatePath(t, st, "nk_064"))
+		rt.view.Effective["nk_064"] = schedulerObs(70, now, true, schedulerFirstPathTag(t, st, "nk_064"))
 		if _, err := a.NodeAccess.Reconcile(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -627,7 +610,7 @@ func TestNodeAccessPendingChallengeWindowAndUnknownAdmission(t *testing.T) {
 		clock.now = clock.now.Add(1 * time.Second)
 		refreshRound(t, st, rt, clock, true, true)
 		now = clock.now
-		rt.view.Effective["nk_064"] = schedulerObs(70, now, true, schedulerFirstCandidatePath(t, st, "nk_064"))
+		rt.view.Effective["nk_064"] = schedulerObs(70, now, true, schedulerFirstPathTag(t, st, "nk_064"))
 		if _, err := a.NodeAccess.Reconcile(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -637,17 +620,16 @@ func TestNodeAccessPendingChallengeWindowAndUnknownAdmission(t *testing.T) {
 	})
 }
 
-func schedulerFirstCandidatePath(t *testing.T, st *memStore, landing domain.NodeKey) string {
+func schedulerFirstPathTag(t *testing.T, st *memStore, landing domain.NodeKey) string {
 	t.Helper()
-	chain := schedulerChainForLanding(t, st, landing)
-	cands, err := st.ListChainCandidates(context.Background(), chain.ID)
+	paths, err := st.ListNodeAccessPaths(context.Background(), landing)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cands) == 0 {
-		t.Fatalf("chain %d for %s has no candidates", chain.ID, landing)
+	if len(paths) == 0 {
+		t.Fatalf("landing %s has no paths", landing)
 	}
-	return cands[0].PathKey
+	return paths[0].Tag
 }
 
 // TestNodeAccessHardProtectedCapRecoversSlot covers a cap filled entirely by
@@ -688,7 +670,7 @@ func TestNodeAccessHardProtectedCapRecoversSlot(t *testing.T) {
 	}
 	// Add a 65th pinned demand.
 	addPinned(testNodeAccessMaxLandings + 1)
-	before, err := st.ListChains(ctx)
+	before, err := st.ListNodeAccessLandings(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -702,26 +684,23 @@ func TestNodeAccessHardProtectedCapRecoversSlot(t *testing.T) {
 	if !discoveryKeySetHas(second.Capped, "nk_064") || !discoveryKeySetHas(second.Capped, "nk_065") {
 		t.Fatalf("capped=%v, want nk_064 and nk_065 waiting", second.Capped)
 	}
-	after, err := st.ListChains(ctx)
+	after, err := st.ListNodeAccessLandings(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(before) != len(after) {
-		t.Fatalf("protected chains changed count %d -> %d", len(before), len(after))
+		t.Fatalf("protected landings changed count %d -> %d", len(before), len(after))
 	}
-	for _, c := range before {
-		if !c.Managed {
-			continue
-		}
+	for _, l := range before {
 		found := false
-		for _, c2 := range after {
-			if c2.ID == c.ID && c2.LandingNodeKey == c.LandingNodeKey {
+		for _, l2 := range after {
+			if l2.LandingNodeKey == l.LandingNodeKey {
 				found = true
 				break
 			}
 		}
 		if !found {
-			t.Fatalf("protected chain %d (%s) was wrongly deleted", c.ID, c.LandingNodeKey)
+			t.Fatalf("protected landing %s was wrongly deleted", l.LandingNodeKey)
 		}
 	}
 	// Drop one protected demand (nk_063); the waiting pinned nk_064 takes the
@@ -770,7 +749,7 @@ func TestNodeAccessConcurrentManualMeasureKeepsInflight(t *testing.T) {
 	twoStarted := make(chan struct{})
 	release := make(chan struct{})
 	var twoOnce sync.Once
-	a.NodeAccess.SetChainProber(func(ctx context.Context, _ int64) (bool, error) {
+	a.NodeAccess.SetLandingProber(func(ctx context.Context, _ domain.NodeKey) (bool, error) {
 		mu.Lock()
 		calls++
 		n := calls
@@ -874,17 +853,14 @@ type schedulerDeleteFaultStore struct {
 	fail        bool
 }
 
-func (s *schedulerDeleteFaultStore) DeleteChain(ctx context.Context, id int64, expectRevision string) error {
+func (s *schedulerDeleteFaultStore) DeleteNodeAccessLanding(ctx context.Context, landing domain.NodeKey, expectRevision string) error {
 	s.mu.Lock()
-	fail, landing := s.fail, s.failLanding
+	fail := s.fail && landing == s.failLanding
 	s.mu.Unlock()
 	if fail {
-		c, err := s.GetChain(ctx, id)
-		if err == nil && c.LandingNodeKey == landing {
-			return &domain.PreconditionError{Revision: "stale"}
-		}
+		return &domain.PreconditionError{Revision: "stale"}
 	}
-	return s.memStore.DeleteChain(ctx, id, expectRevision)
+	return s.memStore.DeleteNodeAccessLanding(ctx, landing, expectRevision)
 }
 
 func (s *schedulerDeleteFaultStore) setFail(fail bool) {
@@ -900,19 +876,19 @@ type schedulerCreateConflictStore struct {
 	fired   bool
 }
 
-func (s *schedulerCreateConflictStore) CreateChainWithCandidates(ctx context.Context, chain domain.Chain, now time.Time, build func(domain.Chain) []domain.ChainCandidate) (domain.Chain, error) {
+func (s *schedulerCreateConflictStore) CreateNodeAccessLandingWithPaths(ctx context.Context, l domain.NodeAccessLanding, now time.Time, build func(domain.NodeAccessLanding) []domain.NodeAccessPath) (domain.NodeAccessLanding, error) {
 	s.mu.Lock()
-	conflict := !s.fired && chain.LandingNodeKey == s.landing
+	conflict := !s.fired && l.LandingNodeKey == s.landing
 	if conflict {
 		s.fired = true
 	}
 	s.mu.Unlock()
-	out, err := s.memStore.CreateChainWithCandidates(ctx, chain, now, build)
+	out, err := s.memStore.CreateNodeAccessLandingWithPaths(ctx, l, now, build)
 	if err != nil {
 		return out, err
 	}
 	if conflict {
-		return domain.Chain{}, domain.ErrConflict
+		return domain.NodeAccessLanding{}, domain.ErrConflict
 	}
 	return out, nil
 }
@@ -1078,26 +1054,25 @@ func TestNodeAccessTransitAdmissionAndRevocation(t *testing.T) {
 	if got := pool(); len(got) != 0 {
 		t.Fatalf("pool with direct 300 > 100 = %+v, want empty", got)
 	}
-	chain := schedulerChainForLanding(t, st, "nk_0")
-	cands, err := st.ListChainCandidates(ctx, chain.ID)
+	cands, err := st.ListNodeAccessPaths(ctx, "nk_0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var transitPath string
+	var transitTag string
 	for _, c := range cands {
 		if len(c.Hops) > 1 {
-			transitPath = c.PathKey
+			transitTag = c.Tag
 			break
 		}
 	}
-	if transitPath == "" {
-		t.Fatalf("chain candidates have no transit path: %+v", cands)
+	if transitTag == "" {
+		t.Fatalf("landing paths have no transit path: %+v", cands)
 	}
 	v70 := int64(70)
-	if err := st.SetChainCandidateHealth(ctx, chain.ID, transitPath, domain.ChainCandidateHealth{State: domain.HealthHealthy, LatencyMS: &v70, SuccessCount: 2, SampleCount: 2, CheckedAt: &now}); err != nil {
+	if err := st.SetNodeAccessPathHealth(ctx, "nk_0", transitTag, domain.NodeAccessPathHealth{State: domain.HealthHealthy, LatencyMS: &v70, SuccessCount: 2, SampleCount: 2, CheckedAt: &now}); err != nil {
 		t.Fatal(err)
 	}
-	rt.view.Effective["nk_0"] = schedulerTransitObs(70, now, transitPath)
+	rt.view.Effective["nk_0"] = schedulerTransitObs(70, now, transitTag)
 	if got := pool(); len(got) != 1 || got[0].LatencyMS == nil || *got[0].LatencyMS != 70 || got[0].PathType != "transit" {
 		t.Fatalf("pool with fresh transit 70 = %+v, want transit candidate at 70ms", got)
 	}
@@ -1109,14 +1084,14 @@ func TestNodeAccessTransitAdmissionAndRevocation(t *testing.T) {
 	}
 	// Sample expiry: even a managed 70 ms observation with stale freshness is
 	// not admitted.
-	stale := schedulerTransitObs(70, now, transitPath)
+	stale := schedulerTransitObs(70, now, transitTag)
 	stale.LatencyFresh = false
 	rt.view.Effective["nk_0"] = stale
 	if got := pool(); len(got) != 0 {
 		t.Fatalf("pool with expired transit sample = %+v, want empty", got)
 	}
 	// A service failure blocks admission even with a fresh 70 ms path.
-	rt.view.Effective["nk_0"] = schedulerTransitObs(70, now, transitPath)
+	rt.view.Effective["nk_0"] = schedulerTransitObs(70, now, transitTag)
 	schedulerSetService(rt, cfg, now, map[string]domain.ReachabilityStatus{"openai": domain.ReachabilityFail})
 	if got := pool(); len(got) != 0 {
 		t.Fatalf("pool with failed service = %+v, want empty", got)
@@ -1133,90 +1108,9 @@ func TestNodeAccessTransitAdmissionAndRevocation(t *testing.T) {
 		t.Fatalf("pool without engine outbound/effective path = %+v, want empty", got)
 	}
 	rt.view.Outbounds = map[domain.NodeKey]bool{"nk_0": true, "nk_1": true}
-	rt.view.Effective["nk_0"] = schedulerTransitObs(70, now, transitPath)
+	rt.view.Effective["nk_0"] = schedulerTransitObs(70, now, transitTag)
 	if got := pool(); len(got) != 1 {
 		t.Fatalf("pool after engine outbound restored = %+v, want 1", got)
-	}
-}
-
-// TestNodeAccessExplicitNodeChainNotManagedOrMutated pins the boundary
-// between user-owned explicit node chains and managed discovery chains: an
-// explicit chain on the same landing must neither satisfy the managed slot nor
-// be deleted, refreshed, or counted as a managed chain.
-func TestNodeAccessExplicitNodeChainNotManagedOrMutated(t *testing.T) {
-	ctx := context.Background()
-	st := newMemStore()
-	rt := &nodeAccessRoutingEngine{fakeEngine: &fakeEngine{}}
-	a, clock := newNodeProbeApp(t, st, newNodeFakeProber(), rt)
-	now := clock.now
-	rt.view = RoutingView{
-		Loaded: true, Health: domain.HealthIndex{}, Outbounds: map[domain.NodeKey]bool{},
-		Effective: map[domain.NodeKey]domain.EffectivePathObservation{},
-		Direct:    map[domain.NodeKey]domain.EffectivePathObservation{},
-		Services:  domain.ServiceIndex{},
-	}
-	for i, key := range []domain.NodeKey{"nk_064", "nk_065"} {
-		cfg := domain.NodeConfig{
-			Key: key, Name: string(key), Protocol: "vless", Server: string(key) + ".example",
-			Port: 443, Country: "JP", ExitCountry: "JP", ExitIP: fmt.Sprintf("10.0.0.%d", i+1), SourceIDs: []int64{1},
-		}
-		st.configs = append(st.configs, cfg)
-		lat := int64(90)
-		st.health[key] = domain.Health{State: domain.HealthHealthy, LatencyMS: &lat, CheckedAt: &now}
-		rt.view.Outbounds[key] = true
-		rt.view.Health[key] = st.health[key]
-		rt.view.Direct[key] = schedulerObs(90, now, false, "")
-		rt.view.Effective[key] = schedulerObs(90, now, false, "")
-		schedulerSetService(rt, cfg, now, map[string]domain.ReachabilityStatus{"openai": domain.ReachabilityPass})
-	}
-	rt.view.Nodes = nodeRoutesFromConfigs(st.configs)
-	explicit, err := st.CreateChain(ctx, domain.Chain{
-		Name: "explicit-node", Mode: domain.ChainModeNode, Enabled: true,
-		LandingNodeKey: "nk_064", MinHops: 4, MaxHops: 4, CandidateLimit: 14,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	st.entries = []domain.Entry{
-		{ID: 100, Name: "pinned", Enabled: true, Failover: &domain.EntryFailover{}},
-		{ID: 1, Name: "jp", Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: int64Ptr(100), RequiredServices: []string{"openai"}}},
-		{ID: 200, Name: "explicit-port", Port: 20000, Enabled: true, Strategy: domain.StrategyRotate, ListenHost: "127.0.0.1", Listener: domain.ListenerStatus{State: domain.ListenerStopped}},
-	}
-	st.accounts[100] = []domain.Account{
-		{ID: 1, EntryID: 100, Username: "u", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_064"}},
-	}
-	res, err := a.NodeAccess.Reconcile(ctx)
-	if err != nil {
-		t.Fatalf("Reconcile: %v", err)
-	}
-	if !discoveryKeySetHas(res.Created, "nk_064") {
-		t.Fatalf("created=%v, want a managed chain for nk_064 alongside the explicit chain", res.Created)
-	}
-	if len(res.Removed) != 0 {
-		t.Fatalf("removed=%v, want the explicit chain untouched", res.Removed)
-	}
-	if got := schedulerChainCount(t, st, "nk_064"); got != 1 {
-		t.Fatalf("managed chains for nk_064=%d, want 1", got)
-	}
-	if got := schedulerChainCount(t, st, "nk_065"); got != 1 {
-		t.Fatalf("managed chains for nk_065=%d, want 1", got)
-	}
-	if res.Managed != 2 {
-		t.Fatalf("managed=%d, want 2 (explicit chain excluded)", res.Managed)
-	}
-	gotExplicit, err := st.GetChain(ctx, explicit.ID)
-	if err != nil {
-		t.Fatalf("explicit chain missing: %v", err)
-	}
-	if gotExplicit.Revision != explicit.Revision || gotExplicit.Name != explicit.Name || !gotExplicit.Enabled || gotExplicit.Managed {
-		t.Fatalf("explicit chain mutated: %+v, want revision=%s name=%s enabled managed=false", gotExplicit, explicit.Revision, explicit.Name)
-	}
-	cands, err := st.ListChainCandidates(ctx, explicit.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(cands) != 0 {
-		t.Fatalf("explicit chain candidates=%d, want 0 (must not be refreshed by discovery)", len(cands))
 	}
 }
 
@@ -1234,18 +1128,16 @@ func TestNodeAccessNoDemandTicksDoNotProbeOrRebuild(t *testing.T) {
 	if first.Managed != testNodeAccessMaxLandings || len(first.Created) != testNodeAccessMaxLandings {
 		t.Fatalf("seed reconcile = %+v, want %d managed", first, testNodeAccessMaxLandings)
 	}
-	before, err := st.ListChains(ctx)
+	before, err := st.ListNodeAccessLandings(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ids := make([]int64, 0, len(before))
-	for _, c := range before {
-		if c.Managed {
-			ids = append(ids, c.ID)
-		}
+	keys := make([]domain.NodeKey, 0, len(before))
+	for _, l := range before {
+		keys = append(keys, l.LandingNodeKey)
 	}
 	calls := 0
-	a.NodeAccess.SetChainProber(func(context.Context, int64) (bool, error) {
+	a.NodeAccess.SetLandingProber(func(context.Context, domain.NodeKey) (bool, error) {
 		calls++
 		return true, nil
 	})
@@ -1262,17 +1154,60 @@ func TestNodeAccessNoDemandTicksDoNotProbeOrRebuild(t *testing.T) {
 	if calls != 0 {
 		t.Fatalf("prober calls=%d during no-demand ticks, want 0", calls)
 	}
-	after, err := st.ListChains(ctx)
+	after, err := st.ListNodeAccessLandings(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	afterIDs := make([]int64, 0, len(after))
-	for _, c := range after {
-		if c.Managed {
-			afterIDs = append(afterIDs, c.ID)
-		}
+	afterKeys := make([]domain.NodeKey, 0, len(after))
+	for _, l := range after {
+		afterKeys = append(afterKeys, l.LandingNodeKey)
 	}
-	if fmt.Sprint(ids) != fmt.Sprint(afterIDs) {
-		t.Fatalf("managed chain IDs changed during no-demand ticks: before=%v after=%v", ids, afterIDs)
+	if fmt.Sprint(keys) != fmt.Sprint(afterKeys) {
+		t.Fatalf("managed landings changed during no-demand ticks: before=%v after=%v", keys, afterKeys)
+	}
+}
+
+// TestNodeAccessPlanStatesLandingRowPresence pins the plan-state derivation
+// under the landing_node_key primary key: a stored row for an explorable
+// landing is that landing's managed row, a stored row whose landing is no
+// longer explorable is structural (deleted unconditionally), and an explorable
+// landing without a row is not managed and not structural.
+func TestNodeAccessPlanStatesLandingRowPresence(t *testing.T) {
+	now := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+	row := domain.NodeAccessLanding{LandingNodeKey: "nk_l"}
+	orphan := domain.NodeAccessLanding{LandingNodeKey: "nk_gone"}
+	snap := &nodeAccessSnapshot{
+		Now:          now,
+		Landings:     map[domain.NodeKey]*nodeAccessLanding{"nk_l": {Key: "nk_l"}},
+		Order:        []domain.NodeKey{"nk_l"},
+		Rows:         []domain.NodeAccessLanding{row, orphan},
+		LandingByKey: map[domain.NodeKey]domain.NodeAccessLanding{"nk_l": row, "nk_gone": orphan},
+	}
+	states, structural, rowByLanding := nodeAccessPlanStates(snap)
+	if structural["nk_l"] {
+		t.Fatalf("explorable landing nk_l marked structural: %v", structural)
+	}
+	if !structural["nk_gone"] {
+		t.Fatalf("orphan landing nk_gone missing from structural set: %v", structural)
+	}
+	st := states["nk_l"]
+	if st == nil || st.row == nil || st.row.LandingNodeKey != "nk_l" {
+		t.Fatalf("landing state = %+v, want existing row nk_l", st)
+	}
+	if got, ok := rowByLanding["nk_l"]; !ok || got.LandingNodeKey != "nk_l" {
+		t.Fatalf("rowByLanding[nk_l] = (%+v, %v), want row nk_l", got, ok)
+	}
+	if _, ok := rowByLanding["nk_gone"]; ok {
+		t.Fatalf("orphan landing must not be a primary row: %+v", rowByLanding)
+	}
+	// An explorable landing with no stored row is neither managed nor structural.
+	snap.Landings["nk_new"] = &nodeAccessLanding{Key: "nk_new"}
+	snap.Order = append(snap.Order, "nk_new")
+	states, structural, _ = nodeAccessPlanStates(snap)
+	if states["nk_new"] == nil || states["nk_new"].row != nil {
+		t.Fatalf("landing state without row = %+v, want nil row", states["nk_new"])
+	}
+	if structural["nk_new"] {
+		t.Fatalf("unmaterialized landing nk_new marked structural: %v", structural)
 	}
 }

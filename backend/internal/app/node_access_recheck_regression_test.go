@@ -61,7 +61,7 @@ func TestNodeAccessSpecifyUsesCurrentAdmissionEvidence(t *testing.T) {
 		}
 		target := domain.NodeKey("nk_000")
 		pre := -1
-		s.beforeGetChain = func(key domain.NodeKey) {
+		s.beforeGetLanding = func(key domain.NodeKey) {
 			if key != target || pre != -1 {
 				return
 			}
@@ -120,7 +120,7 @@ func TestNodeAccessSpecifyUsesCurrentAdmissionEvidence(t *testing.T) {
 			return len(pool.Items)
 		}
 		pre := -1
-		s.beforeGetChain = func(key domain.NodeKey) {
+		s.beforeGetLanding = func(key domain.NodeKey) {
 			if key != target || pre != -1 {
 				return
 			}
@@ -185,7 +185,7 @@ func TestNodeAccessSpecifyUsesCurrentAdmissionEvidence(t *testing.T) {
 			return len(pool.Items)
 		}
 		pre := -1
-		s.beforeGetChain = func(key domain.NodeKey) {
+		s.beforeGetLanding = func(key domain.NodeKey) {
 			if key != target || pre != -1 {
 				return
 			}

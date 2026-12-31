@@ -67,8 +67,15 @@ func (s *debounceStore) setNode(key domain.NodeKey) {
 }
 
 func (s *debounceStore) ListEntries(context.Context) ([]domain.Entry, error) { return nil, nil }
-func (s *debounceStore) ListChains(context.Context) ([]domain.Chain, error)  { return nil, nil }
 func (s *debounceStore) ListZones(context.Context) ([]domain.Zone, error)    { return nil, nil }
+
+func (s *debounceStore) ListNodeAccessLandings(context.Context) ([]domain.NodeAccessLanding, error) {
+	return nil, nil
+}
+
+func (s *debounceStore) ListAllNodeAccessPaths(context.Context) (map[domain.NodeKey][]domain.NodeAccessPath, error) {
+	return map[domain.NodeKey][]domain.NodeAccessPath{}, nil
+}
 
 func (s *debounceStore) ListNodeConfigs(context.Context) ([]domain.NodeConfig, error) {
 	s.mu.Lock()
@@ -225,7 +232,7 @@ func debounceAssertRoute(t *testing.T, m *Manager, want domain.NodeKey) {
 // TestDebounceIdleSameTargetSkipsQueueAndBuild covers the first row: with a
 // ready engine on hash A and nothing pending, a request for A is a no-op. The
 // app short-circuits before RequestReconcile, so it neither builds nor forms a
-// pending flag (which would stall node-chain selection).
+// pending flag (which would stall node-access selection).
 func TestDebounceIdleSameTargetSkipsQueueAndBuild(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a, store, m, builder, events := newDebounceFixture(t, debounceTestOptions())

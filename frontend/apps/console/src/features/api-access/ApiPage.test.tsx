@@ -36,7 +36,7 @@ const statusFixture: StatusResponse = {
     outbounds: 12,
     since: '2026-12-18T09:00:00Z',
   },
-  counts: { nodes: 12, entries: 2, chains: 1, sources: 1, zones: 3 },
+  counts: { nodes: 12, entries: 2, node_access_landings: 1, sources: 1, zones: 3 },
   health: { total: 12, healthy: 10, degraded: 1, down: 1, unknown: 0, stale: 0 },
 };
 

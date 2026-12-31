@@ -62,32 +62,32 @@ func TestNodeAccessRestartAgedTransitUnavailable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	chains, err := st.ListChains(ctx)
+	landings, err := st.ListNodeAccessLandings(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var chain domain.Chain
-	for _, c := range chains {
-		// Discovery now creates a managed chain for every eligible landing;
+	var foundLanding bool
+	for _, l := range landings {
+		// Discovery now creates a landing for every eligible landing node;
 		// this test is about the landing under the fixed specify account.
-		if c.Managed && c.LandingNodeKey == "nk_land" {
-			chain = c
+		if l.LandingNodeKey == "nk_land" {
+			foundLanding = true
 		}
 	}
-	if chain.ID == 0 {
-		t.Fatalf("reconcile did not create a managed chain: %+v", chains)
+	if !foundLanding {
+		t.Fatalf("reconcile did not create a landing for nk_land: %+v", landings)
 	}
-	cands, err := st.ListChainCandidates(ctx, chain.ID)
+	paths, err := st.ListNodeAccessPaths(ctx, "nk_land")
 	if err != nil {
 		t.Fatal(err)
 	}
 	past := time.Now().UTC().Add(-7 * 24 * time.Hour)
 	lat := int64(30)
-	var transitKey string
-	for _, c := range cands {
-		if len(c.Hops) == 2 {
-			transitKey = c.PathKey
-			if err := st.SetChainCandidateHealth(ctx, chain.ID, c.PathKey, domain.ChainCandidateHealth{
+	var transitTag string
+	for _, p := range paths {
+		if len(p.Hops) == 2 {
+			transitTag = p.Tag
+			if err := st.SetNodeAccessPathHealth(ctx, "nk_land", p.Tag, domain.NodeAccessPathHealth{
 				State: domain.HealthHealthy, SuccessCount: 2, SampleCount: 2,
 				EWMAms: 30, LatencyMS: &lat, CheckedAt: &past, UpdatedAt: past,
 			}); err != nil {
@@ -95,8 +95,8 @@ func TestNodeAccessRestartAgedTransitUnavailable(t *testing.T) {
 			}
 		}
 	}
-	if transitKey == "" {
-		t.Fatal("managed chain has no transit candidate")
+	if transitTag == "" {
+		t.Fatal("landing has no transit path")
 	}
 	if _, err := st.UpdateNodeHealth(ctx, "nk_land", func(h *domain.Health) error {
 		h.State = domain.HealthDown
@@ -133,7 +133,7 @@ func TestNodeAccessRestartAgedTransitUnavailable(t *testing.T) {
 	// Control: writing a fresh successful sample lets the same stored chain
 	// recover the down landing.
 	now := time.Now().UTC()
-	if err := st.SetChainCandidateHealth(ctx, chain.ID, transitKey, domain.ChainCandidateHealth{
+	if err := st.SetNodeAccessPathHealth(ctx, "nk_land", transitTag, domain.NodeAccessPathHealth{
 		State: domain.HealthHealthy, SuccessCount: 3, SampleCount: 3,
 		EWMAms: 30, LatencyMS: &lat, CheckedAt: &now, UpdatedAt: now,
 	}); err != nil {
@@ -146,7 +146,7 @@ func TestNodeAccessRestartAgedTransitUnavailable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view.Current == nil || view.Current.PathKey != transitKey || view.State != app.NodeAccessStateOptimized {
+	if view.Current == nil || view.Current.Tag != transitTag || view.State != app.NodeAccessStateOptimized {
 		t.Fatalf("fresh sample after restart current=%+v state=%s reason=%s want optimized transit", view.Current, view.State, view.ReasonCode)
 	}
 }

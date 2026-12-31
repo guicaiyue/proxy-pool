@@ -16,7 +16,7 @@ paths:
 ## 踩坑
 
 - 新增包先判层：`adapters/*` 互不导入（`rules.go:170-190`），跨适配器复用只能上移到 `app`/`domain`。
-- 想验证跨层全链路时别往仓库里加跨包测试：`docs/engine.md:226` 记录当时是在 /tmp 镜像里做，避免破坏 archtest。
+- 想验证跨层全链路时别往仓库里加跨包测试：`docs/engine.md:237` 记录当时是在 /tmp 镜像里做，避免破坏 archtest。
 - 直接写 `time.Now()`/`os.Getenv()` 会被 archtest 抓（`rules.go:231-233`），改成注入。
 
 ## 关键变更

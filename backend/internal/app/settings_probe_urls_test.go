@@ -332,7 +332,7 @@ func TestProbeOptionsCarryOrderedGroups(t *testing.T) {
 	}
 }
 
-func TestChainCandidateProbeOptionsUseChainTargetOnly(t *testing.T) {
+func TestNodeAccessPathProbeOptionsUseFirstHeartbeatTarget(t *testing.T) {
 	settings := domain.DefaultSettings()
 	settings.ProbeLatencyURLs = []string{"https://global1.example/204", "https://global2.example/204"}
 	settings.ProbeLatencyURL = "https://global1.example/204"
@@ -340,15 +340,9 @@ func TestChainCandidateProbeOptionsUseChainTargetOnly(t *testing.T) {
 	settings.ProbeIPURL = "https://ip1.example/json"
 	s := &ProbeService{}
 
-	// A chain probe_url wins and is the only candidate, so every candidate in a
-	// round is measured against one target and the global backups are ignored.
-	opts := s.chainCandidateProbeOptions(settings, domain.Chain{ID: 1, ProbeURL: "https://chain.example/204"})
-	if !reflect.DeepEqual(opts.LatencyURLs, []string{"https://chain.example/204"}) {
-		t.Fatalf("chain override opts = %+v", opts)
-	}
-	// With no chain probe_url only the first global target is used, never the
-	// whole global fallback list.
-	first := s.chainCandidateProbeOptions(settings, domain.Chain{ID: 1})
+	// Only the first global target is used, never the whole global fallback
+	// list, so every candidate in a round shares one target.
+	first := s.chainCandidateProbeOptions(settings)
 	if !reflect.DeepEqual(first.LatencyURLs, []string{"https://global1.example/204"}) {
 		t.Fatalf("global first opts = %+v", first)
 	}
@@ -358,12 +352,21 @@ func TestChainCandidateProbeOptionsUseChainTargetOnly(t *testing.T) {
 	}
 	// The override is an independent one-element list: writing to it must not
 	// overwrite the shared settings slice or another round's options.
+	opts := s.chainCandidateProbeOptions(settings)
 	opts.LatencyURLs[0] = "https://mutated.example/204"
 	if !reflect.DeepEqual(settings.ProbeLatencyURLs, []string{"https://global1.example/204", "https://global2.example/204"}) {
-		t.Fatalf("chain override mutated the settings slice: %#v", settings.ProbeLatencyURLs)
+		t.Fatalf("candidate probe options mutated the settings slice: %#v", settings.ProbeLatencyURLs)
 	}
 	if !reflect.DeepEqual(first.LatencyURLs, []string{"https://global1.example/204"}) {
-		t.Fatalf("chain override mutated another round's options: %#v", first.LatencyURLs)
+		t.Fatalf("candidate probe options mutated another round's options: %#v", first.LatencyURLs)
+	}
+	// With no configured heartbeat target, LatencyURLs is nil.
+	empty := domain.DefaultSettings()
+	empty.ProbeLatencyURLs = nil
+	empty.ProbeLatencyURL = ""
+	none := s.chainCandidateProbeOptions(empty)
+	if none.LatencyURLs != nil {
+		t.Fatalf("no-target opts LatencyURLs = %#v, want nil", none.LatencyURLs)
 	}
 }
 

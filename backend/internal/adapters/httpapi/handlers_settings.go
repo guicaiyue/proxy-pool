@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"net/http"
+	"reflect"
+	"sync"
 
 	gen "github.com/guicaiyue/proxy-pool/backend/api/gen"
 	"github.com/guicaiyue/proxy-pool/backend/internal/app"
@@ -19,11 +21,43 @@ func (s *Server) GetSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 // PatchSettings implements PATCH /api/v1/settings.
+var settingsPatchFieldsOnce sync.Once
+var settingsPatchFields map[string]bool
+
+func settingsPatchJSONFields() map[string]bool {
+	settingsPatchFieldsOnce.Do(func() {
+		settingsPatchFields = map[string]bool{}
+		t := reflect.TypeOf(gen.SettingsPatch{})
+		for i := 0; i < t.NumField(); i++ {
+			name := t.Field(i).Tag.Get("json")
+			for i, ch := range name {
+				if ch == ',' {
+					name = name[:i]
+					break
+				}
+			}
+			if name != "" && name != "-" {
+				settingsPatchFields[name] = true
+			}
+		}
+	})
+	return settingsPatchFields
+}
+
 func (s *Server) PatchSettings(w http.ResponseWriter, r *http.Request, params gen.PatchSettingsParams) {
-	body, err := decodeJSON[gen.SettingsPatch](w, r, false)
+	body, rawKeys, err := decodeJSONWithKeys[gen.SettingsPatch](w, r)
 	if err != nil {
 		s.writeProblem(w, r, err)
 		return
+	}
+	// SettingsPatch sets additionalProperties: false; reject unknown keys
+	// instead of silently dropping them.
+	allowed := settingsPatchJSONFields()
+	for k := range rawKeys {
+		if !allowed[k] {
+			s.writeProblem(w, r, app.ValidationErrorf(k, "unknown or read-only setting"))
+			return
+		}
 	}
 	updated, err := s.app.Settings.Patch(r.Context(), parseIfMatch(string(params.IfMatch)), settingsPatchToMap(body))
 	if err != nil {

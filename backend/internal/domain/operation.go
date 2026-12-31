@@ -59,18 +59,18 @@ func (o Operation) Terminal() bool {
 
 // Event names (REFACTOR §2.4).
 const (
-	EventEngineRebuilt       = "engine.rebuilt"
-	EventEngineBuildFailed   = "engine.build_failed"
-	EventSourceRunFinished   = "source.run_finished"
-	EventSourceSuspect       = "source.suspect"
-	EventNodeCatalogChanged  = "node.catalog_changed"
-	EventNodeHealthChanged   = "node.health_changed"
-	EventNodeProfileUpdated  = "node.profile_updated"
-	EventEntryListenerChange = "entry.listener_changed"
-	EventOperationUpdated    = "operation.updated"
-	EventProbeSweepFinished  = "probe.sweep_finished"
-	EventSettingsChanged     = "settings.changed"
-	EventChainNodeSwitched   = "chain.node_switched"
+	EventEngineRebuilt          = "engine.rebuilt"
+	EventEngineBuildFailed      = "engine.build_failed"
+	EventSourceRunFinished      = "source.run_finished"
+	EventSourceSuspect          = "source.suspect"
+	EventNodeCatalogChanged     = "node.catalog_changed"
+	EventNodeHealthChanged      = "node.health_changed"
+	EventNodeProfileUpdated     = "node.profile_updated"
+	EventEntryListenerChange    = "entry.listener_changed"
+	EventOperationUpdated       = "operation.updated"
+	EventProbeSweepFinished     = "probe.sweep_finished"
+	EventSettingsChanged        = "settings.changed"
+	EventNodeAccessPathSwitched = "node.access_path_switched"
 	// EventNodeAccessMeasured is published after a managed node-access chain's
 	// probe round wrote candidate health, so candidate views and account
 	// evaluation can refresh without a UI poll.

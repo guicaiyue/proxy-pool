@@ -48,7 +48,7 @@ const baseSettings: Settings = {
     'http://ip-api.com/batch?fields=status,message,query,countryCode,city,lat,lon,timezone,isp,org,as,asname,proxy,hosting,mobile',
   probe_geo_fallback_url: 'https://ipwho.is/{ip}',
   probe_geo_ttl_s: 21600,
-  auto_chain_tolerance_ms: 50,
+  node_access_tolerance_ms: 50,
   log_level: 'info',
 };
 

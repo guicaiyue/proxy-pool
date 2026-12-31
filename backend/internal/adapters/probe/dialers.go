@@ -19,19 +19,10 @@ type NodeDialer interface {
 	DialNode(ctx context.Context, key domain.NodeKey, network, host string, port uint16) (net.Conn, error)
 }
 
-// TagDialer dials one specific engine outbound tag. It is used to probe an
-// auto-chain candidate end to end without going through node health gates.
+// TagDialer dials one specific engine outbound tag. It is used to probe a
+// node-access path end to end without going through node health gates.
 type TagDialer interface {
 	DialTag(ctx context.Context, tag, network, host string, port uint16) (net.Conn, error)
-}
-
-// CandidateDialer dials one auto/node-chain candidate while verifying that the
-// tag still carries pathKey in the active engine generation. It is optional:
-// when the configured TagDialer implements it, candidate probes use it so a
-// reused candidate slot in a pending rebuild is skipped instead of measuring
-// the wrong path; otherwise the target's tag is dialed directly.
-type CandidateDialer interface {
-	DialChainCandidate(ctx context.Context, chainID int64, pathKey, tag, network, host string, port uint16) (net.Conn, error)
 }
 
 // NodeAccessDialer dials a node through the effective path a new ordinary
@@ -56,7 +47,7 @@ type RuntimeDialers struct {
 var _ DialerProvider = (*RuntimeDialers)(nil)
 
 // DialerFor returns a DialFunc that parses host:port and dials via the target
-// node or chain candidate. Entry targets are handled by Prober itself and are
+// node or node-access path. Entry targets are handled by Prober itself and are
 // rejected here.
 func (r *RuntimeDialers) DialerFor(ctx context.Context, target app.ProbeTarget) (DialFunc, error) {
 	switch target.Kind {
@@ -90,23 +81,18 @@ func (r *RuntimeDialers) DialerFor(ctx context.Context, target app.ProbeTarget) 
 			}
 			return access.DialNodeAccess(ctx, key, network, host, port)
 		}, nil
-	case app.ProbeTargetChainCandidate:
+	case app.ProbeTargetNodeAccessPath:
 		if r == nil || r.Tags == nil {
 			return nil, fmt.Errorf("probe: tag dialer is not configured")
 		}
 		tag := target.Tag
 		if tag == "" {
-			return nil, fmt.Errorf("probe: chain candidate tag is empty")
+			return nil, fmt.Errorf("probe: node access path tag is empty")
 		}
-		chainID, pathKey := target.ChainID, target.PathKey
-		candidateDialer, _ := r.Tags.(CandidateDialer)
 		return func(ctx context.Context, network, address string) (net.Conn, error) {
 			host, port, err := splitHostPort(address)
 			if err != nil {
 				return nil, err
-			}
-			if candidateDialer != nil {
-				return candidateDialer.DialChainCandidate(ctx, chainID, pathKey, tag, network, host, port)
 			}
 			return r.Tags.DialTag(ctx, tag, network, host, port)
 		}, nil

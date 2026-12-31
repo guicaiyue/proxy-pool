@@ -24,27 +24,23 @@ func recheckApp(t *testing.T, keys ...string) (*app.App, *Store) {
 	return newRestartReviewApp(t, st), st
 }
 
-func recheckChainCostTotal(t *testing.T, st *Store) int {
+func recheckLandingCostTotal(t *testing.T, st *Store) int {
 	t.Helper()
-	rows, err := st.ListChains(context.Background())
+	landings, err := st.ListNodeAccessLandings(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	total := 0
-	for _, c := range rows {
-		total += domain.NodeChainOutboundCost(c)
-	}
-	return total
+	return len(landings) * domain.NodeAccessOutboundCost()
 }
 
 // TestNodeAccessReconcileDeleteFailureConverges covers the delete-failure
-// contract: a managed chain whose delete fails keeps its row instead of being
+// contract: a landing whose delete fails keeps its row instead of being
 // silently dropped, and the next pass after the fault disappears removes it
 // and converges. Entries and accounts no longer reference explicit chains
-// after the entry-mode removal, so explicit chains no longer consume the
-// shared node-access budget; the old budget-pressure setup (64 referenced
-// chains leaving room for exactly one managed chain) is replaced by disabling
-// the landing, which makes its chain a structural delete.
+// after the entry-mode removal, so only landings consume the shared
+// node-access budget; the old budget-pressure setup (64 referenced chains
+// leaving room for exactly one managed chain) is replaced by disabling the
+// landing, which makes its landing a structural delete.
 func TestNodeAccessReconcileDeleteFailureConverges(t *testing.T) {
 	ctx := context.Background()
 	a, st := recheckApp(t, "land", "a")
@@ -52,16 +48,16 @@ func TestNodeAccessReconcileDeleteFailureConverges(t *testing.T) {
 	if err != nil || first.Managed != 2 || len(first.Created) != 2 {
 		t.Fatalf("first reconcile = %+v err=%v, want managed=2", first, err)
 	}
-	if got := recheckChainCostTotal(t, st); got > app.NodeChainOutboundBudget {
-		t.Fatalf("seed total cost = %d > budget %d", got, app.NodeChainOutboundBudget)
+	if got := recheckLandingCostTotal(t, st); got > app.NodeAccessOutboundBudget {
+		t.Fatalf("seed total cost = %d > budget %d", got, app.NodeAccessOutboundBudget)
 	}
 
-	// Disable the landing so its managed chain becomes a structural delete
-	// while the other landing's chain stays usable.
+	// Disable the landing so its landing row becomes a structural delete
+	// while the other landing stays usable.
 	if _, err := st.UpdateNode(ctx, "nk_land", func(n *domain.Node) error { n.Disabled = true; return nil }); err != nil {
 		t.Fatalf("disable landing: %v", err)
 	}
-	if _, err := st.writeDB.ExecContext(ctx, "CREATE TRIGGER fail_delete BEFORE DELETE ON chains BEGIN SELECT RAISE(ABORT,'forced delete failure'); END"); err != nil {
+	if _, err := st.writeDB.ExecContext(ctx, "CREATE TRIGGER fail_delete BEFORE DELETE ON node_access_landings BEGIN SELECT RAISE(ABORT,'forced delete failure'); END"); err != nil {
 		t.Fatal(err)
 	}
 	sync, reconcileErr := a.NodeAccess.Reconcile(ctx)
@@ -71,12 +67,12 @@ func TestNodeAccessReconcileDeleteFailureConverges(t *testing.T) {
 	if len(sync.Created) != 0 || sync.Managed != 2 || len(sync.Removed) != 0 {
 		t.Fatalf("failed-delete reconcile = %+v, want no create/remove and actual managed=2", sync)
 	}
-	if got := recheckChainCostTotal(t, st); got > app.NodeChainOutboundBudget {
-		t.Fatalf("reserved cost after failed delete = %d > budget %d", got, app.NodeChainOutboundBudget)
+	if got := recheckLandingCostTotal(t, st); got > app.NodeAccessOutboundBudget {
+		t.Fatalf("reserved cost after failed delete = %d > budget %d", got, app.NodeAccessOutboundBudget)
 	}
 
-	// Remove the fault: the next pass deletes the stale landing chain and
-	// converges on the remaining managed chain.
+	// Remove the fault: the next pass deletes the stale landing and
+	// converges on the remaining landing.
 	if _, err := st.writeDB.ExecContext(ctx, "DROP TRIGGER fail_delete"); err != nil {
 		t.Fatal(err)
 	}
@@ -87,22 +83,20 @@ func TestNodeAccessReconcileDeleteFailureConverges(t *testing.T) {
 	if final.Managed != 1 || len(final.Created) != 0 || len(final.Removed) != 1 || final.Removed[0] != "nk_land" {
 		t.Fatalf("recovery reconcile = %+v, want remove nk_land / managed=1", final)
 	}
-	rows, err := st.ListChains(ctx)
+	landings, err := st.ListNodeAccessLandings(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var managedLanding domain.NodeKey
 	managedCount := 0
-	for _, c := range rows {
-		if c.Managed && c.Mode == domain.ChainModeNode {
-			managedCount++
-			managedLanding = c.LandingNodeKey
-		}
+	for _, l := range landings {
+		managedCount++
+		managedLanding = l.LandingNodeKey
 	}
 	if managedCount != 1 || managedLanding != "nk_a" {
-		t.Fatalf("managed after recovery count=%d landing=%q, want 1/nk_a", managedCount, managedLanding)
+		t.Fatalf("landings after recovery count=%d landing=%q, want 1/nk_a", managedCount, managedLanding)
 	}
-	if got := recheckChainCostTotal(t, st); got > app.NodeChainOutboundBudget {
-		t.Fatalf("reserved cost after recovery = %d > budget %d", got, app.NodeChainOutboundBudget)
+	if got := recheckLandingCostTotal(t, st); got > app.NodeAccessOutboundBudget {
+		t.Fatalf("reserved cost after recovery = %d > budget %d", got, app.NodeAccessOutboundBudget)
 	}
 }

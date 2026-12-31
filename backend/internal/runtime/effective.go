@@ -39,17 +39,18 @@ func (m *Manager) effectivePathsFor(p *domain.PolicySnapshot, health domain.Heal
 
 // effectivePathsAndDirectFor returns both the effective path (managed path
 // selected, else direct) and the direct fallback from the exact same snapshot.
-// Discovery compares the two when deciding whether a chain may be reclaimed.
+// Discovery compares the two when deciding whether a landing path may be
+// reclaimed.
 func (m *Manager) effectivePathsAndDirectFor(p *domain.PolicySnapshot, health domain.HealthIndex, tags outboundView, now time.Time) (map[domain.NodeKey]domain.EffectivePathObservation, map[domain.NodeKey]domain.EffectivePathObservation) {
 	out := make(map[domain.NodeKey]domain.EffectivePathObservation, len(p.Nodes))
 	direct := make(map[domain.NodeKey]domain.EffectivePathObservation, len(p.Nodes))
 	if p == nil {
 		return out, direct
 	}
-	// Snapshot the current selection state of every managed node-access chain
-	// once, under the lock, so the selection math below runs without holding
+	// Snapshot the current selection state of every node-access landing once,
+	// under the lock, so the selection math below runs without holding
 	// nodeSelMu (it only reads policy/health/path-health snapshots).
-	cur := m.nodeAccessSelectionSnapshot(p.Chains)
+	cur := m.nodeAccessSelectionSnapshot(p.NodeAccessLandings)
 	healthTTL := m.healthSampleTTL()
 	for _, route := range p.Nodes {
 		fallback := directEffectivePath(route, health, tags, now, healthTTL)
@@ -64,19 +65,19 @@ func (m *Manager) effectivePathsAndDirectFor(p *domain.PolicySnapshot, health do
 }
 
 // managedEffectivePath returns the effective path of a landing node whose
-// enabled managed node-access chain currently selects a usable candidate. ok
-// is false when the node has no enabled managed chain or no candidate is
-// usable, in which case the caller falls back to the direct route.
-func (m *Manager) managedEffectivePath(p *domain.PolicySnapshot, health domain.HealthIndex, tags outboundView, route domain.NodeRoute, now time.Time, cur map[int64]nodeAccessCurrentSelection, healthTTL time.Duration) (domain.EffectivePathObservation, bool) {
+// node-access landing row currently selects a usable path. ok is false when
+// the node has no landing row or no path is usable, in which case the caller
+// falls back to the direct route.
+func (m *Manager) managedEffectivePath(p *domain.PolicySnapshot, health domain.HealthIndex, tags outboundView, route domain.NodeRoute, now time.Time, cur map[domain.NodeKey]nodeAccessCurrentSelection, healthTTL time.Duration) (domain.EffectivePathObservation, bool) {
 	key := route.Key
-	chain, ok := managedChainForLanding(p.Chains, key)
-	if !ok || !chain.Enabled {
+	landing, ok := m.managedChainForLanding(p, key)
+	if !ok {
 		return domain.EffectivePathObservation{}, false
 	}
 	// computeNodeAccessSelection is the same pure selection routing uses; it
 	// is given the selection snapshot instead of the live state, so this view
 	// never mutates nodeSel or records a switch.
-	res := m.computeNodeAccessSelection(p, health, tags, chain, now, cur[chain.ID])
+	res := m.computeNodeAccessSelection(p, health, tags, landing, now, cur[key])
 	if !res.found {
 		return domain.EffectivePathObservation{}, false
 	}
@@ -86,7 +87,7 @@ func (m *Manager) managedEffectivePath(p *domain.PolicySnapshot, health domain.H
 		Usable:  true,
 		Managed: true,
 		Transit: len(chosen.Hops) > 1,
-		PathKey: chosen.PathKey,
+		Tag:     chosen.Tag,
 	}
 	// The selected path's own end-to-end sample is the latency gate input. A
 	// missing or expired sample leaves a transit/multi-hop path unknown. For a
@@ -103,7 +104,7 @@ func (m *Manager) managedEffectivePath(p *domain.PolicySnapshot, health domain.H
 			at := *chosen.Health.CheckedAt
 			ep.CheckedAt = &at
 		}
-	} else if isDirectNodeChainCandidate(chosen, key) {
+	} else if isDirectNodeAccessPath(chosen, key) {
 		direct := directEffectivePath(route, health, tags, now, healthTTL)
 		if direct.Usable && direct.LatencyFresh && direct.LatencyMS != nil {
 			v := *direct.LatencyMS
@@ -118,11 +119,11 @@ func (m *Manager) managedEffectivePath(p *domain.PolicySnapshot, health domain.H
 	return ep, true
 }
 
-// isDirectNodeChainCandidate reports whether a node-chain candidate is the
-// single landing hop itself (no transit). Such a candidate's end-to-end path
-// is the node's direct route, which is the only case where direct health
-// latency is valid evidence for the managed path.
-func isDirectNodeChainCandidate(cand domain.ChainCandidate, landing domain.NodeKey) bool {
+// isDirectNodeAccessPath reports whether a node-access path is the single
+// landing hop itself (no transit). Such a path's end-to-end route is the
+// node's direct route, which is the only case where direct health latency is
+// valid evidence for the managed path.
+func isDirectNodeAccessPath(cand domain.NodeAccessPath, landing domain.NodeKey) bool {
 	return len(cand.Hops) == 1 && cand.Hops[0] == landing
 }
 
@@ -167,16 +168,16 @@ func directEffectivePath(route domain.NodeRoute, health domain.HealthIndex, tags
 }
 
 // nodeAccessSelectionSnapshot copies the read-only selection slice of every
-// enabled managed node-access chain. The lock is held only for the copy, so
-// the effective-path computation can never deadlock with evalNodeAccess.
-func (m *Manager) nodeAccessSelectionSnapshot(chains []domain.Chain) map[int64]nodeAccessCurrentSelection {
-	out := make(map[int64]nodeAccessCurrentSelection)
+// node-access landing. The lock is held only for the copy, so the
+// effective-path computation can never deadlock with evalNodeAccess.
+func (m *Manager) nodeAccessSelectionSnapshot(landings []domain.NodeAccessLanding) map[domain.NodeKey]nodeAccessCurrentSelection {
+	out := make(map[domain.NodeKey]nodeAccessCurrentSelection)
 	m.nodeSelMu.Lock()
-	for _, c := range chains {
-		if c.Mode != domain.ChainModeNode || !c.Enabled || !c.Managed {
+	for _, l := range landings {
+		if l.LandingNodeKey == "" {
 			continue
 		}
-		out[c.ID] = nodeAccessCurrentLocked(m.nodeSel[nodeChainSelectionKey(c.ID)])
+		out[l.LandingNodeKey] = nodeAccessCurrentLocked(m.nodeSel[l.LandingNodeKey])
 	}
 	m.nodeSelMu.Unlock()
 	return out

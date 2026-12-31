@@ -19,57 +19,152 @@ func nodeTestConfigs() []domain.NodeConfig {
 	}
 }
 
-func nodeTestChain() domain.Chain {
-	return domain.Chain{
-		ID:             1,
-		Name:           "node-access:nk_l",
-		Enabled:        true,
-		Mode:           domain.ChainModeNode,
-		LandingNodeKey: "nk_l",
-		Managed:        true,
-		MinHops:        1,
-		MaxHops:        2,
-		CandidateLimit: 8,
+// testReplaceNodeAccessPathsFromStore is the test fixture equivalent of the
+// retired per-chain refresh entry: it reads configs/health once and delegates
+// to the snapshot write path with freshly ranked relays.
+func testReplaceNodeAccessPathsFromStore(ctx context.Context, st Store, l domain.NodeAccessLanding, now time.Time) (bool, error) {
+	configs, err := st.ListNodeConfigs(ctx)
+	if err != nil {
+		return false, mapStoreErr(err)
 	}
+	health, err := st.GetHealthIndex(ctx)
+	if err != nil {
+		return false, mapStoreErr(err)
+	}
+	return replaceNodeAccessPathsWithSnapshot(ctx, st, l, rankNodeChainRelays(configs, health), now)
 }
 
-func TestBuildNodeChainCandidatesInvariantsAndDeterminism(t *testing.T) {
+// newNodeAccessTestLanding creates a bare landing row (no paths) for nk_l-style
+// fixtures.
+func newNodeAccessTestLanding(t *testing.T, store *memStore, landing domain.NodeKey) domain.NodeAccessLanding {
+	t.Helper()
+	created, err := store.CreateNodeAccessLanding(context.Background(), domain.NodeAccessLanding{LandingNodeKey: landing})
+	if err != nil {
+		t.Fatalf("CreateNodeAccessLanding %s: %v", landing, err)
+	}
+	return created
+}
+
+// createNodeAccessTestLanding creates a landing row whose initial active paths
+// are the direct path plus the top relays ranked from the store's current
+// configs/health, stamped with now as paths_updated_at. It is the fixture
+// equivalent of the retired per-chain create entry.
+func createNodeAccessTestLanding(t *testing.T, store *memStore, landing domain.NodeKey, now time.Time) domain.NodeAccessLanding {
+	t.Helper()
+	ctx := context.Background()
+	configs, err := store.ListNodeConfigs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	health, err := store.GetHealthIndex(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relays := rankNodeChainRelays(configs, health)
+	created, err := store.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: landing}, now, func(l domain.NodeAccessLanding) []domain.NodeAccessPath {
+		return nodeAccessPathsFromRelays(l.LandingNodeKey, relays)
+	})
+	if err != nil {
+		t.Fatalf("CreateNodeAccessLandingWithPaths %s: %v", landing, err)
+	}
+	return created
+}
+
+// mustListNodeAccessPaths returns the active paths of one landing.
+func mustListNodeAccessPaths(t *testing.T, store *memStore, landing domain.NodeKey) []domain.NodeAccessPath {
+	t.Helper()
+	paths, err := store.ListNodeAccessPaths(context.Background(), landing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return paths
+}
+
+// memPathRows returns every stored path row of one landing, including
+// soft-disabled (active=0) rows that ListNodeAccessPaths hides.
+func memPathRows(store *memStore, landing domain.NodeKey) []domain.NodeAccessPath {
+	store.chainMu.RLock()
+	defer store.chainMu.RUnlock()
+	out := make([]domain.NodeAccessPath, 0, len(store.paths[landing]))
+	for _, p := range store.paths[landing] {
+		out = append(out, cloneMemPath(p))
+	}
+	return out
+}
+
+// memPathHealth returns the raw path health map of one landing, including rows
+// kept for soft-disabled paths.
+func memPathHealth(store *memStore, landing domain.NodeKey) domain.PathHealthIndex {
+	store.chainMu.RLock()
+	defer store.chainMu.RUnlock()
+	out := domain.PathHealthIndex{}
+	for tag, h := range store.pathHealth[landing] {
+		out[tag] = h
+	}
+	return out
+}
+
+// pathTags flattens the content tags of a path slice in slice order.
+func pathTags(paths []domain.NodeAccessPath) []string {
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		out = append(out, p.Tag)
+	}
+	return out
+}
+
+func TestNodeAccessPathsFromRelaysInvariantsAndDeterminism(t *testing.T) {
 	configs := nodeTestConfigs()
 	health := domain.HealthIndex{
 		"nk_a": {State: domain.HealthHealthy, LatencyMS: int64Ptr(80)},
 		"nk_b": {State: domain.HealthHealthy, LatencyMS: int64Ptr(120)},
 	}
-	chain := nodeTestChain()
-	cands := buildNodeChainCandidates(chain, configs, health)
-	if len(cands) == 0 {
-		t.Fatal("no node-chain candidates")
+	landing := domain.NodeKey("nk_l")
+	paths := nodeAccessPathsFromRelays(landing, rankNodeChainRelays(configs, health))
+	if len(paths) == 0 {
+		t.Fatal("no node access paths")
 	}
-	// min_hops=1 includes the direct [landing] baseline and prior ordering
-	// puts it first (no extra hop penalty).
-	if len(cands[0].Hops) != 1 || cands[0].Hops[0] != "nk_l" {
-		t.Fatalf("first candidate = %v, want direct [nk_l]", cands[0].Hops)
+	// The direct [landing] baseline is always first.
+	if len(paths[0].Hops) != 1 || paths[0].Hops[0] != landing {
+		t.Fatalf("first path = %v, want direct [nk_l]", paths[0].Hops)
 	}
-	for i, c := range cands {
-		if !c.Active || c.Slot != i {
-			t.Fatalf("candidate %d metadata = %+v", i, c)
+	seenTags := map[string]bool{}
+	for i, c := range paths {
+		if !c.Active || c.LandingNodeKey != landing {
+			t.Fatalf("path %d metadata = %+v", i, c)
 		}
-		if len(c.Hops) < 1 || len(c.Hops) > 2 {
-			t.Fatalf("candidate hops = %v", c.Hops)
+		if len(c.Hops) < 1 || len(c.Hops) > domain.NodeAccessMaxHops {
+			t.Fatalf("path hops = %v", c.Hops)
 		}
-		if c.Hops[len(c.Hops)-1] != "nk_l" {
-			t.Fatalf("candidate last hop = %v, want landing", c.Hops)
+		if c.Hops[len(c.Hops)-1] != landing {
+			t.Fatalf("path last hop = %v, want landing", c.Hops)
 		}
 		for _, h := range c.Hops[:len(c.Hops)-1] {
-			if h == "nk_l" {
+			if h == landing {
 				t.Fatalf("prefix contains landing: %v", c.Hops)
 			}
 		}
-		if err := domain.ValidateNodeChainHops(c.Hops, "nk_l"); err != nil {
-			t.Fatalf("invalid candidate hops %v: %v", c.Hops, err)
+		if err := domain.ValidateNodeAccessHops(c.Hops, landing); err != nil {
+			t.Fatalf("invalid path hops %v: %v", c.Hops, err)
 		}
-		if want := domain.NodeChainPathKey(chain.ID, "nk_l", c.Hops); c.PathKey != want {
-			t.Fatalf("path key = %s, want %s", c.PathKey, want)
+		if err := domain.ValidateNodeAccessPath(landing, c.RelayNodeKey, c.Tag, c.Hops); err != nil {
+			t.Fatalf("invalid path %+v: %v", c, err)
 		}
+		// Tag is the content tag PathTerminalTag(Hops), never a legacy path key.
+		if want := domain.PathTerminalTag(c.Hops); c.Tag != want {
+			t.Fatalf("tag = %s, want %s", c.Tag, want)
+		}
+		wantRelay := domain.NodeKey("")
+		if len(c.Hops) == 2 {
+			wantRelay = c.Hops[0]
+		}
+		if c.RelayNodeKey != wantRelay {
+			t.Fatalf("relay_node_key = %q, want %q", c.RelayNodeKey, wantRelay)
+		}
+		if seenTags[c.Tag] {
+			t.Fatalf("duplicate path tag %s", c.Tag)
+		}
+		seenTags[c.Tag] = true
 	}
 
 	// Input config order must not change the deterministic result.
@@ -77,254 +172,218 @@ func TestBuildNodeChainCandidatesInvariantsAndDeterminism(t *testing.T) {
 	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
 		rev[i], rev[j] = rev[j], rev[i]
 	}
-	cands2 := buildNodeChainCandidates(chain, rev, health)
-	if len(cands2) != len(cands) {
-		t.Fatalf("reversed candidates = %d, want %d", len(cands2), len(cands))
+	paths2 := nodeAccessPathsFromRelays(landing, rankNodeChainRelays(rev, health))
+	if len(paths2) != len(paths) {
+		t.Fatalf("reversed paths = %d, want %d", len(paths2), len(paths))
 	}
-	for i := range cands {
-		if cands[i].PathKey != cands2[i].PathKey || !sameNodeChainHops(cands[i].Hops, cands2[i].Hops) {
-			t.Fatalf("candidate %d not deterministic: %v vs %v", i, cands[i].Hops, cands2[i].Hops)
+	for i := range paths {
+		if paths[i].Tag != paths2[i].Tag || !sameNodeChainHops(paths[i].Hops, paths2[i].Hops) {
+			t.Fatalf("path %d not deterministic: %v vs %v", i, paths[i].Hops, paths2[i].Hops)
 		}
 	}
 
-	// Filter applies to transit nodes only: landing is never filtered out and
-	// never replaced.
-	filtered := chain
-	filtered.Filter = domain.Filter{Countries: []string{"jp"}}
-	filteredCands := buildNodeChainCandidates(filtered, configs, health)
-	if len(filteredCands) == 0 {
-		t.Fatal("filtered candidates empty")
-	}
-	for _, c := range filteredCands {
-		if c.Hops[len(c.Hops)-1] != "nk_l" {
-			t.Fatalf("filtered candidate lost landing: %v", c.Hops)
-		}
-		for _, h := range c.Hops[:len(c.Hops)-1] {
-			if h != "nk_a" && h != "nk_b" && h != "nk_c" {
-				t.Fatalf("filtered candidate contains non-transit node: %v", c.Hops)
-			}
-		}
+	// No transit nodes: only the landing itself is available, so only the
+	// direct path is generated.
+	onlyLanding := configs[:1]
+	if got := nodeAccessPathsFromRelays(landing, rankNodeChainRelays(onlyLanding, health)); len(got) != 1 || len(got[0].Hops) != 1 || got[0].Hops[0] != landing {
+		t.Fatalf("landing-only pool = %+v, want direct [nk_l] only", got)
 	}
 
-	// min_hops/max_hops count total hops including landing.
-	twoHop := chain
-	twoHop.MinHops = 2
-	twoHop.MaxHops = 2
-	twoHop.Filter = domain.Filter{Countries: []string{"jp"}}
-	twoCands := buildNodeChainCandidates(twoHop, configs, health)
-	if len(twoCands) != 3 {
-		t.Fatalf("two-hop candidates = %d, want 3", len(twoCands))
-	}
-	for _, c := range twoCands {
-		if len(c.Hops) != 2 || c.Hops[0] == "nk_l" || c.Hops[1] != "nk_l" {
-			t.Fatalf("two-hop candidate = %v", c.Hops)
-		}
-	}
-
-	// max_hops=3 produces prefixes of length 2 with distinct nodes.
-	threeHop := chain
-	threeHop.MinHops = 1
-	threeHop.MaxHops = 3
-	threeHop.CandidateLimit = 16
-	threeHop.Filter = domain.Filter{Countries: []string{"jp"}}
-	threeCands := buildNodeChainCandidates(threeHop, configs, health)
-	sawThree := false
-	for _, c := range threeCands {
-		if len(c.Hops) == 3 {
-			sawThree = true
-		}
-		if err := domain.ValidateNodeChainHops(c.Hops, "nk_l"); err != nil {
-			t.Fatalf("three-hop candidate invalid: %v", err)
-		}
-	}
-	if !sawThree {
-		t.Fatalf("no 3-hop candidate generated: %+v", threeCands)
-	}
-
-	// candidate_limit bounds the result; 16 is the node-chain maximum.
-	limited := chain
-	limited.MinHops = 1
-	limited.MaxHops = 2
-	limited.CandidateLimit = 2
-	if got := buildNodeChainCandidates(limited, configs, health); len(got) != 2 {
-		t.Fatalf("limited candidates = %d, want 2", len(got))
-	}
-	overflow := threeHop
-	overflow.CandidateLimit = 32
-	manyConfigs := append([]domain.NodeConfig(nil), configs...)
-	for _, k := range []string{"nk_d", "nk_e", "nk_f"} {
-		manyConfigs = append(manyConfigs, domain.NodeConfig{Key: domain.NodeKey(k), Protocol: "vless", Server: k + ".example", Port: 443, Country: "JP", SourceIDs: []int64{1}, Tags: []string{"edge"}})
-	}
-	if got := buildNodeChainCandidates(overflow, manyConfigs, health); len(got) != 16 {
-		t.Fatalf("clamped candidates = %d, want 16", len(got))
-	}
-
-	// No transit nodes: direct path remains valid when min_hops=1; min_hops=2
-	// yields no candidates.
-	emptyPool := chain
-	emptyPool.Filter = domain.Filter{Countries: []string{"zz"}}
-	got := buildNodeChainCandidates(emptyPool, configs, health)
-	if len(got) != 1 || len(got[0].Hops) != 1 || got[0].Hops[0] != "nk_l" {
-		t.Fatalf("empty pool min_hops=1 = %+v", got)
-	}
-	emptyPool.MinHops = 2
-	if got := buildNodeChainCandidates(emptyPool, configs, health); len(got) != 0 {
-		t.Fatalf("empty pool min_hops=2 = %+v", got)
-	}
-
-	// A non-node chain never generates candidates.
-	other := chain
-	other.Mode = domain.ChainMode("legacy")
-	if got := buildNodeChainCandidates(other, configs, health); len(got) != 0 {
-		t.Fatalf("non-node chain generated node candidates: %+v", got)
+	// An empty landing key never generates paths (non-nil empty slice).
+	if got := nodeAccessPathsFromRelays("", rankNodeChainRelays(configs, health)); got == nil || len(got) != 0 {
+		t.Fatalf("empty landing = %#v, want non-nil empty slice", got)
 	}
 }
 
-func TestReplaceNodeChainCandidatesStableSlots(t *testing.T) {
+// TestReplaceNodeAccessPathsActiveTagSetAndHealth replaces the retired
+// slot-preservation test. Slots are deleted in the landing/tag model: path
+// identity is (landing_node_key, tag) where tag == PathTerminalTag(Hops), and
+// the store orders rows by tag. This test pins the replacement contract:
+//   - a prior-only reorder keeps the active tag set and reports changed=false
+//     while still stamping paths_updated_at;
+//   - removing a node soft-disables its path (active=0) keeping its stored
+//     health row instead of deleting it or compacting anything;
+//   - re-adding the node re-activates the same row with the kept health;
+//   - adding a new node that enters the relay top 3 adds its tag (and
+//     soft-disables the dropped one);
+//   - changed is true exactly when the active tag set changed.
+func TestReplaceNodeAccessPathsActiveTagSetAndHealth(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
 	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
-	chain, err := store.CreateChain(ctx, domain.Chain{
-		Name:           "node-access:nk_l",
-		Enabled:        true,
-		Mode:           domain.ChainModeNode,
-		LandingNodeKey: "nk_l",
-		Managed:        true,
-		MinHops:        2,
-		MaxHops:        2,
-		CandidateLimit: 8,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	landing := newNodeAccessTestLanding(t, store, "nk_l")
 	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	changed, err := replaceNodeChainCandidates(ctx, store, chain, t0)
+	changed, err := testReplaceNodeAccessPathsFromStore(ctx, store, landing, t0)
 	if err != nil || !changed {
 		t.Fatalf("first replace changed=%v err=%v", changed, err)
 	}
-	if stored, _ := store.GetChain(ctx, chain.ID); stored.CandidatesUpdatedAt == nil || !stored.CandidatesUpdatedAt.Equal(t0) {
-		t.Fatalf("first refresh timestamp = %v, want %v", stored.CandidatesUpdatedAt, t0)
+	if stored, _ := store.GetNodeAccessLanding(ctx, "nk_l"); stored.PathsUpdatedAt == nil || !stored.PathsUpdatedAt.Equal(t0) {
+		t.Fatalf("first refresh timestamp = %v, want %v", stored.PathsUpdatedAt, t0)
 	}
-	cands, err := store.ListChainCandidates(ctx, chain.ID)
-	if err != nil {
-		t.Fatal(err)
+	paths := mustListNodeAccessPaths(t, store, "nk_l")
+	if len(paths) != 4 {
+		t.Fatalf("paths = %d, want 4", len(paths))
 	}
-	if len(cands) != 3 {
-		t.Fatalf("candidates = %d, want 3", len(cands))
-	}
-	slots := map[string]int{}
-	for _, c := range cands {
-		slots[c.PathKey] = c.Slot
-	}
-	if slots[domain.NodeChainPathKey(chain.ID, "nk_l", []domain.NodeKey{"nk_a", "nk_l"})] != 0 ||
-		slots[domain.NodeChainPathKey(chain.ID, "nk_l", []domain.NodeKey{"nk_b", "nk_l"})] != 1 ||
-		slots[domain.NodeChainPathKey(chain.ID, "nk_l", []domain.NodeKey{"nk_c", "nk_l"})] != 2 {
-		t.Fatalf("initial slots = %v", slots)
+	wantTags := []string{"n:nk_l", "p:nk_a/nk_l", "p:nk_b/nk_l", "p:nk_c/nk_l"}
+	if got := pathTags(paths); !reflect.DeepEqual(got, wantTags) {
+		t.Fatalf("active tags = %v, want %v (ordered by tag)", got, wantTags)
 	}
 
-	// A prior-only reorder (health latency changes) keeps the same path set,
-	// preserves slots and reports no change; the successful refresh still
-	// records the caller's clock time as the last refresh time.
+	// A prior-only reorder (health latency changes) keeps the same active tag
+	// set: changed=false and no tag is added or removed, but the successful
+	// refresh still records the caller's clock time.
 	t1 := t0.Add(time.Hour)
 	store.health["nk_a"] = domain.Health{State: domain.HealthHealthy, LatencyMS: int64Ptr(500)}
 	store.health["nk_b"] = domain.Health{State: domain.HealthHealthy, LatencyMS: int64Ptr(100)}
 	store.health["nk_c"] = domain.Health{State: domain.HealthHealthy, LatencyMS: int64Ptr(300)}
-	changed, err = replaceNodeChainCandidates(ctx, store, chain, t1)
+	changed, err = testReplaceNodeAccessPathsFromStore(ctx, store, landing, t1)
 	if err != nil || changed {
 		t.Fatalf("prior reorder changed=%v err=%v, want false", changed, err)
 	}
-	cands, _ = store.ListChainCandidates(ctx, chain.ID)
-	if len(cands) != 3 {
-		t.Fatalf("candidates after reorder = %d", len(cands))
+	paths = mustListNodeAccessPaths(t, store, "nk_l")
+	if got := pathTags(paths); !reflect.DeepEqual(got, wantTags) {
+		t.Fatalf("active tags after reorder = %v, want %v", got, wantTags)
 	}
-	for _, c := range cands {
-		if slots[c.PathKey] != c.Slot {
-			t.Fatalf("slot changed for %s: %d -> %d", c.PathKey, slots[c.PathKey], c.Slot)
-		}
-	}
-	stored, _ := store.GetChain(ctx, chain.ID)
-	if stored.CandidatesUpdatedAt == nil || !stored.CandidatesUpdatedAt.Equal(t1) {
-		t.Fatalf("refresh timestamp after unchanged set = %v, want %v", stored.CandidatesUpdatedAt, t1)
+	stored, _ := store.GetNodeAccessLanding(ctx, "nk_l")
+	if stored.PathsUpdatedAt == nil || !stored.PathsUpdatedAt.Equal(t1) {
+		t.Fatalf("refresh timestamp after unchanged set = %v, want %v", stored.PathsUpdatedAt, t1)
 	}
 
-	// Removing a node removes its path but never compacts the remaining slots.
+	// Give one path a health sample so the soft-disable can be checked for
+	// health preservation.
+	lat := int64(90)
+	if err := store.SetNodeAccessPathHealth(ctx, "nk_l", "p:nk_b/nk_l", domain.NodeAccessPathHealth{
+		State: domain.HealthHealthy, LatencyMS: &lat, EWMAms: 90, SuccessCount: 1, SampleCount: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Removing a node soft-disables its path (active=0) instead of deleting the
+	// row: it leaves the active list, its health row is kept, and the active
+	// tag set changes.
 	t2 := t1.Add(time.Hour)
-	store.configs = []domain.NodeConfig{nodeTestConfigs()[0], nodeTestConfigs()[1], nodeTestConfigs()[3]}
-	changed, err = replaceNodeChainCandidates(ctx, store, chain, t2)
+	removed := []domain.NodeConfig{nodeTestConfigs()[0], nodeTestConfigs()[1], nodeTestConfigs()[3]}
+	store.configs = removed
+	changed, err = testReplaceNodeAccessPathsFromStore(ctx, store, landing, t2)
 	if err != nil || !changed {
 		t.Fatalf("removal changed=%v err=%v", changed, err)
 	}
-	cands, _ = store.ListChainCandidates(ctx, chain.ID)
-	if len(cands) != 2 {
-		t.Fatalf("candidates after removal = %d", len(cands))
+	paths = mustListNodeAccessPaths(t, store, "nk_l")
+	wantRemoved := []string{"n:nk_l", "p:nk_a/nk_l", "p:nk_c/nk_l"}
+	if got := pathTags(paths); !reflect.DeepEqual(got, wantRemoved) {
+		t.Fatalf("active tags after removal = %v, want %v", got, wantRemoved)
 	}
-	for _, c := range cands {
-		if c.Slot != slots[c.PathKey] {
-			t.Fatalf("remaining candidate slot compacted: %s %d -> %d", c.PathKey, slots[c.PathKey], c.Slot)
+	rows := memPathRows(store, "nk_l")
+	if len(rows) != 4 {
+		t.Fatalf("stored path rows after removal = %d, want 4 (removed row kept inactive)", len(rows))
+	}
+	foundInactive := false
+	for _, row := range rows {
+		if row.Tag != "p:nk_b/nk_l" {
+			continue
+		}
+		foundInactive = true
+		if row.Active {
+			t.Fatalf("removed path %s is still active", row.Tag)
 		}
 	}
-	if cands[0].Slot != 0 || cands[1].Slot != 2 {
-		t.Fatalf("remaining slots = %d,%d, want 0,2", cands[0].Slot, cands[1].Slot)
+	if !foundInactive {
+		t.Fatal("removed path row p:nk_b/nk_l was deleted instead of soft-disabled")
 	}
-	stored, _ = store.GetChain(ctx, chain.ID)
-	if stored.CandidatesUpdatedAt == nil || !stored.CandidatesUpdatedAt.Equal(t2) {
-		t.Fatalf("refresh timestamp after candidate set change = %v, want %v", stored.CandidatesUpdatedAt, t2)
+	// The active path health index hides the inactive tag, but the stored row
+	// health is kept.
+	activeHealth, err := store.GetNodeAccessPathHealth(ctx, "nk_l")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := activeHealth["p:nk_b/nk_l"]; ok {
+		t.Fatalf("inactive path leaked into active path health: %+v", activeHealth)
+	}
+	rawHealth := memPathHealth(store, "nk_l")
+	if got, ok := rawHealth["p:nk_b/nk_l"]; !ok || got.SuccessCount != 1 || got.SampleCount != 1 {
+		t.Fatalf("soft-disabled path health = %+v, want the kept sample", got)
+	}
+	if stored, _ := store.GetNodeAccessLanding(ctx, "nk_l"); stored.PathsUpdatedAt == nil || !stored.PathsUpdatedAt.Equal(t2) {
+		t.Fatalf("refresh timestamp after removal = %v, want %v", stored.PathsUpdatedAt, t2)
 	}
 
-	// A new path takes the smallest free slot (the gap left by nk_b).
+	// Re-adding the node re-activates its existing row with the kept health and
+	// does not create a duplicate row for the same tag.
 	t3 := t2.Add(time.Hour)
+	store.configs = append(append([]domain.NodeConfig(nil), removed...), nodeTestConfigs()[2])
+	changed, err = testReplaceNodeAccessPathsFromStore(ctx, store, landing, t3)
+	if err != nil || !changed {
+		t.Fatalf("re-addition changed=%v err=%v", changed, err)
+	}
+	paths = mustListNodeAccessPaths(t, store, "nk_l")
+	wantReadded := []string{"n:nk_l", "p:nk_a/nk_l", "p:nk_b/nk_l", "p:nk_c/nk_l"}
+	if got := pathTags(paths); !reflect.DeepEqual(got, wantReadded) {
+		t.Fatalf("active tags after re-addition = %v, want %v", got, wantReadded)
+	}
+	if rows := memPathRows(store, "nk_l"); len(rows) != 4 {
+		t.Fatalf("stored path rows after re-addition = %d, want 4 (no duplicate row)", len(rows))
+	}
+	activeHealth, err = store.GetNodeAccessPathHealth(ctx, "nk_l")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := activeHealth["p:nk_b/nk_l"]; got.SuccessCount != 1 || got.SampleCount != 1 {
+		t.Fatalf("re-activated path health = %+v, want the kept sample", got)
+	}
+
+	// Adding a brand new node that enters the relay top 3 adds its tag and
+	// soft-disables the dropped relay's tag.
+	t4 := t3.Add(time.Hour)
 	store.configs = append(store.configs, domain.NodeConfig{Key: "nk_d", Name: "d", Protocol: "vless", Server: "d.example", Port: 443, Country: "JP", SourceIDs: []int64{1}, Tags: []string{"edge"}})
-	changed, err = replaceNodeChainCandidates(ctx, store, chain, t3)
+	store.health["nk_d"] = domain.Health{State: domain.HealthHealthy, LatencyMS: int64Ptr(10)}
+	changed, err = testReplaceNodeAccessPathsFromStore(ctx, store, landing, t4)
 	if err != nil || !changed {
 		t.Fatalf("addition changed=%v err=%v", changed, err)
 	}
-	cands, _ = store.ListChainCandidates(ctx, chain.ID)
-	newPath := domain.NodeChainPathKey(chain.ID, "nk_l", []domain.NodeKey{"nk_d", "nk_l"})
-	foundNew := false
-	for _, c := range cands {
-		if c.PathKey == newPath {
-			foundNew = true
-			if c.Slot != 1 {
-				t.Fatalf("new candidate slot = %d, want smallest free slot 1", c.Slot)
-			}
+	paths = mustListNodeAccessPaths(t, store, "nk_l")
+	// nk_d (10ms) enters the top 3 relays and nk_a (500ms) drops out: its tag
+	// is soft-disabled while nk_b (100ms) and nk_c (300ms) stay active.
+	wantAdded := []string{"n:nk_l", "p:nk_b/nk_l", "p:nk_c/nk_l", "p:nk_d/nk_l"}
+	if got := pathTags(paths); !reflect.DeepEqual(got, wantAdded) {
+		t.Fatalf("active tags after addition = %v, want %v", got, wantAdded)
+	}
+	rows = memPathRows(store, "nk_l")
+	if len(rows) != 5 {
+		t.Fatalf("stored path rows after addition = %d, want 5 (new tag row plus inactive rows)", len(rows))
+	}
+	// Raw rows are ordered by tag, matching the store's ORDER BY tag contract.
+	rowTags := make([]string, 0, len(rows))
+	for _, row := range rows {
+		rowTags = append(rowTags, row.Tag)
+	}
+	wantRowTags := []string{"n:nk_l", "p:nk_a/nk_l", "p:nk_b/nk_l", "p:nk_c/nk_l", "p:nk_d/nk_l"}
+	if !reflect.DeepEqual(rowTags, wantRowTags) {
+		t.Fatalf("stored row tags = %v, want %v (ordered by tag)", rowTags, wantRowTags)
+	}
+	// nk_a's row is kept but soft-disabled.
+	for _, row := range rows {
+		if row.Tag == "p:nk_a/nk_l" && row.Active {
+			t.Fatalf("dropped relay path %s is still active", row.Tag)
 		}
 	}
-	if !foundNew {
-		t.Fatal("new candidate nk_d not present")
-	}
-	for _, c := range cands {
-		if p := slots[c.PathKey]; p != 0 && p != c.Slot {
-			t.Fatalf("retained candidate moved: %s %d -> %d", c.PathKey, p, c.Slot)
-		}
-	}
-	if stored, _ = store.GetChain(ctx, chain.ID); stored.CandidatesUpdatedAt == nil || !stored.CandidatesUpdatedAt.Equal(t3) {
-		t.Fatalf("refresh timestamp after addition = %v, want %v", stored.CandidatesUpdatedAt, t3)
+	if stored, _ := store.GetNodeAccessLanding(ctx, "nk_l"); stored.PathsUpdatedAt == nil || !stored.PathsUpdatedAt.Equal(t4) {
+		t.Fatalf("refresh timestamp after addition = %v, want %v", stored.PathsUpdatedAt, t4)
 	}
 }
 
-// nodeChainWriteFaultStore records and can fail the shared candidate write
-// path so slot, timestamp and rollback ordering can be observed without a
-// database. It records the refreshedAt pointer passed by the app so tests can
-// assert node callers always pass their injected clock time.
+// nodeChainWriteFaultStore records and can fail the shared path write path so
+// timestamp and rollback ordering can be observed without a database. It
+// records the refreshedAt pointer passed by the app so tests can assert node
+// callers always pass their injected clock time.
 type nodeChainWriteFaultStore struct {
 	*memStore
-	listCandidatesErr   error
-	replaceErr          error
-	listCandidatesCalls int
-	replaceCalls        int
-	refreshTimes        []*time.Time
+	replaceErr   error
+	replaceCalls int
+	refreshTimes []*time.Time
 }
 
-func (s *nodeChainWriteFaultStore) ListChainCandidates(ctx context.Context, chainID int64) ([]domain.ChainCandidate, error) {
-	s.listCandidatesCalls++
-	if s.listCandidatesErr != nil {
-		return nil, s.listCandidatesErr
-	}
-	return s.memStore.ListChainCandidates(ctx, chainID)
-}
-
-func (s *nodeChainWriteFaultStore) ReplaceNodeChainCandidates(ctx context.Context, chainID int64, expectRevision string, candidates []domain.ChainCandidate, refreshedAt *time.Time) error {
+func (s *nodeChainWriteFaultStore) ReplaceNodeAccessPaths(ctx context.Context, landing domain.NodeKey, expectRevision string, paths []domain.NodeAccessPath, refreshedAt *time.Time) (bool, error) {
 	s.replaceCalls++
 	if refreshedAt == nil {
 		s.refreshTimes = append(s.refreshTimes, nil)
@@ -333,27 +392,13 @@ func (s *nodeChainWriteFaultStore) ReplaceNodeChainCandidates(ctx context.Contex
 		s.refreshTimes = append(s.refreshTimes, &v)
 	}
 	if s.replaceErr != nil {
-		return s.replaceErr
+		return false, s.replaceErr
 	}
-	return s.memStore.ReplaceNodeChainCandidates(ctx, chainID, expectRevision, candidates, refreshedAt)
-}
-
-func (s *nodeChainWriteFaultStore) ReplaceChainCandidates(ctx context.Context, chainID int64, candidates []domain.ChainCandidate, refreshedAt *time.Time) error {
-	s.replaceCalls++
-	if refreshedAt == nil {
-		s.refreshTimes = append(s.refreshTimes, nil)
-	} else {
-		v := *refreshedAt
-		s.refreshTimes = append(s.refreshTimes, &v)
-	}
-	if s.replaceErr != nil {
-		return s.replaceErr
-	}
-	return s.memStore.ReplaceChainCandidates(ctx, chainID, candidates, refreshedAt)
+	return s.memStore.ReplaceNodeAccessPaths(ctx, landing, expectRevision, paths, refreshedAt)
 }
 
 // nodeChainReadCountingStore counts and can fail the node catalog/health reads
-// made by the ordinary candidate-refresh entry.
+// made by the ordinary path-refresh entry.
 type nodeChainReadCountingStore struct {
 	*memStore
 	listConfigsErr   error
@@ -378,329 +423,306 @@ func (s *nodeChainReadCountingStore) GetHealthIndex(ctx context.Context) (domain
 	return s.memStore.GetHealthIndex(ctx)
 }
 
-func newNodeChainTestChain(t *testing.T, store *memStore) domain.Chain {
-	t.Helper()
-	chain, err := store.CreateChain(context.Background(), domain.Chain{
-		Name:           "node-access:nk_l",
-		Enabled:        true,
-		Mode:           domain.ChainModeNode,
-		LandingNodeKey: "nk_l",
-		Managed:        true,
-		MinHops:        2,
-		MaxHops:        2,
-		CandidateLimit: 8,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return chain
-}
-
-// TestReplaceNodeChainCandidatesSnapshotSlotAndTimestampRules drives the
-// shared write path directly with injected configs/health: a prior-only order
-// change keeps slots and reports no change, path removal never compacts
-// slots, a new path takes the smallest free slot, and the automatic timestamp
-// advances to the caller's clock time on every successful refresh even when
-// the active path_key set is unchanged, while candidates are written every
-// time.
-func TestReplaceNodeChainCandidatesSnapshotSlotAndTimestampRules(t *testing.T) {
+// TestReplaceNodeAccessPathsSnapshotTagAndTimestampRules drives the shared
+// write path directly with injected configs/health: a prior-only order change
+// keeps the active tag set and reports no change, a removed node's path is
+// soft-disabled (active=0) without compacting or deleting rows, a new path adds
+// its tag, and the automatic timestamp advances to the caller's clock time on
+// every successful refresh even when the active tag set is unchanged, while
+// paths are written every time.
+func TestReplaceNodeAccessPathsSnapshotTagAndTimestampRules(t *testing.T) {
 	ctx := context.Background()
 	base := newMemStore()
-	chain := newNodeChainTestChain(t, base)
+	landing := newNodeAccessTestLanding(t, base, "nk_l")
 	store := &nodeChainWriteFaultStore{memStore: base}
 	t0 := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 
 	configs := nodeTestConfigs()
 	health := domain.HealthIndex{"nk_l": {State: domain.HealthHealthy}}
-	changed, err := replaceNodeChainCandidatesWithSnapshot(ctx, store, chain, configs, health, t0)
+	changed, err := replaceNodeAccessPathsWithSnapshot(ctx, store, landing, rankNodeChainRelays(configs, health), t0)
 	if err != nil || !changed {
 		t.Fatalf("first replace changed=%v err=%v", changed, err)
 	}
 	if store.replaceCalls != 1 || len(store.refreshTimes) != 1 || store.refreshTimes[0] == nil || !store.refreshTimes[0].Equal(t0) {
 		t.Fatalf("first replace calls: replace=%d refreshTimes=%v, want one call stamped %v", store.replaceCalls, store.refreshTimes, t0)
 	}
-	slots := map[string]int{}
-	for _, c := range mustListNodeChainCandidates(t, base, chain.ID) {
-		slots[c.PathKey] = c.Slot
+	firstTags := pathTags(mustListNodeAccessPaths(t, base, "nk_l"))
+	if len(firstTags) != 4 {
+		t.Fatalf("first active tags = %v, want 4", firstTags)
 	}
-	stored, err := base.GetChain(ctx, chain.ID)
+	stored, err := base.GetNodeAccessLanding(ctx, "nk_l")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored.CandidatesUpdatedAt == nil || !stored.CandidatesUpdatedAt.Equal(t0) {
-		t.Fatalf("first refresh timestamp = %v, want %v", stored.CandidatesUpdatedAt, t0)
+	if stored.PathsUpdatedAt == nil || !stored.PathsUpdatedAt.Equal(t0) {
+		t.Fatalf("first refresh timestamp = %v, want %v", stored.PathsUpdatedAt, t0)
 	}
 
-	// Prior-only reorder: same active path_key set, so candidates are written
-	// again and slots stay; changed is false, but the successful refresh still
+	// Prior-only reorder: same active tag set, so paths are written again and
+	// the set is unchanged; changed is false, but the successful refresh still
 	// records the new clock time as the last refresh time.
 	t1 := t0.Add(time.Hour)
 	health["nk_a"] = domain.Health{State: domain.HealthHealthy, LatencyMS: int64Ptr(500)}
 	health["nk_b"] = domain.Health{State: domain.HealthHealthy, LatencyMS: int64Ptr(100)}
 	health["nk_c"] = domain.Health{State: domain.HealthHealthy, LatencyMS: int64Ptr(300)}
-	changed, err = replaceNodeChainCandidatesWithSnapshot(ctx, store, chain, configs, health, t1)
+	changed, err = replaceNodeAccessPathsWithSnapshot(ctx, store, landing, rankNodeChainRelays(configs, health), t1)
 	if err != nil || changed {
 		t.Fatalf("prior reorder changed=%v err=%v, want false", changed, err)
 	}
 	if store.replaceCalls != 2 {
-		t.Fatalf("candidate write skipped when the path set is unchanged: replace calls = %d, want 2", store.replaceCalls)
+		t.Fatalf("path write skipped when the tag set is unchanged: replace calls = %d, want 2", store.replaceCalls)
 	}
 	if len(store.refreshTimes) != 2 || store.refreshTimes[1] == nil || !store.refreshTimes[1].Equal(t1) {
 		t.Fatalf("unchanged-set refresh times = %v, want the second call stamped %v", store.refreshTimes, t1)
 	}
-	stored, err = base.GetChain(ctx, chain.ID)
+	stored, err = base.GetNodeAccessLanding(ctx, "nk_l")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored.CandidatesUpdatedAt == nil || !stored.CandidatesUpdatedAt.Equal(t1) {
-		t.Fatalf("refresh timestamp after unchanged set = %v, want %v", stored.CandidatesUpdatedAt, t1)
+	if stored.PathsUpdatedAt == nil || !stored.PathsUpdatedAt.Equal(t1) {
+		t.Fatalf("refresh timestamp after unchanged set = %v, want %v", stored.PathsUpdatedAt, t1)
 	}
-	for _, c := range mustListNodeChainCandidates(t, base, chain.ID) {
-		if got, ok := slots[c.PathKey]; !ok || got != c.Slot {
-			t.Fatalf("slot changed for %s: %d -> %d (known=%v)", c.PathKey, got, c.Slot, ok)
-		}
+	if got := pathTags(mustListNodeAccessPaths(t, base, "nk_l")); !reflect.DeepEqual(got, firstTags) {
+		t.Fatalf("active tags after reorder = %v, want %v", got, firstTags)
 	}
 
-	// Removing a node removes its path but never compacts the remaining slots.
+	// Removing a node soft-disables its path (active=0) without deleting rows.
 	t2 := t1.Add(time.Hour)
 	removed := []domain.NodeConfig{nodeTestConfigs()[0], nodeTestConfigs()[1], nodeTestConfigs()[3]}
-	changed, err = replaceNodeChainCandidatesWithSnapshot(ctx, store, chain, removed, health, t2)
+	changed, err = replaceNodeAccessPathsWithSnapshot(ctx, store, landing, rankNodeChainRelays(removed, health), t2)
 	if err != nil || !changed {
 		t.Fatalf("removal changed=%v err=%v", changed, err)
 	}
-	if stored, _ = base.GetChain(ctx, chain.ID); stored.CandidatesUpdatedAt == nil || !stored.CandidatesUpdatedAt.Equal(t2) {
-		t.Fatalf("refresh timestamp after removal = %v, want %v", stored.CandidatesUpdatedAt, t2)
+	if stored, _ = base.GetNodeAccessLanding(ctx, "nk_l"); stored.PathsUpdatedAt == nil || !stored.PathsUpdatedAt.Equal(t2) {
+		t.Fatalf("refresh timestamp after removal = %v, want %v", stored.PathsUpdatedAt, t2)
 	}
-	cands := mustListNodeChainCandidates(t, base, chain.ID)
-	if len(cands) != 2 || cands[0].Slot != 0 || cands[1].Slot != 2 {
-		t.Fatalf("remaining candidates after removal = %+v, want slots 0 and 2", cands)
+	paths := mustListNodeAccessPaths(t, base, "nk_l")
+	wantAfterRemoval := []string{"n:nk_l", "p:nk_a/nk_l", "p:nk_c/nk_l"}
+	if got := pathTags(paths); !reflect.DeepEqual(got, wantAfterRemoval) {
+		t.Fatalf("active tags after removal = %v, want %v", got, wantAfterRemoval)
 	}
-	for _, c := range cands {
-		if got := slots[c.PathKey]; got != c.Slot {
-			t.Fatalf("remaining candidate slot compacted: %s %d -> %d", c.PathKey, got, c.Slot)
+	rows := memPathRows(base, "nk_l")
+	if len(rows) != 4 {
+		t.Fatalf("stored path rows after removal = %d, want 4", len(rows))
+	}
+	activeCount := 0
+	for _, row := range rows {
+		if row.Active {
+			activeCount++
 		}
 	}
+	if activeCount != 3 {
+		t.Fatalf("active rows after removal = %d, want 3", activeCount)
+	}
 
-	// A new path takes the smallest free slot (the gap left by nk_b).
+	// A new relay path enters the top 3 and adds its tag.
 	t3 := t2.Add(time.Hour)
 	added := append(append([]domain.NodeConfig(nil), removed...), domain.NodeConfig{
 		Key: "nk_d", Name: "d", Protocol: "vless", Server: "d.example", Port: 443,
 		Country: "JP", SourceIDs: []int64{1}, Tags: []string{"edge"},
 	})
-	changed, err = replaceNodeChainCandidatesWithSnapshot(ctx, store, chain, added, health, t3)
+	health["nk_d"] = domain.Health{State: domain.HealthHealthy, LatencyMS: int64Ptr(10)}
+	changed, err = replaceNodeAccessPathsWithSnapshot(ctx, store, landing, rankNodeChainRelays(added, health), t3)
 	if err != nil || !changed {
 		t.Fatalf("addition changed=%v err=%v", changed, err)
 	}
-	if stored, _ = base.GetChain(ctx, chain.ID); stored.CandidatesUpdatedAt == nil || !stored.CandidatesUpdatedAt.Equal(t3) {
-		t.Fatalf("refresh timestamp after addition = %v, want %v", stored.CandidatesUpdatedAt, t3)
+	if stored, _ = base.GetNodeAccessLanding(ctx, "nk_l"); stored.PathsUpdatedAt == nil || !stored.PathsUpdatedAt.Equal(t3) {
+		t.Fatalf("refresh timestamp after addition = %v, want %v", stored.PathsUpdatedAt, t3)
 	}
-	newPath := domain.NodeChainPathKey(chain.ID, "nk_l", []domain.NodeKey{"nk_d", "nk_l"})
-	foundNew := false
-	for _, c := range mustListNodeChainCandidates(t, base, chain.ID) {
-		if c.PathKey == newPath {
-			foundNew = true
-			if c.Slot != 1 {
-				t.Fatalf("new candidate slot = %d, want smallest free slot 1", c.Slot)
-			}
-		}
-	}
-	if !foundNew {
-		t.Fatal("new candidate nk_d not present")
+	wantAfterAddition := []string{"n:nk_l", "p:nk_a/nk_l", "p:nk_c/nk_l", "p:nk_d/nk_l"}
+	if got := pathTags(mustListNodeAccessPaths(t, base, "nk_l")); !reflect.DeepEqual(got, wantAfterAddition) {
+		t.Fatalf("active tags after addition = %v, want %v", got, wantAfterAddition)
 	}
 }
 
-func mustListNodeChainCandidates(t *testing.T, store *memStore, chainID int64) []domain.ChainCandidate {
-	t.Helper()
-	cands, err := store.ListChainCandidates(context.Background(), chainID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return cands
-}
-
-// TestReplaceNodeChainCandidatesSnapshotErrors covers the error returns of the
-// shared write path: read, write and timestamp failures surface as errors with
-// changed=false, a failed replacement leaves the previous candidates, refresh
-// time and candidate health untouched (the store commits candidates and time
-// atomically), and a non-node chain touches nothing.
-func TestReplaceNodeChainCandidatesSnapshotErrors(t *testing.T) {
+// TestReplaceNodeAccessPathsSnapshotErrors covers the error returns of the
+// shared write path: a write failure surfaces as an error with changed=false
+// and leaves the previous paths, refresh time and path health untouched (the
+// store commits paths and timestamp atomically). The retired candidate-read
+// failure case no longer exists because the new write path performs no read
+// before writing (the store computes the active tag set diff inside its
+// transaction).
+func TestReplaceNodeAccessPathsSnapshotErrors(t *testing.T) {
 	ctx := context.Background()
 	base := newMemStore()
-	chain := newNodeChainTestChain(t, base)
+	landing := newNodeAccessTestLanding(t, base, "nk_l")
 	configs := nodeTestConfigs()
 	health := domain.HealthIndex{"nk_l": {State: domain.HealthHealthy}}
 	t0 := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 	t1 := t0.Add(time.Hour)
 
-	// Candidate read failure: nothing is written.
-	store := &nodeChainWriteFaultStore{memStore: base, listCandidatesErr: errors.New("list candidates failed")}
-	if changed, err := replaceNodeChainCandidatesWithSnapshot(ctx, store, chain, configs, health, t0); err == nil || changed {
-		t.Fatalf("read failure changed=%v err=%v, want false and an error", changed, err)
-	}
-	if store.replaceCalls != 0 || len(store.refreshTimes) != 0 {
-		t.Fatalf("read failure still wrote: replace=%d refreshTimes=%v", store.replaceCalls, store.refreshTimes)
-	}
-
-	// Candidate write failure: changed is false, the caller's clock time was
-	// passed but never committed, no timestamp is advanced and no candidate is
-	// persisted.
-	if err := base.setChainCandidatesUpdatedAt(ctx, chain.ID, t0); err != nil {
+	// Path write failure: changed is false, the caller's clock time was passed
+	// but never committed, no timestamp is advanced and no path is persisted.
+	if err := base.setPathsUpdatedAt(ctx, landing.LandingNodeKey, t0); err != nil {
 		t.Fatal(err)
 	}
-	store = &nodeChainWriteFaultStore{memStore: base, replaceErr: errors.New("replace candidates failed")}
-	if changed, err := replaceNodeChainCandidatesWithSnapshot(ctx, store, chain, configs, health, t1); err == nil || changed {
+	store := &nodeChainWriteFaultStore{memStore: base, replaceErr: errors.New("replace paths failed")}
+	if changed, err := replaceNodeAccessPathsWithSnapshot(ctx, store, landing, rankNodeChainRelays(configs, health), t1); err == nil || changed {
 		t.Fatalf("write failure changed=%v err=%v, want false and an error", changed, err)
 	}
 	if len(store.refreshTimes) != 1 || store.refreshTimes[0] == nil || !store.refreshTimes[0].Equal(t1) {
 		t.Fatalf("write failure refresh times = %v, want one call stamped %v", store.refreshTimes, t1)
 	}
-	stored, err := base.GetChain(ctx, chain.ID)
+	stored, err := base.GetNodeAccessLanding(ctx, "nk_l")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored.CandidatesUpdatedAt == nil || !stored.CandidatesUpdatedAt.Equal(t0) {
-		t.Fatalf("updated_at advanced despite write failure: %v", stored.CandidatesUpdatedAt)
+	if stored.PathsUpdatedAt == nil || !stored.PathsUpdatedAt.Equal(t0) {
+		t.Fatalf("updated_at advanced despite write failure: %v", stored.PathsUpdatedAt)
 	}
-	if cands := mustListNodeChainCandidates(t, base, chain.ID); len(cands) != 0 {
-		t.Fatalf("candidates persisted despite write failure: %+v", cands)
+	if paths := mustListNodeAccessPaths(t, base, "nk_l"); len(paths) != 0 {
+		t.Fatalf("paths persisted despite write failure: %+v", paths)
 	}
 
-	// Establish a committed candidate set with health, then fail the combined
+	// Establish a committed path set with health, then fail the combined
 	// replacement: the whole transaction rolls back.
-	if changed, err := replaceNodeChainCandidatesWithSnapshot(ctx, &nodeChainWriteFaultStore{memStore: base}, chain, configs, health, t0); err != nil || !changed {
+	if changed, err := replaceNodeAccessPathsWithSnapshot(ctx, &nodeChainWriteFaultStore{memStore: base}, landing, rankNodeChainRelays(configs, health), t0); err != nil || !changed {
 		t.Fatalf("baseline replace changed=%v err=%v, want true and nil", changed, err)
 	}
-	before := mustListNodeChainCandidates(t, base, chain.ID)
-	if len(before) != 3 {
-		t.Fatalf("baseline candidates = %d, want 3", len(before))
+	before := mustListNodeAccessPaths(t, base, "nk_l")
+	if len(before) != 4 {
+		t.Fatalf("baseline paths = %d, want 4", len(before))
 	}
 	lat := int64(90)
-	if err := base.SetChainCandidateHealth(ctx, chain.ID, before[0].PathKey, domain.ChainCandidateHealth{
+	if err := base.SetNodeAccessPathHealth(ctx, "nk_l", before[0].Tag, domain.NodeAccessPathHealth{
 		State: domain.HealthHealthy, LatencyMS: &lat, EWMAms: 90, SuccessCount: 1, SampleCount: 1,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	before = mustListNodeChainCandidates(t, base, chain.ID)
+	before = mustListNodeAccessPaths(t, base, "nk_l")
 	store = &nodeChainWriteFaultStore{memStore: base, replaceErr: errors.New("stamp updated_at failed")}
-	changed, err := replaceNodeChainCandidatesWithSnapshot(ctx, store, chain, configs, health, t1)
+	changed, err := replaceNodeAccessPathsWithSnapshot(ctx, store, landing, rankNodeChainRelays(configs, health), t1)
 	if err == nil || changed {
 		t.Fatalf("timestamp failure changed=%v err=%v, want false and an error", changed, err)
 	}
 	if len(store.refreshTimes) != 1 || store.refreshTimes[0] == nil || !store.refreshTimes[0].Equal(t1) {
 		t.Fatalf("timestamp failure refresh times = %v, want one call stamped %v", store.refreshTimes, t1)
 	}
-	after := mustListNodeChainCandidates(t, base, chain.ID)
+	after := mustListNodeAccessPaths(t, base, "nk_l")
 	if !reflect.DeepEqual(before, after) {
-		t.Fatalf("candidates changed after rolled-back timestamp failure:\n before=%+v\n after=%+v", before, after)
+		t.Fatalf("paths changed after rolled-back write failure:\n before=%+v\n after=%+v", before, after)
 	}
-	if stored, _ := base.GetChain(ctx, chain.ID); stored.CandidatesUpdatedAt == nil || !stored.CandidatesUpdatedAt.Equal(t0) {
-		t.Fatalf("refresh time advanced after rolled-back stamp failure: %v", stored.CandidatesUpdatedAt)
+	if stored, _ := base.GetNodeAccessLanding(ctx, "nk_l"); stored.PathsUpdatedAt == nil || !stored.PathsUpdatedAt.Equal(t0) {
+		t.Fatalf("refresh time advanced after rolled-back write failure: %v", stored.PathsUpdatedAt)
 	}
-	idx, err := base.GetChainCandidateHealth(ctx, chain.ID)
+	idx, err := base.GetNodeAccessPathHealth(ctx, "nk_l")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := idx[before[0].PathKey]; got.SuccessCount != 1 || got.SampleCount != 1 {
-		t.Fatalf("candidate health after rolled-back stamp failure = %+v", got)
-	}
-
-	// A non-node chain returns before any candidate read or write.
-	other := chain
-	other.Mode = domain.ChainMode("legacy")
-	store = &nodeChainWriteFaultStore{memStore: base}
-	if changed, err := replaceNodeChainCandidatesWithSnapshot(ctx, store, other, configs, health, t1); err != nil || changed {
-		t.Fatalf("non-node chain changed=%v err=%v, want false and nil", changed, err)
-	}
-	if store.listCandidatesCalls != 0 || store.replaceCalls != 0 || len(store.refreshTimes) != 0 {
-		t.Fatalf("non-node chain touched the store: list=%d replace=%d refreshTimes=%v",
-			store.listCandidatesCalls, store.replaceCalls, store.refreshTimes)
+	if got := idx[before[0].Tag]; got.SuccessCount != 1 || got.SampleCount != 1 {
+		t.Fatalf("path health after rolled-back write failure = %+v", got)
 	}
 }
 
-// TestReplaceNodeChainCandidatesEntryReadsAndErrors pins the ordinary entry's
-// own behavior: it reads configs/health once and delegates to the shared write
-// path with the caller's clock time, exits before any read for non-node chains,
-// and surfaces read errors.
-func TestReplaceNodeChainCandidatesEntryReadsAndErrors(t *testing.T) {
+// TestRefreshNodeAccessPathsForCatalogReadsAndErrors pins the catalog refresh
+// entry's read/error guarantees: one pass reads configs/health once for all
+// landings, reads no configs/health when no landing rows exist or the catalog
+// fingerprint is unchanged, and a configs or health read failure aborts before
+// writing paths or recording the fingerprint so the next pass retries.
+func TestRefreshNodeAccessPathsForCatalogReadsAndErrors(t *testing.T) {
 	ctx := context.Background()
 	base := newMemStore()
 	base.configs = nodeTestConfigs()
 	base.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
-	chain := newNodeChainTestChain(t, base)
 	store := &nodeChainReadCountingStore{memStore: base}
-	now := time.Date(2026, 12, 19, 4, 5, 6, 0, time.UTC)
+	clock := &fixedClock{now: time.Date(2026, 12, 19, 4, 5, 6, 0, time.UTC)}
+	a, err := New(Deps{Clock: clock, Store: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pauseNodeAccessWake(a)
 
-	changed, err := replaceNodeChainCandidates(ctx, store, chain, now)
-	if err != nil || !changed {
-		t.Fatalf("ordinary entry changed=%v err=%v", changed, err)
-	}
-	if store.listConfigsCalls != 1 || store.getHealthCalls != 1 {
-		t.Fatalf("ordinary entry reads: configs=%d health=%d, want 1/1", store.listConfigsCalls, store.getHealthCalls)
-	}
-	if cands := mustListNodeChainCandidates(t, base, chain.ID); len(cands) != 3 {
-		t.Fatalf("candidates after ordinary entry = %d, want 3", len(cands))
-	}
-	if stored, _ := base.GetChain(ctx, chain.ID); stored.CandidatesUpdatedAt == nil || !stored.CandidatesUpdatedAt.Equal(now) {
-		t.Fatalf("ordinary entry refresh time = %v, want %v", stored.CandidatesUpdatedAt, now)
+	// Catalog without node access landings: only ListNodeAccessLandings runs
+	// (no node config/health read).
+	a.Catalog.refreshNodeAccessPathsForCatalog(ctx)
+	if store.listConfigsCalls != 0 || store.getHealthCalls != 0 {
+		t.Fatalf("landing-less catalog read configs/health: %d/%d", store.listConfigsCalls, store.getHealthCalls)
 	}
 
-	// Non-node mode returns before any store read.
-	other := chain
-	other.Mode = domain.ChainMode("legacy")
-	if changed, err := replaceNodeChainCandidates(ctx, store, other, now); err != nil || changed {
-		t.Fatalf("non-node entry changed=%v err=%v, want false and nil", changed, err)
-	}
-	if store.listConfigsCalls != 1 || store.getHealthCalls != 1 {
-		t.Fatalf("non-node entry read the store: configs=%d health=%d", store.listConfigsCalls, store.getHealthCalls)
-	}
+	landing := newNodeAccessTestLanding(t, base, "nk_l")
 
-	// Config read failure surfaces and skips the health read.
+	// Configs read failure: no health read, no path write, no fingerprint.
 	store.listConfigsErr = errors.New("configs failed")
-	if _, err := replaceNodeChainCandidates(ctx, store, chain, now); err == nil {
-		t.Fatal("config read failure was not returned")
+	a.Catalog.refreshNodeAccessPathsForCatalog(ctx)
+	if store.listConfigsCalls != 1 || store.getHealthCalls != 0 {
+		t.Fatalf("config read failure reads: configs=%d health=%d, want 1/0", store.listConfigsCalls, store.getHealthCalls)
 	}
-	if store.getHealthCalls != 1 {
-		t.Fatalf("health read after config failure = %d calls, want 1", store.getHealthCalls)
+	if len(mustListNodeAccessPaths(t, base, landing.LandingNodeKey)) != 0 || a.Catalog.nodeCatalogFP != "" {
+		t.Fatal("config read failure wrote paths or recorded fingerprint")
 	}
 	store.listConfigsErr = nil
 
-	// Health read failure surfaces.
+	// Health read failure: fingerprint not recorded, paths untouched.
 	store.getHealthErr = errors.New("health failed")
-	if _, err := replaceNodeChainCandidates(ctx, store, chain, now); err == nil {
-		t.Fatal("health read failure was not returned")
+	a.Catalog.refreshNodeAccessPathsForCatalog(ctx)
+	if store.listConfigsCalls != 2 || store.getHealthCalls != 1 {
+		t.Fatalf("health read failure reads: configs=%d health=%d, want 2/1", store.listConfigsCalls, store.getHealthCalls)
+	}
+	if len(mustListNodeAccessPaths(t, base, landing.LandingNodeKey)) != 0 || a.Catalog.nodeCatalogFP != "" {
+		t.Fatal("health read failure wrote paths or recorded fingerprint")
+	}
+	store.getHealthErr = nil
+
+	// Successful retry: 1 configs + 1 health read, 4 paths written, caller
+	// clock stamped, fingerprint recorded.
+	a.Catalog.refreshNodeAccessPathsForCatalog(ctx)
+	if store.listConfigsCalls != 3 || store.getHealthCalls != 2 {
+		t.Fatalf("successful retry reads: configs=%d health=%d, want 3/2 cumulative", store.listConfigsCalls, store.getHealthCalls)
+	}
+	if paths := mustListNodeAccessPaths(t, base, landing.LandingNodeKey); len(paths) != 4 {
+		t.Fatalf("paths after retry = %d, want 4", len(paths))
+	}
+	if stored, _ := base.GetNodeAccessLanding(ctx, landing.LandingNodeKey); stored.PathsUpdatedAt == nil || !stored.PathsUpdatedAt.Equal(clock.now) {
+		t.Fatalf("retry refresh time = %v, want %v", stored.PathsUpdatedAt, clock.now)
+	}
+	if a.Catalog.nodeCatalogFP == "" {
+		t.Fatal("successful refresh did not record node catalog fingerprint")
+	}
+
+	// Unchanged fingerprint: one configs read to compute fingerprint, zero
+	// health reads, no path writes.
+	store.listConfigsCalls = 0
+	store.getHealthCalls = 0
+	before := mustListNodeAccessPaths(t, base, landing.LandingNodeKey)
+	a.Catalog.refreshNodeAccessPathsForCatalog(ctx)
+	if store.listConfigsCalls != 1 || store.getHealthCalls != 0 {
+		t.Fatalf("unchanged fingerprint reads: configs=%d health=%d, want 1/0", store.listConfigsCalls, store.getHealthCalls)
+	}
+	after := mustListNodeAccessPaths(t, base, landing.LandingNodeKey)
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("unchanged fingerprint rewrote paths:\n before=%+v\n after=%+v", before, after)
 	}
 }
 
 func TestSelectNodeAccessHops(t *testing.T) {
 	configs := nodeTestConfigs()
 	routes := nodeRoutesFromConfigs(configs)
-	chain := nodeTestChain()
-	chain.MaxHops = 2
+	landing := domain.NodeKey("nk_l")
 	health := domain.HealthIndex{
 		"nk_l": {State: domain.HealthHealthy},
 		"nk_a": {State: domain.HealthHealthy},
 		"nk_b": {State: domain.HealthHealthy},
 		"nk_c": {State: domain.HealthUnknown},
 	}
-	cands := buildNodeChainCandidates(chain, configs, health)
-	byHops := func(hops ...domain.NodeKey) domain.ChainCandidate {
+	cands := nodeAccessPathsFromRelays(landing, rankNodeChainRelays(configs, health))
+	byHops := func(hops ...domain.NodeKey) domain.NodeAccessPath {
 		for _, c := range cands {
 			if sameNodeChainHops(c.Hops, hops) {
 				return c
 			}
 		}
 		t.Fatalf("candidate %v not found in %+v", hops, cands)
-		return domain.ChainCandidate{}
+		return domain.NodeAccessPath{}
 	}
 	latA, latB, latL := int64(80), int64(200), int64(300)
 	pathHealth := domain.PathHealthIndex{
-		byHops("nk_a", "nk_l").PathKey: {State: domain.HealthHealthy, LatencyMS: &latA, EWMAms: 80, SampleCount: 1},
-		byHops("nk_b", "nk_l").PathKey: {State: domain.HealthHealthy, LatencyMS: &latB, EWMAms: 200, SampleCount: 1},
-		byHops("nk_l").PathKey:         {State: domain.HealthHealthy, LatencyMS: &latL, EWMAms: 300, SampleCount: 1},
+		byHops("nk_a", "nk_l").Tag: {State: domain.HealthHealthy, LatencyMS: &latA, EWMAms: 80, SampleCount: 1},
+		byHops("nk_b", "nk_l").Tag: {State: domain.HealthHealthy, LatencyMS: &latB, EWMAms: 200, SampleCount: 1},
+		byHops("nk_l").Tag:         {State: domain.HealthHealthy, LatencyMS: &latL, EWMAms: 300, SampleCount: 1},
 	}
 	now := time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC)
-	selectHops := func(cands []domain.ChainCandidate, ph domain.PathHealthIndex, h domain.HealthIndex) []domain.NodeKey {
-		return selectNodeAccessHopsAt(cands, ph, routes, h, now, 50, 0)
+	selectHops := func(cands []domain.NodeAccessPath, ph domain.PathHealthIndex, h domain.HealthIndex) []domain.NodeKey {
+		return selectNodeAccessHopsAt(landing, cands, ph, routes, h, now, 50, 0)
 	}
 	hops := selectHops(cands, pathHealth, health)
 	want := []domain.NodeKey{"nk_a", "nk_l"}
@@ -711,13 +733,13 @@ func TestSelectNodeAccessHops(t *testing.T) {
 	// A down transit node is never selected even if its path health is fastest.
 	health["nk_b"] = domain.Health{State: domain.HealthDown}
 	fast := int64(10)
-	pathHealth[byHops("nk_b", "nk_l").PathKey] = domain.ChainCandidateHealth{State: domain.HealthHealthy, LatencyMS: &fast, EWMAms: 10, SampleCount: 1}
+	pathHealth[byHops("nk_b", "nk_l").Tag] = domain.NodeAccessPathHealth{State: domain.HealthHealthy, LatencyMS: &fast, EWMAms: 10, SampleCount: 1}
 	if got := selectHops(cands, pathHealth, health); !sameNodeChainHops(got, want) {
 		t.Fatalf("selected down-transit hops = %v, want %v", got, want)
 	}
 
 	// Unmeasured candidates rank behind measured ones.
-	delete(pathHealth, byHops("nk_a", "nk_l").PathKey)
+	delete(pathHealth, byHops("nk_a", "nk_l").Tag)
 	got := selectHops(cands, pathHealth, health)
 	if !sameNodeChainHops(got, []domain.NodeKey{"nk_l"}) {
 		t.Fatalf("selected with unmeasured fast path = %v, want direct", got)
@@ -730,40 +752,41 @@ func TestSelectNodeAccessHops(t *testing.T) {
 		t.Fatalf("selected hops with down landing = %v", got)
 	}
 
-	// Mixed landings are rejected rather than silently picking one.
-	mixed := append([]domain.ChainCandidate(nil), cands...)
-	mixed = append(mixed, domain.ChainCandidate{
-		ChainID: chain.ID, Slot: 99, Active: true,
-		Hops:    []domain.NodeKey{"nk_a", "nk_b"},
-		PathKey: domain.NodeChainPathKey(chain.ID, "nk_b", []domain.NodeKey{"nk_a", "nk_b"}),
-	})
-	if got := selectHops(mixed, pathHealth, health); len(got) != 0 {
-		t.Fatalf("mixed landing selection = %v", got)
+	// A candidate whose hops end at a different landing is ignored instead of
+	// being selected: the landing is an explicit input now, so the retired
+	// "mixed landings are rejected" branch is replaced by per-candidate
+	// validation (hops must end at the requested landing).
+	mixed := append([]domain.NodeAccessPath(nil), cands...)
+	mixed = append(mixed, testPath("nk_b", "nk_a", "nk_b"))
+	if got := selectHops(mixed, pathHealth, health); !sameNodeChainHops(got, []domain.NodeKey{"nk_l"}) {
+		t.Fatalf("selected hops with a foreign-landing candidate = %v, want direct [nk_l]", got)
+	}
+
+	// An empty landing selects nothing (non-nil empty slice).
+	if got := selectNodeAccessHopsAt("", cands, pathHealth, routes, health, now, 50, 0); got == nil || len(got) != 0 {
+		t.Fatalf("selected hops for empty landing = %#v, want non-nil empty slice", got)
 	}
 }
 
-func TestCatalogNodeChainViewAndCatalogRefresh(t *testing.T) {
+func TestCatalogNodeAccessViewAndCatalogRefresh(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
 	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
-	chain, err := store.CreateChain(ctx, domain.Chain{
-		Name:           "node-access:nk_l",
-		Enabled:        true,
-		Mode:           domain.ChainModeNode,
-		LandingNodeKey: "nk_l",
-		Managed:        true,
-		MinHops:        2,
-		MaxHops:        2,
-		CandidateLimit: 8,
-	})
+	landing, err := store.CreateNodeAccessLanding(ctx, domain.NodeAccessLanding{LandingNodeKey: "nk_l"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := replaceNodeChainCandidates(ctx, store, chain, time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC)); err != nil {
+	if _, err := testReplaceNodeAccessPathsFromStore(ctx, store, landing, time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC)); err != nil {
 		t.Fatal(err)
 	}
-	chain, _ = store.GetChain(ctx, chain.ID)
+	landing, err = store.GetNodeAccessLanding(ctx, "nk_l")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(mustListNodeAccessPaths(t, store, landing.LandingNodeKey)); got != 4 {
+		t.Fatalf("landing paths after replace = %d, want 4", got)
+	}
 	engine := &fakeEngine{}
 	clock := &fixedClock{now: time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)}
 	a, err := New(Deps{Clock: clock, Store: store, Engine: engine})
@@ -775,39 +798,50 @@ func TestCatalogNodeChainViewAndCatalogRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(policy.Chains) != 1 || len(policy.Chains[0].Candidates) != 3 {
-		t.Fatalf("policy node candidates = %+v", policy.Chains)
+	if len(policy.NodeAccessLandings) != 1 || len(policy.NodeAccessLandings[0].Paths) != 4 {
+		t.Fatalf("policy node access paths = %+v, want 1 landing with 4 paths", policy.NodeAccessLandings)
 	}
 	view, err := a.Catalog.Snapshot(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(view.Chains) != 1 || len(view.Chains[0].Hops) != 2 || view.Chains[0].Hops[1] != "nk_l" {
-		t.Fatalf("snapshot node hops = %+v", view.Chains)
+	if len(view.NodeAccessLandings) != 1 || len(view.NodeAccessLandings[0].Hops) != 1 || view.NodeAccessLandings[0].Hops[0] != "nk_l" {
+		t.Fatalf("snapshot node access hops = %+v, want direct [nk_l]", view.NodeAccessLandings)
 	}
-	hops, ok := a.Catalog.NodeChainHops(ctx, chain.ID)
-	if !ok || len(hops) != 2 || hops[1] != "nk_l" {
-		t.Fatalf("NodeChainHops = %v, %v", hops, ok)
+	if view.Counts.NodeAccessLandings != 1 {
+		t.Fatalf("snapshot node_access_landings count = %d, want 1", view.Counts.NodeAccessLandings)
+	}
+	hops, ok := a.Catalog.NodeAccessHops(ctx, "nk_l")
+	if !ok || len(hops) != 1 || hops[0] != "nk_l" {
+		t.Fatalf("NodeAccessHops = %v, %v, want [nk_l]", hops, ok)
 	}
 
 	// First Refresh records the node catalog fingerprint.
 	if err := a.Catalog.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := store.GetChain(ctx, chain.ID); got.CandidatesUpdatedAt == nil || !got.CandidatesUpdatedAt.Equal(clock.now) {
-		t.Fatalf("catalog refresh timestamp = %v, want %v", got.CandidatesUpdatedAt, clock.now)
+	if got, _ := store.GetNodeAccessLanding(ctx, "nk_l"); got.PathsUpdatedAt == nil || !got.PathsUpdatedAt.Equal(clock.now) {
+		t.Fatalf("catalog refresh timestamp = %v, want %v", got.PathsUpdatedAt, clock.now)
 	}
-	// Catalog change adds a node: Refresh regenerates enabled node candidates
-	// without any recursive Refresh call.
+	// Catalog change adds a fast transit node: Refresh regenerates the enabled
+	// landing's paths (count stays at the managed cap of 4; nk_d enters top 3
+	// relays) without any recursive Refresh call.
 	store.configs = append(store.configs, domain.NodeConfig{Key: "nk_d", Name: "d", Protocol: "vless", Server: "d.example", Port: 443, Country: "JP", SourceIDs: []int64{1}, Tags: []string{"edge"}})
+	store.health["nk_d"] = domain.Health{State: domain.HealthHealthy, LatencyMS: int64Ptr(10)}
 	if err := a.Catalog.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	cands, err := store.ListChainCandidates(ctx, chain.ID)
+	paths, err := store.ListNodeAccessPaths(ctx, "nk_l")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cands) != 4 {
-		t.Fatalf("candidates after catalog refresh = %d, want 4", len(cands))
+	hasD := false
+	for _, c := range paths {
+		if len(c.Hops) == 2 && c.Hops[0] == "nk_d" {
+			hasD = true
+		}
+	}
+	if len(paths) != 4 || !hasD {
+		t.Fatalf("paths after catalog refresh = %+v, want 4 including nk_d relay", paths)
 	}
 }

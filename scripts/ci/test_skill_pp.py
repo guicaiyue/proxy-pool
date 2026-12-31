@@ -81,7 +81,7 @@ def status_payload():
         "commit": "abc123",
         "uptime_s": 12,
         "engine": {"state": "ready", "generation": 1, "hash": "hash", "outbounds": 2},
-        "counts": {"nodes": 2, "entries": 1, "sources": 1, "chains": 0, "zones": 0},
+        "counts": {"nodes": 2, "entries": 1, "sources": 1, "node_access_landings": 0, "zones": 0},
         "health": {"healthy": 2, "degraded": 0, "down": 0, "unknown": 0, "stale": 0, "total": 2},
     }
 

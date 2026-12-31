@@ -129,7 +129,7 @@ function CountsCard({ statusQuery }: { statusQuery: UseQueryResult<StatusRespons
   const items: Array<{ key: keyof NonNullable<typeof counts>; label: string }> = [
     { key: 'nodes', label: '节点' },
     { key: 'entries', label: '条目' },
-    { key: 'chains', label: '链' },
+    { key: 'node_access_landings', label: '优化落地' },
     { key: 'sources', label: '来源' },
     { key: 'zones', label: '区域' },
   ];

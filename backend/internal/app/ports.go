@@ -109,30 +109,32 @@ type Store interface {
 	SetAccountPassword(ctx context.Context, entryID, id int64, password string) error
 	RevealAccountPassword(ctx context.Context, entryID, id int64) (string, error)
 
-	// Chains.
-	ListChains(ctx context.Context) ([]domain.Chain, error)
-	GetChain(ctx context.Context, id int64) (domain.Chain, error)
-	// CreateChainWithCandidates creates a chain and writes its initial
-	// candidates together with the refresh time in one transaction. A failed
-	// candidate write rolls the chain row back, so explicit and managed node
-	// chains never leave a candidate-less row behind.
-	CreateChainWithCandidates(ctx context.Context, chain domain.Chain, now time.Time, build func(domain.Chain) []domain.ChainCandidate) (domain.Chain, error)
-	// ReplaceNodeChainCandidates replaces a node chain's active candidates only
-	// if the chain still has expectRevision at commit time. The revision check
-	// and candidate/timestamp write share one transaction, so a refresh built
-	// from an outdated chain snapshot conflicts instead of overwriting a newer
-	// update; callers retry the refresh from fresh state.
-	ReplaceNodeChainCandidates(ctx context.Context, chainID int64, expectRevision string, candidates []domain.ChainCandidate, refreshedAt *time.Time) error
-	DeleteChain(ctx context.Context, id int64, expectRevision string) error
-	SetChainHealth(ctx context.Context, chainID int64, health domain.Health) error
-	ListChainCandidates(ctx context.Context, chainID int64) ([]domain.ChainCandidate, error)
-	GetChainCandidateHealth(ctx context.Context, chainID int64) (domain.PathHealthIndex, error)
-	SetChainCandidateHealth(ctx context.Context, chainID int64, pathKey string, health domain.ChainCandidateHealth) error
-	// SetChainCandidateHealthBatch upserts candidate health for one node chain
-	// in a single transaction. It validates chain existence, mode=node,
-	// landing_node_key and that every path_key is an active valid candidate;
-	// any guard failure rolls the whole batch back.
-	SetChainCandidateHealthBatch(ctx context.Context, chainID int64, landing domain.NodeKey, health map[string]domain.ChainCandidateHealth) error
+	// Node access landings and paths (legacy chains tables are never read or
+	// written by these methods).
+	ListNodeAccessLandings(ctx context.Context) ([]domain.NodeAccessLanding, error)
+	GetNodeAccessLanding(ctx context.Context, landing domain.NodeKey) (domain.NodeAccessLanding, error)
+	// CreateNodeAccessLandingWithPaths creates a landing and writes its initial
+	// active paths together with the refresh time in one transaction. A failed
+	// path write rolls the landing row back.
+	CreateNodeAccessLandingWithPaths(ctx context.Context, landing domain.NodeAccessLanding, now time.Time, build func(domain.NodeAccessLanding) []domain.NodeAccessPath) (domain.NodeAccessLanding, error)
+	// ReplaceNodeAccessPaths atomically reconciles active paths for a landing
+	// guarded by expectRevision. Absent paths are soft-disabled (active=0)
+	// keeping their health rows; revision is not bumped. Returns whether the
+	// active tag set changed.
+	ReplaceNodeAccessPaths(ctx context.Context, landing domain.NodeKey, expectRevision string, paths []domain.NodeAccessPath, refreshedAt *time.Time) (bool, error)
+	DeleteNodeAccessLanding(ctx context.Context, landing domain.NodeKey, expectRevision string) error
+	SetNodeAccessLandingHealth(ctx context.Context, landing domain.NodeKey, health domain.Health) error
+	ListNodeAccessPaths(ctx context.Context, landing domain.NodeKey) ([]domain.NodeAccessPath, error)
+	// ListAllNodeAccessPaths returns active paths grouped by landing_node_key
+	// ordered by tag, with path health attached. Landings without active paths
+	// are absent from the map.
+	ListAllNodeAccessPaths(ctx context.Context) (map[domain.NodeKey][]domain.NodeAccessPath, error)
+	GetNodeAccessPathHealth(ctx context.Context, landing domain.NodeKey) (domain.PathHealthIndex, error)
+	SetNodeAccessPathHealth(ctx context.Context, landing domain.NodeKey, tag string, health domain.NodeAccessPathHealth) error
+	// SetNodeAccessPathHealthBatch upserts path health for one landing in a
+	// single transaction after validating landing existence and every active
+	// tag; any guard failure rolls the whole batch back.
+	SetNodeAccessPathHealthBatch(ctx context.Context, landing domain.NodeKey, health map[string]domain.NodeAccessPathHealth) error
 
 	// Node quality/tier state.
 	GetNodeQualityState(ctx context.Context, key domain.NodeKey) (domain.NodeQualityState, bool, error)
@@ -381,18 +383,18 @@ type LandingDemandSource interface {
 	LandingDemand() []LandingDemand
 }
 
-// NodeAccessRuntimeView is the live runtime state of one managed node-access
-// chain: the currently selected path key, which candidate paths have all their
+// NodeAccessRuntimeView is the live runtime state of one landing's node-access
+// selection: the currently selected content tag, which paths have all their
 // outbounds in the active engine generation, and whether an engine rebuild or
 // reconcile is pending (candidate tags may be transiently stale).
 type NodeAccessRuntimeView struct {
-	// CurrentPathKey is the managed candidate path the runtime would choose
+	// CurrentTag is the managed path content tag the runtime would choose
 	// for the next connection (computed read-only with the same selection
 	// function routing uses) when Evaluated is true.
-	CurrentPathKey string
+	CurrentTag     string
 	CandidateReady map[string]bool
 	Pending        bool
-	// Evaluated means the runtime computed CurrentPathKey as the next-selection
+	// Evaluated means the runtime computed CurrentTag as the next-selection
 	// prediction (an empty key means no managed candidate is selectable, not
 	// "fall back to an independent selector"). Older/fake runtimes leave it
 	// false so the view keeps its stateless fallback.
@@ -405,7 +407,7 @@ type NodeAccessRuntimeView struct {
 // falls back to the same pure selection function (domain.SelectNodeAccessCandidate)
 // without mutating selection state.
 type NodeAccessRuntimeSource interface {
-	NodeAccessRuntimeView(chainID int64) NodeAccessRuntimeView
+	NodeAccessRuntimeView(landing domain.NodeKey) NodeAccessRuntimeView
 }
 
 // EntryCandidateRow is one node the entry would route to right now.
@@ -537,14 +539,14 @@ type RequestReconciler interface {
 }
 
 // PathHealthSetter is an optional runtime capability used to publish rolling
-// auto-chain candidate measurements without rebuilding the engine.
+// node-access path measurements without rebuilding the engine.
 type PathHealthSetter interface {
 	SetPathHealth(index domain.PathHealthIndex)
 }
 
 // PathHealthUpdater is an optional runtime capability used to merge candidate
-// measurements for a subset of paths (one chain) into the current index
-// without dropping other chains and without rebuilding the engine.
+// measurements for a subset of paths into the current index keyed by path
+// content tag, without dropping other paths and without rebuilding the engine.
 type PathHealthUpdater interface {
 	UpdatePathHealth(index domain.PathHealthIndex)
 }
@@ -557,10 +559,10 @@ type CandidateSampleTTLSetter interface {
 	SetCandidateSampleTTL(d time.Duration)
 }
 
-// AutoChainToleranceSetter is an optional runtime capability used to publish
-// the hysteresis tolerance for auto-chain selection without rebuilding.
-type AutoChainToleranceSetter interface {
-	SetAutoChainTolerance(toleranceMS int)
+// NodeAccessToleranceSetter is an optional runtime capability used to publish
+// the hysteresis tolerance for node-access path selection without rebuilding.
+type NodeAccessToleranceSetter interface {
+	SetNodeAccessTolerance(toleranceMS int)
 }
 
 // ListenerManager is implemented by internal/runtime or internal/entry. Sync
@@ -603,7 +605,7 @@ type ProbeTargetKind string
 
 const (
 	ProbeTargetNode           ProbeTargetKind = "node"
-	ProbeTargetChainCandidate ProbeTargetKind = "chain_candidate"
+	ProbeTargetNodeAccessPath ProbeTargetKind = "node_access_path"
 	ProbeTargetEntry          ProbeTargetKind = "entry"
 	// ProbeTargetNodeAccess dials one node through its current effective path
 	// (managed node-access path when present, else the direct node outbound).
@@ -616,12 +618,9 @@ const (
 type ProbeTarget struct {
 	Kind    ProbeTargetKind
 	NodeKey domain.NodeKey
-	ChainID int64
-	// Tag is the engine outbound tag for ProbeTargetChainCandidate.
-	// PathKey is the candidate path identity expected at Tag; the runtime
-	// candidate dialer rejects a tag whose active generation carries a
-	// different path, so a probe never measures a reused slot.
-	PathKey    string
+	// For ProbeTargetNodeAccessPath, NodeKey carries the landing node key and
+	// Tag is the engine outbound tag ("p:<R>/<L>" or "n:<L>"). Tag alone
+	// identifies the path in any engine generation.
 	Tag        string
 	EntryID    int64
 	ListenHost string

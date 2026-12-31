@@ -56,9 +56,6 @@ export function ConnectionsView() {
   const nodesByKey = new Map(
     (snapshot?.nodes ?? []).map((node) => [node.key, node]),
   );
-  const chainsById = new Map(
-    (snapshot?.chains ?? []).map((chain) => [chain.id, chain]),
-  );
 
   const activeCount =
     query.data?.active ?? rows.filter((row) => row.state === 'active').length;
@@ -136,23 +133,22 @@ export function ConnectionsView() {
     },
     {
       key: 'route',
-      header: '代理链',
+      header: '出口路径',
       cell: (row) => {
-        const chain =
-          row.route.chain_id != null
-            ? chainsById.get(row.route.chain_id)
-            : undefined;
         const node = row.route.node_key
           ? nodesByKey.get(row.route.node_key)
           : undefined;
         const country = (row.route.country || node?.country || '').toUpperCase();
+        const hops = row.route.hops ?? [];
+        const pathLabel = hops.length
+          ? hops.map((key) => nodesByKey.get(key)?.name ?? key).join(' → ')
+          : row.route.tag;
         return (
           <div className="min-w-0 space-y-0.5">
-            {chain ? (
-              <div className="truncate text-xs text-text-muted">
-                链 {chain.name}（#{chain.id}，{chain.hops.length} 跳）
-              </div>
-            ) : null}
+            <div className="truncate text-xs text-text-muted" title={row.route.tag}>
+              {row.route.managed ? '自动优化 · ' : ''}
+              {pathLabel || row.route.tag}
+            </div>
             <div className="flex min-w-0 flex-wrap items-center gap-1 text-xs">
               {country ? (
                 <span aria-hidden="true">{flagEmoji(country)}</span>

@@ -103,9 +103,9 @@ const snapshotFixture = {
   },
   nodes: [],
   entries: [],
-  chains: [],
+  node_access_landings: [],
   zones: [],
-  counts: { nodes: 0, entries: 0, chains: 0, sources: 0, zones: 0 },
+  counts: { nodes: 0, entries: 0, node_access_landings: 0, sources: 0, zones: 0 },
 };
 
 async function renderLogsPage(options: { view?: 'raw' | 'connections' } = {}) {
@@ -343,8 +343,6 @@ describe('LogsPage', () => {
               port: 443,
               route: {
                 node_key: 'nk_jp',
-                chain_id: null,
-                path_key: '',
                 tag: 'nk_jp',
                 country: 'jp',
               },

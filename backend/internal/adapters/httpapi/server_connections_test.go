@@ -52,7 +52,7 @@ func TestListAndCloseConnections(t *testing.T) {
 		ID: 12, EntryID: 3, ListenAddr: "127.0.0.1:20006", ClientAddr: "127.0.0.1:5555",
 		Username: "team-xirizhi01", Protocol: "socks5", Network: "tcp",
 		Host: "www.google.com", Port: 443,
-		Route: domain.DialRoute{NodeKey: "nk_jp", Country: "jp", Tag: "nk_jp"},
+		Route: domain.DialRoute{NodeKey: "nk_jp", Country: "jp", Tag: "p:nk_sg/nk_jp"},
 		State: domain.ConnectionActive, StartedAt: started, BytesUp: 1024, BytesDown: 2048,
 	}}}
 	env := newTestEnv(t, func(o *envOptions) { o.connections = reg })
@@ -71,8 +71,14 @@ func TestListAndCloseConnections(t *testing.T) {
 		t.Fatalf("connection = %v", item)
 	}
 	route, _ := item["route"].(map[string]any)
-	if route["node_key"] != "nk_jp" || route["country"] != "jp" || route["chain_id"] != nil {
+	if route["node_key"] != "nk_jp" || route["country"] != "jp" || route["tag"] != "p:nk_sg/nk_jp" {
 		t.Fatalf("route = %v", route)
+	}
+	if _, has := route["chain_id"]; has {
+		t.Fatalf("route must not expose chain_id: %v", route)
+	}
+	if _, has := route["path_key"]; has {
+		t.Fatalf("route must not expose path_key: %v", route)
 	}
 	if item["bytes_up"].(float64) != 1024 || item["bytes_down"].(float64) != 2048 {
 		t.Fatalf("bytes = %v/%v", item["bytes_up"], item["bytes_down"])

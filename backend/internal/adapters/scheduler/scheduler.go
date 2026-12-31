@@ -8,15 +8,15 @@
 // EnsureProbe. All kinds of work are single-flight per target so a slow run
 // never piles up duplicate executions.
 //
-// Node-chain candidate probing is scheduled by landing-node tier: Start
+// Node-access path probing is scheduled by landing-node tier: Start
 // registers one periodic job per tier using the domain job ticks (T1 and T2
 // tick every 10s, T3 every 900s no-op) and each job calls the bound tier
 // prober with its tier. The semantic probe periods (T1 60s, T2 300s, T3 900s)
-// live in domain; the app decides per-chain due from deterministic slots and
-// last probe start, so the 10s ticks only spread chains without changing the
-// semantic periods. The three jobs are single-flight under distinct keys so a
-// slow T1 run never blocks T2/T3 work; per-chain serialization remains the
-// app's job.
+// live in domain; the app decides per-landing due from deterministic slots
+// and last probe start, so the 10s ticks only spread landings without changing
+// the semantic periods. The three jobs are single-flight under distinct keys
+// so a slow T1 run never blocks T2/T3 work; per-landing serialization remains
+// the app's job.
 package scheduler
 
 import (
@@ -37,25 +37,25 @@ import (
 // DefaultTickInterval is how often the scheduler checks for due sources.
 const DefaultTickInterval = time.Second
 
-// Default node-chain probe intervals per landing-node tier. These are aliases
+// Default node-access probe intervals per landing-node tier. These are aliases
 // of the domain constants (the single source of truth); the scheduler only
 // registers jobs using DefaultNodeChainTierTick.
 const (
-	DefaultNodeChainTier1Interval = domain.NodeChainTierT1Interval
-	DefaultNodeChainTier2Interval = domain.NodeChainTierT2Interval
-	DefaultNodeChainTier3Interval = domain.NodeChainTierT3Interval
+	DefaultNodeChainTier1Interval = domain.NodeAccessTierT1Interval
+	DefaultNodeChainTier2Interval = domain.NodeAccessTierT2Interval
+	DefaultNodeChainTier3Interval = domain.NodeAccessTierT3Interval
 )
 
 // DefaultNodeChainTierInterval returns the semantic probe interval for a tier.
 // Unknown/invalid tiers fall back to the T2 (normal) cadence.
 func DefaultNodeChainTierInterval(tier domain.NodeTier) time.Duration {
-	return domain.NodeChainTierInterval(tier)
+	return domain.NodeAccessTierInterval(tier)
 }
 
 // DefaultNodeChainTierTick returns the scheduler job tick for a tier.
 // Unknown/invalid tiers fall back to the T2 tick.
 func DefaultNodeChainTierTick(tier domain.NodeTier) time.Duration {
-	return domain.NodeChainTierTick(tier)
+	return domain.NodeAccessTierTick(tier)
 }
 
 // SourceRefresher is the subset of app.SourceService the scheduler needs.
@@ -68,15 +68,16 @@ type Sweeper interface {
 	Sweep(ctx context.Context, keys ...domain.NodeKey) (app.SweepResult, error)
 }
 
-// TierNodeChainProber is the subset of app.ProbeService the tiered node-chain
-// candidate jobs need. The app owns which chains belong to which tier (based
-// on their landing node's quality state) and all probing/refreshing rules.
+// TierNodeChainProber is the subset of app.ProbeService the tiered node-access
+// probe jobs need. The app owns which landings belong to which tier (based on
+// their landing node's quality state) and all probing/refreshing rules. The
+// interface and method names are kept for existing wiring.
 type TierNodeChainProber interface {
 	ProbeNodeChainsForTier(ctx context.Context, tier domain.NodeTier) error
 }
 
 // NodeAccessReconciler is the subset of app.NodeAccessService the periodic
-// managed node-access reconcile job needs: it creates/prunes managed chains
+// managed node-access reconcile job needs: it creates/prunes managed paths
 // for landing nodes demanded by ordinary entry traffic. The app throttles the
 // call itself (MaybeReconcile), so the job only has to wake it periodically.
 type NodeAccessReconciler interface {
@@ -192,8 +193,8 @@ func (s *Scheduler) Bind(sources SourceRefresher, sweeper Sweeper) {
 	s.mu.Unlock()
 }
 
-// BindNodeChainTierProber attaches the node-chain tier prober invoked by the
-// per-tier node-chain candidate jobs. It is separate from Bind so existing
+// BindNodeChainTierProber attaches the node-access tier prober invoked by the
+// per-tier node-access probe jobs. It is separate from Bind so existing
 // callers keep their wiring unchanged.
 func (s *Scheduler) BindNodeChainTierProber(prober TierNodeChainProber) {
 	s.mu.Lock()
@@ -279,8 +280,8 @@ func (s *Scheduler) EnsureProbe(interval time.Duration) error {
 	return nil
 }
 
-// EnsureNodeChainTierProbe (re)registers the periodic node-chain candidate
-// probe job for one landing-node tier. A non-positive interval removes that
+// EnsureNodeChainTierProbe (re)registers the periodic node-access probe job for
+// one landing-node tier. A non-positive interval removes that
 // tier's schedule. Repeating the same interval is a no-op; a different
 // interval replaces the previous job.
 func (s *Scheduler) EnsureNodeChainTierProbe(tier domain.NodeTier, interval time.Duration) error {
@@ -307,7 +308,7 @@ func (s *Scheduler) ensureNodeChainTierJobLocked(tier domain.NodeTier, interval 
 			return nil
 		}
 		if err := s.sched.RemoveJob(id); err != nil && !errors.Is(err, gocron.ErrJobNotFound) {
-			s.logger.Debug("scheduler: remove previous node-chain tier probe job", "tier", int(tier), "error", err)
+			s.logger.Debug("scheduler: remove previous node-access tier probe job", "tier", int(tier), "error", err)
 		}
 		delete(s.tierJobs, tier)
 		delete(s.tierInterval, tier)
@@ -320,7 +321,7 @@ func (s *Scheduler) ensureNodeChainTierJobLocked(tier domain.NodeTier, interval 
 		gocron.WithSingletonMode(gocron.LimitModeReschedule),
 	)
 	if err != nil {
-		return fmt.Errorf("scheduler: register node-chain tier %d probe: %w", int(tier), err)
+		return fmt.Errorf("scheduler: register node-access tier %d probe: %w", int(tier), err)
 	}
 	s.tierJobs[tier] = job.ID()
 	s.tierInterval[tier] = interval
@@ -335,7 +336,7 @@ func (s *Scheduler) removeNodeChainTierJobLocked(tier domain.NodeTier) {
 		return
 	}
 	if err := s.sched.RemoveJob(id); err != nil && !errors.Is(err, gocron.ErrJobNotFound) {
-		s.logger.Debug("scheduler: remove node-chain tier probe job", "tier", int(tier), "error", err)
+		s.logger.Debug("scheduler: remove node-access tier probe job", "tier", int(tier), "error", err)
 	}
 	delete(s.tierJobs, tier)
 	delete(s.tierInterval, tier)
@@ -428,7 +429,7 @@ func (s *Scheduler) Start(ctx context.Context) error {
 
 	s.sched.Start()
 
-	// Seed the probe and auto-chain probe schedules from persisted settings
+	// Seed the probe and node-access probe schedules from persisted settings
 	// when the caller did not register them already (e.g. at startup).
 	if settings, err := s.store.GetSettings(baseCtx); err == nil {
 		if settings.ProbeIntervalS > 0 {
@@ -522,8 +523,8 @@ func (s *Scheduler) TriggerProbe() bool {
 	return s.startProbe(ctx)
 }
 
-// TriggerNodeChainTierProbe starts a one-off node-chain candidate probe for
-// the given landing-node tier in the background. It returns false when that
+// TriggerNodeChainTierProbe starts a one-off node-access probe for the given
+// landing-node tier in the background. It returns false when that
 // tier already has a probe in flight or the tier is invalid.
 func (s *Scheduler) TriggerNodeChainTierProbe(tier domain.NodeTier) bool {
 	if !tier.Valid() {
@@ -756,15 +757,15 @@ func (s *Scheduler) startNodeChainTierProbe(ctx context.Context, tier domain.Nod
 		attrs := map[string]any{"tier": int(tier)}
 		if err := prober.ProbeNodeChainsForTier(ctx, tier); err != nil {
 			if ctx.Err() == nil {
-				s.logger.Warn("scheduler: node-chain tier probe failed", "tier", int(tier), "error", err)
+				s.logger.Warn("scheduler: node-access tier probe failed", "tier", int(tier), "error", err)
 				attrs["error"] = err.Error()
-				s.publishLog(ctx, "warn", "node-chain tier probe failed", attrs)
+				s.publishLog(ctx, "warn", "node-access tier probe failed", attrs)
 			}
 			return
 		}
 		// Success is routine (every 10s per tier): keep it on the process
 		// debug logger only so it does not write a logs row / SSE message.
-		s.logger.Debug("scheduler: node-chain tier probe finished", "tier", int(tier))
+		s.logger.Debug("scheduler: node-access tier probe finished", "tier", int(tier))
 	}()
 	return true
 }

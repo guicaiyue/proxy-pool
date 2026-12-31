@@ -209,7 +209,7 @@ func run(args []string) int {
 		},
 	})
 
-	// --- probe (dials through runtime node/chain outbounds, direct to entry) ---
+	// --- probe (dials through runtime node/node-access outbounds, direct to entry) ---
 	prober := &probe.Prober{Dialers: &probe.RuntimeDialers{Nodes: mgr, Tags: mgr}}
 	geoResolver := geo.NewResolver(6 * time.Hour)
 

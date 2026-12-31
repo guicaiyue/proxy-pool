@@ -12,14 +12,13 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
-// NodeAccessMaxLandings is the default bound on managed node-access chains
-// (one per landing node). It is exactly the number of managed chains the
-// outbound budget can hold: NodeChainOutboundBudget / (candidate_limit x
-// max_hops) = 4096 / 8 = 512. Below it every explorable landing keeps its own
-// chain, so nothing is reclaimed and no landing waits for an exploration
-// slot; rotation only starts once the pool is larger than this. Deps can
-// lower it (the rotation regression tests run at 64).
-const NodeAccessMaxLandings = NodeChainOutboundBudget / (nodeAccessManagedCandidateLimit * nodeAccessManagedMaxHops)
+// NodeAccessMaxLandings is the default bound on materialized node access
+// landings. It is exactly the number of landings the outbound budget can hold:
+// NodeAccessOutboundBudget / (NodeAccessCandidateLimit x (NodeAccessMaxHops - 1))
+// = 4096 / 4 = 1024. Below it every explorable landing keeps its own landing row,
+// so nothing is reclaimed and no landing waits for an exploration slot;
+// rotation only starts once the pool is larger than this.
+const NodeAccessMaxLandings = NodeAccessOutboundBudget / (domain.NodeAccessCandidateLimit * (domain.NodeAccessMaxHops - 1))
 
 // NodeAccessDemandTTL is how long a managed chain of a landing that this
 // process once observed as demanded survives after the demand disappeared.
@@ -29,14 +28,6 @@ const NodeAccessDemandTTL = 15 * time.Minute
 // nodeAccessReconcileInterval throttles MaybeReconcile: three tier ticks per
 // probe tick must not each run a full reconcile.
 const nodeAccessReconcileInterval = 10 * time.Second
-
-// nodeAccessManagedCandidateLimit and the fixed managed chain shape. A managed
-// chain allows the direct path and one transit hop and competes on measurement.
-const (
-	nodeAccessManagedMinHops        = 1
-	nodeAccessManagedMaxHops        = 2
-	nodeAccessManagedCandidateLimit = 4
-)
 
 // NodeAccessView states (must match the openapi NodeAccessView.state enum).
 const (
@@ -87,35 +78,33 @@ const (
 // NodeAccessView is the node-detail view of transparent path optimization for
 // one landing node. Its JSON tags mirror the openapi NodeAccessView schema.
 type NodeAccessView struct {
-	NodeKey             domain.NodeKey        `json:"node_key"`
-	State               string                `json:"state"`
-	ReasonCode          string                `json:"reason_code"`
-	Detail              string                `json:"detail"`
-	Demand              bool                  `json:"demand"`
-	Managed             bool                  `json:"managed"`
-	ChainID             *int64                `json:"chain_id"`
-	ChainEnabled        bool                  `json:"chain_enabled"`
-	CandidatesUpdatedAt *time.Time            `json:"candidates_updated_at"`
-	Current             *NodeAccessPath       `json:"current"`
-	Direct              *NodeAccessPath       `json:"direct"`
-	GainMS              *float64              `json:"gain_ms"`
-	GainPercent         *float64              `json:"gain_percent"`
-	Candidates          []NodeAccessCandidate `json:"candidates"`
-	MeasuredAt          *time.Time            `json:"measured_at"`
-	Stale               bool                  `json:"stale"`
-	WaitingReason       string                `json:"waiting_reason,omitempty"`
-	WaitingDetail       string                `json:"waiting_detail,omitempty"`
-	LastAttemptAt       *time.Time            `json:"last_attempt_at,omitempty"`
-	QueuedCount         int                   `json:"queued_count"`
-	UntestedCount       int                   `json:"untested_count"`
-	TransitBestMS       *int64                `json:"transit_best_ms,omitempty"`
-	TransitMeasured     int                   `json:"transit_measured"`
+	NodeKey         domain.NodeKey        `json:"node_key"`
+	State           string                `json:"state"`
+	ReasonCode      string                `json:"reason_code"`
+	Detail          string                `json:"detail"`
+	Demand          bool                  `json:"demand"`
+	Managed         bool                  `json:"managed"`
+	PathsUpdatedAt  *time.Time            `json:"paths_updated_at"`
+	Current         *NodeAccessPath       `json:"current"`
+	Direct          *NodeAccessPath       `json:"direct"`
+	GainMS          *float64              `json:"gain_ms"`
+	GainPercent     *float64              `json:"gain_percent"`
+	Candidates      []NodeAccessCandidate `json:"candidates"`
+	MeasuredAt      *time.Time            `json:"measured_at"`
+	Stale           bool                  `json:"stale"`
+	WaitingReason   string                `json:"waiting_reason,omitempty"`
+	WaitingDetail   string                `json:"waiting_detail,omitempty"`
+	LastAttemptAt   *time.Time            `json:"last_attempt_at,omitempty"`
+	QueuedCount     int                   `json:"queued_count"`
+	UntestedCount   int                   `json:"untested_count"`
+	TransitBestMS   *int64                `json:"transit_best_ms,omitempty"`
+	TransitMeasured int                   `json:"transit_measured"`
 }
 
 // NodeAccessPath is one end-to-end path of a landing node: a candidate path,
 // either the direct landing or a transit prefix ending at the landing.
 type NodeAccessPath struct {
-	PathKey      string           `json:"path_key"`
+	Tag          string           `json:"tag"`
 	Hops         []domain.NodeKey `json:"hops"`
 	Prefix       []domain.NodeKey `json:"prefix"`
 	Direct       bool             `json:"direct"`
@@ -135,13 +124,12 @@ type NodeAccessPath struct {
 // NodeAccessCandidate is one active candidate path of a managed chain with
 // its rolling health snapshot.
 type NodeAccessCandidate struct {
-	PathKey  string                      `json:"path_key"`
+	Tag      string                      `json:"tag"`
 	Hops     []domain.NodeKey            `json:"hops"`
 	Prefix   []domain.NodeKey            `json:"prefix"`
-	Slot     int                         `json:"slot"`
 	Active   bool                        `json:"active"`
 	Selected bool                        `json:"selected"`
-	Health   domain.ChainCandidateHealth `json:"health"`
+	Health   domain.NodeAccessPathHealth `json:"health"`
 }
 
 // NodeAccessSyncResult is the outcome of one Reconcile pass. Created,
@@ -172,7 +160,7 @@ type NodeAccessService struct {
 	catalog     *CatalogService
 	engine      EngineRuntime
 	nodeFlights *nodeChainProbeCoordinator
-	budget      *nodeChainBudgetGate
+	budget      *nodeAccessBudgetGate
 	// maxLandings bounds the managed chains this service keeps. Zero means
 	// NodeAccessMaxLandings; read it through landingCap.
 	maxLandings int
@@ -209,15 +197,10 @@ type NodeAccessService struct {
 	wakeDisabled bool
 
 	probeMu sync.Mutex
-	prober  func(ctx context.Context, chainID int64) (nodeAccessProbeOutcome, error)
-
-	landingLocks struct {
-		mu    sync.Mutex
-		byKey map[domain.NodeKey]*sync.Mutex
-	}
+	prober  func(ctx context.Context, landing domain.NodeKey) (nodeAccessProbeOutcome, error)
 }
 
-func newNodeAccessService(clock Clock, store Store, bus EventBus, catalog *CatalogService, engine EngineRuntime, flights *nodeChainProbeCoordinator, budget *nodeChainBudgetGate, maxLandings int) *NodeAccessService {
+func newNodeAccessService(clock Clock, store Store, bus EventBus, catalog *CatalogService, engine EngineRuntime, flights *nodeChainProbeCoordinator, budget *nodeAccessBudgetGate, maxLandings int) *NodeAccessService {
 	return &NodeAccessService{
 		clock:        clock,
 		store:        store,
@@ -315,22 +298,22 @@ type nodeAccessProbeOutcome struct {
 	Reused bool
 }
 
-// SetChainProber wires the explicit single-chain probe used by the manual
+// SetLandingProber wires the single-landing probe used by the manual
 // "measure now" operation. It is kept as the simple bool adapter for callers
 // that only need "a new sample was written".
-func (s *NodeAccessService) SetChainProber(fn func(ctx context.Context, chainID int64) (bool, error)) {
+func (s *NodeAccessService) SetLandingProber(fn func(ctx context.Context, landing domain.NodeKey) (bool, error)) {
 	if s == nil {
 		return
 	}
-	s.SetChainProbeOutcome(func(ctx context.Context, chainID int64) (nodeAccessProbeOutcome, error) {
-		probed, err := fn(ctx, chainID)
+	s.SetLandingProbeOutcome(func(ctx context.Context, landing domain.NodeKey) (nodeAccessProbeOutcome, error) {
+		probed, err := fn(ctx, landing)
 		return nodeAccessProbeOutcome{Probed: probed}, err
 	})
 }
 
-// SetChainProbeOutcome wires the outcome-aware single-chain probe. App wiring
-// uses it to forward the probe coordinator's reused/sampled result.
-func (s *NodeAccessService) SetChainProbeOutcome(fn func(ctx context.Context, chainID int64) (nodeAccessProbeOutcome, error)) {
+// SetLandingProbeOutcome wires the outcome-aware single-landing probe. App
+// wiring uses it to forward the probe coordinator's reused/sampled result.
+func (s *NodeAccessService) SetLandingProbeOutcome(fn func(ctx context.Context, landing domain.NodeKey) (nodeAccessProbeOutcome, error)) {
 	if s == nil {
 		return
 	}
@@ -396,27 +379,21 @@ func (s *NodeAccessService) MeasureNow(ctx context.Context, key domain.NodeKey) 
 	}
 	out.Created = keySetHas(sync.Created, key)
 	probeReused := false
-	chains, cerr := s.store.ListChains(ctx)
-	if cerr == nil {
-		for _, c := range chains {
-			if c.Managed && c.Mode == domain.ChainModeNode && c.LandingNodeKey == key {
-				out.Managed = true
-				chainID := c.ID
-				s.probeMu.Lock()
-				prober := s.prober
-				s.probeMu.Unlock()
-				if prober != nil {
-					outcome, perr := prober(ctx, chainID)
-					if perr != nil {
-						s.logNodeAccess(ctx, "warn", "node access manual probe failed", map[string]any{
-							"landing": string(key), "chain_id": chainID, "error": perr.Error(),
-						})
-					} else {
-						out.Probed = outcome.Probed
-						probeReused = outcome.Reused
-					}
-				}
-				break
+	landingRow, lerr := s.store.GetNodeAccessLanding(ctx, key)
+	if lerr == nil && landingRow.LandingNodeKey != "" {
+		out.Managed = true
+		s.probeMu.Lock()
+		prober := s.prober
+		s.probeMu.Unlock()
+		if prober != nil {
+			outcome, perr := prober(ctx, key)
+			if perr != nil {
+				s.logNodeAccess(ctx, "warn", "node access manual probe failed", map[string]any{
+					"landing_node_key": string(key), "error": perr.Error(),
+				})
+			} else {
+				out.Probed = outcome.Probed
+				probeReused = outcome.Reused
 			}
 		}
 	}
@@ -434,11 +411,11 @@ func (s *NodeAccessService) MeasureNow(ctx context.Context, key domain.NodeKey) 
 	return out, nil
 }
 
-// chainSampleCount counts stored candidate samples for one chain. It is the
+// landingSampleCount counts stored path samples for one landing. It is the
 // only evidence that a manual probe actually measured something; a not-ready
 // engine can finish without an error but writes no sample.
-func (s *NodeAccessService) chainSampleCount(ctx context.Context, chainID int64) int {
-	health, err := s.store.GetChainCandidateHealth(ctx, chainID)
+func (s *NodeAccessService) landingSampleCount(ctx context.Context, landing domain.NodeKey) int {
+	health, err := s.store.GetNodeAccessPathHealth(ctx, landing)
 	if err != nil {
 		return 0
 	}
@@ -447,45 +424,6 @@ func (s *NodeAccessService) chainSampleCount(ctx context.Context, chainID int64)
 		total += h.SampleCount
 	}
 	return total
-}
-
-// landingLock serializes create/delete/candidate refresh of one landing's
-// managed chain. It is always taken before lockNodeChain when both are held.
-func (s *NodeAccessService) landingLock(key domain.NodeKey) func() {
-	s.landingLocks.mu.Lock()
-	if s.landingLocks.byKey == nil {
-		s.landingLocks.byKey = map[domain.NodeKey]*sync.Mutex{}
-	}
-	mu, ok := s.landingLocks.byKey[key]
-	if !ok {
-		mu = &sync.Mutex{}
-		s.landingLocks.byKey[key] = mu
-	}
-	s.landingLocks.mu.Unlock()
-	mu.Lock()
-	return mu.Unlock
-}
-
-// nodeAccessManagedChain returns the fixed shape of a managed node-access
-// chain for one landing node using the base internal name. Creation paths use
-// nodeAccessManagedChainNamed so an older user chain occupying the base name
-// is avoided without touching it.
-func nodeAccessManagedChain(landing domain.NodeKey) domain.Chain {
-	return nodeAccessManagedChainNamed(landing, nodeAccessInternalName(landing))
-}
-
-func nodeAccessManagedChainNamed(landing domain.NodeKey, name string) domain.Chain {
-	return domain.Chain{
-		Name:           name,
-		Mode:           domain.ChainModeNode,
-		Enabled:        true,
-		LandingNodeKey: landing,
-		Filter:         domain.Filter{},
-		MinHops:        nodeAccessManagedMinHops,
-		MaxHops:        nodeAccessManagedMaxHops,
-		CandidateLimit: nodeAccessManagedCandidateLimit,
-		Managed:        true,
-	}
 }
 
 // nodeAccessDemandEntry is one landing node demanded by ordinary traffic.
@@ -635,27 +573,30 @@ func nodeAccessMedianLatency(health domain.HealthIndex) int64 {
 // chain has none, was never refreshed, or its last refresh is older than the
 // slow refresh interval. It takes the per-chain lock so it cannot interleave
 // with a probe of the same chain.
-func (s *NodeAccessService) ensureManagedCandidates(ctx context.Context, chain domain.Chain, configs []domain.NodeConfig, health domain.HealthIndex, slow time.Duration, now time.Time) (bool, error) {
-	unlock := lockNodeChain(chain.ID)
+// ensureManagedPaths regenerates a landing's active paths when it has none,
+// was never refreshed, or its last refresh is older than the slow refresh
+// interval. It takes the single package-level landing lock itself; callers
+// must NOT already hold lockNodeAccessLanding for the same landing.
+func (s *NodeAccessService) ensureManagedPaths(ctx context.Context, l domain.NodeAccessLanding, relays []domain.NodeKey, slow time.Duration, now time.Time) (bool, error) {
+	landing := l.LandingNodeKey
+	unlock := lockNodeAccessLanding(landing)
 	defer unlock()
-	fresh, err := s.store.GetChain(ctx, chain.ID)
+	fresh, err := s.store.GetNodeAccessLanding(ctx, landing)
 	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
+			s.nodeFlights.forget(landing)
 			return false, nil
 		}
 		return false, mapStoreErr(err)
 	}
-	if !fresh.Managed || !fresh.Enabled || fresh.Mode != domain.ChainModeNode {
-		return false, nil
-	}
-	cands, err := s.store.ListChainCandidates(ctx, chain.ID)
+	cands, err := s.store.ListNodeAccessPaths(ctx, landing)
 	if err != nil {
 		return false, mapStoreErr(err)
 	}
-	if len(cands) > 0 && fresh.CandidatesUpdatedAt != nil && !nodeChainCandidatesExpired(fresh, now, slow) {
+	if len(cands) > 0 && fresh.PathsUpdatedAt != nil && !nodeAccessPathsExpired(fresh, now, slow) {
 		return false, nil
 	}
-	return replaceNodeChainCandidatesWithSnapshot(ctx, s.store, fresh, configs, health, now)
+	return replaceNodeAccessPathsWithSnapshot(ctx, s.store, fresh, relays, now)
 }
 
 // logReconcile publishes one operator-facing log entry when the reconcile
@@ -685,7 +626,7 @@ func (s *NodeAccessService) logReconcile(ctx context.Context, result NodeAccessS
 		"queued":          result.Queued,
 		"managed":         result.Managed,
 		"max_landings":    s.landingCap(),
-		"outbound_budget": NodeChainOutboundBudget,
+		"outbound_budget": NodeAccessOutboundBudget,
 	}
 	s.logNodeAccess(ctx, level, "node access managed chains reconciled", attrs)
 }
@@ -741,9 +682,27 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 	if err != nil {
 		return NodeAccessView{}, err
 	}
-	chains, err := s.store.ListChains(ctx)
+	var landingRow *domain.NodeAccessLanding
+	lr, lerr := s.store.GetNodeAccessLanding(ctx, key)
+	if lerr != nil {
+		if !errors.Is(lerr, domain.ErrNotFound) {
+			return NodeAccessView{}, mapStoreErr(lerr)
+		}
+	} else {
+		landingRow = &lr
+	}
+	landings, err := s.store.ListNodeAccessLandings(ctx)
 	if err != nil {
 		return NodeAccessView{}, mapStoreErr(err)
+	}
+	landingByKey := make(map[domain.NodeKey]domain.NodeAccessLanding, len(landings))
+	for _, l := range landings {
+		if l.LandingNodeKey != "" {
+			landingByKey[l.LandingNodeKey] = l
+		}
+	}
+	if landingRow != nil {
+		landingByKey[key] = *landingRow
 	}
 	now := s.clock.Now()
 	out := NodeAccessView{
@@ -751,30 +710,11 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 		Demand:     demand.contains(key),
 		Candidates: []NodeAccessCandidate{},
 	}
-	var chain *domain.Chain
-	managedByLanding := map[domain.NodeKey]domain.Chain{}
-	for i := range chains {
-		c := chains[i]
-		if c.Managed && c.Mode == domain.ChainModeNode {
-			if _, ok := managedByLanding[c.LandingNodeKey]; !ok {
-				managedByLanding[c.LandingNodeKey] = c
-			}
-		}
-		if c.Managed && c.Mode == domain.ChainModeNode && c.LandingNodeKey == key {
-			if chain == nil || c.ID < chain.ID {
-				cc := c
-				chain = &cc
-			}
-		}
-	}
-	if chain != nil {
-		id := chain.ID
+	if landingRow != nil {
 		out.Managed = true
-		out.ChainID = &id
-		out.ChainEnabled = chain.Enabled
-		out.CandidatesUpdatedAt = chain.CandidatesUpdatedAt
+		out.PathsUpdatedAt = landingRow.PathsUpdatedAt
 	}
-	queueInfo, queuedCount, untestedCount, qerr := s.nodeAccessQueueInfo(ctx, key, cfg, configs, health, demand, chains, managedByLanding)
+	queueInfo, queuedCount, untestedCount, qerr := s.nodeAccessQueueInfo(ctx, key, cfg, configs, health, demand, landings, landingByKey)
 	if qerr != nil {
 		return NodeAccessView{}, qerr
 	}
@@ -783,8 +723,8 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 	if queueInfo != nil && !queueInfo.LastAttempt.IsZero() {
 		at := queueInfo.LastAttempt
 		out.LastAttemptAt = &at
-	} else if chain != nil && chain.CandidatesUpdatedAt != nil {
-		at := *chain.CandidatesUpdatedAt
+	} else if landingRow != nil && landingRow.PathsUpdatedAt != nil {
+		at := *landingRow.PathsUpdatedAt
 		out.LastAttemptAt = &at
 	}
 
@@ -796,7 +736,7 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 		out.Demand = false
 		return out, nil
 	}
-	if chain == nil {
+	if landingRow == nil {
 		out.State = nodeAccessStateFromNodeHealth(nodeHealth)
 		eligible := queueInfo != nil
 		backoff := queueInfo != nil && queueInfo.backoffActive(now)
@@ -838,12 +778,12 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 		return out, nil
 	}
 
-	candidates, err := s.store.ListChainCandidates(ctx, chain.ID)
+	candidates, err := s.store.ListNodeAccessPaths(ctx, key)
 	if err != nil {
 		return NodeAccessView{}, mapStoreErr(err)
 	}
 	routes := nodeRoutesFromConfigs(configs)
-	tolerance := settings.AutoChainToleranceMS
+	tolerance := settings.NodeAccessToleranceMS
 	var tier domain.NodeTier
 	if states, qerr := s.store.ListNodeQualityStates(ctx); qerr == nil {
 		for _, q := range states {
@@ -853,7 +793,7 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 			}
 		}
 	}
-	staleAfter := nodeChainSampleTTL(*chain, tier)
+	staleAfter := nodeAccessSampleTTL(tier)
 	// The view shares the runtime's sample validity window: an aged sample is
 	// shown as stale and cannot prove a down landing reachable or produce a
 	// gain comparison.
@@ -861,7 +801,7 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 		candidates[i].Health = markNodeCandidateStale(candidates[i].Health, now, staleAfter)
 	}
 
-	var directCand *domain.ChainCandidate
+	var directCand *domain.NodeAccessPath
 	for i := range candidates {
 		if len(candidates[i].Hops) == 1 && candidates[i].Hops[0] == key {
 			c := candidates[i]
@@ -885,25 +825,25 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 	haveRV := false
 	if s.engine != nil {
 		if src, ok := s.engine.(NodeAccessRuntimeSource); ok {
-			rv = src.NodeAccessRuntimeView(chain.ID)
+			rv = src.NodeAccessRuntimeView(key)
 			haveRV = true
 		}
 	}
-	isReady := func(pathKey string) bool {
+	isReady := func(tag string) bool {
 		if !haveRV {
 			return true
 		}
-		return rv.CandidateReady[pathKey]
+		return rv.CandidateReady[tag]
 	}
 
-	var chosen *domain.ChainCandidate
+	var chosen *domain.NodeAccessPath
 	if haveRV && rv.Evaluated {
 		// The runtime computed the next connection's selection with the same
 		// read-only function routing uses (current engine generation, sample
 		// clock, dwell/cooldown, tolerance and tier TTL). Trust that single
 		// prediction instead of re-deriving a second answer from the view.
-		if rv.CurrentPathKey != "" {
-			if c, ok := findUsableNodeChainCandidate(candidates, rv.CurrentPathKey); ok && c.Active && isReady(c.PathKey) {
+		if rv.CurrentTag != "" {
+			if c, ok := findUsableNodeAccessPath(candidates, rv.CurrentTag); ok && c.Active && isReady(c.Tag) {
 				cc := c
 				chosen = &cc
 			}
@@ -911,21 +851,21 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 	} else {
 		// Engines without the runtime prediction capability: fall back to the
 		// stateless selector with the cached current path when one is present.
-		if haveRV && rv.CurrentPathKey != "" {
-			if c, ok := findUsableNodeChainCandidate(candidates, rv.CurrentPathKey); ok && isReady(c.PathKey) &&
+		if haveRV && rv.CurrentTag != "" {
+			if c, ok := findUsableNodeAccessPath(candidates, rv.CurrentTag); ok && isReady(c.Tag) &&
 				domain.NodeAccessCandidateUsable(c.Hops, key, c.Health, true, routes, health, now, staleAfter) {
 				cc := c
 				chosen = &cc
 			}
 		}
 		if chosen == nil {
-			ready := make([]domain.ChainCandidate, 0, len(candidates))
+			ready := make([]domain.NodeAccessPath, 0, len(candidates))
 			for _, c := range candidates {
-				if c.Active && isReady(c.PathKey) {
+				if c.Active && isReady(c.Tag) {
 					ready = append(ready, c)
 				}
 			}
-			if c, ok := domain.SelectNodeAccessCandidate(ready, pathHealthFromCandidates(ready), routes, health, key, domain.NodeChainSelection{}, now, tolerance, staleAfter); ok {
+			if c, ok := domain.SelectNodeAccessCandidate(ready, pathHealthFromCandidates(ready), routes, health, key, domain.NodeAccessSelection{}, now, tolerance, staleAfter); ok {
 				cc := c
 				chosen = &cc
 			}
@@ -936,8 +876,8 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 	// in the active engine generation (or the engine is still building).
 	pendingEngine := false
 	if haveRV && chosen == nil && len(candidates) > 0 {
-		if c, ok := domain.SelectNodeAccessCandidate(candidates, pathHealthFromCandidates(candidates), routes, health, key, domain.NodeChainSelection{}, now, tolerance, staleAfter); ok {
-			if !isReady(c.PathKey) {
+		if c, ok := domain.SelectNodeAccessCandidate(candidates, pathHealthFromCandidates(candidates), routes, health, key, domain.NodeAccessSelection{}, now, tolerance, staleAfter); ok {
+			if !isReady(c.Tag) {
 				pendingEngine = true
 			}
 		} else if rv.Pending && len(rv.CandidateReady) == 0 {
@@ -947,16 +887,15 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 
 	out.Candidates = make([]NodeAccessCandidate, 0, len(candidates))
 	for _, c := range candidates {
-		selected := chosen != nil && c.PathKey == chosen.PathKey
+		selected := chosen != nil && c.Tag == chosen.Tag
 		prefix := []domain.NodeKey{}
 		if len(c.Hops) > 1 {
 			prefix = append(prefix, c.Hops[:len(c.Hops)-1]...)
 		}
 		out.Candidates = append(out.Candidates, NodeAccessCandidate{
-			PathKey:  c.PathKey,
+			Tag:      c.Tag,
 			Hops:     append([]domain.NodeKey(nil), c.Hops...),
 			Prefix:   prefix,
-			Slot:     c.Slot,
 			Active:   c.Active,
 			Selected: selected,
 			Health:   c.Health,
@@ -1004,12 +943,12 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 	// when both carry a recent, successful end-to-end sample under the same
 	// validity rule; otherwise it stays null. Historical EWMA/P95 remain on the
 	// path entries for rolling statistics and scoring.
-	directLatency, directValid := domain.CandidateSampleLatency(domain.ChainCandidateHealth{}, now, staleAfter)
+	directLatency, directValid := domain.CandidateSampleLatency(domain.NodeAccessPathHealth{}, now, staleAfter)
 	if directCand != nil {
 		directLatency, directValid = domain.CandidateSampleLatency(directCand.Health, now, staleAfter)
 	}
 	currentLatency, currentValid := domain.CandidateSampleLatency(chosen.Health, now, staleAfter)
-	if directCand != nil && chosen.PathKey != directCand.PathKey && directValid && currentValid {
+	if directCand != nil && chosen.Tag != directCand.Tag && directValid && currentValid {
 		gain := directLatency - currentLatency
 		out.GainMS = &gain
 		if directLatency > 0 {
@@ -1040,7 +979,7 @@ type nodeAccessOutcomeResult struct {
 	detail string
 }
 
-func transitPrefixDetail(chosen *domain.ChainCandidate, format string) string {
+func transitPrefixDetail(chosen *domain.NodeAccessPath, format string) string {
 	if chosen == nil || len(chosen.Hops) <= 1 {
 		switch format {
 		case "stale":
@@ -1061,7 +1000,7 @@ func transitPrefixDetail(chosen *domain.ChainCandidate, format string) string {
 	return fmt.Sprintf("当前经 %s 的中转测量已过期，收益不可比", prefix)
 }
 
-func nodeAccessOutcome(chosen *domain.ChainCandidate, candidates []domain.ChainCandidate, directCand *domain.ChainCandidate, directLatency float64, directValid bool, now time.Time, staleAfter time.Duration) nodeAccessOutcomeResult {
+func nodeAccessOutcome(chosen *domain.NodeAccessPath, candidates []domain.NodeAccessPath, directCand *domain.NodeAccessPath, directLatency float64, directValid bool, now time.Time, staleAfter time.Duration) nodeAccessOutcomeResult {
 	if len(chosen.Hops) > 1 {
 		// Current path goes through a transit prefix.
 		if directCand == nil || directCand.Health.State == domain.HealthDown {
@@ -1094,7 +1033,7 @@ func nodeAccessOutcome(chosen *domain.ChainCandidate, candidates []domain.ChainC
 		}
 		return nodeAccessOutcomeResult{state: NodeAccessStateDirect, reason: NodeAccessReasonDirectUnmeasured}
 	}
-	anyData, anyValid, minTransit := nodeAccessTransitStats(candidates, chosen.PathKey, now, staleAfter)
+	anyData, anyValid, minTransit := nodeAccessTransitStats(candidates, chosen.Tag, now, staleAfter)
 	switch {
 	case !anyData:
 		return nodeAccessOutcomeResult{state: NodeAccessStateDirect, reason: NodeAccessReasonTransitUnmeasured}
@@ -1108,9 +1047,9 @@ func nodeAccessOutcome(chosen *domain.ChainCandidate, candidates []domain.ChainC
 // nodeAccessTransitStats inspects the transit candidates of one landing to
 // explain why the direct path is current: no measurement at all, all transit
 // paths failed/slower, or a faster transit path kept out by dwell/tolerance.
-func nodeAccessTransitStats(candidates []domain.ChainCandidate, directPathKey string, now time.Time, staleAfter time.Duration) (anyData, anyValid bool, minLatency float64) {
+func nodeAccessTransitStats(candidates []domain.NodeAccessPath, directTag string, now time.Time, staleAfter time.Duration) (anyData, anyValid bool, minLatency float64) {
 	for _, c := range candidates {
-		if c.PathKey == directPathKey || len(c.Hops) <= 1 {
+		if c.Tag == directTag || len(c.Hops) <= 1 {
 			continue
 		}
 		h := c.Health
@@ -1128,7 +1067,7 @@ func nodeAccessTransitStats(candidates []domain.ChainCandidate, directPathKey st
 	return anyData, anyValid, minLatency
 }
 
-func nodeAccessPathFromCandidate(c domain.ChainCandidate, h domain.ChainCandidateHealth, selected bool) NodeAccessPath {
+func nodeAccessPathFromCandidate(c domain.NodeAccessPath, h domain.NodeAccessPathHealth, selected bool) NodeAccessPath {
 	hops := append([]domain.NodeKey(nil), c.Hops...)
 	prefix := []domain.NodeKey{}
 	if len(hops) > 1 {
@@ -1139,7 +1078,7 @@ func nodeAccessPathFromCandidate(c domain.ChainCandidate, h domain.ChainCandidat
 		state = string(domain.HealthUnknown)
 	}
 	out := NodeAccessPath{
-		PathKey:      c.PathKey,
+		Tag:          domain.PathTerminalTag(c.Hops),
 		Hops:         hops,
 		Prefix:       prefix,
 		Direct:       len(hops) == 1,
@@ -1177,7 +1116,7 @@ func nodeAccessStateFromNodeHealth(h domain.Health) string {
 	}
 }
 
-func nodeAccessDetail(reason, state string, chosen *domain.ChainCandidate) string {
+func nodeAccessDetail(reason, state string, chosen *domain.NodeAccessPath) string {
 	prefix := ""
 	if chosen != nil && len(chosen.Hops) > 1 {
 		parts := make([]string, 0, len(chosen.Hops)-1)

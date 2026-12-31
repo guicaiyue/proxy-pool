@@ -34,8 +34,8 @@ var settingsKeys = map[string]bool{
 	"probe_geo_url":                true,
 	"probe_geo_fallback_url":       true,
 	"probe_geo_ttl_s":              true,
-	"auto_chain_tolerance_ms":      true,
-	"auto_chain_probe_interval_s":  true,
+	"node_access_tolerance_ms":     true,
+	"node_access_probe_interval_s": true,
 	"log_level":                    true,
 }
 
@@ -285,18 +285,18 @@ func applySetting(st *domain.Settings, key string, raw any) error {
 			return ValidationErrorf(key, "must be an integer")
 		}
 		st.ProbeGeoTTLS = v
-	case "auto_chain_tolerance_ms":
+	case "node_access_tolerance_ms":
 		v, ok := asInt(raw)
 		if !ok {
 			return ValidationErrorf(key, "must be an integer")
 		}
-		st.AutoChainToleranceMS = v
-	case "auto_chain_probe_interval_s":
+		st.NodeAccessToleranceMS = v
+	case "node_access_probe_interval_s":
 		v, ok := asInt(raw)
 		if !ok {
 			return ValidationErrorf(key, "must be an integer")
 		}
-		st.AutoChainProbeIntervalS = v
+		st.NodeAccessProbeIntervalS = v
 	case "log_level":
 		v, ok := asString(raw)
 		if !ok {

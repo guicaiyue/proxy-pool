@@ -28,6 +28,16 @@ func discoveryKeySetHas(keys []domain.NodeKey, want domain.NodeKey) bool {
 	return false
 }
 
+// mustDiscoveryLandings lists the stored landing rows.
+func mustDiscoveryLandings(t *testing.T, st *memStore) []domain.NodeAccessLanding {
+	t.Helper()
+	landings, err := st.ListNodeAccessLandings(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return landings
+}
+
 // mixedPriorityDiscoveryFixture builds a 300-landing JP pool whose first
 // `slow` landings have a 300ms direct path (over the 100ms port limit) and the
 // rest are already ready at 90ms. It mirrors the review's mixed-priority
@@ -42,7 +52,7 @@ func mixedPriorityDiscoveryFixture(t *testing.T, count, slow int) (*memStore, *n
 	// The routing fixture has no real engine outbounds, so the wired probe
 	// would only hit the infrastructure-not-ready path. These tests assert the
 	// manual action reached its chain; use a probe result for that contract.
-	a.NodeAccess.SetChainProber(func(context.Context, int64) (bool, error) { return true, nil })
+	a.NodeAccess.SetLandingProber(func(context.Context, domain.NodeKey) (bool, error) { return true, nil })
 	rt.view = RoutingView{Loaded: true, Health: st.health, Outbounds: map[domain.NodeKey]bool{}, Effective: map[domain.NodeKey]domain.EffectivePathObservation{}}
 	for i := 0; i < count; i++ {
 		key := domain.NodeKey(fmt.Sprintf("nk_%03d", i))
@@ -60,27 +70,45 @@ func mixedPriorityDiscoveryFixture(t *testing.T, count, slow int) (*memStore, *n
 	return st, rt, a, clock
 }
 
-// setDiscoveryTransitSamples writes a fresh transit sample to every managed
-// chain candidate. Direct candidates keep the seeded direct baseline; transit
-// candidates use transitByLanding when present, otherwise 500ms (over every
-// port limit used by these tests), and the effective observation is switched
-// to transit only for the explicitly improved landings.
+// setDiscoveryTransitSamples writes a fresh transit sample to every materialized
+// path of every landing. Direct paths keep the seeded direct baseline; transit
+// paths use transitByLanding when present, otherwise 500ms (over every port
+// limit used by these tests), and the effective observation is switched to
+// transit only for the explicitly improved landings.
 func setDiscoveryTransitSamples(t *testing.T, st *memStore, rt *nodeAccessRoutingEngine, now time.Time, transitByLanding map[domain.NodeKey]int64, improved map[domain.NodeKey]bool) {
 	t.Helper()
-	for _, c := range st.chains {
-		for _, cand := range st.candidates[c.ID] {
-			ms := *st.health[c.LandingNodeKey].LatencyMS
+	ctx := context.Background()
+	landings, err := st.ListNodeAccessLandings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range landings {
+		landing := l.LandingNodeKey
+		paths, err := st.ListNodeAccessPaths(ctx, landing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		directMS, haveDirect := int64(0), false
+		if h, ok := st.health[landing]; ok && h.LatencyMS != nil {
+			directMS, haveDirect = *h.LatencyMS, true
+		}
+		for _, cand := range paths {
+			ms := directMS
+			if !haveDirect {
+				ms = 500
+			}
 			if len(cand.Hops) > 1 {
 				ms = 500
-				if v, ok := transitByLanding[c.LandingNodeKey]; ok {
+				if v, ok := transitByLanding[landing]; ok {
 					ms = v
 				}
-				if improved[c.LandingNodeKey] {
+				if improved[landing] {
 					v := ms
-					rt.view.Effective[c.LandingNodeKey] = domain.EffectivePathObservation{Known: true, Usable: true, Managed: true, Transit: true, LatencyFresh: true, LatencyMS: &v, CheckedAt: &now, PathKey: cand.PathKey}
+					rt.view.Effective[landing] = domain.EffectivePathObservation{Known: true, Usable: true, Managed: true, Transit: true, LatencyFresh: true, LatencyMS: &v, CheckedAt: &now, Tag: cand.Tag}
 				}
 			}
-			if err := st.SetChainCandidateHealth(context.Background(), c.ID, cand.PathKey, domain.ChainCandidateHealth{State: domain.HealthHealthy, LatencyMS: &ms, SuccessCount: 2, SampleCount: 2, CheckedAt: &now}); err != nil {
+			latency := ms
+			if err := st.SetNodeAccessPathHealth(ctx, landing, cand.Tag, domain.NodeAccessPathHealth{State: domain.HealthHealthy, LatencyMS: &latency, SuccessCount: 2, SampleCount: 2, CheckedAt: &now}); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -111,10 +139,8 @@ func TestNodeAccessMixedPriorityRotationCoversAllLandings(t *testing.T) {
 					if res.Managed > testNodeAccessMaxLandings {
 						t.Fatalf("window %d round %d managed=%d exceeds cap %d", window, round+1, res.Managed, testNodeAccessMaxLandings)
 					}
-					for _, c := range st.chains {
-						if c.Managed {
-							active[c.LandingNodeKey] = true
-						}
+					for _, l := range mustDiscoveryLandings(t, st) {
+						active[l.LandingNodeKey] = true
 					}
 					clock.now = clock.now.Add(16 * time.Minute)
 				}
@@ -149,7 +175,7 @@ func TestNodeAccessRetentionUsesEffectivePathUnderTolerance(t *testing.T) {
 			}
 
 			seen := map[domain.NodeKey]bool{}
-			current := map[domain.NodeKey]domain.NodeChainSelection{}
+			current := map[domain.NodeKey]domain.NodeAccessSelection{}
 			best := 0
 			for round := 1; round <= 12; round++ {
 				now := clock.now
@@ -161,27 +187,24 @@ func TestNodeAccessRetentionUsesEffectivePathUnderTolerance(t *testing.T) {
 					rt.view.Effective[k] = domain.EffectivePathObservation{Known: true, Usable: true, LatencyFresh: true, LatencyMS: &direct, CheckedAt: &now}
 				}
 				setDiscoveryTransitSamples(t, st, rt, now, samples, nil)
-				for _, c := range st.chains {
-					key := c.LandingNodeKey
-					if !c.Managed {
-						continue
-					}
-					candidates, err := st.ListChainCandidates(ctx, c.ID)
+				for _, l := range mustDiscoveryLandings(t, st) {
+					key := l.LandingNodeKey
+					candidates, err := st.ListNodeAccessPaths(ctx, key)
 					if err != nil {
 						t.Fatal(err)
 					}
 					cur := current[key]
-					if cur.PathKey == "" {
-						t.Fatal("newly published managed chain was not initialized")
+					if cur.Tag == "" {
+						t.Fatal("newly published managed landing was not initialized")
 					}
-					chosen, ok := domain.SelectNodeAccessCandidate(candidates, pathHealthFromCandidates(candidates), rt.view.Nodes, st.health, key, cur, now, domain.DefaultSettings().AutoChainToleranceMS, 15*time.Minute)
+					chosen, ok := domain.SelectNodeAccessCandidate(candidates, pathHealthFromCandidates(candidates), rt.view.Nodes, st.health, key, cur, now, domain.DefaultSettings().NodeAccessToleranceMS, 15*time.Minute)
 					if !ok {
 						t.Fatal("no chosen")
 					}
-					if cur.PathKey != chosen.PathKey {
-						current[key] = domain.NodeChainSelection{PathKey: chosen.PathKey, Since: now}
+					if cur.Tag != chosen.Tag {
+						current[key] = domain.NodeAccessSelection{Tag: chosen.Tag, Since: now}
 					}
-					rt.view.Effective[key] = domain.EffectivePathObservation{Known: true, Usable: true, Managed: true, Transit: len(chosen.Hops) > 1, LatencyFresh: true, LatencyMS: chosen.Health.LatencyMS, CheckedAt: &now, PathKey: chosen.PathKey}
+					rt.view.Effective[key] = domain.EffectivePathObservation{Known: true, Usable: true, Managed: true, Transit: len(chosen.Hops) > 1, LatencyFresh: true, LatencyMS: chosen.Health.LatencyMS, CheckedAt: &now, Tag: chosen.Tag}
 				}
 				before, err := a.Entries.Candidates(ctx, 1)
 				if err != nil {
@@ -194,23 +217,25 @@ func TestNodeAccessRetentionUsesEffectivePathUnderTolerance(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				createdSet := map[domain.NodeKey]bool{}
 				for _, key := range res.Created {
 					seen[key] = true
+					createdSet[key] = true
 				}
-				for _, c := range st.chains {
-					key := c.LandingNodeKey
-					if !c.Managed || !discoveryKeySetHas(res.Created, key) {
+				for _, l := range mustDiscoveryLandings(t, st) {
+					key := l.LandingNodeKey
+					if !createdSet[key] {
 						continue
 					}
-					candidates, err := st.ListChainCandidates(ctx, c.ID)
+					candidates, err := st.ListNodeAccessPaths(ctx, key)
 					if err != nil {
 						t.Fatal(err)
 					}
-					first, ok := domain.SelectNodeAccessCandidate(candidates, pathHealthFromCandidates(candidates), rt.view.Nodes, st.health, key, domain.NodeChainSelection{}, now, domain.DefaultSettings().AutoChainToleranceMS, 15*time.Minute)
+					first, ok := domain.SelectNodeAccessCandidate(candidates, pathHealthFromCandidates(candidates), rt.view.Nodes, st.health, key, domain.NodeAccessSelection{}, now, domain.DefaultSettings().NodeAccessToleranceMS, 15*time.Minute)
 					if !ok || len(first.Hops) != 1 {
 						t.Fatalf("initial choice not direct %v", first.Hops)
 					}
-					current[key] = domain.NodeChainSelection{PathKey: first.PathKey, Since: now}
+					current[key] = domain.NodeAccessSelection{Tag: first.Tag, Since: now}
 				}
 				if round == 1 || round == 2 || round == 12 {
 					t.Logf("round=%d managed=%d seen=%d pool=%d waiting=%d", round, res.Managed, len(seen), len(before.Items), res.Queued)
@@ -248,12 +273,9 @@ func TestNodeAccessMeasureExistingAtCapKeepsAll(t *testing.T) {
 				}
 				managed := 0
 				found := false
-				for _, c := range st.chains {
-					if !c.Managed {
-						continue
-					}
+				for _, l := range mustDiscoveryLandings(t, st) {
 					managed++
-					if c.LandingNodeKey == key {
+					if l.LandingNodeKey == key {
 						found = true
 					}
 				}
@@ -637,35 +659,30 @@ func TestNodeAccessRetentionIgnoresCompetingPortCandidate(t *testing.T) {
 			at := clock.now
 			for round := 0; round < 12; round++ {
 				samples := map[domain.NodeKey]int64{}
-				for _, c := range st.chains {
-					if c.Managed {
-						samples[c.LandingNodeKey] = 260
-					}
+				for _, l := range mustDiscoveryLandings(t, st) {
+					samples[l.LandingNodeKey] = 260
 				}
 				setDiscoveryTransitSamples(t, st, rt, clock.now, samples, nil)
-				for _, c := range st.chains {
-					if !c.Managed {
-						continue
-					}
-					key := c.LandingNodeKey
-					candidates, err := st.ListChainCandidates(ctx, c.ID)
+				for _, l := range mustDiscoveryLandings(t, st) {
+					key := l.LandingNodeKey
+					candidates, err := st.ListNodeAccessPaths(ctx, key)
 					if err != nil {
 						t.Fatal(err)
 					}
 					pathHealth := domain.PathHealthIndex{}
-					var directPath string
+					var directTag string
 					for _, cand := range candidates {
-						pathHealth[cand.PathKey] = cand.Health
+						pathHealth[cand.Tag] = cand.Health
 						if len(cand.Hops) == 1 {
-							directPath = cand.PathKey
+							directTag = cand.Tag
 						}
 					}
-					chosen, ok := domain.SelectNodeAccessCandidate(candidates, pathHealth, rt.view.Nodes, st.health, key, domain.NodeChainSelection{PathKey: directPath, Since: at}, clock.now, domain.DefaultSettings().AutoChainToleranceMS, 15*time.Minute)
+					chosen, ok := domain.SelectNodeAccessCandidate(candidates, pathHealth, rt.view.Nodes, st.health, key, domain.NodeAccessSelection{Tag: directTag, Since: at}, clock.now, domain.DefaultSettings().NodeAccessToleranceMS, 15*time.Minute)
 					if !ok || len(chosen.Hops) != 1 || chosen.Health.LatencyMS == nil || *chosen.Health.LatencyMS != 300 {
 						t.Fatalf("round %d current selection %+v, want 300ms direct", round+1, chosen)
 					}
 					now := clock.now
-					rt.view.Effective[key] = domain.EffectivePathObservation{Known: true, Usable: true, Managed: true, Transit: false, LatencyFresh: true, LatencyMS: chosen.Health.LatencyMS, CheckedAt: &now, PathKey: chosen.PathKey}
+					rt.view.Effective[key] = domain.EffectivePathObservation{Known: true, Usable: true, Managed: true, Transit: false, LatencyFresh: true, LatencyMS: chosen.Health.LatencyMS, CheckedAt: &now, Tag: chosen.Tag}
 				}
 				res, err := a.NodeAccess.Reconcile(ctx)
 				if err != nil {
@@ -694,7 +711,7 @@ func TestNodeAccessRetentionIgnoresCompetingPortCandidate(t *testing.T) {
 func TestNodeAccessRetentionUsesDirectFallback(t *testing.T) {
 	now := time.Date(2026, 12, 20, 1, 0, 0, 0, time.UTC)
 	port := nodeAccessPort{EntryID: 1, Filter: domain.Filter{MaxLatencyMS: int64Ptr(100)}}
-	candidates := []domain.ChainCandidate{{PathKey: "p1"}}
+	path := testPath("nk_x", "nk_relay", "nk_x")
 	for _, tc := range []struct {
 		name                        string
 		effectiveMS, fallbackMS     int64
@@ -709,9 +726,9 @@ func TestNodeAccessRetentionUsesDirectFallback(t *testing.T) {
 		{name: "plain direct has no chain dependency", effectiveMS: 90, fallbackMS: 300, fallbackFresh: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			pathKey := ""
+			tag := ""
 			if tc.pathKey {
-				pathKey = "p1"
+				tag = path.Tag
 			}
 			eff := tc.effectiveMS
 			fb := tc.fallbackMS
@@ -721,18 +738,19 @@ func TestNodeAccessRetentionUsesDirectFallback(t *testing.T) {
 				Now:         now,
 				PortMatched: true,
 				Ports:       []nodeAccessPort{port},
-				Chain:       &domain.Chain{ID: 1, Mode: domain.ChainModeNode, Enabled: true, LandingNodeKey: "nk_x"},
-				Candidates:  candidates,
+				Paths:       []domain.NodeAccessPath{path},
 				Effective: domain.EffectivePathObservation{
 					Known: true, Usable: true, LatencyFresh: true, LatencyMS: &eff,
-					Managed: tc.pathKey, PathKey: pathKey, CheckedAt: &now,
+					Managed: tc.pathKey, Tag: tag, CheckedAt: &now,
 				},
 				Fallback: domain.EffectivePathObservation{
 					Known: true, Usable: true, LatencyFresh: tc.fallbackFresh, LatencyMS: &fb,
 				},
 			}
-			if !tc.pathKey {
-				n.Chain = nil
+			if tc.pathKey {
+				row := domain.NodeAccessLanding{LandingNodeKey: "nk_x"}
+				n.HasLanding = true
+				n.Landing = &row
 			}
 			assessment := nodeAccessAssess(port, n, now)
 			if assessment.Required != tc.wantRequired || assessment.Optimization != tc.wantOptimized {
@@ -822,7 +840,7 @@ func TestNodeAccessCustomPortPressureExploresOptimizationSlots(t *testing.T) {
 // not make the manual action report probed=true.
 func TestNodeAccessMeasureNowDoesNotReportEmptyProbe(t *testing.T) {
 	_, _, a, _ := mixedPriorityDiscoveryFixture(t, 8, 8)
-	a.NodeAccess.SetChainProber(func(context.Context, int64) (bool, error) {
+	a.NodeAccess.SetLandingProber(func(context.Context, domain.NodeKey) (bool, error) {
 		return false, nil
 	})
 	res, err := a.NodeAccess.MeasureNow(context.Background(), "nk_000")
@@ -891,10 +909,8 @@ func TestNodeAccessCustomPortEnabledAfterSystemSweep(t *testing.T) {
 	poolCount := 0
 	for round := 1; round <= 19; round++ {
 		if round == 7 {
-			for _, c := range st.chains {
-				if c.Managed {
-					slow[c.LandingNodeKey] = true
-				}
+			for _, l := range mustDiscoveryLandings(t, st) {
+				slow[l.LandingNodeKey] = true
 			}
 			if len(seen) != 130 || len(slow) != 64 {
 				t.Fatalf("before activation: seen=%d managed=%d, want 130/64", len(seen), len(slow))
@@ -1027,8 +1043,8 @@ func TestNodeAccessCustomPortAdmissionAndPressure(t *testing.T) {
 				}
 				if round == 1 && svc {
 					seeded := false
-					for _, c := range st.chains {
-						if c.Managed && c.LandingNodeKey == "nk_000" {
+					for _, l := range mustDiscoveryLandings(t, st) {
+						if l.LandingNodeKey == "nk_000" {
 							seeded = true
 						}
 					}
@@ -1051,8 +1067,8 @@ func TestNodeAccessCustomPortAdmissionAndPressure(t *testing.T) {
 							t.Fatal("service retest landing should leave room for passing queued landings")
 						}
 						kept := false
-						for _, c := range st.chains {
-							if c.Managed && c.LandingNodeKey == "nk_000" {
+						for _, l := range mustDiscoveryLandings(t, st) {
+							if l.LandingNodeKey == "nk_000" {
 								kept = true
 							}
 						}
@@ -1570,7 +1586,7 @@ func TestNodeAccessProbeOutcomeJoinedZeroSampleIsNotReused(t *testing.T) {
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
 	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
-	chain := nodeProbeTestChain(t, store, 1, 2, 2)
+	landing := nodeProbeTestLanding(t, store)
 	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
 	prober := &joinedZeroSampleProber{started: make(chan struct{}), release: make(chan struct{})}
 	a, err := New(Deps{Clock: clock, Store: store, Prober: prober, NodeAccessMaxLandings: testNodeAccessMaxLandings})
@@ -1580,7 +1596,7 @@ func TestNodeAccessProbeOutcomeJoinedZeroSampleIsNotReused(t *testing.T) {
 	pauseFailoverWake(a)
 	leaderDone := make(chan error, 1)
 	go func() {
-		_, err := a.Probes.ProbeNodeChain(ctx, chain.ID)
+		_, err := a.Probes.ProbeNodeAccessLanding(ctx, landing.LandingNodeKey)
 		leaderDone <- err
 	}()
 	select {
@@ -1594,7 +1610,7 @@ func TestNodeAccessProbeOutcomeJoinedZeroSampleIsNotReused(t *testing.T) {
 	}
 	waiter := make(chan outcomeResult, 1)
 	go func() {
-		out, err := a.NodeAccess.prober(ctx, chain.ID)
+		out, err := a.NodeAccess.prober(ctx, landing.LandingNodeKey)
 		waiter <- outcomeResult{out: out, err: err}
 	}()
 	time.Sleep(20 * time.Millisecond)

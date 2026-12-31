@@ -215,7 +215,7 @@ const FIELDS: FieldDef[] = [
     hint: '同一出口 IP 在该时间内复用地理画像，减少外部查询。',
   },
   {
-    key: 'auto_chain_tolerance_ms',
+    key: 'node_access_tolerance_ms',
     label: '节点访问路径切换容差（毫秒）',
     kind: 'number',
     group: '节点访问路径探测/切换',
@@ -225,13 +225,13 @@ const FIELDS: FieldDef[] = [
     hint: '新候选延迟优势未超过该值时保持当前路径，避免频繁切换；仅作用于节点访问路径优化，0 表示不设容差。',
   },
   {
-    key: 'auto_chain_probe_interval_s',
-    label: '节点访问路径候选探测间隔（秒）',
+    key: 'node_access_probe_interval_s',
+    label: '节点访问路径慢刷新基准（秒）',
     kind: 'number',
     group: '节点访问路径探测/切换',
     integer: true,
     min: 0,
-    hint: '节点访问路径候选的探测与过期窗口；0 表示随节点探测间隔。',
+    hint: '仅控制慢候选刷新间隔 max(10×间隔, 600s) 与旧版全局样本 TTL，不是 T1/T2/T3 分层周期；0 表示随节点探测间隔。',
   },
   {
     key: 'engine_drain_timeout_s',

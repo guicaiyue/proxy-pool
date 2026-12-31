@@ -145,6 +145,14 @@ func Open(dataDir string, opts ...Option) (*Store, error) {
 		_ = writeDB.Close()
 		return nil, err
 	}
+	// One-time legacy chain -> node-access tables copy. Runs after 0010 and
+	// before ensureIndexes / opening the read pool, while writeDB is still a
+	// single connection. Guarded by a settings marker committed in the same
+	// transaction as the copied rows so restarts never resurrect deleted data.
+	if err := migrateNodeAccessTables(context.Background(), writeDB); err != nil {
+		_ = writeDB.Close()
+		return nil, err
+	}
 	if err := ensureIndexes(context.Background(), writeDB); err != nil {
 		_ = writeDB.Close()
 		return nil, err

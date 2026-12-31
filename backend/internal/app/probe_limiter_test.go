@@ -388,37 +388,13 @@ func TestProbeServiceGlobalLimiterAcrossEntryPoints(t *testing.T) {
 	store.health["nk_b"] = domain.Health{State: domain.HealthHealthy}
 	store.settings.ProbeConcurrency = 2
 
-	chainT1 := nodeProbeTestChain(t, store, 1, 2, 4)
-	chainT2 := nodeProbeTestChain(t, store, 1, 2, 4)
 	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
-	for _, ch := range []domain.Chain{chainT1, chainT2} {
-		if err := store.setChainCandidatesUpdatedAt(ctx, ch.ID, clock.now); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// Move chainT2's landing to nk_b and regenerate candidates so both chains
-	// have a fixed landing tied to a different tier.
-	for i := range store.chains {
-		if store.chains[i].ID == chainT2.ID {
-			store.chains[i].LandingNodeKey = "nk_b"
-		}
-	}
-	chainT2, err := store.GetChain(ctx, chainT2.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := replaceNodeChainCandidates(ctx, store, chainT2, clock.now); err != nil {
-		t.Fatal(err)
-	}
+	// Two landings on different scheduling tiers: nk_l is T2 (Normal) and nk_b
+	// is T1 (High), so the Normal and High tier rounds each own one landing.
+	landingT2 := createNodeAccessTestLanding(t, store, "nk_l", clock.now)
+	createNodeAccessTestLanding(t, store, "nk_b", clock.now)
 	store.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierNormal}
 	store.quality["nk_b"] = domain.NodeQualityState{NodeKey: "nk_b", Tier: domain.NodeTierHigh}
-	// Entries no longer reference chains explicitly; only managed node-access
-	// chains are implicitly referenced by the probe rounds.
-	for i := range store.chains {
-		if store.chains[i].ID == chainT1.ID || store.chains[i].ID == chainT2.ID {
-			store.chains[i].Managed = true
-		}
-	}
 	wrapped := &lockedMemStore{memStore: store}
 	prober := newConcurrencyTrackingProber(5 * time.Millisecond)
 	a, err := New(Deps{Clock: clock, Store: wrapped, Prober: prober})
@@ -439,7 +415,7 @@ func TestProbeServiceGlobalLimiterAcrossEntryPoints(t *testing.T) {
 	}()
 	go func() {
 		defer wg.Done()
-		_, err := a.Probes.ProbeNodeChain(ctx, chainT1.ID)
+		_, err := a.Probes.ProbeNodeAccessLanding(ctx, landingT2.LandingNodeKey)
 		errs <- err
 	}()
 	wg.Wait()

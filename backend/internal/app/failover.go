@@ -1542,7 +1542,7 @@ func snapshotDigest(snap poolSnapshot) string {
 		_, _ = fmt.Fprintf(h, "%s|%v|%v|%s|%s|%v|%v|%v|%v|%s|%d|%v|%s|%s|%s|%s|%s\n",
 			obs.Key, obs.Route.Disabled, obs.SourceMissing, obs.Route.ExitIP, obs.Route.EffectiveCountry(),
 			obs.OutboundKnown, obs.Outbound, obs.Path.Known, obs.Path.Usable, lat, obs.Tier, obs.QualityKnown, score,
-			obs.Health.State, latencyKey(obs.Health.LatencyMS), serviceEvidenceKey(obs), obs.Path.PathKey)
+			obs.Health.State, latencyKey(obs.Health.LatencyMS), serviceEvidenceKey(obs), obs.Path.Tag)
 	}
 	occKeys := make([]string, 0, len(snap.occupancy))
 	for k := range snap.occupancy {

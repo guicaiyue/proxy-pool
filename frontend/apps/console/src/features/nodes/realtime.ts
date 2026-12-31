@@ -134,8 +134,8 @@ export function useNodeRealtime(): void {
           void queryClient.invalidateQueries({ queryKey: nodeQueryKeys.list });
           return;
         }
-        case 'chain.node_switched': {
-          // The event names the landing node (and the chain). Refresh only that
+        case 'node.access_path_switched': {
+          // The event names the landing node (and its content tags). Refresh only that
           // landing's access view; a payload without a landing key (older
           // emitter) refreshes every access view, which is cheap because only
           // active (open drawer) queries refetch and inactive ones go stale.

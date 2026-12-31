@@ -132,7 +132,7 @@ function downHealth(): NodeAccessHealth {
 
 function pathFixture(overrides: Partial<NodeAccessPath> = {}): NodeAccessPath {
   return {
-    path_key: 'path-transit',
+    tag: 'p:nk_transit/nk_landing',
     hops: [TRANSIT, LANDING],
     prefix: [TRANSIT],
     direct: false,
@@ -153,7 +153,7 @@ function pathFixture(overrides: Partial<NodeAccessPath> = {}): NodeAccessPath {
 
 function directPath(overrides: Partial<NodeAccessPath> = {}): NodeAccessPath {
   return pathFixture({
-    path_key: 'path-direct',
+    tag: 'n:nk_landing',
     hops: [LANDING],
     prefix: [],
     direct: true,
@@ -170,10 +170,9 @@ function candidateFixture(
   overrides: Partial<NodeAccessCandidate> = {},
 ): NodeAccessCandidate {
   return {
-    path_key: 'path-transit',
+    tag: 'p:nk_transit/nk_landing',
     hops: [TRANSIT, LANDING],
     prefix: [TRANSIT],
-    slot: 1,
     active: true,
     selected: false,
     health: healthFixture(),
@@ -184,10 +183,9 @@ function candidateFixture(
 function candidatesFixture(): NodeAccessCandidate[] {
   return [
     candidateFixture({
-      path_key: 'path-direct',
+      tag: 'n:nk_landing',
       hops: [LANDING],
       prefix: [],
-      slot: 0,
       health: healthFixture({
         latency_ms: 280,
         ewma_ms: 280,
@@ -197,15 +195,14 @@ function candidatesFixture(): NodeAccessCandidate[] {
       }),
     }),
     candidateFixture({
-      path_key: 'path-transit',
+      tag: 'p:nk_transit/nk_landing',
       selected: true,
       health: healthFixture(),
     }),
     candidateFixture({
-      path_key: 'path-spare',
+      tag: 'p:nk_spare/nk_landing',
       hops: ['nk_spare', LANDING],
       prefix: ['nk_spare'],
-      slot: 2,
       health: unmeasuredHealth(),
     }),
   ];
@@ -219,9 +216,7 @@ function viewFixture(overrides: Partial<NodeAccessView> = {}): NodeAccessView {
     detail: '中转快于直连，当前经 nk_transit 中转',
     demand: true,
     managed: true,
-    chain_id: 9,
-    chain_enabled: true,
-    candidates_updated_at: CHECKED,
+    paths_updated_at: CHECKED,
     current: pathFixture({ selected: true }),
     direct: directPath(),
     gain_ms: 240,
@@ -356,7 +351,7 @@ describe('NodeAccessSection', () => {
       '节省 240 ms · 86%',
     );
 
-    const transitRow = candidateRow(container, 'path-transit');
+    const transitRow = candidateRow(container, 'p:nk_transit/nk_landing');
     expect(transitRow).toHaveAttribute('data-selected', 'true');
     expect(within(transitRow).getByText('当前选中')).toBeInTheDocument();
     expect(within(transitRow).getByText('健康')).toBeInTheDocument();
@@ -365,13 +360,13 @@ describe('NodeAccessSection', () => {
     expect(within(transitRow).getByText('测量时间：')).toBeInTheDocument();
     expect(within(transitRow).getByText(formatTimestamp(CHECKED))).toBeInTheDocument();
 
-    const directRow = candidateRow(container, 'path-direct');
+    const directRow = candidateRow(container, 'n:nk_landing');
     expect(directRow).toHaveAttribute('data-selected', 'false');
     expect(within(directRow).queryByText('当前选中')).not.toBeInTheDocument();
     expect(within(directRow).getByText('EWMA 280 ms · P95 300 ms')).toBeInTheDocument();
 
     // An unmeasured candidate reads 未测 everywhere, never 0 ms.
-    const spareRow = candidateRow(container, 'path-spare');
+    const spareRow = candidateRow(container, 'p:nk_spare/nk_landing');
     expect(within(spareRow).getAllByText('未测')).toHaveLength(3);
     expect(within(spareRow).getByText('未知')).toBeInTheDocument();
     expect(within(spareRow).queryByText(/0 ms/)).not.toBeInTheDocument();
@@ -397,10 +392,9 @@ describe('NodeAccessSection', () => {
         gain_percent: null,
         candidates: [
           candidateFixture({
-            path_key: 'path-direct',
+            tag: 'n:nk_landing',
             hops: [LANDING],
             prefix: [],
-            slot: 0,
             selected: true,
             health: healthFixture({
               latency_ms: 180,
@@ -411,8 +405,7 @@ describe('NodeAccessSection', () => {
             }),
           }),
           candidateFixture({
-            path_key: 'path-transit',
-            slot: 1,
+            tag: 'p:nk_transit/nk_landing',
             health: unmeasuredHealth(),
           }),
         ],
@@ -429,7 +422,7 @@ describe('NodeAccessSection', () => {
     expect(screen.getByTestId('node-access-current-latency')).toHaveTextContent('180 ms');
     expect(screen.getByTestId('node-access-gain')).toHaveTextContent('暂无可比数据');
 
-    const unmeasured = candidateRow(container, 'path-transit');
+    const unmeasured = candidateRow(container, 'p:nk_transit/nk_landing');
     expect(within(unmeasured).getAllByText('未测')).toHaveLength(3);
     // Exact "0 ms" would mean an unmeasured path was rendered as zero; a
     // measured "180 ms" legitimately contains the substring "0 ms".
@@ -457,10 +450,9 @@ describe('NodeAccessSection', () => {
         gain_percent: -42.86,
         candidates: [
           candidateFixture({
-            path_key: 'path-direct',
+            tag: 'n:nk_landing',
             hops: [LANDING],
             prefix: [],
-            slot: 0,
             selected: true,
             health: healthFixture({
               latency_ms: 140,
@@ -470,7 +462,7 @@ describe('NodeAccessSection', () => {
               success_count: 5,
             }),
           }),
-          candidateFixture({ path_key: 'path-transit', slot: 1 }),
+          candidateFixture({ tag: 'p:nk_transit/nk_landing' }),
         ],
       }),
     );
@@ -486,7 +478,7 @@ describe('NodeAccessSection', () => {
     // The selected path is 200 ms while another candidate measured 10 ms: the
     // displayed current latency and the gain must follow the server's choice.
     const current = pathFixture({
-      path_key: 'path-current',
+      tag: 'p:nk_slow/nk_landing',
       hops: ['nk_slow', LANDING],
       prefix: ['nk_slow'],
       selected: true,
@@ -506,10 +498,9 @@ describe('NodeAccessSection', () => {
         gain_percent: null,
         candidates: [
           candidateFixture({
-            path_key: 'path-current',
+            tag: 'p:nk_slow/nk_landing',
             hops: ['nk_slow', LANDING],
             prefix: ['nk_slow'],
-            slot: 0,
             selected: true,
             health: healthFixture({
               latency_ms: 200,
@@ -520,10 +511,9 @@ describe('NodeAccessSection', () => {
             }),
           }),
           candidateFixture({
-            path_key: 'path-faster',
+            tag: 'p:nk_fast/nk_landing',
             hops: ['nk_fast', LANDING],
             prefix: ['nk_fast'],
-            slot: 1,
             health: healthFixture({
               latency_ms: 10,
               ewma_ms: 10,
@@ -544,11 +534,11 @@ describe('NodeAccessSection', () => {
       '10 ms',
     );
     expect(screen.getByTestId('node-access-gain')).toHaveTextContent('暂无可比数据');
-    expect(candidateRow(container, 'path-current')).toHaveAttribute(
+    expect(candidateRow(container, 'p:nk_slow/nk_landing')).toHaveAttribute(
       'data-selected',
       'true',
     );
-    expect(candidateRow(container, 'path-faster')).toHaveAttribute(
+    expect(candidateRow(container, 'p:nk_fast/nk_landing')).toHaveAttribute(
       'data-selected',
       'false',
     );
@@ -562,9 +552,7 @@ describe('NodeAccessSection', () => {
         detail: '该节点尚未被普通端口或指定端口使用，保持直连',
         demand: false,
         managed: false,
-        chain_id: null,
-        chain_enabled: false,
-        candidates_updated_at: null,
+        paths_updated_at: null,
         current: null,
         direct: null,
         gain_ms: null,
@@ -586,7 +574,7 @@ describe('NodeAccessSection', () => {
     expect(screen.getByTestId('node-access-current-latency')).toHaveTextContent('未测');
     expect(screen.getByTestId('node-access-gain')).toHaveTextContent('暂无可比数据');
     expect(screen.getByText('暂无候选路径。')).toBeInTheDocument();
-    expect(screen.getByText('未创建')).toBeInTheDocument();
+    expect(screen.getByText('未纳入自动优化')).toBeInTheDocument();
     expect(screen.getByText('尚未刷新')).toBeInTheDocument();
     expect(document.body).not.toHaveTextContent('0 ms');
     expect(document.body).not.toHaveTextContent('最快');
@@ -614,15 +602,13 @@ describe('NodeAccessSection', () => {
         measured_at: null,
         candidates: [
           candidateFixture({
-            path_key: 'path-direct',
+            tag: 'n:nk_landing',
             hops: [LANDING],
             prefix: [],
-            slot: 0,
             health: downHealth(),
           }),
           candidateFixture({
-            path_key: 'path-transit',
-            slot: 1,
+            tag: 'p:nk_transit/nk_landing',
             health: unmeasuredHealth(),
           }),
         ],
@@ -652,9 +638,7 @@ describe('NodeAccessSection', () => {
         detail: '节点已禁用，不参与自动路径优化',
         demand: false,
         managed: false,
-        chain_id: null,
-        chain_enabled: false,
-        candidates_updated_at: null,
+        paths_updated_at: null,
         current: null,
         direct: null,
         gain_ms: null,
@@ -685,7 +669,7 @@ describe('NodeAccessSection', () => {
         measured_at: null,
         candidates: [
           candidateFixture({
-            path_key: 'path-transit',
+            tag: 'p:nk_transit/nk_landing',
             health: unmeasuredHealth(),
           }),
         ],
@@ -701,7 +685,7 @@ describe('NodeAccessSection', () => {
       '未测量（仍按直连）',
     );
     expect(screen.getByTestId('node-access-gain')).toHaveTextContent('暂无可比数据');
-    const row = candidateRow(container, 'path-transit');
+    const row = candidateRow(container, 'p:nk_transit/nk_landing');
     expect(within(row).getAllByText('未测')).toHaveLength(3);
     expect(document.body).not.toHaveTextContent('0 ms');
   });
@@ -1013,7 +997,7 @@ describe('node access realtime invalidation', () => {
     return null;
   }
 
-  it('invalidates by landing node on chain.node_switched and refreshes on probe completion', async () => {
+  it('invalidates by landing node on node.access_path_switched and refreshes on probe completion', async () => {
     const gets: Record<string, number> = { [LANDING]: 0, [OTHER]: 0 };
     server.use(
       mockHttp.get('/api/v1/nodes/{key}/access', ({ params, response }) => {
@@ -1036,10 +1020,10 @@ describe('node access realtime invalidation', () => {
 
     // A switch event with landing_node_key refreshes only that landing.
     send(
-      sseEvent('chain.node_switched', {
-        chain_id: 9,
-        managed: true,
+      sseEvent('node.access_path_switched', {
         landing_node_key: LANDING,
+        old_tag: 'n:nk_landing',
+        new_tag: 'p:nk_transit/nk_landing',
       }),
     );
     await waitFor(() => expect(gets[LANDING]).toBe(2));
@@ -1059,9 +1043,9 @@ describe('node access realtime invalidation', () => {
     await waitFor(() => expect(gets[OTHER]).toBe(3));
     expect(gets[LANDING]).toBe(3);
 
-    // An older payload without landing_node_key still refreshes every access
+    // A defensive payload missing landing_node_key refreshes every access
     // view: only active observers refetch, so the fan-out is bounded.
-    send(sseEvent('chain.node_switched', { chain_id: 9, managed: true }));
+    send(sseEvent('node.access_path_switched', {}));
     await waitFor(() => {
       expect(gets[LANDING]).toBe(4);
       expect(gets[OTHER]).toBe(4);
@@ -1089,10 +1073,8 @@ describe('node access realtime invalidation', () => {
 
     send(
       sseEvent('node.access_measured', {
-        chain_id: 9,
         node_key: OTHER,
-        managed: true,
-        candidates_updated_at: CHECKED,
+        measured_at: CHECKED,
       }),
     );
     await waitFor(() => expect(gets[OTHER]).toBe(2));
@@ -1111,7 +1093,7 @@ describe('node access realtime invalidation', () => {
     });
   });
 
-  it('cancels an in-flight access GET and refetches when chain.node_switched arrives first', async () => {
+  it('cancels an in-flight access GET and refetches when node.access_path_switched arrives first', async () => {
     let releaseGate!: () => void;
     const gate = new Promise<void>((resolve) => {
       releaseGate = resolve;
@@ -1152,10 +1134,10 @@ describe('node access realtime invalidation', () => {
     // stale request is cancelled instead of being left to overwrite the
     // cache, and a fresh read replaces it.
     send(
-      sseEvent('chain.node_switched', {
-        chain_id: 9,
-        managed: true,
+      sseEvent('node.access_path_switched', {
         landing_node_key: LANDING,
+        old_tag: 'n:nk_landing',
+        new_tag: 'p:nk_transit/nk_landing',
       }),
     );
     releaseGate();

@@ -89,25 +89,37 @@ func TestSourceValidation(t *testing.T) {
 	}
 }
 
-func TestChainValidation(t *testing.T) {
-	c := Chain{ID: 1, Name: "chain", Mode: ChainModeNode, LandingNodeKey: "nk_b", Hops: []NodeKey{"nk_a", "nk_b"}}
-	if err := c.Validate(); err != nil {
-		t.Fatalf("valid chain rejected: %v", err)
-	}
-	bad := [][]NodeKey{
-		nil,
-		{},
-		{"nk_a", "nk_a"},
-		{"nk_a", "nk_b", "nk_c", "nk_d", "nk_e"},
-		{"nk_a", " "},
-	}
-	for i, hops := range bad {
-		if err := ValidateChainHops(hops); err == nil {
-			t.Errorf("bad hops %d accepted: %v", i, hops)
+func TestValidateNodeAccessHops(t *testing.T) {
+	landing := NodeKey("nk_land")
+	// A persisted node-access path is either the direct [L] path or one
+	// single-relay [R, L] path. Longer prefixes are rejected.
+	for _, hops := range [][]NodeKey{{landing}, {"nk_relay", landing}} {
+		if err := ValidateNodeAccessHops(hops, landing); err != nil {
+			t.Fatalf("ValidateNodeAccessHops(%v) = %v, want nil", hops, err)
 		}
 	}
-	if err := ValidateChainHops([]NodeKey{"a", "b", "c", "d"}); err != nil {
-		t.Fatalf("4 hops rejected: %v", err)
+	bad := []struct {
+		name    string
+		landing NodeKey
+		hops    []NodeKey
+	}{
+		{"nil hops", landing, nil},
+		{"empty hops", landing, []NodeKey{}},
+		{"three hops rejected", landing, []NodeKey{"nk_r1", "nk_r2", landing}},
+		{"four hops rejected", landing, []NodeKey{"nk_r1", "nk_r2", "nk_r3", landing}},
+		{"last hop not landing", landing, []NodeKey{"nk_r1"}},
+		{"two hops ending elsewhere", landing, []NodeKey{"nk_r1", "nk_other"}},
+		{"duplicate landing in prefix", landing, []NodeKey{landing, landing}},
+		{"blank hop", landing, []NodeKey{" ", landing}},
+		{"hop containing slash", landing, []NodeKey{"nk/r1", landing}},
+		{"landing containing slash", "nk/land", []NodeKey{"nk/land"}},
+		{"empty landing", "", []NodeKey{"nk_r1"}},
+		{"whitespace landing", "  ", []NodeKey{"nk_r1"}},
+	}
+	for _, tc := range bad {
+		if err := ValidateNodeAccessHops(tc.hops, tc.landing); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: ValidateNodeAccessHops(%v, %q) = %v, want ErrInvalid", tc.name, tc.hops, tc.landing, err)
+		}
 	}
 }
 

@@ -140,8 +140,8 @@ func TestNodeAccessEnginePublishKeepsLooserPortDialable(t *testing.T) {
 	e.waitEngineReady("")
 	// Run the real T2 tier probes until the managed A→L path is measured and
 	// published as the landing's current path.
-	t2Tick := domain.NodeChainTierTick(domain.NodeTierT2)
-	ticksPerRound := int(domain.NodeChainTierInterval(domain.NodeTierT2) / t2Tick)
+	t2Tick := domain.NodeAccessTierTick(domain.NodeTierT2)
+	ticksPerRound := int(domain.NodeAccessTierInterval(domain.NodeTierT2) / t2Tick)
 	if ticksPerRound < 1 {
 		ticksPerRound = 1
 	}
@@ -209,7 +209,7 @@ func TestNodeAccessEnginePublishKeepsLooserPortDialable(t *testing.T) {
 		t.Fatalf("100ms port accepted over-limit landing target: status=%d body=%s", resp100.StatusCode, data100)
 	}
 	t.Logf("effective=%dms; 200ms candidates include L and real dial returned echo-ok; 100ms candidates exclude L and binding target L rejected 400", latency)
-	if nodeAccessChainByLanding(t, nodeAccessListChains(t, e, true), keyL) == nil {
+	if nodeAccessLandingByKey(t, nodeAccessListLandings(t, e), keyL) == nil {
 		t.Fatal("managed chain for the landing disappeared after engine publish")
 	}
 }

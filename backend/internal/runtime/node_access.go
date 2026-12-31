@@ -23,19 +23,18 @@ const (
 	landingDemandTTL = 15 * time.Minute
 )
 
-// managedChainForLanding returns the single managed node-access chain of a
-// landing node, when the policy carries one. Explicit chains are never
-// returned: they keep their own reference-only semantics.
-func managedChainForLanding(chains []domain.Chain, landing domain.NodeKey) (domain.Chain, bool) {
+// managedChainForLanding returns the single node-access landing row of a
+// landing node, when the policy carries one.
+func managedChainForLanding(landings []domain.NodeAccessLanding, landing domain.NodeKey) (domain.NodeAccessLanding, bool) {
 	if landing == "" {
-		return domain.Chain{}, false
+		return domain.NodeAccessLanding{}, false
 	}
-	for _, c := range chains {
-		if c.Managed && c.Mode == domain.ChainModeNode && c.LandingNodeKey == landing {
-			return c, true
+	for _, l := range landings {
+		if l.LandingNodeKey == landing {
+			return l, true
 		}
 	}
-	return domain.Chain{}, false
+	return domain.NodeAccessLanding{}, false
 }
 
 // nodeAccessLandingUsable reports whether the landing node exists and is not
@@ -54,43 +53,43 @@ func nodeAccessLandingUsable(routes []domain.NodeRoute, landing domain.NodeKey) 
 
 // nodeAccessPathUsable mirrors the candidate usability gate of
 // domain.SelectNodeAccessCandidate for one eligible candidate.
-func nodeAccessPathUsable(pathKey string, landing domain.NodeKey, eligible []domain.ChainCandidate, pathHealth domain.PathHealthIndex, routes []domain.NodeRoute, health domain.HealthIndex, now time.Time, staleAfter time.Duration) bool {
-	cand, ok := findNodeChainCandidate(eligible, pathKey)
+func nodeAccessPathUsable(tag string, landing domain.NodeKey, eligible []domain.NodeAccessPath, pathHealth domain.PathHealthIndex, lookup domain.NodeRouteLookup, health domain.HealthIndex, now time.Time, staleAfter time.Duration) bool {
+	cand, ok := findNodeAccessPath(eligible, tag)
 	if !ok {
 		return false
 	}
-	h, has := pathHealth[pathKey]
-	return domain.NodeAccessCandidateUsable(cand.Hops, landing, h, has, routes, health, now, staleAfter)
+	h, has := pathHealth[tag]
+	return domain.NodeAccessCandidateUsableLookup(cand.Hops, landing, h, has, lookup, health, now, staleAfter)
 }
 
-// nodeChainSampleTTL returns the freshness window of one node chain's
-// candidate samples, derived from the actual tier probe cadence (managed T3
-// runs at T2). Runtime selection, reachability and the read-only view all use
-// this same rule; the global candidateSampleTTL setter covers auto chains.
-func (m *Manager) nodeChainSampleTTL(chain domain.Chain) time.Duration {
+// nodeAccessSampleTTL returns the freshness window of one landing's path
+// samples, derived from the actual tier probe cadence (T3 runs at T2).
+// Runtime selection, reachability and the read-only view all use this same
+// rule; the global candidateSampleTTL setter covers the remaining selection.
+func (m *Manager) nodeAccessSampleTTL(landing domain.NodeKey) time.Duration {
 	var tier domain.NodeTier
 	if q := m.quality.Load(); q != nil {
-		tier = q.Tier(chain.LandingNodeKey)
+		tier = q.Tier(landing)
 	}
-	return domain.NodeChainCandidateSampleTTL(chain, tier)
+	return domain.NodeAccessCandidateSampleTTL(tier)
 }
 
-// nodeAccessCurrentSelection is the read-only slice of the per-chain selection
-// state that the next-selection computation needs (dwell start and the
-// cooldown anchor); it never exposes mutable state.
+// nodeAccessCurrentSelection is the read-only slice of the per-landing
+// selection state that the next-selection computation needs (dwell start and
+// the cooldown anchor); it never exposes mutable state.
 type nodeAccessCurrentSelection struct {
-	pathKey    string
+	tag        string
 	since      time.Time
 	lastSwitch time.Time
 	available  bool
 }
 
-func nodeAccessCurrentLocked(st *nodeChainSelectionState) nodeAccessCurrentSelection {
+func nodeAccessCurrentLocked(st *nodeAccessSelectionState) nodeAccessCurrentSelection {
 	if st == nil {
 		return nodeAccessCurrentSelection{}
 	}
 	return nodeAccessCurrentSelection{
-		pathKey:    st.pathKey,
+		tag:        st.tag,
 		since:      st.since,
 		lastSwitch: st.lastSwitch,
 		available:  st.available,
@@ -99,12 +98,12 @@ func nodeAccessCurrentLocked(st *nodeChainSelectionState) nodeAccessCurrentSelec
 
 // nodeAccessSelectionResult is the pure next-selection result computed from the
 // current engine generation, sample times, dwell/cooldown state, tolerance and
-// the chain's tier-derived sample TTL.
+// the landing's tier-derived sample TTL.
 type nodeAccessSelectionResult struct {
-	chosen             domain.ChainCandidate
+	chosen             domain.NodeAccessPath
 	found              bool
 	landingUnavailable bool
-	eligible           []domain.ChainCandidate
+	eligible           []domain.NodeAccessPath
 	pathHealth         domain.PathHealthIndex
 	tolerance          int
 	ttl                time.Duration
@@ -114,40 +113,41 @@ type nodeAccessSelectionResult struct {
 // used both by routing (evalNodeAccess) and by the runtime view that predicts
 // the next connection. It takes the current engine outbound view, the sample
 // clock, the current selection snapshot (dwell since + cooldown lastSwitch),
-// tolerance and the chain TTL; it never mutates selection state, writes health
-// or records demand.
-func (m *Manager) computeNodeAccessSelection(p *domain.PolicySnapshot, health domain.HealthIndex, tags outboundView, chain domain.Chain, now time.Time, cur nodeAccessCurrentSelection) nodeAccessSelectionResult {
+// tolerance and the landing TTL; it never mutates selection state, writes
+// health or records demand.
+func (m *Manager) computeNodeAccessSelection(p *domain.PolicySnapshot, health domain.HealthIndex, tags outboundView, landing domain.NodeAccessLanding, now time.Time, cur nodeAccessCurrentSelection) nodeAccessSelectionResult {
 	res := nodeAccessSelectionResult{
-		tolerance: m.AutoChainTolerance(),
-		ttl:       m.nodeChainSampleTTL(chain),
+		tolerance: m.NodeAccessTolerance(),
+		ttl:       m.nodeAccessSampleTTL(landing.LandingNodeKey),
 	}
-	landingOK := nodeAccessLandingUsable(p.Nodes, chain.LandingNodeKey)
+	lookup := m.nodeRouteLookup(p)
+	landingOK := m.nodeAccessLandingUsable(p, landing.LandingNodeKey)
 	res.landingUnavailable = !landingOK
 	if !landingOK {
 		return res
 	}
-	res.eligible = nodeChainEligibleCandidates(chain, tags)
+	res.eligible = m.nodeAccessEligibleCandidates(p, landing, tags)
 	res.pathHealth = m.nodeAccessPathHealth(res.eligible)
 	if len(res.eligible) == 0 {
 		return res
 	}
-	current := domain.NodeChainSelection{}
+	current := domain.NodeAccessSelection{}
 	if cur.available {
-		current = domain.NodeChainSelection{PathKey: cur.pathKey, Since: cur.since}
+		current = domain.NodeAccessSelection{Tag: cur.tag, Since: cur.since}
 	}
-	chosen, ok := domain.SelectNodeAccessCandidate(res.eligible, res.pathHealth, p.Nodes, health, chain.LandingNodeKey, current, now, res.tolerance, res.ttl)
+	chosen, ok := domain.SelectNodeAccessCandidateLookup(res.eligible, res.pathHealth, lookup, health, landing.LandingNodeKey, current, now, res.tolerance, res.ttl)
 	if !ok {
 		return res
 	}
 	// The pure selector enforces dwell+tolerance for a still-usable current
 	// path. An additional cooldown floor throttles back-to-back proactive
 	// switches after a forced (unavailable) switch.
-	if cur.available && chosen.PathKey != cur.pathKey && !cur.lastSwitch.IsZero() &&
-		now.Sub(cur.lastSwitch) < domain.NodeChainSwitchCooldown &&
-		nodeAccessPathUsable(cur.pathKey, chain.LandingNodeKey, res.eligible, res.pathHealth, p.Nodes, health, now, res.ttl) {
-		if prev, found := findNodeChainCandidate(res.eligible, cur.pathKey); found {
+	if cur.available && chosen.Tag != cur.tag && !cur.lastSwitch.IsZero() &&
+		now.Sub(cur.lastSwitch) < domain.NodeAccessSwitchCooldown &&
+		nodeAccessPathUsable(cur.tag, landing.LandingNodeKey, res.eligible, res.pathHealth, lookup, health, now, res.ttl) {
+		if prev, found := findNodeAccessPath(res.eligible, cur.tag); found {
 			chosen = prev
-			if h, has := res.pathHealth[prev.PathKey]; has {
+			if h, has := res.pathHealth[prev.Tag]; has {
 				chosen.Health = h
 			}
 		}
@@ -158,29 +158,28 @@ func (m *Manager) computeNodeAccessSelection(p *domain.PolicySnapshot, health do
 }
 
 // evalNodeAccess computes the current transparent path selection of one
-// managed node-access chain, using the same selection state, dwell, cooldown
-// and transition machinery as explicit node chains but the node-access
-// availability rule (a down direct probe does not exclude the landing when a
-// fresh end-to-end path sample proves it reachable). The next-selection math
-// lives in computeNodeAccessSelection so the read-only runtime view shares it.
-func (m *Manager) evalNodeAccess(p *domain.PolicySnapshot, health domain.HealthIndex, tags outboundView, chain domain.Chain, now time.Time, report bool) nodeChainEvalResult {
-	var res nodeChainEvalResult
+// node-access landing, using the selection state, dwell, cooldown and
+// transition machinery and the node-access availability rule (a down direct
+// probe does not exclude the landing when a fresh end-to-end path sample
+// proves it reachable). The next-selection math lives in
+// computeNodeAccessSelection so the read-only runtime view shares it.
+func (m *Manager) evalNodeAccess(p *domain.PolicySnapshot, health domain.HealthIndex, tags outboundView, landing domain.NodeAccessLanding, now time.Time, report bool) nodeAccessEvalResult {
+	var res nodeAccessEvalResult
 	m.nodeSelMu.Lock()
 	defer m.nodeSelMu.Unlock()
 
-	st := m.nodeChainStateLocked(chain.ID, chain.LandingNodeKey)
-	sel := m.computeNodeAccessSelection(p, health, tags, chain, now, nodeAccessCurrentLocked(st))
+	st := m.nodeAccessStateLocked(landing.LandingNodeKey)
+	sel := m.computeNodeAccessSelection(p, health, tags, landing, now, nodeAccessCurrentLocked(st))
 	res.landingUnavailable = sel.landingUnavailable
 
 	selectionChanged := false
 	if sel.found {
 		chosen := sel.chosen
-		newState := nodeChainHealthState(sel.pathHealth, chosen.PathKey)
-		if st.available && st.pathKey == chosen.PathKey {
+		newState := nodeAccessHealthState(sel.pathHealth, chosen.Tag)
+		if st.available && st.tag == chosen.Tag {
 			st.state = newState
 		} else {
-			st.pathKey = chosen.PathKey
-			st.slot = chosen.Slot
+			st.tag = chosen.Tag
 			st.hops = append([]domain.NodeKey(nil), chosen.Hops...)
 			st.since = now
 			st.lastSwitch = now
@@ -191,12 +190,11 @@ func (m *Manager) evalNodeAccess(p *domain.PolicySnapshot, health domain.HealthI
 		res.chosen = chosen
 		res.found = true
 	} else {
-		if st.available || st.pathKey != "" {
-			st.pathKey = ""
-			st.slot = 0
+		if st.available || st.tag != "" {
+			st.tag = ""
 			st.hops = nil
 			st.available = false
-			st.state = nodeChainStateUnavailable
+			st.state = nodeAccessStateUnavailable
 			selectionChanged = true
 		}
 	}
@@ -208,53 +206,49 @@ func (m *Manager) evalNodeAccess(p *domain.PolicySnapshot, health domain.HealthI
 	}
 
 	if report {
-		res.transition, res.changed = m.nodeAccessTransitionLocked(st, chain, sel.eligible, sel.pathHealth, p.Nodes, health, sel.tolerance, now, sel.ttl)
+		res.transition, res.changed = m.nodeAccessTransitionLocked(st, landing, sel.eligible, sel.pathHealth, m.nodeRouteLookup(p), health, sel.tolerance, now, sel.ttl)
 	}
 	return res
 }
 
-// nodeAccessTransitionLocked is the node-access counterpart of
-// nodeChainTransitionLocked: it builds the same chain.node_switched transition
-// but judges the old path's usability with the node-access rule.
-func (m *Manager) nodeAccessTransitionLocked(st *nodeChainSelectionState, chain domain.Chain, eligible []domain.ChainCandidate, pathHealth domain.PathHealthIndex, routes []domain.NodeRoute, health domain.HealthIndex, tolerance int, now time.Time, staleAfter time.Duration) (app.NodeChainSelectionTransition, bool) {
-	if st.reported.pathKey == st.pathKey {
+// nodeAccessTransitionLocked builds the node.access_path_switched transition
+// for a landing, judging the old path's usability with the node-access rule.
+func (m *Manager) nodeAccessTransitionLocked(st *nodeAccessSelectionState, landing domain.NodeAccessLanding, eligible []domain.NodeAccessPath, pathHealth domain.PathHealthIndex, lookup domain.NodeRouteLookup, health domain.HealthIndex, tolerance int, now time.Time, staleAfter time.Duration) (app.NodeAccessSelectionTransition, bool) {
+	if st.reported.tag == st.tag {
 		st.reported.state = st.state
-		return app.NodeChainSelectionTransition{}, false
+		return app.NodeAccessSelectionTransition{}, false
 	}
 	old := st.reported
 	newState := st.state
 	if newState == "" {
-		newState = nodeChainStateUnavailable
+		newState = nodeAccessStateUnavailable
 	}
 	var reason string
 	switch {
-	case st.pathKey == "":
+	case st.tag == "":
 		reason = NodeChainReasonCurrentUnavailable
-	case old.pathKey == "" && !old.hadSelection:
+	case old.tag == "" && !old.hadSelection:
 		reason = NodeChainReasonInitial
-	case old.pathKey == "":
+	case old.tag == "":
 		reason = NodeChainReasonRecovered
-	case nodeAccessPathUsable(old.pathKey, chain.LandingNodeKey, eligible, pathHealth, routes, health, now, staleAfter):
+	case nodeAccessPathUsable(old.tag, landing.LandingNodeKey, eligible, pathHealth, lookup, health, now, staleAfter):
 		reason = NodeChainReasonFaster
 	default:
 		reason = NodeChainReasonCurrentUnavailable
 	}
-	tr := app.NodeChainSelectionTransition{
-		ChainID:        chain.ID,
-		LandingNodeKey: chain.LandingNodeKey,
-		OldPathKey:     old.pathKey,
-		NewPathKey:     st.pathKey,
+	tr := app.NodeAccessSelectionTransition{
+		LandingNodeKey: landing.LandingNodeKey,
+		OldTag:         old.tag,
+		NewTag:         st.tag,
 		OldHops:        append([]domain.NodeKey(nil), old.hops...),
 		NewHops:        append([]domain.NodeKey(nil), st.hops...),
-		OldSlot:        old.slot,
-		NewSlot:        st.slot,
 		OldState:       old.state,
 		NewState:       newState,
 		Reason:         reason,
 		ToleranceMS:    tolerance,
 	}
 	if tr.OldState == "" {
-		tr.OldState = nodeChainStateUnavailable
+		tr.OldState = nodeAccessStateUnavailable
 	}
 	if tr.NewHops == nil {
 		tr.NewHops = []domain.NodeKey{}
@@ -262,12 +256,11 @@ func (m *Manager) nodeAccessTransitionLocked(st *nodeChainSelectionState, chain 
 	if tr.OldHops == nil {
 		tr.OldHops = []domain.NodeKey{}
 	}
-	st.reported = nodeChainReportedSelection{
-		pathKey:      st.pathKey,
-		slot:         st.slot,
+	st.reported = nodeAccessReportedSelection{
+		tag:          st.tag,
 		hops:         append([]domain.NodeKey(nil), st.hops...),
 		state:        newState,
-		hadSelection: old.hadSelection || st.pathKey != "",
+		hadSelection: old.hadSelection || st.tag != "",
 	}
 	return tr, true
 }
@@ -283,34 +276,38 @@ func (m *Manager) nodeAccessReachable(p *domain.PolicySnapshot, health domain.He
 		return reachable
 	}
 	pathHealth := m.pathHealthLoaded()
-	for _, chain := range p.Chains {
-		if chain.Mode != domain.ChainModeNode || !chain.Enabled || !chain.Managed {
+	lookup := m.nodeRouteLookup(p)
+	for _, l := range p.NodeAccessLandings {
+		if l.LandingNodeKey == "" {
 			continue
 		}
-		landing := chain.LandingNodeKey
-		if !nodeAccessLandingUsable(p.Nodes, landing) {
+		landing := l.LandingNodeKey
+		if !m.nodeAccessLandingUsable(p, landing) {
 			continue
 		}
-		if nodeRouteUsable(p.Nodes, health, landing) {
+		if m.nodeRouteUsable(p, health, landing) {
 			continue
 		}
-		ttl := m.nodeChainSampleTTL(chain)
+		ttl := m.nodeAccessSampleTTL(landing)
 		now := m.opts.Now()
-		for _, cand := range chain.Candidates {
-			if !cand.Active || cand.Slot < 0 || len(cand.Hops) == 0 {
+		for _, cand := range l.Paths {
+			if !cand.Active || len(cand.Hops) == 0 {
 				continue
 			}
-			if domain.ValidateNodeChainCandidate(chain.ID, landing, cand.Hops) != nil {
+			if domain.ValidateNodeAccessHops(cand.Hops, landing) != nil {
 				continue
 			}
-			if !tags.candidateReady(chain.ID, cand) {
+			if cand.Tag == "" || cand.Tag != domain.PathTerminalTag(cand.Hops) {
 				continue
 			}
-			h, ok := pathHealth[cand.PathKey]
+			if !tags.candidateReadyWithTags(cand, m.candidateHopTags(p, cand)) {
+				continue
+			}
+			h, ok := pathHealth[cand.Tag]
 			if !ok {
 				continue
 			}
-			if domain.NodeAccessCandidateUsable(cand.Hops, landing, h, true, p.Nodes, health, now, ttl) {
+			if domain.NodeAccessCandidateUsableLookup(cand.Hops, landing, h, true, lookup, health, now, ttl) {
 				reachable[landing] = true
 				break
 			}
@@ -320,38 +317,36 @@ func (m *Manager) nodeAccessReachable(p *domain.PolicySnapshot, health domain.He
 }
 
 // resolveNodeAccess resolves the effective path for an ordinary landing node:
-// the managed node-access chain's currently selected candidate when one is
-// available and its outbounds exist in the active engine generation, else a
-// direct fallback when the landing node itself is routable. It never switches
-// the landing and never falls back to another node or an explicit chain.
+// the landing's currently selected node-access path when one is available and
+// its outbounds exist in the active engine generation, else a direct fallback
+// when the landing node itself is routable. It never switches the landing and
+// never falls back to another node.
 func (m *Manager) resolveNodeAccess(p *domain.PolicySnapshot, health domain.HealthIndex, tags outboundView, key domain.NodeKey) (RouteDecision, error) {
-	if chain, ok := managedChainForLanding(p.Chains, key); ok && chain.Enabled {
-		res := m.evalNodeAccess(p, health, tags, chain, m.opts.Now(), false)
+	if landing, ok := m.managedChainForLanding(p, key); ok {
+		res := m.evalNodeAccess(p, health, tags, landing, m.opts.Now(), false)
 		if res.found {
 			chosen := res.chosen
 			return RouteDecision{
-				Tag:           domain.ChainCandidateTerminalTag(chain.ID, chosen.Slot, len(chosen.Hops)),
-				Node:          key,
-				ChainID:       chain.ID,
-				CandidateSlot: chosen.Slot,
-				PathKey:       chosen.PathKey,
-				Managed:       true,
-				Hops:          append([]domain.NodeKey(nil), chosen.Hops...),
+				Tag:     chosen.Tag,
+				Node:    key,
+				Managed: true,
+				Hops:    append([]domain.NodeKey(nil), chosen.Hops...),
 			}, nil
 		}
 	}
-	if nodeRouteUsable(p.Nodes, health, key) && tags.hasTag(NodeTag(key)) {
+	if m.nodeRouteUsable(p, health, key) && tags.hasTag(NodeTag(key)) {
 		return RouteDecision{Tag: NodeTag(key), Node: key, Hops: []domain.NodeKey{key}}, nil
 	}
-	if !nodeAccessLandingUsable(p.Nodes, key) {
+	if !m.nodeAccessLandingUsable(p, key) {
 		return RouteDecision{}, codedError(app.CodeTargetUnavailable, fmt.Sprintf("landing node %q unavailable", key), ErrTargetUnavailable)
 	}
 	return RouteDecision{}, codedError(app.CodeTargetUnavailable, fmt.Sprintf("landing node %q has no usable path", key), ErrTargetUnavailable)
 }
 
 // recordLandingDemand remembers that an ordinary entry routed to a landing
-// node. The demand set drives app-side managed chain creation. It is bounded:
-// the oldest entries are evicted when the map exceeds landingDemandLimit.
+// node. The demand set drives app-side node-access landing creation. It is
+// bounded: the oldest entries are evicted when the map exceeds
+// landingDemandLimit.
 func (m *Manager) recordLandingDemand(key domain.NodeKey) {
 	if key == "" {
 		return
@@ -386,7 +381,7 @@ func (m *Manager) recordLandingDemand(key domain.NodeKey) {
 
 // LandingDemand returns the landing nodes used by ordinary entries within the
 // demand TTL, most recently used first. It is the app-facing demand source
-// used to create and prune managed node-access chains.
+// used to create and prune node-access landings.
 func (m *Manager) LandingDemand() []app.LandingDemand {
 	now := m.opts.Now()
 	m.demandMu.Lock()
@@ -408,15 +403,15 @@ func (m *Manager) LandingDemand() []app.LandingDemand {
 	return out
 }
 
-// NodeAccessRuntimeView reports the next connection decision of one managed
-// node-access chain together with which candidate paths have all their
-// outbounds in the active engine generation and whether an engine rebuild or
-// reconcile is in flight. CurrentPathKey is computed by the same read-only
-// selection function routing uses (computeNodeAccessSelection), using the
-// current engine generation, sample clock, dwell/cooldown state, tolerance and
-// the chain's tier-derived sample TTL. Reading the view never mutates selection
-// state, emits events, or records landing demand.
-func (m *Manager) NodeAccessRuntimeView(chainID int64) app.NodeAccessRuntimeView {
+// NodeAccessRuntimeView reports the next connection decision of one landing
+// together with which candidate paths have all their outbounds in the active
+// engine generation and whether an engine rebuild or reconcile is in flight.
+// CurrentTag is computed by the same read-only selection function routing uses
+// (computeNodeAccessSelection), using the current engine generation, sample
+// clock, dwell/cooldown state, tolerance and the landing's tier-derived sample
+// TTL. Reading the view never mutates selection state, emits events, or
+// records landing demand.
+func (m *Manager) NodeAccessRuntimeView(landing domain.NodeKey) app.NodeAccessRuntimeView {
 	view := app.NodeAccessRuntimeView{CandidateReady: map[string]bool{}}
 	view.Pending = m.reconcilePending.Load() || m.building.Load()
 	p := m.policy.Load()
@@ -428,35 +423,35 @@ func (m *Manager) NodeAccessRuntimeView(chainID int64) app.NodeAccessRuntimeView
 		view.Pending = true
 		return view
 	}
-	chain, ok := p.ChainByID(chainID)
+	l, ok := p.NodeAccessLandingByKey(landing)
 	if !ok {
 		return view
 	}
 	tags := newOutboundView(h)
-	for _, cand := range chain.Candidates {
-		if !cand.Active || len(cand.Hops) == 0 || cand.Slot < 0 {
+	for _, cand := range l.Paths {
+		if !cand.Active || len(cand.Hops) == 0 {
 			continue
 		}
-		view.CandidateReady[cand.PathKey] = tags.candidateReady(chain.ID, cand)
+		view.CandidateReady[cand.Tag] = tags.candidateReadyWithTags(cand, m.candidateHopTags(p, cand))
 	}
 	var health domain.HealthIndex
 	if hp := m.health.Load(); hp != nil {
 		health = *hp
 	}
 	m.nodeSelMu.Lock()
-	cur := nodeAccessCurrentLocked(m.nodeSel[nodeChainSelectionKey(chainID)])
-	sel := m.computeNodeAccessSelection(p, health, tags, chain, m.opts.Now(), cur)
+	cur := nodeAccessCurrentLocked(m.nodeSel[landing])
+	sel := m.computeNodeAccessSelection(p, health, tags, l, m.opts.Now(), cur)
 	m.nodeSelMu.Unlock()
 	view.Evaluated = true
 	if sel.found {
-		view.CurrentPathKey = sel.chosen.PathKey
+		view.CurrentTag = sel.chosen.Tag
 	}
 	return view
 }
 
 // DialNodeAccess dials a node through the path a new ordinary connection would
-// use right now: the managed node-access chain's selected candidate when one
-// is available, else the node's direct outbound. It is used by the on-demand
+// use right now: the landing's selected node-access path when one is
+// available, else the node's direct outbound. It is used by the on-demand
 // reachability check so that a user-triggered measurement describes actual
 // access instead of a direct reading that may no longer be the effective path.
 // It never records landing demand and never writes health.
@@ -479,7 +474,7 @@ func (m *Manager) DialNodeAccess(ctx context.Context, key domain.NodeKey, networ
 		h.Release()
 		return nil, codedError(app.CodeTargetUnavailable, "policy not loaded", ErrTargetUnavailable)
 	}
-	if !nodeAccessLandingUsable(p.Nodes, key) {
+	if !m.nodeAccessLandingUsable(p, key) {
 		h.Release()
 		return nil, codedError(app.CodeTargetUnavailable, fmt.Sprintf("landing node %q unavailable", key), ErrTargetUnavailable)
 	}
@@ -489,11 +484,11 @@ func (m *Manager) DialNodeAccess(ctx context.Context, key domain.NodeKey, networ
 	}
 	tags := newOutboundView(h)
 	tag := NodeTag(key)
-	if chain, ok := managedChainForLanding(p.Chains, key); ok && chain.Enabled {
-		res := m.evalNodeAccess(p, health, tags, chain, m.opts.Now(), false)
+	if landing, ok := m.managedChainForLanding(p, key); ok {
+		res := m.evalNodeAccess(p, health, tags, landing, m.opts.Now(), false)
 		if res.found {
 			cand := res.chosen
-			if t := domain.ChainCandidateTerminalTag(chain.ID, cand.Slot, len(cand.Hops)); t != "" && tags.candidateReady(chain.ID, cand) {
+			if t := m.candidateTerminalTag(p, cand); t != "" && tags.candidateReadyWithTags(cand, m.candidateHopTags(p, cand)) {
 				tag = t
 			}
 		}
@@ -586,14 +581,14 @@ func (m *Manager) recordExplorationDemand(entryID int64, p *domain.PolicySnapsho
 }
 
 // recordOrdinaryLandingDemand records the landing node of a routing decision
-// so the app can start optimizing it. Explicit-chain resolutions never create
-// demand: their paths stay explicitly referenced.
+// so the app can start optimizing it. Decisions referencing a landing that is
+// absent from the policy snapshot never create demand.
 func (m *Manager) recordOrdinaryLandingDemand(p *domain.PolicySnapshot, d RouteDecision) {
 	if d.Node == "" {
 		return
 	}
-	if d.ChainID != 0 && p != nil {
-		if c, ok := p.ChainByID(d.ChainID); !ok || !c.Managed {
+	if d.Managed && p != nil {
+		if _, ok := m.managedChainForLanding(p, d.Node); !ok {
 			return
 		}
 	}
@@ -612,18 +607,18 @@ func (m *Manager) pathHealthLoaded() domain.PathHealthIndex {
 }
 
 // nodeAccessPathHealth returns the path health of the eligible node-access
-// candidates only (falling back to health carried on the candidate row),
-// avoiding a per-connection copy of the whole path-health table.
-func (m *Manager) nodeAccessPathHealth(eligible []domain.ChainCandidate) domain.PathHealthIndex {
+// paths only (falling back to health carried on the path row), avoiding a
+// per-connection copy of the whole path-health table.
+func (m *Manager) nodeAccessPathHealth(eligible []domain.NodeAccessPath) domain.PathHealthIndex {
 	out := make(domain.PathHealthIndex, len(eligible))
 	base := m.pathHealthLoaded()
 	for _, cand := range eligible {
-		if h, ok := base[cand.PathKey]; ok {
-			out[cand.PathKey] = h
+		if h, ok := base[cand.Tag]; ok {
+			out[cand.Tag] = h
 			continue
 		}
 		if cand.Health.State != "" || cand.Health.SampleCount > 0 || cand.Health.EWMAms > 0 || cand.Health.LatencyMS != nil {
-			out[cand.PathKey] = cand.Health
+			out[cand.Tag] = cand.Health
 		}
 	}
 	return out

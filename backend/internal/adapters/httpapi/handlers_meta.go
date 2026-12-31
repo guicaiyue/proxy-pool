@@ -174,11 +174,11 @@ func (s *Server) GetOpenapiDocument(w http.ResponseWriter, r *http.Request) {
 
 func countsToGen(c app.CatalogCounts) gen.CatalogCounts {
 	return gen.CatalogCounts{
-		Nodes:   c.Nodes,
-		Entries: c.Entries,
-		Chains:  c.Chains,
-		Sources: c.Sources,
-		Zones:   c.Zones,
+		Nodes:              c.Nodes,
+		Entries:            c.Entries,
+		NodeAccessLandings: c.NodeAccessLandings,
+		Sources:            c.Sources,
+		Zones:              c.Zones,
 	}
 }
 
@@ -204,23 +204,23 @@ func (s *Server) GetSnapshot(w http.ResponseWriter, r *http.Request) {
 	for _, e := range view.Entries {
 		entries = append(entries, entryToGen(e))
 	}
-	chains := make([]gen.Chain, 0, len(view.Chains))
-	for _, c := range view.Chains {
-		chains = append(chains, chainToGen(c))
+	landings := make([]gen.NodeAccessLanding, 0, len(view.NodeAccessLandings))
+	for _, l := range view.NodeAccessLandings {
+		landings = append(landings, nodeAccessLandingToGen(l))
 	}
 	zones := make([]gen.Zone, 0, len(view.Zones))
 	for _, z := range view.Zones {
 		zones = append(zones, zoneToGen(z))
 	}
 	writeJSON(w, http.StatusOK, gen.CatalogSnapshot{
-		Revision:    view.Revision,
-		GeneratedAt: view.GeneratedAt,
-		Engine:      engineStatusToGen(view.Engine),
-		Nodes:       nodes,
-		Entries:     entries,
-		Chains:      chains,
-		Zones:       zones,
-		Counts:      countsToGen(view.Counts),
+		Revision:           view.Revision,
+		GeneratedAt:        view.GeneratedAt,
+		Engine:             engineStatusToGen(view.Engine),
+		Nodes:              nodes,
+		Entries:            entries,
+		NodeAccessLandings: landings,
+		Zones:              zones,
+		Counts:             countsToGen(view.Counts),
 	})
 }
 

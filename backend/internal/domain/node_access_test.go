@@ -13,15 +13,15 @@ func nodeAccessTestRoutes() []NodeRoute {
 	}
 }
 
-func nodeAccessTestCandidates() (via, direct ChainCandidate) {
-	via = ChainCandidate{ChainID: 41, Slot: 0, Hops: []NodeKey{"nk_a", "nk_l"}, PathKey: NodeChainPathKey(41, "nk_l", []NodeKey{"nk_a", "nk_l"}), Active: true}
-	direct = ChainCandidate{ChainID: 41, Slot: 1, Hops: []NodeKey{"nk_l"}, PathKey: NodeChainPathKey(41, "nk_l", []NodeKey{"nk_l"}), Active: true}
+func nodeAccessTestCandidates() (via, direct NodeAccessPath) {
+	via = testPath("nk_l", "nk_a", "nk_l")
+	direct = testPath("nk_l", "nk_l")
 	return via, direct
 }
 
-func healthySample(ewma float64, checked time.Time) ChainCandidateHealth {
+func healthySample(ewma float64, checked time.Time) NodeAccessPathHealth {
 	lat := int64(ewma)
-	return ChainCandidateHealth{
+	return NodeAccessPathHealth{
 		State:        HealthHealthy,
 		LatencyMS:    &lat,
 		EWMAms:       ewma,
@@ -42,25 +42,25 @@ func TestNodeAccessCandidateUsable(t *testing.T) {
 	fresh := healthySample(40, now)
 	stale := fresh
 	stale.Stale = true
-	downPath := ChainCandidateHealth{State: HealthDown, FailureCount: 3, ConsecutiveFailures: 3, SampleCount: 3}
-	failedOnce := ChainCandidateHealth{State: HealthDegraded, FailureCount: 1, ConsecutiveFailures: 1, SampleCount: 1, CheckedAt: &now}
-	degradedWithSuccess := ChainCandidateHealth{State: HealthDegraded, FailureCount: 1, ConsecutiveFailures: 1, SuccessCount: 1, SampleCount: 2, EWMAms: 60, P95ms: 60, CheckedAt: &now}
+	downPath := NodeAccessPathHealth{State: HealthDown, FailureCount: 3, ConsecutiveFailures: 3, SampleCount: 3}
+	failedOnce := NodeAccessPathHealth{State: HealthDegraded, FailureCount: 1, ConsecutiveFailures: 1, SampleCount: 1, CheckedAt: &now}
+	degradedWithSuccess := NodeAccessPathHealth{State: HealthDegraded, FailureCount: 1, ConsecutiveFailures: 1, SuccessCount: 1, SampleCount: 2, EWMAms: 60, P95ms: 60, CheckedAt: &now}
 
 	disabledRoutes := nodeAccessTestRoutes()
 	disabledRoutes[2].Disabled = true
 
 	cases := []struct {
 		name   string
-		cand   ChainCandidate
-		h      ChainCandidateHealth
+		cand   NodeAccessPath
+		h      NodeAccessPathHealth
 		has    bool
 		routes []NodeRoute
 		health HealthIndex
 		want   bool
 	}{
-		{"transit direct-healthy unmeasured", via, ChainCandidateHealth{}, false, routes, healthy, true},
-		{"direct direct-healthy unmeasured", direct, ChainCandidateHealth{}, false, routes, healthy, true},
-		{"transit direct-down unmeasured", via, ChainCandidateHealth{}, false, routes, down, false},
+		{"transit direct-healthy unmeasured", via, NodeAccessPathHealth{}, false, routes, healthy, true},
+		{"direct direct-healthy unmeasured", direct, NodeAccessPathHealth{}, false, routes, healthy, true},
+		{"transit direct-down unmeasured", via, NodeAccessPathHealth{}, false, routes, down, false},
 		{"transit direct-down fresh sample", via, fresh, true, routes, down, true},
 		{"transit direct-down stale sample", via, stale, true, routes, down, false},
 		{"transit direct-down down path", via, downPath, true, routes, down, false},
@@ -85,16 +85,16 @@ func TestSelectNodeAccessCandidateRecoversLandingWithSample(t *testing.T) {
 	routes := nodeAccessTestRoutes()
 	down := HealthIndex{"nk_l": {State: HealthDown}}
 	health := PathHealthIndex{
-		via.PathKey:    healthySample(40, now),
-		direct.PathKey: {State: HealthDown, ConsecutiveFailures: 3, FailureCount: 3},
+		via.Tag:    healthySample(40, now),
+		direct.Tag: {State: HealthDown, ConsecutiveFailures: 3, FailureCount: 3},
 	}
-	chosen, ok := SelectNodeAccessCandidate([]ChainCandidate{via, direct}, health, routes, down, "nk_l", NodeChainSelection{}, now, 50, 0)
-	if !ok || chosen.PathKey != via.PathKey {
-		t.Fatalf("chosen=%s ok=%v, want transit recovery", chosen.PathKey, ok)
+	chosen, ok := SelectNodeAccessCandidate([]NodeAccessPath{via, direct}, health, routes, down, "nk_l", NodeAccessSelection{}, now, 50, 0)
+	if !ok || chosen.Tag != via.Tag {
+		t.Fatalf("chosen=%s ok=%v, want transit recovery %s", chosen.Tag, ok, via.Tag)
 	}
 
 	// No fresh sample at all: nothing selectable.
-	if _, ok := SelectNodeAccessCandidate([]ChainCandidate{via, direct}, PathHealthIndex{}, routes, down, "nk_l", NodeChainSelection{}, now, 50, 0); ok {
+	if _, ok := SelectNodeAccessCandidate([]NodeAccessPath{via, direct}, PathHealthIndex{}, routes, down, "nk_l", NodeAccessSelection{}, now, 50, 0); ok {
 		t.Fatalf("landing down with no sample must not be selectable")
 	}
 }
@@ -106,31 +106,31 @@ func TestSelectNodeAccessCandidateDwellAndTolerance(t *testing.T) {
 	healthy := HealthIndex{"nk_l": {State: HealthHealthy}}
 
 	// Direct measured faster wins initially.
-	health := PathHealthIndex{via.PathKey: healthySample(180, now), direct.PathKey: healthySample(100, now)}
-	chosen, ok := SelectNodeAccessCandidate([]ChainCandidate{via, direct}, health, routes, healthy, "nk_l", NodeChainSelection{}, now, 50, 0)
-	if !ok || chosen.PathKey != direct.PathKey {
-		t.Fatalf("initial chosen=%s ok=%v, want direct", chosen.PathKey, ok)
+	health := PathHealthIndex{via.Tag: healthySample(180, now), direct.Tag: healthySample(100, now)}
+	chosen, ok := SelectNodeAccessCandidate([]NodeAccessPath{via, direct}, health, routes, healthy, "nk_l", NodeAccessSelection{}, now, 50, 0)
+	if !ok || chosen.Tag != direct.Tag {
+		t.Fatalf("initial chosen=%s ok=%v, want direct %s", chosen.Tag, ok, direct.Tag)
 	}
 
 	// During dwell the faster transit challenger does not replace direct.
-	health = PathHealthIndex{via.PathKey: healthySample(40, now), direct.PathKey: healthySample(100, now)}
-	chosen, _ = SelectNodeAccessCandidate([]ChainCandidate{via, direct}, health, routes, healthy, "nk_l", NodeChainSelection{PathKey: direct.PathKey, Since: now}, now.Add(10*time.Second), 50, 0)
-	if chosen.PathKey != direct.PathKey {
-		t.Fatalf("switched during dwell to %s", chosen.PathKey)
+	health = PathHealthIndex{via.Tag: healthySample(40, now), direct.Tag: healthySample(100, now)}
+	chosen, _ = SelectNodeAccessCandidate([]NodeAccessPath{via, direct}, health, routes, healthy, "nk_l", NodeAccessSelection{Tag: direct.Tag, Since: now}, now.Add(10*time.Second), 50, 0)
+	if chosen.Tag != direct.Tag {
+		t.Fatalf("switched during dwell to %s", chosen.Tag)
 	}
 
 	// After dwell, a challenger within tolerance keeps the current path.
-	health = PathHealthIndex{via.PathKey: healthySample(80, now), direct.PathKey: healthySample(100, now)}
-	chosen, _ = SelectNodeAccessCandidate([]ChainCandidate{via, direct}, health, routes, healthy, "nk_l", NodeChainSelection{PathKey: direct.PathKey, Since: now}, now.Add(200*time.Second), 50, 0)
-	if chosen.PathKey != direct.PathKey {
-		t.Fatalf("switched within tolerance to %s", chosen.PathKey)
+	health = PathHealthIndex{via.Tag: healthySample(80, now), direct.Tag: healthySample(100, now)}
+	chosen, _ = SelectNodeAccessCandidate([]NodeAccessPath{via, direct}, health, routes, healthy, "nk_l", NodeAccessSelection{Tag: direct.Tag, Since: now}, now.Add(200*time.Second), 50, 0)
+	if chosen.Tag != direct.Tag {
+		t.Fatalf("switched within tolerance to %s", chosen.Tag)
 	}
 
 	// Beyond dwell and tolerance the challenger wins.
-	health = PathHealthIndex{via.PathKey: healthySample(40, now), direct.PathKey: healthySample(100, now)}
-	chosen, _ = SelectNodeAccessCandidate([]ChainCandidate{via, direct}, health, routes, healthy, "nk_l", NodeChainSelection{PathKey: direct.PathKey, Since: now}, now.Add(200*time.Second), 50, 0)
-	if chosen.PathKey != via.PathKey {
-		t.Fatalf("chosen=%s after dwell+tolerance, want transit", chosen.PathKey)
+	health = PathHealthIndex{via.Tag: healthySample(40, now), direct.Tag: healthySample(100, now)}
+	chosen, _ = SelectNodeAccessCandidate([]NodeAccessPath{via, direct}, health, routes, healthy, "nk_l", NodeAccessSelection{Tag: direct.Tag, Since: now}, now.Add(200*time.Second), 50, 0)
+	if chosen.Tag != via.Tag {
+		t.Fatalf("chosen=%s after dwell+tolerance, want transit %s", chosen.Tag, via.Tag)
 	}
 }
 
@@ -186,7 +186,7 @@ func TestCandidateSampleFreshnessSharedRule(t *testing.T) {
 
 	cases := []struct {
 		name string
-		h    ChainCandidateHealth
+		h    NodeAccessPathHealth
 		want bool
 	}{
 		{"fresh success", fresh, true},
@@ -226,17 +226,17 @@ func TestSelectNodeAccessCandidateIgnoresAgedDirectMeasurement(t *testing.T) {
 	old := now.Add(-24 * time.Hour)
 	agedDirect := healthySample(10, old)
 	health := PathHealthIndex{
-		via.PathKey:    healthySample(120, now),
-		direct.PathKey: agedDirect,
+		via.Tag:    healthySample(120, now),
+		direct.Tag: agedDirect,
 	}
-	chosen, ok := SelectNodeAccessCandidate([]ChainCandidate{via, direct}, health, routes, healthy, "nk_l", NodeChainSelection{}, now, 50, maxAge)
-	if !ok || chosen.PathKey != via.PathKey {
-		t.Fatalf("aged direct chosen: %s ok=%v, want fresh transit", chosen.PathKey, ok)
+	chosen, ok := SelectNodeAccessCandidate([]NodeAccessPath{via, direct}, health, routes, healthy, "nk_l", NodeAccessSelection{}, now, 50, maxAge)
+	if !ok || chosen.Tag != via.Tag {
+		t.Fatalf("aged direct chosen: %s ok=%v, want fresh transit %s", chosen.Tag, ok, via.Tag)
 	}
-	health[direct.PathKey] = healthySample(10, now)
-	chosen, ok = SelectNodeAccessCandidate([]ChainCandidate{via, direct}, health, routes, healthy, "nk_l", NodeChainSelection{}, now, 50, maxAge)
-	if !ok || chosen.PathKey != direct.PathKey {
-		t.Fatalf("fresh fast direct not chosen: %s ok=%v", chosen.PathKey, ok)
+	health[direct.Tag] = healthySample(10, now)
+	chosen, ok = SelectNodeAccessCandidate([]NodeAccessPath{via, direct}, health, routes, healthy, "nk_l", NodeAccessSelection{}, now, 50, maxAge)
+	if !ok || chosen.Tag != direct.Tag {
+		t.Fatalf("fresh fast direct not chosen: %s ok=%v", chosen.Tag, ok)
 	}
 }
 

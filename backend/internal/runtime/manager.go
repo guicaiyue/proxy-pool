@@ -27,6 +27,7 @@ type Manager struct {
 	opts    Options
 
 	policy     atomic.Pointer[domain.PolicySnapshot]
+	policyIdx  atomic.Pointer[policyIndex]
 	health     atomic.Pointer[domain.HealthIndex]
 	quality    atomic.Pointer[domain.QualityIndex]
 	pathHealth atomic.Pointer[domain.PathHealthIndex]
@@ -44,15 +45,15 @@ type Manager struct {
 	notifierMu sync.Mutex
 	notifier   func(entryID int64, username string) bool
 
-	autoTolerance atomic.Int64
-	sampleTTL     atomic.Int64
-	healthTTL     atomic.Int64
-	nodeSelMu     sync.Mutex
-	nodeSel       map[string]*nodeChainSelectionState
-	demandMu      sync.Mutex
-	demand        map[domain.NodeKey]time.Time
-	exploreMu     sync.Mutex
-	exploreNext   map[int64]uint64
+	nodeAccessTolerance atomic.Int64
+	sampleTTL           atomic.Int64
+	healthTTL           atomic.Int64
+	nodeSelMu           sync.Mutex
+	nodeSel             map[domain.NodeKey]*nodeAccessSelectionState
+	demandMu            sync.Mutex
+	demand              map[domain.NodeKey]time.Time
+	exploreMu           sync.Mutex
+	exploreNext         map[int64]uint64
 
 	closed     atomic.Bool
 	ctx        context.Context
@@ -102,13 +103,13 @@ func NewManager(builder EngineBuilder, opts Options) *Manager {
 		ctx:         ctx,
 		cancel:      cancel,
 		rotate:      make(map[int64]*atomic.Uint64),
-		nodeSel:     make(map[string]*nodeChainSelectionState),
+		nodeSel:     make(map[domain.NodeKey]*nodeAccessSelectionState),
 		exploreNext: make(map[int64]uint64),
 		draining:    make(map[*EngineHandle]struct{}),
 		wake:        make(chan struct{}, 1),
 		workerDone:  make(chan struct{}),
 	}
-	m.autoTolerance.Store(50)
+	m.nodeAccessTolerance.Store(50)
 	m.sampleTTL.Store(int64(opts.CandidateSampleTTL))
 	m.healthTTL.Store(int64(opts.HealthSampleTTL))
 	since := opts.Now()
@@ -133,8 +134,9 @@ func cloneHealthIndex(index domain.HealthIndex) domain.HealthIndex {
 // rebuild.
 func (m *Manager) SetPolicy(snapshot domain.PolicySnapshot) {
 	cp := clonePolicySnapshot(snapshot)
+	m.policyIdx.Store(newPolicyIndex(&cp))
 	m.policy.Store(&cp)
-	m.pruneNodeChainSelections(cp.Chains)
+	m.pruneNodeAccessSelections(cp.NodeAccessLandings)
 	m.obsGen.Add(1)
 }
 
@@ -355,8 +357,9 @@ func (m *Manager) RoutingView() app.RoutingView {
 	}
 }
 
-// SetPathHealth atomically publishes auto-chain candidate measurements. It
-// replaces the whole index and never triggers a box rebuild.
+// SetPathHealth atomically publishes node-access path measurements keyed by
+// path content tag. It replaces the whole index and never triggers a box
+// rebuild.
 func (m *Manager) SetPathHealth(index domain.PathHealthIndex) {
 	cp := clonePathHealthIndex(index)
 	m.pathMu.Lock()
@@ -365,8 +368,8 @@ func (m *Manager) SetPathHealth(index domain.PathHealthIndex) {
 	m.pathMu.Unlock()
 }
 
-// UpdatePathHealth merges the supplied candidate measurements into the current
-// index, preserving entries for other chains. It is atomic with respect to
+// UpdatePathHealth merges the supplied path measurements into the current
+// index, preserving entries for other landings. It is atomic with respect to
 // concurrent updates and never triggers a box rebuild.
 func (m *Manager) UpdatePathHealth(index domain.PathHealthIndex) {
 	if len(index) == 0 {
@@ -379,7 +382,7 @@ func (m *Manager) UpdatePathHealth(index domain.PathHealthIndex) {
 		merged = clonePathHealthIndex(*cur)
 	}
 	for k, v := range index {
-		merged[k] = cloneChainCandidateHealth(v)
+		merged[k] = cloneNodeAccessPathHealth(v)
 	}
 	m.pathHealth.Store(&merged)
 	m.obsGen.Add(1)
@@ -395,35 +398,53 @@ func (m *Manager) PathHealth() domain.PathHealthIndex {
 }
 
 // SetCandidateSampleTTL publishes how long a successful candidate sample stays
-// fresh. The app derives it from settings as 3 x node-chain probe interval.
+// fresh. The app derives it from settings as 3 x node-access probe interval.
 func (m *Manager) SetCandidateSampleTTL(d time.Duration) {
 	if d > 0 {
 		m.sampleTTL.Store(int64(d))
 	}
 }
 
-// SetAutoChainTolerance publishes the hysteresis used by auto-chain selection.
-func (m *Manager) SetAutoChainTolerance(toleranceMS int) {
+// SetNodeAccessTolerance publishes the hysteresis used by node-access selection.
+func (m *Manager) SetNodeAccessTolerance(toleranceMS int) {
 	if toleranceMS < 0 {
 		toleranceMS = 0
 	}
-	m.autoTolerance.Store(int64(toleranceMS))
+	m.nodeAccessTolerance.Store(int64(toleranceMS))
 }
 
-// AutoChainTolerance returns the current hysteresis in milliseconds.
-func (m *Manager) AutoChainTolerance() int {
-	return int(m.autoTolerance.Load())
+// NodeAccessTolerance returns the current hysteresis in milliseconds.
+func (m *Manager) NodeAccessTolerance() int {
+	return int(m.nodeAccessTolerance.Load())
 }
 
 func clonePathHealthIndex(in domain.PathHealthIndex) domain.PathHealthIndex {
 	out := make(domain.PathHealthIndex, len(in))
 	for k, v := range in {
-		out[k] = cloneChainCandidateHealth(v)
+		out[k] = cloneNodeAccessPathHealth(v)
 	}
 	return out
 }
 
-func cloneChainCandidateHealth(in domain.ChainCandidateHealth) domain.ChainCandidateHealth {
+func cloneNodeAccessPathHealth(in domain.NodeAccessPathHealth) domain.NodeAccessPathHealth {
+	out := in
+	if in.LatencyMS != nil {
+		v := *in.LatencyMS
+		out.LatencyMS = &v
+	}
+	if in.CheckedAt != nil {
+		v := *in.CheckedAt
+		out.CheckedAt = &v
+	}
+	if in.CooldownUntil != nil {
+		v := *in.CooldownUntil
+		out.CooldownUntil = &v
+	}
+	out.RecentSamples = append([]domain.NodeAccessPathSample(nil), in.RecentSamples...)
+	return out
+}
+
+func cloneNodeAccessLandingHealth(in domain.Health) domain.Health {
 	out := in
 	if in.LatencyMS != nil {
 		v := *in.LatencyMS
@@ -462,20 +483,25 @@ func clonePolicySnapshot(in domain.PolicySnapshot) domain.PolicySnapshot {
 		}
 		out.Accounts[i] = cp
 	}
-	out.Chains = make([]domain.Chain, len(in.Chains))
-	for i, c := range in.Chains {
-		cp := c
-		cp.Hops = append([]domain.NodeKey(nil), c.Hops...)
-		if c.Candidates != nil {
-			cp.Candidates = make([]domain.ChainCandidate, len(c.Candidates))
-			for j, cand := range c.Candidates {
-				cc := cand
-				cc.Hops = append([]domain.NodeKey(nil), cand.Hops...)
-				cc.Health = cloneChainCandidateHealth(cand.Health)
-				cp.Candidates[j] = cc
+	out.NodeAccessLandings = make([]domain.NodeAccessLanding, len(in.NodeAccessLandings))
+	for i, l := range in.NodeAccessLandings {
+		cp := l
+		cp.Hops = append([]domain.NodeKey(nil), l.Hops...)
+		if l.PathsUpdatedAt != nil {
+			v := *l.PathsUpdatedAt
+			cp.PathsUpdatedAt = &v
+		}
+		cp.Health = cloneNodeAccessLandingHealth(l.Health)
+		if l.Paths != nil {
+			cp.Paths = make([]domain.NodeAccessPath, len(l.Paths))
+			for j, p := range l.Paths {
+				pc := p
+				pc.Hops = append([]domain.NodeKey(nil), p.Hops...)
+				pc.Health = cloneNodeAccessPathHealth(p.Health)
+				cp.Paths[j] = pc
 			}
 		}
-		out.Chains[i] = cp
+		out.NodeAccessLandings[i] = cp
 	}
 	out.Zones = append([]domain.Zone(nil), in.Zones...)
 	out.Nodes = make([]domain.NodeRoute, len(in.Nodes))
@@ -692,7 +718,7 @@ func (m *Manager) applyOnce(ctx context.Context, spec domain.EngineSpec, hash st
 	// A new generation may expose different candidate outbound tags. Refresh
 	// the runtime selection state against it without reporting an event; the
 	// app's next evaluation reports the real transition.
-	m.recomputeNodeChainSelections()
+	m.recomputeNodeAccessSelections()
 	// A successful switch of the active generation changes the outbound tags
 	// (and therefore effective paths) every decision reads.
 	m.obsGen.Add(1)
@@ -1036,7 +1062,7 @@ func (m *Manager) Dial(ctx context.Context, entryID int64, username, network, ho
 }
 
 // DialWithRoute is Dial plus the routing decision behind it. Entry listeners
-// use the route to describe the connection (node/chain/country) without
+// use the route to describe the connection (node/path/country) without
 // duplicating the routing logic.
 func (m *Manager) DialWithRoute(ctx context.Context, entryID int64, username, network, host string, port uint16) (net.Conn, domain.DialRoute, error) {
 	if m.closed.Load() {
@@ -1069,51 +1095,16 @@ func (m *Manager) DialWithRoute(ctx context.Context, entryID int64, username, ne
 	m.addLoad(decision.Node, 1)
 	route := domain.DialRoute{
 		NodeKey: decision.Node,
-		ChainID: decision.ChainID,
-		PathKey: decision.PathKey,
 		Tag:     decision.Tag,
 		Managed: decision.Managed,
 		Hops:    append([]domain.NodeKey(nil), decision.Hops...),
 	}
 	if p := m.policy.Load(); p != nil {
-		if nodeRoute, ok := findNodeRoute(p.Nodes, decision.Node); ok {
+		if nodeRoute, ok := m.findNodeRoute(p, decision.Node); ok {
 			route.Country = nodeRoute.EffectiveCountry()
 		}
 	}
 	return h.track(conn, func() { m.addLoad(decision.Node, -1) }), route, nil
-}
-
-// DialChainCandidate dials one auto/node-chain candidate's terminal outbound
-// on the active engine generation. Unlike DialTag it verifies that the
-// generation's tag still carries the candidate's path identity, so a probe
-// scheduled for a new path never measures a slot reused by an older
-// generation while a rebuild is pending. It is the probe adapter's
-// ChainCandidate dialer when available.
-func (m *Manager) DialChainCandidate(ctx context.Context, chainID int64, pathKey, tag, network, host string, port uint16) (net.Conn, error) {
-	if m.closed.Load() {
-		return nil, codedError(app.CodeInternal, "runtime closed", ErrClosed)
-	}
-	if network == "" {
-		network = "tcp"
-	}
-	h, err := m.acquireActive()
-	if err != nil {
-		return nil, err
-	}
-	if h == nil {
-		return nil, codedError(app.CodeTargetUnavailable, "engine not ready", ErrTargetUnavailable)
-	}
-	tags := newOutboundView(h)
-	if !tags.tagMatches(tag, pathKey) {
-		h.Release()
-		return nil, codedError(app.CodeTargetUnavailable, "candidate outbound not available in the active engine generation", ErrTargetUnavailable)
-	}
-	conn, err := h.engine.DialContext(ctx, tag, network, Dest{Host: host, Port: port})
-	if err != nil {
-		h.Release()
-		return nil, err
-	}
-	return h.Track(conn), nil
 }
 
 // DialTag dials an explicit outbound tag on the active engine, bypassing
@@ -1360,14 +1351,14 @@ func (m *Manager) decideWithRetry(h *EngineHandle, entryID int64, username strin
 		}
 		pathUsable := false
 		if !gated {
-			pathUsable = nodeRouteUsable(p.Nodes, health, target.NodeKey) || reach()[target.NodeKey]
+			pathUsable = m.nodeRouteUsable(p, health, target.NodeKey) || reach()[target.NodeKey]
 			if pathUsable && !tags.hasTag(NodeTag(target.NodeKey)) && !reach()[target.NodeKey] {
 				pathUsable = false
 			}
 		}
 		serviceBlocked := false
 		if len(entry.Filter.RequiredServices) > 0 {
-			route, ok := findNodeRoute(p.Nodes, target.NodeKey)
+			route, ok := m.findNodeRoute(p, target.NodeKey)
 			if !ok || !services.RequiredPassAt(target.NodeKey, route, entry.Filter.RequiredServices, now, domain.ReachabilityResultTTL) {
 				serviceBlocked = true
 			}

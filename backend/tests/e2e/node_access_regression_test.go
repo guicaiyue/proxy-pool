@@ -20,12 +20,12 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/runtime"
 )
 
-// TestNodeAccessPendingSlotSwapRealEngine is the project e2e regression for
-// the pending-generation slot reuse bug. While a policy update that swaps
-// candidate slot 1 from transit A to transit B (and disables A) is still
+// TestNodeAccessPendingPathSwapRealEngine is the project e2e regression for
+// the pending-generation path reuse bug. While a policy update that swaps the
+// transit candidate from transit A to transit B (and disables A) is still
 // pending in a debounced rebuild, a new connection must not use the disabled
 // A through the old generation; after the rebuild it uses B.
-func TestNodeAccessPendingSlotSwapRealEngine(t *testing.T) {
+func TestNodeAccessPendingPathSwapRealEngine(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	target := httptest.NewServer(http.NotFoundHandler())
@@ -35,15 +35,19 @@ func TestNodeAccessPendingSlotSwapRealEngine(t *testing.T) {
 	l := newRewriteSOCKSServer(t, nil, 0)
 	m := runtime.NewManager(singbox.NewBuilder(), runtime.Options{Debounce: time.Hour})
 	defer m.Close()
-	cand := func(slot int, hops ...domain.NodeKey) domain.ChainCandidate {
-		return domain.ChainCandidate{ChainID: 40, Slot: slot, Active: true, Hops: hops, PathKey: domain.NodeChainPathKey(40, "nk_l", hops)}
+	cand := func(hops ...domain.NodeKey) domain.NodeAccessPath {
+		relay := domain.NodeKey("")
+		if len(hops) > 1 {
+			relay = hops[0]
+		}
+		return domain.NodeAccessPath{LandingNodeKey: "nk_l", RelayNodeKey: relay, Active: true, Hops: hops, Tag: domain.PathTerminalTag(hops)}
 	}
-	direct := cand(0, "nk_l")
+	direct := cand("nk_l")
 	input := func(transit domain.NodeKey) app.EngineInput {
 		p := domain.PolicySnapshot{
-			Entries:  []domain.Entry{{ID: 2, Enabled: true, Strategy: domain.StrategyRotate}},
-			Accounts: []domain.Account{{ID: 1, EntryID: 2, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}}},
-			Chains:   []domain.Chain{{ID: 40, Enabled: true, Managed: true, Mode: domain.ChainModeNode, LandingNodeKey: "nk_l", MinHops: 1, MaxHops: 2, CandidateLimit: 4, Candidates: []domain.ChainCandidate{direct, cand(1, transit, "nk_l")}}},
+			Entries:            []domain.Entry{{ID: 2, Enabled: true, Strategy: domain.StrategyRotate}},
+			Accounts:           []domain.Account{{ID: 1, EntryID: 2, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}}},
+			NodeAccessLandings: []domain.NodeAccessLanding{{LandingNodeKey: "nk_l", Paths: []domain.NodeAccessPath{direct, cand(transit, "nk_l")}}},
 		}
 		var configs []domain.NodeConfig
 		for i, s := range []*rewriteSOCKSServer{a, b, l} {
@@ -67,7 +71,7 @@ func TestNodeAccessPendingSlotSwapRealEngine(t *testing.T) {
 	}
 	m.SetPolicy(first.Policy)
 	m.SetPolicy(second.Policy)
-	m.SetPathHealth(domain.PathHealthIndex{direct.PathKey: {State: domain.HealthDown}})
+	m.SetPathHealth(domain.PathHealthIndex{direct.Tag: {State: domain.HealthDown}})
 	next := build(second)
 	m.RequestReconcile(next)
 	targetPort := uint16(target.Listener.Addr().(*net.TCPAddr).Port)
@@ -79,20 +83,20 @@ func TestNodeAccessPendingSlotSwapRealEngine(t *testing.T) {
 		t.Fatalf("pending dial: %v", err)
 	}
 	_ = conn.Close()
-	if pendingRoute.Managed || pendingRoute.PathKey != "" {
+	if pendingRoute.Managed || pendingRoute.Tag != domain.PathTerminalTag(direct.Hops) {
 		t.Fatalf("pending route = %+v, want direct fallback rather than old-generation transit", pendingRoute)
 	}
 	if a.connects.Load() != 0 {
 		t.Fatalf("pending connection used disabled A (%d connects)", a.connects.Load())
 	}
-	if view := m.NodeAccessRuntimeView(40); !view.Pending || view.CandidateReady[direct.PathKey] != true {
+	if view := m.NodeAccessRuntimeView("nk_l"); !view.Pending || view.CandidateReady[direct.Tag] != true {
 		t.Fatalf("pending view = %+v, want pending with direct candidate ready", view)
 	}
 
 	if _, err := m.Apply(ctx, next); err != nil {
 		t.Fatal(err)
 	}
-	if view := m.NodeAccessRuntimeView(40); !view.CandidateReady[direct.PathKey] {
+	if view := m.NodeAccessRuntimeView("nk_l"); !view.CandidateReady[direct.Tag] {
 		t.Fatalf("rebuilt view direct candidate not ready: %+v", view)
 	}
 	conn, rebuiltRoute, err := m.DialWithRoute(ctx, 2, "alice", "tcp", "127.0.0.1", targetPort)
@@ -215,15 +219,15 @@ func TestNodeAccessColdStartExplorationTransitSuccess(t *testing.T) {
 			if !managed {
 				t.Fatal("cold traffic never created the managed chain")
 			}
-			coldChains := nodeAccessListChains(t, e, true)
-			if nodeAccessChainByLanding(t, coldChains, keyLanding) == nil || nodeAccessChainByLanding(t, coldChains, keyTransit) == nil {
+			coldChains := nodeAccessListLandings(t, e)
+			if nodeAccessLandingByKey(t, coldChains, keyLanding) == nil || nodeAccessLandingByKey(t, coldChains, keyTransit) == nil {
 				t.Fatalf("cold discovery chains = %v, want both landing %s and transit %s", coldChains, keyLanding, keyTransit)
 			}
 			e.waitEngineReady("")
 
 			// Automatic T2 probing recovers the down landing through A→landing.
-			t2Tick := domain.NodeChainTierTick(domain.NodeTierT2)
-			ticksPerRound := int(domain.NodeChainTierInterval(domain.NodeTierT2) / t2Tick)
+			t2Tick := domain.NodeAccessTierTick(domain.NodeTierT2)
+			ticksPerRound := int(domain.NodeAccessTierInterval(domain.NodeTierT2) / t2Tick)
 			if ticksPerRound < 1 {
 				ticksPerRound = 1
 			}

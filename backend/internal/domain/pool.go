@@ -129,8 +129,10 @@ type EffectivePathObservation struct {
 	// Transit is true when the selected managed path has more than one hop
 	// (a prefix node before the landing). A managed direct path (hops=[landing])
 	// and the direct fallback both report false.
-	Transit      bool
-	PathKey      string
+	Transit bool
+	// Tag is the content tag of the managed path ("n:<L>" or "p:<R>/<L>"),
+	// or "" for a plain direct fallback.
+	Tag          string
 	LatencyMS    *int64
 	LatencyFresh bool
 	CheckedAt    *time.Time

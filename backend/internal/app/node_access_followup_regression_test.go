@@ -9,23 +9,23 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
-// followupHookStore runs a callback whenever Reconcile reads a chain. Tests use
-// it to publish a protection fact between plan generation and the delete
-// commit without changing the review fixtures.
+// followupHookStore runs a callback whenever Reconcile re-reads a landing row
+// for deletion. Tests use it to publish a protection fact between plan
+// generation and the delete commit without changing the review fixtures.
 type followupHookStore struct {
 	*memStore
-	beforeGetChain func(domain.NodeKey)
+	beforeGetLanding func(domain.NodeKey)
 }
 
-func (s *followupHookStore) GetChain(ctx context.Context, id int64) (domain.Chain, error) {
-	c, err := s.memStore.GetChain(ctx, id)
-	if err == nil && s.beforeGetChain != nil {
-		s.beforeGetChain(c.LandingNodeKey)
+func (s *followupHookStore) GetNodeAccessLanding(ctx context.Context, landing domain.NodeKey) (domain.NodeAccessLanding, error) {
+	l, err := s.memStore.GetNodeAccessLanding(ctx, landing)
+	if err == nil && s.beforeGetLanding != nil {
+		s.beforeGetLanding(landing)
 	}
-	return c, err
+	return l, err
 }
 
-// followupCreateFailStore fails one managed-chain creation for a chosen
+// followupCreateFailStore fails one managed-landing creation for a chosen
 // landing, letting a test observe that a failed allocation does not advance the
 // port cursor or count as coverage.
 type followupCreateFailStore struct {
@@ -34,17 +34,17 @@ type followupCreateFailStore struct {
 	failLeft    int
 }
 
-func (s *followupCreateFailStore) CreateChainWithCandidates(ctx context.Context, chain domain.Chain, now time.Time, build func(domain.Chain) []domain.ChainCandidate) (domain.Chain, error) {
-	if s.failLeft > 0 && chain.LandingNodeKey == s.failLanding {
+func (s *followupCreateFailStore) CreateNodeAccessLandingWithPaths(ctx context.Context, l domain.NodeAccessLanding, now time.Time, build func(domain.NodeAccessLanding) []domain.NodeAccessPath) (domain.NodeAccessLanding, error) {
+	if s.failLeft > 0 && l.LandingNodeKey == s.failLanding {
 		s.failLeft--
-		return domain.Chain{}, errors.New("followup injected create failure")
+		return domain.NodeAccessLanding{}, errors.New("followup injected create failure")
 	}
-	return s.memStore.CreateChainWithCandidates(ctx, chain, now, build)
+	return s.memStore.CreateNodeAccessLandingWithPaths(ctx, l, now, build)
 }
 
-// followupReadbackStore can fail selected ListChains reads and simulate a
-// concurrent chain creation (the store commits the row but reports conflict to
-// the creator).
+// followupReadbackStore can fail selected ListNodeAccessLandings reads and
+// simulate a concurrent landing creation (the store commits the row but reports
+// conflict to the creator).
 type followupReadbackStore struct {
 	*memStore
 	listCalls     int
@@ -52,22 +52,22 @@ type followupReadbackStore struct {
 	conflict      bool
 }
 
-func (s *followupReadbackStore) ListChains(ctx context.Context) ([]domain.Chain, error) {
+func (s *followupReadbackStore) ListNodeAccessLandings(ctx context.Context) ([]domain.NodeAccessLanding, error) {
 	s.listCalls++
 	if s.failListCalls[s.listCalls] {
 		return nil, errors.New("followup injected list failure")
 	}
-	return s.memStore.ListChains(ctx)
+	return s.memStore.ListNodeAccessLandings(ctx)
 }
 
-func (s *followupReadbackStore) CreateChainWithCandidates(ctx context.Context, chain domain.Chain, now time.Time, build func(domain.Chain) []domain.ChainCandidate) (domain.Chain, error) {
-	created, err := s.memStore.CreateChainWithCandidates(ctx, chain, now, build)
+func (s *followupReadbackStore) CreateNodeAccessLandingWithPaths(ctx context.Context, l domain.NodeAccessLanding, now time.Time, build func(domain.NodeAccessLanding) []domain.NodeAccessPath) (domain.NodeAccessLanding, error) {
+	created, err := s.memStore.CreateNodeAccessLandingWithPaths(ctx, l, now, build)
 	if err != nil {
 		return created, err
 	}
 	if s.conflict {
 		s.conflict = false
-		return domain.Chain{}, domain.ErrConflict
+		return domain.NodeAccessLanding{}, domain.ErrConflict
 	}
 	return created, nil
 }
@@ -466,7 +466,7 @@ func TestNodeAccessPreDeleteRevalidationCancelsLateProtection(t *testing.T) {
 		refresh()
 		target := domain.NodeKey("nk_000")
 		pre := -1
-		s.beforeGetChain = func(key domain.NodeKey) {
+		s.beforeGetLanding = func(key domain.NodeKey) {
 			if key != target || pre != -1 {
 				return
 			}
@@ -524,7 +524,7 @@ func TestNodeAccessPreDeleteRevalidationCancelsLateProtection(t *testing.T) {
 		setDiscoveryTransitSamples(t, st, rt, now, via, improved)
 		target := first.Created[0]
 		injected := false
-		s.beforeGetChain = func(key domain.NodeKey) {
+		s.beforeGetLanding = func(key domain.NodeKey) {
 			if key == target && !injected {
 				injected = true
 				engine.demand = []LandingDemand{{Key: target, LastUsed: now}}
@@ -631,7 +631,7 @@ func TestNodeAccessPreDeleteRevalidationCancelsLateProtection(t *testing.T) {
 		}
 		clock.now = clock.now.Add(61 * time.Second)
 		refresh()
-		s.beforeGetChain = func(key domain.NodeKey) {
+		s.beforeGetLanding = func(key domain.NodeKey) {
 			if key != "nk_000" {
 				return
 			}
@@ -849,7 +849,7 @@ func TestNodeAccessEvidenceExpiryAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(pool.Items) == 0 {
-		t.Fatalf("no candidate with fresh service PASS chains=%d services=%d effective=%+v", len(st.chains), len(rt.view.Services), rt.view.Effective["nk_000"])
+		t.Fatalf("no candidate with fresh service PASS landings=%d services=%d effective=%+v", len(mustDiscoveryLandings(t, st)), len(rt.view.Services), rt.view.Effective["nk_000"])
 	}
 	// Move past the reachability TTL while refreshing path samples only: the
 	// service evidence is now stale and must stop counting as PASS.
@@ -901,14 +901,15 @@ func TestNodeAccessReadbackFailureKeepsConfirmedRows(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected final read failure error")
 		}
-		if len(res.Created) != 64 || len(st.chains) != 64 {
-			t.Fatalf("created=%d actual=%d", len(res.Created), len(st.chains))
+		actual := len(mustDiscoveryLandings(t, st))
+		if len(res.Created) != 64 || actual != 64 {
+			t.Fatalf("created=%d actual=%d", len(res.Created), actual)
 		}
-		if res.Managed != len(st.chains) || res.Queued != 0 {
-			t.Fatalf("fallback reported managed=%d queued=%d, actual=%d", res.Managed, res.Queued, len(st.chains))
+		if res.Managed != actual || res.Queued != 0 {
+			t.Fatalf("fallback reported managed=%d queued=%d, actual=%d", res.Managed, res.Queued, actual)
 		}
 		last := a.NodeAccess.lastSyncSnapshot()
-		if last.Managed != len(st.chains) || last.Queued != 0 {
+		if last.Managed != actual || last.Queued != 0 {
 			t.Fatalf("lastSync published inconsistent counts: %+v", last)
 		}
 		cursor := a.NodeAccess.portCursor
@@ -916,34 +917,36 @@ func TestNodeAccessReadbackFailureKeepsConfirmedRows(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(res.Created) != 0 || res.Managed != len(st.chains) || res.Queued != 0 {
+		if len(res.Created) != 0 || res.Managed != actual || res.Queued != 0 {
 			t.Fatalf("did not converge after read recovery: created=%v managed=%d queued=%d", res.Created, res.Managed, res.Queued)
 		}
 		if a.NodeAccess.portCursor != cursor {
 			t.Fatalf("cursor changed across recovery: %d -> %d", cursor, a.NodeAccess.portCursor)
 		}
 		cost := 0
-		for _, c := range st.chains {
-			if c.Managed && c.Enabled {
-				cost += nodeChainOutboundCost(c)
+		for _, l := range mustDiscoveryLandings(t, st) {
+			if l.LandingNodeKey != "" {
+				cost += nodeAccessOutboundCost()
 			}
 		}
-		if cost > NodeChainOutboundBudget {
-			t.Fatalf("cost=%d exceeds budget=%d", cost, NodeChainOutboundBudget)
+		if cost > NodeAccessOutboundBudget {
+			t.Fatalf("cost=%d exceeds budget=%d", cost, NodeAccessOutboundBudget)
 		}
 	})
 
 	t.Run("adopted_conflict_rows_fallback", func(t *testing.T) {
 		st, _, a, _ := mixedPriorityDiscoveryFixture(t, 64, 64)
-		// Calls: 1 initial, 2 post-delete remaining, 3 conflict reload, 4 final.
-		store := &followupReadbackStore{memStore: st, conflict: true, failListCalls: map[int]bool{4: true}}
+		// Calls: 1 initial, 2 post-delete remaining, 3 final (the conflict
+		// path re-reads the adopted landing with GetNodeAccessLanding).
+		store := &followupReadbackStore{memStore: st, conflict: true, failListCalls: map[int]bool{3: true}}
 		a.NodeAccess.store = store
 		res, err := a.NodeAccess.Reconcile(ctx)
 		if err == nil {
 			t.Fatal("expected final read failure error")
 		}
-		if res.Managed != len(st.chains) || res.Queued != 0 {
-			t.Fatalf("adopted row fallback managed=%d queued=%d actual=%d", res.Managed, res.Queued, len(st.chains))
+		actual := len(mustDiscoveryLandings(t, st))
+		if res.Managed != actual || res.Queued != 0 {
+			t.Fatalf("adopted row fallback managed=%d queued=%d actual=%d", res.Managed, res.Queued, actual)
 		}
 	})
 
@@ -965,8 +968,9 @@ func TestNodeAccessReadbackFailureKeepsConfirmedRows(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res.Managed != len(st.chains) {
-			t.Fatalf("next pass did not converge: managed=%d actual=%d", res.Managed, len(st.chains))
+		actual := len(mustDiscoveryLandings(t, st))
+		if res.Managed != actual {
+			t.Fatalf("next pass did not converge: managed=%d actual=%d", res.Managed, actual)
 		}
 	})
 }
@@ -1149,7 +1153,7 @@ func TestNodeAccessFreshQualityAndCountryRevalidation(t *testing.T) {
 		setDiscoveryTransitSamples(t, st, rt, now, via, improved)
 		target := domain.NodeKey("nk_063")
 		pre := -1
-		s.beforeGetChain = func(key domain.NodeKey) {
+		s.beforeGetLanding = func(key domain.NodeKey) {
 			if key != target || pre != -1 {
 				return
 			}
@@ -1207,7 +1211,7 @@ func TestNodeAccessFreshQualityAndCountryRevalidation(t *testing.T) {
 		setDiscoveryTransitSamples(t, st, rt, now, via, improved)
 		target := domain.NodeKey("nk_063")
 		pre := -1
-		s.beforeGetChain = func(key domain.NodeKey) {
+		s.beforeGetLanding = func(key domain.NodeKey) {
 			if key != target || pre != -1 {
 				return
 			}
@@ -1274,7 +1278,7 @@ func TestNodeAccessFutureObservationDoesNotProtect(t *testing.T) {
 	clock.now = clock.now.Add(61 * time.Second)
 	refresh()
 	target := domain.NodeKey("nk_000")
-	s.beforeGetChain = func(key domain.NodeKey) {
+	s.beforeGetLanding = func(key domain.NodeKey) {
 		if key != target {
 			return
 		}

@@ -15,7 +15,7 @@ import (
 // entries. Expiry, an exit change or missing evidence refuses new connections.
 func TestServiceEvidenceRevalidatedForRandomStickyAndSpecify(t *testing.T) {
 	base := time.Unix(1_700_000_000, 0).UTC()
-	clock := &nodeChainClock{now: base}
+	clock := &nodeAccessClock{now: base}
 	required := domain.Filter{RequiredServices: []string{"anthropic"}}
 	policy := domain.PolicySnapshot{
 		Nodes: []domain.NodeRoute{
@@ -33,7 +33,7 @@ func TestServiceEvidenceRevalidatedForRandomStickyAndSpecify(t *testing.T) {
 			{ID: 2, EntryID: 2, Username: "bob", Enabled: true},
 		},
 	}
-	m, _ := setupNodeChainRuntime(t, policy, failoverNodeConfigs(), Options{Now: clock.Now})
+	m, _ := setupNodeAccessManager(t, policy, failoverNodeConfigs(), Options{Now: clock.Now})
 	m.SetHealth(domain.HealthIndex{
 		"nk_a": {State: domain.HealthHealthy},
 		"nk_b": {State: domain.HealthHealthy},

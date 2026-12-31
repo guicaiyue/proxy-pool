@@ -122,8 +122,15 @@ func (s *pairingStore) ListEntries(context.Context) ([]domain.Entry, error) {
 	return nil, nil
 }
 
-func (s *pairingStore) ListChains(context.Context) ([]domain.Chain, error) { return nil, nil }
-func (s *pairingStore) ListZones(context.Context) ([]domain.Zone, error)   { return nil, nil }
+func (s *pairingStore) ListZones(context.Context) ([]domain.Zone, error) { return nil, nil }
+
+func (s *pairingStore) ListNodeAccessLandings(context.Context) ([]domain.NodeAccessLanding, error) {
+	return nil, nil
+}
+
+func (s *pairingStore) ListAllNodeAccessPaths(context.Context) (map[domain.NodeKey][]domain.NodeAccessPath, error) {
+	return map[domain.NodeKey][]domain.NodeAccessPath{}, nil
+}
 
 func (s *pairingStore) ListNodeConfigs(context.Context) ([]domain.NodeConfig, error) {
 	s.mu.Lock()

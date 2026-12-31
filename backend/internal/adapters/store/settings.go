@@ -27,8 +27,8 @@ type settingsDoc struct {
 	ProbeIntervalS            int      `json:"probe_interval_s"`
 	ProbeDownAfter            int      `json:"probe_down_after"`
 	ProbeRoundSuspectRatio    float64  `json:"probe_round_suspect_ratio"`
-	AutoChainToleranceMS      int      `json:"auto_chain_tolerance_ms"`
-	AutoChainProbeIntervalS   int      `json:"auto_chain_probe_interval_s"`
+	NodeAccessToleranceMS     int      `json:"node_access_tolerance_ms"`
+	NodeAccessProbeIntervalS  int      `json:"node_access_probe_interval_s"`
 	EngineDrainTimeoutS       int      `json:"engine_drain_timeout_s"`
 	DefaultSourceUserAgent    string   `json:"default_source_user_agent"`
 	DefaultSourceTimeoutMS    int      `json:"default_source_timeout_ms"`
@@ -71,8 +71,8 @@ func docFromSettings(s domain.Settings, pepper []byte) settingsDoc {
 		ProbeIntervalS:            s.ProbeIntervalS,
 		ProbeDownAfter:            s.ProbeDownAfter,
 		ProbeRoundSuspectRatio:    s.ProbeRoundSuspectRatio,
-		AutoChainToleranceMS:      s.AutoChainToleranceMS,
-		AutoChainProbeIntervalS:   s.AutoChainProbeIntervalS,
+		NodeAccessToleranceMS:     s.NodeAccessToleranceMS,
+		NodeAccessProbeIntervalS:  s.NodeAccessProbeIntervalS,
 		EngineDrainTimeoutS:       s.EngineDrainTimeoutS,
 		DefaultSourceUserAgent:    s.DefaultSourceUserAgent,
 		DefaultSourceTimeoutMS:    s.DefaultSourceTimeoutMS,
@@ -111,8 +111,8 @@ func settingsFromDoc(d settingsDoc, rev string) (domain.Settings, error) {
 		ProbeIntervalS:            d.ProbeIntervalS,
 		ProbeDownAfter:            d.ProbeDownAfter,
 		ProbeRoundSuspectRatio:    d.ProbeRoundSuspectRatio,
-		AutoChainToleranceMS:      d.AutoChainToleranceMS,
-		AutoChainProbeIntervalS:   d.AutoChainProbeIntervalS,
+		NodeAccessToleranceMS:     d.NodeAccessToleranceMS,
+		NodeAccessProbeIntervalS:  d.NodeAccessProbeIntervalS,
 		EngineDrainTimeoutS:       d.EngineDrainTimeoutS,
 		DefaultSourceUserAgent:    d.DefaultSourceUserAgent,
 		DefaultSourceTimeoutMS:    d.DefaultSourceTimeoutMS,
@@ -185,6 +185,25 @@ func decodeSettings(value string) (settingsDoc, error) {
 	doc.ProbeIPURLs = nil
 	if err := decodeUseNumber([]byte(value), &doc); err != nil {
 		return settingsDoc{}, err
+	}
+	// Legacy documents stored auto_chain_* keys. Fall back by key presence
+	// (*int pointer, NOT value != 0) so an explicit legacy 0 is preserved and
+	// a present new key always wins over the legacy key. Reads do not rewrite
+	// disk; the next settings write persists only the new node_access_* keys.
+	var keys struct {
+		NewTolerance    *int `json:"node_access_tolerance_ms"`
+		LegacyTolerance *int `json:"auto_chain_tolerance_ms"`
+		NewInterval     *int `json:"node_access_probe_interval_s"`
+		LegacyInterval  *int `json:"auto_chain_probe_interval_s"`
+	}
+	if err := decodeUseNumber([]byte(value), &keys); err != nil {
+		return settingsDoc{}, err
+	}
+	if keys.NewTolerance == nil && keys.LegacyTolerance != nil {
+		doc.NodeAccessToleranceMS = *keys.LegacyTolerance
+	}
+	if keys.NewInterval == nil && keys.LegacyInterval != nil {
+		doc.NodeAccessProbeIntervalS = *keys.LegacyInterval
 	}
 	normalizeProbeDoc(&doc)
 	return doc, nil

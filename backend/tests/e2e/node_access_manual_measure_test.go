@@ -107,16 +107,14 @@ func TestNodeAccessManualMeasureReusesFreshSample(t *testing.T) {
 	}
 	waitStable()
 
-	before, err := stack.store.ListChains(ctx)
+	before, err := stack.store.ListNodeAccessLandings(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	managed := map[domain.NodeKey]bool{}
 	for _, c := range before {
-		if c.Managed {
-			managed[c.LandingNodeKey] = true
-		}
+		managed[c.LandingNodeKey] = true
 	}
 	if len(managed) != 2 {
 		t.Fatal(len(managed))
@@ -161,18 +159,16 @@ func TestNodeAccessManualMeasureReusesFreshSample(t *testing.T) {
 			}
 		}
 		waitStable()
-		after, err := stack.store.ListChains(ctx)
+		after, err := stack.store.ListNodeAccessLandings(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
 		n := 0
 		samples := 0
 		for _, c := range after {
-			if c.Managed {
-				n++
-			}
-			if c.Managed && c.LandingNodeKey == landing {
-				h, err := stack.store.GetChainCandidateHealth(ctx, c.ID)
+			n++
+			if c.LandingNodeKey == landing {
+				h, err := stack.store.GetNodeAccessPathHealth(ctx, landing)
 				if err != nil {
 					t.Fatal(err)
 				}

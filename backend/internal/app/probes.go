@@ -198,23 +198,20 @@ func singleTargetOptions(opts ProbeOptions) ProbeOptions {
 	return opts
 }
 
-// chainCandidateProbeOptions builds probe options for auto/node chain candidate
+// chainCandidateProbeOptions builds probe options for node chain candidate
 // measurements. Every candidate in a round is measured against the same
-// heartbeat target: the chain's probe_url when set, otherwise only the first
-// global target (never the whole global fallback list), so candidates are never
-// compared against different sites within one round. The override is a fresh
-// one-element list and never writes into the shared settings slice. Candidate
-// measurements are end-to-end latency only and skip the exit-profile lookup.
-func (s *ProbeService) chainCandidateProbeOptions(settings domain.Settings, chain domain.Chain) ProbeOptions {
+// heartbeat target: only the first global target (never the whole global
+// fallback list), so candidates are never compared against different sites
+// within one round. The override is a fresh one-element list and never writes
+// into the shared settings slice; with no configured target LatencyURLs is nil.
+// Candidate measurements are end-to-end latency only and skip the exit-profile
+// lookup.
+func (s *ProbeService) chainCandidateProbeOptions(settings domain.Settings) ProbeOptions {
 	opts := withoutProfile(s.probeOptions(settings))
-	target := strings.TrimSpace(chain.ProbeURL)
-	if target == "" && len(opts.LatencyURLs) > 0 {
-		target = opts.LatencyURLs[0]
-	}
-	if target == "" {
-		opts.LatencyURLs = nil
+	if len(opts.LatencyURLs) > 0 {
+		opts.LatencyURLs = []string{opts.LatencyURLs[0]}
 	} else {
-		opts.LatencyURLs = []string{target}
+		opts.LatencyURLs = nil
 	}
 	return opts
 }
@@ -497,7 +494,8 @@ func (s *ProbeService) ProbeNode(ctx context.Context, key domain.NodeKey) (domai
 		return domain.Health{}, mapStoreErr(err)
 	}
 	s.applyProbeConcurrency(settings)
-	outcome, err := s.probeLimited(ctx, probePriorityHigh, ProbeTarget{Kind: ProbeTargetNode, NodeKey: key}, s.probeOptions(settings))
+	probeOpts := s.probeOptions(settings)
+	outcome, err := s.probeLimited(ctx, probePriorityHigh, ProbeTarget{Kind: ProbeTargetNode, NodeKey: key}, probeOpts)
 	if err != nil {
 		return domain.Health{}, InternalError("probe failed", err)
 	}
@@ -509,6 +507,9 @@ func (s *ProbeService) ProbeNode(ctx context.Context, key domain.NodeKey) (domai
 	if err != nil {
 		return domain.Health{}, err
 	}
+	// Reuse the heartbeat sample for managed chains landing on this node after
+	// node health has been persisted. Candidate-side errors never fail ProbeNode.
+	s.recordSweepDirectCandidateSamples(ctx, []domain.NodeKey{key}, []ProbeOutcome{outcome}, nil, []ProbeOptions{probeOpts}, settings, nil)
 	// Node health changes invalidate reusable node-chain probe results once
 	// per single-node probe (the sweep invalidates once after its whole loop).
 	s.nodeFlights.forgetAll(s.clock.Now())
@@ -930,6 +931,10 @@ func (s *ProbeService) Sweep(ctx context.Context, keys ...domain.NodeKey) (resul
 			profileRefreshed = append(profileRefreshed, key)
 		}
 	}
+	// Record comparable heartbeat samples on direct candidates once per chain
+	// after node health persistence. Candidate failures are non-fatal; suspect
+	// rounds already returned above and probe-error nodes are skipped inside.
+	s.recordSweepDirectCandidateSamples(ctx, targets, outcomes, errs, optsByTarget, settings, qualityByKey)
 	advance(phaseHealth)
 	// Invalidate reusable node-chain probe results once after the whole sweep
 	// instead of once per node.

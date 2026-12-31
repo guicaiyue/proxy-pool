@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -341,8 +340,9 @@ func TestMigration0008EntryModeRemoval(t *testing.T) {
 		t.Fatalf("chains after migration = %d, %v; want 0", chainCount, err)
 	}
 	for _, id := range []int64{fixedID, nodeID, autoID} {
-		if _, err := st.GetChain(ctx, id); !errors.Is(err, domain.ErrNotFound) {
-			t.Fatalf("legacy chain %d still present: %v", id, err)
+		var rows int
+		if err := st.readDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM chains WHERE id = ?`, id).Scan(&rows); err != nil || rows != 0 {
+			t.Fatalf("legacy chain %d rows = %d, %v; want 0", id, rows, err)
 		}
 	}
 	var version int

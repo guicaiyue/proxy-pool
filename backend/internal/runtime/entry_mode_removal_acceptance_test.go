@@ -27,7 +27,7 @@ func TestFailoverSystemEntryConsultsGateAndNotifier(t *testing.T) {
 			Target: &domain.AccountTarget{NodeKey: "nk_a"},
 		}},
 	}
-	m, b := setupNodeChainRuntime(t, p, failoverNodeConfigs(), Options{})
+	m, b := setupNodeAccessManager(t, p, failoverNodeConfigs(), Options{})
 	eng := b.lastEngine()
 	m.SetHealth(domain.HealthIndex{
 		"nk_a": {State: domain.HealthHealthy},
@@ -74,7 +74,7 @@ func TestFailoverSystemEntryConsultsGateAndNotifier(t *testing.T) {
 // never consults the notifier.
 func TestTargetNodeFailureWithoutFailoverErrors(t *testing.T) {
 	p := failoverSpecifyPolicy("nk_a", nil)
-	m, b := setupNodeChainRuntime(t, p, failoverNodeConfigs(), Options{})
+	m, b := setupNodeAccessManager(t, p, failoverNodeConfigs(), Options{})
 	eng := b.lastEngine()
 	m.SetHealth(domain.HealthIndex{
 		"nk_a": {State: domain.HealthDown},

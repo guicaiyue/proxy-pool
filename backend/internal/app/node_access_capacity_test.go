@@ -55,28 +55,48 @@ func refreshCapacityFixture(t *testing.T, st *memStore, rt *nodeAccessRoutingEng
 
 // TestNodeAccessDefaultCapIsWhatTheBudgetHolds pins the relationship that
 // makes the count cap redundant below the outbound budget: the default cap is
-// exactly the number of managed chains the budget can reserve, so the two
+// exactly the number of managed landings the budget can reserve, so the two
 // limits are reached together and neither starves the other.
 func TestNodeAccessDefaultCapIsWhatTheBudgetHolds(t *testing.T) {
-	cost := nodeChainOutboundCost(nodeAccessManagedChain("nk_x"))
+	cost := nodeAccessOutboundCost()
 	if cost <= 0 {
-		t.Fatalf("managed chain cost = %d", cost)
+		t.Fatalf("managed landing cost = %d", cost)
 	}
-	if got, want := NodeAccessMaxLandings, NodeChainOutboundBudget/cost; got != want {
-		t.Fatalf("NodeAccessMaxLandings = %d, want budget/cost = %d/%d = %d", got, NodeChainOutboundBudget, cost, want)
+	if got, want := NodeAccessMaxLandings, NodeAccessOutboundBudget/cost; got != want {
+		t.Fatalf("NodeAccessMaxLandings = %d, want budget/cost = %d/%d = %d", got, NodeAccessOutboundBudget, cost, want)
 	}
-	if NodeAccessMaxLandings*cost > NodeChainOutboundBudget {
-		t.Fatalf("default cap %d x cost %d exceeds budget %d", NodeAccessMaxLandings, cost, NodeChainOutboundBudget)
+	if NodeAccessMaxLandings*cost > NodeAccessOutboundBudget {
+		t.Fatalf("default cap %d x cost %d exceeds budget %d", NodeAccessMaxLandings, cost, NodeAccessOutboundBudget)
+	}
+}
+
+// TestNodeAccessMaxLandingsIs1024 pins the managed landing cap derived from the
+// fixed NodeAccessCandidateLimit x (NodeAccessMaxHops - 1) = 4 reserved
+// outbounds per managed landing (1024 x 4 = 4096 budget).
+func TestNodeAccessMaxLandingsIs1024(t *testing.T) {
+	if NodeAccessMaxLandings != 1024 {
+		t.Fatalf("NodeAccessMaxLandings = %d, want 1024", NodeAccessMaxLandings)
+	}
+	if NodeAccessOutboundBudget != 4096 {
+		t.Fatalf("NodeAccessOutboundBudget = %d, want 4096", NodeAccessOutboundBudget)
+	}
+	cost := nodeAccessOutboundCost()
+	if cost != 4 {
+		t.Fatalf("managed cost helper = %d, want 4", cost)
+	}
+	if cost != domain.NodeAccessOutboundCost() {
+		t.Fatalf("managed cost helper = %d, want domain.NodeAccessOutboundCost %d", cost, domain.NodeAccessOutboundCost())
+	}
+	if NodeAccessMaxLandings*cost > NodeAccessOutboundBudget {
+		t.Fatalf("NodeAccessMaxLandings %d x cost %d exceeds budget %d", NodeAccessMaxLandings, cost, NodeAccessOutboundBudget)
 	}
 }
 
 // TestNodeAccessAllLandingsManagedWithoutRotation is the production case that
 // motivated raising the cap: 300 explorable landings, all needed by a port
 // whose latency limit no path meets. With the default cap every landing gets
-// its own chain in the first pass, nothing waits for an exploration slot, and
-// later passes neither create nor remove a chain after the dwell expired. The
-// old 64 cap rotated the same pool forever (about 160 chain replacements an
-// hour in production) and each replacement rebuilt the engine.
+// its own landing row in the first pass, nothing waits for an exploration slot,
+// and later passes neither create nor remove a row after the dwell expired.
 func TestNodeAccessAllLandingsManagedWithoutRotation(t *testing.T) {
 	ctx := context.Background()
 	const landings = 300
@@ -94,7 +114,7 @@ func TestNodeAccessAllLandingsManagedWithoutRotation(t *testing.T) {
 	}
 
 	// Well past the measurement dwell and the no-benefit backoff: a pool that
-	// fits keeps every chain, pass after pass.
+	// fits keeps every landing, pass after pass.
 	for round := 2; round <= 8; round++ {
 		clock.now = clock.now.Add(16 * time.Minute)
 		refreshCapacityFixture(t, st, rt, clock.now)
@@ -126,14 +146,16 @@ func TestNodeAccessAllLandingsManagedWithoutRotation(t *testing.T) {
 }
 
 // TestNodeAccessPoolLargerThanBudgetStillRotates keeps the bound honest above
-// the budget: with more landings than the default cap holds, the cap and the
-// budget are both respected, the rest are reported as waiting, and rotation
-// still reaches them.
+// the cap: with more landings than the cap holds, the cap and the budget are
+// both respected, the rest are reported as waiting, and rotation still reaches
+// them. The cap is injected low so the unit test stays fast while exercising
+// the same rotation path as the production cap.
 func TestNodeAccessPoolLargerThanBudgetStillRotates(t *testing.T) {
 	ctx := context.Background()
-	landings := NodeAccessMaxLandings + 40
-	st, rt, a, clock := capacityDiscoveryFixture(t, landings, 0)
-	// No port: every chain is background exploration and may be reclaimed
+	const cap = 64
+	landings := cap + 40
+	st, rt, a, clock := capacityDiscoveryFixture(t, landings, cap)
+	// No port: every landing is background exploration and may be reclaimed
 	// after its dwell, which is what lets the overflow take a turn.
 	st.entries = nil
 	seen := map[domain.NodeKey]bool{}
@@ -143,20 +165,20 @@ func TestNodeAccessPoolLargerThanBudgetStillRotates(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res.Managed != NodeAccessMaxLandings {
-			t.Fatalf("round %d managed=%d, want cap %d", round, res.Managed, NodeAccessMaxLandings)
+		if res.Managed != cap {
+			t.Fatalf("round %d managed=%d, want cap %d", round, res.Managed, cap)
 		}
 		used := 0
-		for _, c := range st.chains {
-			if c.Managed && c.Enabled {
-				used += nodeChainOutboundCost(c)
+		for _, l := range st.landings {
+			if l.LandingNodeKey != "" {
+				used += nodeAccessOutboundCost()
 			}
 		}
-		if used > NodeChainOutboundBudget {
-			t.Fatalf("round %d reserved %d outbounds, budget %d", round, used, NodeChainOutboundBudget)
+		if used > NodeAccessOutboundBudget {
+			t.Fatalf("round %d reserved %d outbounds, budget %d", round, used, NodeAccessOutboundBudget)
 		}
-		if round == 1 && len(res.Capped)+len(res.OverBudget) != landings-NodeAccessMaxLandings {
-			t.Fatalf("round 1 waiting capped=%d over_budget=%d, want %d", len(res.Capped), len(res.OverBudget), landings-NodeAccessMaxLandings)
+		if round == 1 && len(res.Capped)+len(res.OverBudget) != landings-cap {
+			t.Fatalf("round 1 waiting capped=%d over_budget=%d, want %d", len(res.Capped), len(res.OverBudget), landings-cap)
 		}
 		for _, key := range res.Created {
 			seen[key] = true

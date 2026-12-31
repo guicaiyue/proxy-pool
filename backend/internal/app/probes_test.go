@@ -176,11 +176,15 @@ func (s *tierTestStore) GetNodeConfig(_ context.Context, key domain.NodeKey) (do
 	}, nil
 }
 
-func (s *tierTestStore) ListChains(context.Context) ([]domain.Chain, error) {
+func (s *tierTestStore) ListNodeAccessLandings(context.Context) ([]domain.NodeAccessLanding, error) {
 	return nil, nil
 }
 
-func (s *tierTestStore) GetChainCandidateHealth(context.Context, int64) (domain.PathHealthIndex, error) {
+func (s *tierTestStore) ListAllNodeAccessPaths(context.Context) (map[domain.NodeKey][]domain.NodeAccessPath, error) {
+	return map[domain.NodeKey][]domain.NodeAccessPath{}, nil
+}
+
+func (s *tierTestStore) GetNodeAccessPathHealth(context.Context, domain.NodeKey) (domain.PathHealthIndex, error) {
 	return domain.PathHealthIndex{}, nil
 }
 

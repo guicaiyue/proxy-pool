@@ -198,15 +198,20 @@ func (s *failoverTestStore) ListNodeQualityStates(ctx context.Context) ([]domain
 	return s.candidateStore.ListNodeQualityStates(ctx)
 }
 
-func (s *failoverTestStore) ListChains(context.Context) ([]domain.Chain, error) { return nil, nil }
-func (s *failoverTestStore) ListZones(context.Context) ([]domain.Zone, error)   { return nil, nil }
+func (s *failoverTestStore) ListNodeAccessLandings(context.Context) ([]domain.NodeAccessLanding, error) {
+	return nil, nil
+}
+func (s *failoverTestStore) ListZones(context.Context) ([]domain.Zone, error) { return nil, nil }
 func (s *failoverTestStore) GetSettings(context.Context) (domain.Settings, error) {
 	return s.settings, nil
 }
-func (s *failoverTestStore) ListChainCandidates(context.Context, int64) ([]domain.ChainCandidate, error) {
+func (s *failoverTestStore) ListNodeAccessPaths(context.Context, domain.NodeKey) ([]domain.NodeAccessPath, error) {
 	return nil, nil
 }
-func (s *failoverTestStore) GetChainCandidateHealth(context.Context, int64) (domain.PathHealthIndex, error) {
+func (s *failoverTestStore) ListAllNodeAccessPaths(context.Context) (map[domain.NodeKey][]domain.NodeAccessPath, error) {
+	return map[domain.NodeKey][]domain.NodeAccessPath{}, nil
+}
+func (s *failoverTestStore) GetNodeAccessPathHealth(context.Context, domain.NodeKey) (domain.PathHealthIndex, error) {
 	return domain.PathHealthIndex{}, nil
 }
 

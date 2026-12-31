@@ -132,7 +132,7 @@ func TestOpenPermissionsPragmasAndSchema(t *testing.T) {
 	if _, err := st.readDB.ExecContext(ctx, `INSERT INTO settings (key, value, updated_at) VALUES ('x','y','z')`); err == nil {
 		t.Fatalf("read pool accepted a write")
 	}
-	for _, tbl := range []string{"schema_migrations", "settings", "sources", "source_runs", "source_nodes", "nodes", "chains", "chain_candidates", "chain_candidate_health", "node_quality_state", "entry_categories", "entries", "accounts", "target_health", "node_profiles", "operations", "events", "logs", "zones"} {
+	for _, tbl := range []string{"schema_migrations", "settings", "sources", "source_runs", "source_nodes", "nodes", "chains", "chain_candidates", "chain_candidate_health", "node_quality_state", "entry_categories", "entries", "accounts", "target_health", "node_profiles", "operations", "events", "logs", "zones", "node_access_landings", "node_access_paths", "node_access_path_health"} {
 		var name string
 		if err := st.writeDB.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name=?`, tbl).Scan(&name); err != nil {
 			t.Errorf("table %s missing: %v", tbl, err)
@@ -388,8 +388,8 @@ func TestApplySourceRunDiffMergeAndProtection(t *testing.T) {
 		t.Fatalf("NodeConfig sources = %+v", cfgs[0])
 	}
 
-	// Create an account reference to nk_b to test protection. Managed
-	// node-access chains never pin nodes, so nk_c is unprotected.
+	// Create an account reference to nk_b to test protection. Node-access
+	// landings never pin nodes, so nk_c is unprotected.
 	entry, err := st.CreateEntry(ctx, domain.Entry{
 		Name: "e", ListenHost: "127.0.0.1", Port: 8080, Enabled: true, Strategy: domain.StrategyRotate,
 		Filter: domain.Filter{}, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
@@ -405,16 +405,12 @@ func TestApplySourceRunDiffMergeAndProtection(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = acc
-	managed, err := st.CreateChain(ctx, domain.Chain{
-		Name: "node-access:nk_c", Enabled: true, Mode: domain.ChainModeNode,
-		LandingNodeKey: "nk_c", Managed: true,
-	})
-	if err != nil {
+	if _, err := st.CreateNodeAccessLanding(ctx, domain.NodeAccessLanding{LandingNodeKey: "nk_c"}); err != nil {
 		t.Fatal(err)
 	}
 
 	// Second snapshot: change nk_a, drop nk_b (account-referenced) and nk_c
-	// (only referenced by a managed chain), add nk_d.
+	// (only referenced by a landing), add nk_d.
 	next := []domain.NodeRecord{
 		trec("nk_a", "A2", "a2.example", 444, "pa2"),
 		trec("nk_d", "D", "d.example", 443, "pd"),
@@ -452,7 +448,6 @@ func TestApplySourceRunDiffMergeAndProtection(t *testing.T) {
 	if err := st.DeleteAccount(ctx, entry.ID, acc.ID, "1"); err != nil {
 		t.Fatal(err)
 	}
-	_ = managed
 	_, res3 := applySnapshot(t, st, src.ID, next, domain.SourceRunApplied)
 	if len(res3.Protected) != 0 {
 		t.Fatalf("unexpected protected after refs removed: %+v", res3.Protected)
@@ -671,7 +666,7 @@ func TestNodesUpdateListFilterAndCursor(t *testing.T) {
 	}
 }
 
-func TestHealthProfilesAndChainHealth(t *testing.T) {
+func TestHealthProfilesAndLandingHealth(t *testing.T) {
 	st, _ := openTestStore(t)
 	ctx := context.Background()
 	src := mustCreateSource(t, st, tsrc("health", 1))
@@ -725,30 +720,27 @@ func TestHealthProfilesAndChainHealth(t *testing.T) {
 		t.Fatalf("profile on missing node err = %v", err)
 	}
 
-	// Chain health.
-	chain, err := st.CreateChain(ctx, domain.Chain{
-		Name: "node-access:nk_h", Enabled: true, Mode: domain.ChainModeNode,
-		LandingNodeKey: "nk_h", Managed: true,
-	})
+	// Landing aggregate health.
+	landing, err := st.CreateNodeAccessLanding(ctx, domain.NodeAccessLanding{LandingNodeKey: "nk_h"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if chain.Health.State != domain.HealthUnknown {
-		t.Fatalf("new chain health = %+v", chain.Health)
+	if landing.Health.State != domain.HealthUnknown {
+		t.Fatalf("new landing health = %+v", landing.Health)
 	}
 	dh := domain.Health{State: domain.HealthDegraded, LastError: "slow", Source: "probe"}
-	if err := st.SetChainHealth(ctx, chain.ID, dh); err != nil {
+	if err := st.SetNodeAccessLandingHealth(ctx, "nk_h", dh); err != nil {
 		t.Fatal(err)
 	}
-	loaded, err := st.GetChain(ctx, chain.ID)
+	loaded, err := st.GetNodeAccessLanding(ctx, "nk_h")
 	if err != nil || loaded.Health.State != domain.HealthDegraded || loaded.Health.LastError != "slow" {
-		t.Fatalf("chain health = %+v, %v", loaded.Health, err)
+		t.Fatalf("landing health = %+v, %v", loaded.Health, err)
 	}
-	if err := st.SetChainHealth(ctx, 9999, dh); !errors.Is(err, domain.ErrNotFound) {
-		t.Fatalf("chain health missing err = %v", err)
+	if err := st.SetNodeAccessLandingHealth(ctx, "nk_missing", dh); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("landing health missing err = %v", err)
 	}
 	// Deleting a node clears its profile and health (via unreferenced apply).
-	if err := st.DeleteChain(ctx, chain.ID, chain.Revision); err != nil {
+	if err := st.DeleteNodeAccessLanding(ctx, "nk_h", landing.Revision); err != nil {
 		t.Fatal(err)
 	}
 	_, _ = applySnapshot(t, st, src.ID, []domain.NodeRecord{trec("nk_other", "O", "o.example", 443, "p")}, domain.SourceRunApplied)
@@ -761,7 +753,7 @@ func TestHealthProfilesAndChainHealth(t *testing.T) {
 	}
 }
 
-func TestEntriesAccountsChainsAndZones(t *testing.T) {
+func TestEntriesAccountsLandingAndZones(t *testing.T) {
 	st, _ := openTestStore(t)
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -769,22 +761,15 @@ func TestEntriesAccountsChainsAndZones(t *testing.T) {
 	// the fixture nodes an account is later moved onto must exist with a
 	// present source.
 	ensureFailoverTestNodes(t, st)
-	chain, err := st.CreateChain(ctx, domain.Chain{
-		Name: "node-access:nk_b", Enabled: true, Mode: domain.ChainModeNode,
-		LandingNodeKey: "nk_b", Managed: true,
-	})
-	if err != nil || chain.Revision != "1" || !chain.Managed || chain.LandingNodeKey != "nk_b" {
-		t.Fatalf("CreateChain = %+v, %v", chain, err)
+	landing, err := st.CreateNodeAccessLanding(ctx, domain.NodeAccessLanding{LandingNodeKey: "nk_b"})
+	if err != nil || landing.Revision != "1" || landing.LandingNodeKey != "nk_b" {
+		t.Fatalf("CreateNodeAccessLanding = %+v, %v", landing, err)
 	}
-	if _, err := st.CreateChain(ctx, domain.Chain{
-		Name: "node-access:nk_b-dup", Enabled: true, Mode: domain.ChainModeNode,
-		LandingNodeKey: "nk_b", Managed: true,
-	}); !errors.Is(err, domain.ErrConflict) {
-		t.Fatalf("duplicate managed landing err = %v", err)
+	if _, err := st.CreateNodeAccessLanding(ctx, domain.NodeAccessLanding{LandingNodeKey: "nk_b"}); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("duplicate landing err = %v", err)
 	}
-	if _, err := st.CreateChain(ctx, domain.Chain{
-		Name: "bad", Enabled: true, Mode: domain.ChainModeNode, LandingNodeKey: "nk_a",
-		Hops: []domain.NodeKey{"nk_a", "nk_a"}, Managed: true,
+	if _, err := st.CreateNodeAccessLanding(ctx, domain.NodeAccessLanding{
+		LandingNodeKey: "nk_a", Hops: []domain.NodeKey{"nk_a", "nk_a"},
 	}); !errors.Is(err, domain.ErrInvalid) {
 		t.Fatalf("dup hops err = %v", err)
 	}
@@ -883,41 +868,38 @@ func TestEntriesAccountsChainsAndZones(t *testing.T) {
 	if _, err := st.ListAccounts(ctx, 9999); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("ListAccounts missing entry err = %v", err)
 	}
-	// Chain delete leaves entries and accounts untouched: entries no longer
-	// reference chains (the deprecated chain_id stays NULL) and accounts target
-	// landing nodes only.
-	if err := st.DeleteChain(ctx, chain.ID, "bad"); !errors.Is(err, domain.ErrPrecondition) {
-		t.Fatalf("chain delete stale err = %v", err)
+	// Landing delete leaves entries and accounts untouched: entries no longer
+	// reference legacy chains (the deprecated chain_id stays NULL) and accounts
+	// target landing nodes only.
+	if err := st.DeleteNodeAccessLanding(ctx, "nk_b", "bad"); !errors.Is(err, domain.ErrPrecondition) {
+		t.Fatalf("landing delete stale err = %v", err)
 	}
-	chainCur, _ := st.GetChain(ctx, chain.ID)
-	if err := st.DeleteChain(ctx, chain.ID, chainCur.Revision); err != nil {
+	landingCur, _ := st.GetNodeAccessLanding(ctx, "nk_b")
+	if err := st.DeleteNodeAccessLanding(ctx, "nk_b", landingCur.Revision); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.writeDB.QueryRowContext(ctx, `SELECT mode, chain_id FROM entries WHERE id = ?`, entry.ID).Scan(&entryMode, &entryChainID); err != nil {
-		t.Fatalf("read deprecated entry columns after chain delete: %v", err)
+		t.Fatalf("read deprecated entry columns after landing delete: %v", err)
 	}
 	if entryMode != "random" || entryChainID.Valid {
-		t.Fatalf("deprecated entry columns after chain delete = mode %q chain_id %v, want random/NULL", entryMode, entryChainID)
+		t.Fatalf("deprecated entry columns after landing delete = mode %q chain_id %v, want random/NULL", entryMode, entryChainID)
 	}
-	// A second chain and a node-target account survive a chain delete unchanged.
-	chainB, err := st.CreateChain(ctx, domain.Chain{
-		Name: "node-access:nk_b", Enabled: true, Mode: domain.ChainModeNode,
-		LandingNodeKey: "nk_b", Managed: true,
-	})
+	// A second landing and a node-target account survive a landing delete unchanged.
+	landingB, err := st.CreateNodeAccessLanding(ctx, domain.NodeAccessLanding{LandingNodeKey: "nk_b"})
 	if err != nil {
-		t.Fatalf("create second managed chain: %v", err)
+		t.Fatalf("create second landing: %v", err)
 	}
 	accB, err := st.CreateAccount(ctx, domain.Account{EntryID: entry.ID, Username: "bob", Enabled: true,
 		Target: &domain.AccountTarget{NodeKey: "nk_b"}}, "pw")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.DeleteChain(ctx, chainB.ID, chainB.Revision); err != nil {
+	if err := st.DeleteNodeAccessLanding(ctx, "nk_b", landingB.Revision); err != nil {
 		t.Fatal(err)
 	}
 	accLoaded, _ := st.GetAccount(ctx, entry.ID, accB.ID)
 	if accLoaded.Target == nil || accLoaded.Target.NodeKey != "nk_b" {
-		t.Fatalf("account target changed on chain delete: %+v", accLoaded.Target)
+		t.Fatalf("account target changed on landing delete: %+v", accLoaded.Target)
 	}
 	accBLatest, _ := st.GetAccount(ctx, entry.ID, accB.ID)
 	if err := st.DeleteAccount(ctx, entry.ID, accB.ID, accBLatest.Revision); err != nil {

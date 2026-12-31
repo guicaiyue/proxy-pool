@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"sort"
 
 	"github.com/guicaiyue/proxy-pool/backend/internal/app"
@@ -16,14 +17,18 @@ import (
 //   - Every enabled (non-disabled) node becomes an outbound tagged
 //     "n:<node_key>". Nodes whose outbound fails ValidateOutbound are skipped
 //     so one bad node cannot poison the whole generation.
-//   - Every enabled managed node chain (mode=node, managed=1, fixed landing)
-//     gets one outbound per hop for each of its candidate paths, tagged
-//     ac:<chainID>:<slot>:<i>, with hop i>0 detouring through hop i-1. Only
-//     candidate paths whose last hop equals the chain's landing node and whose
-//     prefix never repeats it are built. Candidates whose hops are missing,
-//     disabled, invalid, or fail outbound validation are omitted (routing then
-//     falls back to the direct path or reports no_available_node /
-//     target_unavailable).
+//   - Every node-access landing shares hop 0 of each active path through the
+//     node outbound n:<hops[0]> and gets one dedicated outbound per hop i>=1,
+//     tagged by path content p:<hops[0]>/.../<hops[i]> with detour to hop i-1's
+//     tag (so [L] emits no candidate outbound and [R, L] emits only p:<R>/<L>
+//     with detour n:<R>). Tags shared by multiple paths (common path prefixes)
+//     are emitted once; two different specs for the same tag are a program
+//     error and fail the build. Only active paths whose last hop equals the
+//     landing node, whose prefix never repeats it and whose tag matches the
+//     hops' terminal tag are built. Paths whose hops are missing, disabled,
+//     invalid, contain "/" or an empty key, or fail outbound validation are
+//     omitted (routing then falls back to the direct path or reports
+//     no_available_node / target_unavailable).
 //   - BuilderVersion / SingBoxVersion come from the engine builder and
 //     participate in the hash.
 func (m *Manager) BuildSpec(input app.EngineInput) (domain.EngineSpec, error) {
@@ -93,48 +98,44 @@ func (m *Manager) BuildSpec(input app.EngineInput) (domain.EngineSpec, error) {
 		outbounds = append(outbounds, ob)
 	}
 
-	// Entries and accounts no longer reference chains explicitly; enabled
-	// managed node-access chains are still built so transparent node access
-	// keeps working.
-	refs := make(map[int64]struct{})
-	for _, c := range input.Policy.Chains {
-		if c.Mode == domain.ChainModeNode && c.Enabled && c.Managed {
-			refs[c.ID] = struct{}{}
-		}
-	}
-	chainIDs := make([]int64, 0, len(refs))
-	for id := range refs {
-		chainIDs = append(chainIDs, id)
-	}
-	sort.Slice(chainIDs, func(i, j int) bool { return chainIDs[i] < chainIDs[j] })
+	// Entries and accounts no longer reference paths explicitly; every
+	// node-access landing's active paths are still built so transparent node
+	// access keeps working. Landings are sorted by landing node key and paths
+	// by content tag so the emitted outbound order (and therefore the engine
+	// hash) is deterministic regardless of policy input order.
+	landings := append([]domain.NodeAccessLanding(nil), input.Policy.NodeAccessLandings...)
+	sort.Slice(landings, func(i, j int) bool { return landings[i].LandingNodeKey < landings[j].LandingNodeKey })
 
-	candidatePaths := make(map[string]string)
-	for _, cid := range chainIDs {
-		chain, ok := input.Policy.ChainByID(cid)
-		if !ok || !chain.Enabled {
+	candidateOutboundsSeen := make(map[string]domain.OutboundSpec)
+	for _, l := range landings {
+		if l.LandingNodeKey == "" {
 			continue
 		}
-		if chain.Mode != domain.ChainModeNode || chain.LandingNodeKey == "" {
-			continue
-		}
-		for _, cand := range chain.Candidates {
-			if !cand.Active || len(cand.Hops) == 0 || cand.Slot < 0 {
+		paths := append([]domain.NodeAccessPath(nil), l.Paths...)
+		sort.Slice(paths, func(i, j int) bool { return paths[i].Tag < paths[j].Tag })
+		for _, cand := range paths {
+			if !cand.Active || len(cand.Hops) == 0 {
 				continue
 			}
-			if err := domain.ValidateNodeChainCandidate(cid, chain.LandingNodeKey, cand.Hops); err != nil {
+			if err := domain.ValidateNodeAccessPath(l.LandingNodeKey, cand.RelayNodeKey, cand.Tag, cand.Hops); err != nil {
 				continue
 			}
-			if hops, ok := candidateOutbounds(cid, cand, valid, resolverTag, globalTag, spec.DNS); ok {
-				recordCandidatePath(candidatePaths, hops, cand.PathKey)
-				outbounds = append(outbounds, hops...)
+			if hops, ok := candidateOutbounds(cand, valid, resolverTag, globalTag, spec.DNS); ok {
+				for _, ob := range hops {
+					if prev, dup := candidateOutboundsSeen[ob.Tag]; dup {
+						if !reflect.DeepEqual(prev, ob) {
+							return domain.EngineSpec{}, codedError(app.CodeEngineBuildFailed, "conflicting candidate outbound spec for tag "+ob.Tag, nil)
+						}
+						continue
+					}
+					candidateOutboundsSeen[ob.Tag] = ob
+					outbounds = append(outbounds, ob)
+				}
 			}
 		}
 	}
 
 	spec.Outbounds = outbounds
-	if len(candidatePaths) > 0 {
-		spec.CandidatePaths = candidatePaths
-	}
 	canon, err := domain.CanonicalizeEngineSpec(spec)
 	if err != nil {
 		return domain.EngineSpec{}, err
@@ -142,39 +143,33 @@ func (m *Manager) BuildSpec(input app.EngineInput) (domain.EngineSpec, error) {
 	return canon, nil
 }
 
-// recordCandidatePath records the path identity built at every outbound tag
-// of one candidate/fixed chain path, so a later generation can verify that a
-// reused slot still carries the same path.
-func recordCandidatePath(paths map[string]string, hops []domain.OutboundSpec, identity string) {
-	if identity == "" {
-		return
+// candidateOutbounds builds the dedicated i>=1 outbounds of one candidate path,
+// tagged by path content and detouring hop 1 through the shared n:<hops[0]> node
+// outbound and hop i>1 through hop i-1's tag. It returns ok=false when any hop
+// (including hop 0) is missing/invalid, yields an empty tag, or fails conversion.
+func candidateOutbounds(cand domain.NodeAccessPath, valid map[domain.NodeKey]domain.NodeConfig, resolverTag map[domain.NodeKey]string, globalTag string, dns domain.EngineDNS) ([]domain.OutboundSpec, bool) {
+	if len(cand.Hops) == 0 || domain.PathHopTag(cand.Hops, 0) == "" {
+		return nil, false
 	}
-	for _, ob := range hops {
-		if ob.Tag != "" {
-			paths[ob.Tag] = identity
-		}
-	}
-}
-
-// candidateOutbounds builds the ac:<chainID>:<slot>:<hop> outbounds of one
-// candidate path, chaining each hop through the previous hop via detour. It
-// returns ok=false when any hop node is missing/invalid or fails conversion.
-func candidateOutbounds(chainID int64, cand domain.ChainCandidate, valid map[domain.NodeKey]domain.NodeConfig, resolverTag map[domain.NodeKey]string, globalTag string, dns domain.EngineDNS) ([]domain.OutboundSpec, bool) {
-	hops := make([]domain.OutboundSpec, 0, len(cand.Hops))
+	hops := make([]domain.OutboundSpec, 0, len(cand.Hops)-1)
 	for i, hopKey := range cand.Hops {
 		n, ok := valid[hopKey]
 		if !ok {
 			return nil, false
 		}
-		detour := ""
-		if i > 0 {
-			detour = domain.ChainCandidateTag(chainID, cand.Slot, i-1)
+		if i == 0 {
+			continue
+		}
+		detour := domain.PathHopTag(cand.Hops, i-1)
+		tag := domain.PathHopTag(cand.Hops, i)
+		if tag == "" || detour == "" {
+			return nil, false
 		}
 		resolver := resolverTag[hopKey]
 		if resolver == "" {
 			resolver = globalTag
 		}
-		ob, ok := nodeOutbound(n, domain.ChainCandidateTag(chainID, cand.Slot, i), detour, dns, resolver)
+		ob, ok := nodeOutbound(n, tag, detour, dns, resolver)
 		if !ok {
 			return nil, false
 		}

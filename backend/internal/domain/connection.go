@@ -20,17 +20,14 @@ func (s ConnectionState) Valid() bool {
 }
 
 // DialRoute is the routing decision behind one dialed entry connection: which
-// outbound tag served it, which node it landed on, and which managed
-// node-access chain/path was selected. Country is the effective exit country at
-// dial time.
+// outbound tag served it, which node it landed on, and which node-access path
+// was selected. Country is the effective exit country at dial time.
 type DialRoute struct {
 	NodeKey NodeKey
-	ChainID int64
-	PathKey string
 	Tag     string
 	Country string
 	// Managed is true when the connection used the transparent node-access
-	// path of a landing node instead of an explicitly referenced chain.
+	// path of a landing node.
 	Managed bool
 	// Hops is the full path actually dialed: [landing] for a direct fallback
 	// or the selected node-access candidate's hops.

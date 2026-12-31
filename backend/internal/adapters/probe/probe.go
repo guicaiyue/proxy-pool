@@ -1,11 +1,11 @@
 // Package probe implements app.Prober: latency probes and exit-IP profile
-// collection through a node/chain outbound or an entry listener.
+// collection through a node/node-access outbound or an entry listener.
 //
 // Health state transitions (probe outcomes → healthy/degraded/down, cooldowns,
 // passive dial failures, sweep-level environment circuit breaker) and purity
 // scoring live in internal/domain (ApplyProbe, ApplyDialFailure, ProbeRoundSuspect,
 // ScorePurity) so that the app layer owns those pure rules; this adapter only
-// measures and reports. The dialer for node/chain targets is injected by the
+// measures and reports. The dialer for node/node-access targets is injected by the
 // composition root (runtime/engine); entry listeners are reached directly with
 // a built-in SOCKS5 client handshake.
 package probe
@@ -45,8 +45,8 @@ const (
 type DialFunc func(ctx context.Context, network, address string) (net.Conn, error)
 
 // DialerProvider resolves a dial function for a probe target. The composition
-// root wires node/chain targets to the engine's outbound dialers (using the
-// node/chain identifier in the target) and entry targets to a direct dialer
+// root wires node/node-access targets to the engine's outbound dialers (using
+// the node key or path tag in the target) and entry targets to a direct dialer
 // or its own client.
 type DialerProvider interface {
 	DialerFor(ctx context.Context, target app.ProbeTarget) (DialFunc, error)
@@ -70,7 +70,7 @@ func (p *Prober) now() time.Time {
 
 func (p *Prober) dialerFor(ctx context.Context, target app.ProbeTarget) (DialFunc, error) {
 	switch target.Kind {
-	case app.ProbeTargetNode, app.ProbeTargetNodeAccess, app.ProbeTargetChainCandidate:
+	case app.ProbeTargetNode, app.ProbeTargetNodeAccess, app.ProbeTargetNodeAccessPath:
 		if p == nil || p.Dialers == nil {
 			return nil, errors.New("probe: dialer provider is not configured")
 		}
@@ -134,7 +134,7 @@ func (p *Prober) Probe(ctx context.Context, target app.ProbeTarget, opts app.Pro
 	}
 
 	switch target.Kind {
-	case app.ProbeTargetNode, app.ProbeTargetChainCandidate, app.ProbeTargetEntry:
+	case app.ProbeTargetNode, app.ProbeTargetNodeAccessPath, app.ProbeTargetEntry:
 	default:
 		return app.ProbeOutcome{}, fmt.Errorf("probe: unknown target kind %q", target.Kind)
 	}

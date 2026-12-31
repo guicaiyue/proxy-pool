@@ -239,9 +239,9 @@ function makeSnapshot(overrides: Partial<CatalogSnapshot> = {}): CatalogSnapshot
     },
     nodes: [],
     entries: [],
-    chains: [],
+    node_access_landings: [],
     zones: [],
-    counts: { nodes: 0, entries: 0, chains: 0, sources: 0, zones: 0 },
+    counts: { nodes: 0, entries: 0, node_access_landings: 0, sources: 0, zones: 0 },
     ...overrides,
   };
 }
@@ -2677,7 +2677,7 @@ describe('PortsPage', () => {
               seq: 1,
               type: 'node.access_measured',
               at: new Date().toISOString(),
-              data: { node_key: 'nk_tokyo', managed: true, chain_id: 21 },
+              data: { node_key: 'nk_tokyo' },
             }),
           });
         });
@@ -2802,7 +2802,7 @@ describe('PortsPage', () => {
                 seq,
                 type: 'node.access_measured',
                 at: new Date().toISOString(),
-                data: { node_key: 'nk_tokyo', managed: true, chain_id: 21 },
+                data: { node_key: 'nk_tokyo' },
               }),
             });
           }
@@ -3018,8 +3018,6 @@ describe('PortsPage', () => {
           scenario === 'control'
             ? {
                 node_key: 'nk_tokyo',
-                managed: true,
-                chain_id: 21,
               }
             : {
                 entry_id: 1,
