@@ -1734,7 +1734,6 @@ export interface components {
             probe_ip_urls: string[];
             probe_timeout_ms: number;
             probe_concurrency: number;
-            probe_interval_s: number;
             probe_down_after: number;
             probe_round_suspect_ratio: number;
             engine_drain_timeout_s: number;
@@ -1771,7 +1770,6 @@ export interface components {
             probe_ip_urls?: string[];
             probe_timeout_ms?: number;
             probe_concurrency?: number;
-            probe_interval_s?: number;
             probe_down_after?: number;
             probe_round_suspect_ratio?: number;
             engine_drain_timeout_s?: number;

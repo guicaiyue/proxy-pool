@@ -63,7 +63,7 @@ func TestRelayScanScheduleAndRecovery(t *testing.T) {
 	q.pool.update([]domain.NodeConfig{relayPoolTestConfig("a")}, domain.HealthIndex{"a": relayPoolTestHealth(now, 15)}, settings, now)
 	q.schedule(now, snap, nil, settings)
 	batch := q.take()
-	if len(batch) != 3 || batch[0].key != "new" || batch[1].key != "slow" || batch[2].key != "strict" {
+	if len(batch) != 4 || batch[0].key != "new" || batch[1].key != "fast" || batch[2].key != "slow" || batch[3].key != "strict" {
 		t.Fatalf("due at four hours: %+v", batch)
 	}
 	q.schedule(now.Add(time.Second), snap, nil, settings)
@@ -77,7 +77,7 @@ func TestRelayScanScheduleAndRecovery(t *testing.T) {
 		t.Fatal("failed comparison retried without backoff")
 	}
 	q.schedule(now.Add(time.Minute), snap, nil, settings)
-	if len(q.take()) != 3 {
+	if len(q.take()) != 4 {
 		t.Fatal("incomplete scans should retry before the full period")
 	}
 }
@@ -139,13 +139,77 @@ func TestRelayScanCoversWholePoolExcludesSelfAndInfrastructureFailures(t *testin
 	}
 }
 
+// TestRelayScanWritesNodeHealthFromDirectRow pins scan-only node health: the
+// direct [L] row of the full-pool comparison is the node-level direct sample,
+// so the relay pool and direct-path bootstrap see the same 4h evidence.
+func TestRelayScanWritesNodeHealthFromDirectRow(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	store.configs = nodeTestConfigs()
+	now := time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)
+	l, _ := seedAccessLanding(t, store, "nk_l", now)
+	a, _ := newNodeProbeApp(t, store, newNodeFakeProber(), &fakeEngine{})
+	measurement := relayMeasurement{
+		job:   relayScanJob{key: "nk_l", created: l.CreatedAt, updated: *l.PathsUpdatedAt},
+		paths: measuredTestPaths("nk_l", "nk_a", "nk_b", "nk_c"),
+		results: []ProbeOutcome{
+			{OK: true, LatencyMS: 40, At: now}, {OK: true, LatencyMS: 45, At: now},
+			{OK: true, LatencyMS: 50, At: now}, {OK: true, LatencyMS: 55, At: now},
+		},
+	}
+	if _, err := a.NodeAccess.commitRelayMeasurement(ctx, measurement, store.settings, nodeRoutesFromConfigs(store.configs), store.health); err != nil {
+		t.Fatal(err)
+	}
+	h := store.health["nk_l"]
+	if h.State != domain.HealthHealthy || h.LatencyMS == nil || *h.LatencyMS != 40 || h.CheckedAt == nil || h.Source != domain.RelayScanSource {
+		t.Fatalf("node health after scan = %+v, want healthy/40ms/%s", h, domain.RelayScanSource)
+	}
+}
+
+func TestRelayScanMembersLimitsToFirstThree(t *testing.T) {
+	members := []domain.NodeKey{"a", "b", "c", "d", "e"}
+	if got := relayScanMembers(members); !slices.Equal(got, []domain.NodeKey{"a", "b", "c"}) {
+		t.Fatalf("scan members = %v", got)
+	}
+	if got := relayScanMembers(members[:2]); !slices.Equal(got, []domain.NodeKey{"a", "b"}) {
+		t.Fatalf("short scan members = %v", got)
+	}
+}
+
+// TestRelayScanMarksNodeDownAfterOneFailedDirectRow pins the scan-only policy:
+// with no faster retry, a failed 4h direct measurement is already confirmed
+// down instead of waiting for three failures (12h).
+func TestRelayScanMarksNodeDownAfterOneFailedDirectRow(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	store.configs = nodeTestConfigs()
+	now := time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)
+	l, _ := seedAccessLanding(t, store, "nk_l", now)
+	a, _ := newNodeProbeApp(t, store, newNodeFakeProber(), &fakeEngine{})
+	measurement := relayMeasurement{
+		job:   relayScanJob{key: "nk_l", created: l.CreatedAt, updated: *l.PathsUpdatedAt},
+		paths: measuredTestPaths("nk_l", "nk_a", "nk_b", "nk_c"),
+		results: []ProbeOutcome{
+			{OK: false, Error: "timeout", At: now}, {OK: true, LatencyMS: 45, At: now},
+			{OK: true, LatencyMS: 50, At: now}, {OK: true, LatencyMS: 55, At: now},
+		},
+	}
+	if _, err := a.NodeAccess.commitRelayMeasurement(ctx, measurement, store.settings, nodeRoutesFromConfigs(store.configs), store.health); err != nil {
+		t.Fatal(err)
+	}
+	h := store.health["nk_l"]
+	if h.State != domain.HealthDown || h.FailStreak != 1 {
+		t.Fatalf("node health after failed scan = %+v, want down/failstreak 1", h)
+	}
+}
+
 func TestRelayScanPublishesMeasuredPathsAfterDirectOnlyCreation(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	clock := &fixedClock{now: time.Unix(90000, 0).UTC()}
 	const landing domain.NodeKey = "nk_l"
 	store.configs = append(store.configs, relayPoolTestConfig(landing))
-	for i, key := range []domain.NodeKey{"nk_a", "nk_b", "nk_c", "nk_d"} {
+	for i, key := range []domain.NodeKey{"nk_a", "nk_b", "nk_c"} {
 		store.configs = append(store.configs, relayPoolTestConfig(key))
 		store.health[key] = relayPoolTestHealth(clock.now, int64(15+i))
 	}
@@ -154,7 +218,6 @@ func TestRelayScanPublishesMeasuredPathsAfterDirectOnlyCreation(t *testing.T) {
 	p.outcomes["p:nk_a/nk_l"] = ProbeOutcome{OK: true, LatencyMS: 90}
 	p.outcomes["p:nk_b/nk_l"] = ProbeOutcome{OK: true, LatencyMS: 70}
 	p.outcomes["p:nk_c/nk_l"] = ProbeOutcome{OK: true, LatencyMS: 80}
-	p.outcomes["p:nk_d/nk_l"] = ProbeOutcome{OK: true, LatencyMS: 20}
 	factory := func(context.Context, EngineInput) (Prober, func(), error) { return p, func() {}, nil }
 	a, err := New(Deps{Clock: clock, Store: store, Engine: &fakeEngine{}})
 	if err != nil {
@@ -176,10 +239,10 @@ func TestRelayScanPublishesMeasuredPathsAfterDirectOnlyCreation(t *testing.T) {
 		t.Fatal(err)
 	}
 	row, err = store.GetNodeAccessLanding(ctx, landing)
-	if err != nil || row.PathsUpdatedAt == nil || !row.PathsUpdatedAt.Equal(clock.now) || p.callCount() != 5 {
+	if err != nil || row.PathsUpdatedAt == nil || !row.PathsUpdatedAt.Equal(clock.now) || p.callCount() != 4 {
 		t.Fatalf("comparison: stamp=%v probes=%d err=%v", row.PathsUpdatedAt, p.callCount(), err)
 	}
-	want := map[string]int{"n:nk_l": 2, "p:nk_b/nk_l": 3, "p:nk_c/nk_l": 4, "p:nk_d/nk_l": 1}
+	want := map[string]int{"n:nk_l": 1, "p:nk_b/nk_l": 2, "p:nk_c/nk_l": 3, "p:nk_a/nk_l": 4}
 	paths := mustListNodeAccessPaths(t, store, landing)
 	if len(paths) != len(want) {
 		t.Fatalf("measured paths = %+v", paths)

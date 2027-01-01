@@ -249,7 +249,6 @@ func run(args []string) int {
 	}
 	appRef.Store(a)
 	sch.Bind(a.Sources, a.Probes)
-	sch.BindNodeAccessTierProber(a.Probes)
 	sch.BindNodeAccessReconciler(a.NodeAccess)
 	sch.BindFailoverReconciler(a.Failover)
 	mgr.SetAccountUnavailableNotifier(a.Failover.NotifyAccountUnavailable)

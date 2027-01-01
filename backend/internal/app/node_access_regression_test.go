@@ -369,12 +369,10 @@ func TestNodeAccessManagedCountAndLandingKeyUniqueness(t *testing.T) {
 	}
 }
 
-// TestNodeAccessViewSampleTTLFollowsLandingTier: the detail view uses the
-// tier-derived candidate lifetime (T1 180s, T2 900s) rather than the global
-// settings probe interval. A 200s-old transit sample is expired for a T1
-// landing but still fresh for a T2 landing; a down landing is rejected in the
-// first case and recovered in the second.
-func TestNodeAccessViewSampleTTLFollowsLandingTier(t *testing.T) {
+// TestNodeAccessViewSampleTTLFollowsScanInterval: scan-only mode gives the
+// detail view the same 4h-derived lifetime as runtime selection, so a
+// 200s-old transit sample remains usable for both T1 and T2 landings.
+func TestNodeAccessViewSampleTTLFollowsScanInterval(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
@@ -389,7 +387,7 @@ func TestNodeAccessViewSampleTTLFollowsLandingTier(t *testing.T) {
 	if directTag == "" || len(transits) == 0 {
 		t.Fatalf("candidate shape missing direct/transit")
 	}
-	// Sample is 200s old: inside T2's 900s window, outside T1's 180s window.
+	// Sample is 200s old: inside the scan-only lifetime for both tiers.
 	checked := appNow.Add(-200 * time.Second)
 	lat := int64(30)
 	transit := domain.NodeAccessPathHealth{State: domain.HealthHealthy, SuccessCount: 2, SampleCount: 2, EWMAms: 30, LatencyMS: &lat, CheckedAt: &checked, UpdatedAt: checked}
@@ -401,8 +399,8 @@ func TestNodeAccessViewSampleTTLFollowsLandingTier(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view.Current != nil || view.State != NodeAccessStateUnavailable {
-		t.Fatalf("T1 200s-old sample current=%+v state=%s, want unavailable (TTL 180s)", view.Current, view.State)
+	if view.Current == nil || view.Current.Tag != transits[0] || view.State != NodeAccessStateOptimized {
+		t.Fatalf("T1 200s-old sample current=%+v state=%s, want optimized transit (scan TTL)", view.Current, view.State)
 	}
 	store.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierNormal}
 	view, err = a.NodeAccess.View(ctx, "nk_l")
@@ -419,116 +417,6 @@ func TestNodeAccessViewSampleTTLFollowsLandingTier(t *testing.T) {
 // managed T3 landing scheduled at T2. The down landing stays recovered through
 // every scheduled round, and after scheduling stops beyond the tier sample TTL
 // the old success evidence is rejected again.
-func TestNodeAccessProbeRecoveryFollowsTierSchedule(t *testing.T) {
-	ctx := context.Background()
-	base := time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)
-	cases := []struct {
-		name     string
-		tier     domain.NodeTier
-		sched    domain.NodeTier
-		probeSec int
-		ttl      time.Duration
-	}{
-		{"T1 short", domain.NodeTierHigh, domain.NodeTierHigh, 60, 180 * time.Second},
-		{"T2 short", domain.NodeTierNormal, domain.NodeTierNormal, 60, 900 * time.Second},
-		{"managed T3 short", domain.NodeTierBad, domain.NodeTierNormal, 60, 900 * time.Second},
-		{"T1 default", domain.NodeTierHigh, domain.NodeTierHigh, 300, 180 * time.Second},
-		{"T2 default", domain.NodeTierNormal, domain.NodeTierNormal, 300, 900 * time.Second},
-		{"managed T3 default", domain.NodeTierBad, domain.NodeTierNormal, 300, 900 * time.Second},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			store := newMemStore()
-			store.settings.ProbeIntervalS = tc.probeSec
-			store.configs = nodeTestConfigs()
-			store.health["nk_l"] = domain.Health{State: domain.HealthDown}
-			store.health["nk_a"] = domain.Health{State: domain.HealthHealthy}
-			store.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: tc.tier}
-			prober := newNodeFakeProber()
-			_, cands := seedAccessLanding(t, store, "nk_l", nodeAccessTestRefreshAt)
-			var direct domain.NodeAccessPath
-			transitCount := 0
-			for _, c := range cands {
-				if len(c.Hops) == 1 {
-					direct = c
-				} else {
-					transitCount++
-				}
-			}
-			if direct.Tag == "" || transitCount == 0 {
-				t.Fatalf("candidate shape missing direct/transit: %+v", cands)
-			}
-			directTag := domain.PathTerminalTag(direct.Hops)
-			a, clock := newNodeProbeApp(t, store, prober, &fakeEngine{})
-			pauseNodeAccessWake(a)
-			if a.Probes == nil {
-				t.Fatal("ProbeService missing")
-			}
-			clock.now = base
-			interval := domain.NodeAccessTierInterval(tc.sched)
-			tick := domain.NodeAccessTierTick(tc.sched)
-			stepsPerRound := int(interval / tick)
-			if stepsPerRound < 1 {
-				stepsPerRound = 1
-			}
-			for round := 0; round < 3; round++ {
-				for i := 0; i < stepsPerRound; i++ {
-					clock.now = clock.now.Add(tick)
-					prober.outcomes[directTag] = ProbeOutcome{OK: false, Error: "timeout", At: clock.now}
-					for _, c := range cands {
-						if len(c.Hops) > 1 {
-							prober.outcomes[domain.PathTerminalTag(c.Hops)] = ProbeOutcome{OK: true, LatencyMS: 40, At: clock.now}
-						}
-					}
-					if err := a.Probes.ProbeNodeAccessForTier(ctx, tc.sched); err != nil {
-						t.Fatalf("round %d tick %d: %v", round, i, err)
-					}
-				}
-				view, err := a.NodeAccess.View(ctx, "nk_l")
-				if err != nil {
-					t.Fatal(err)
-				}
-				if view.State != NodeAccessStateOptimized || view.Current == nil {
-					t.Fatalf("round %d view = %s current=%+v, want optimized transit", round, view.State, view.Current)
-				}
-			}
-			// Confirm scheduling actually refreshed successful transit samples
-			// across multiple rounds (the probes rotate among the transit
-			// candidates).
-			health, err := store.GetNodeAccessPathHealth(ctx, "nk_l")
-			if err != nil {
-				t.Fatal(err)
-			}
-			totalSuccess := 0
-			var latest time.Time
-			for _, c := range cands {
-				if len(c.Hops) == 1 {
-					continue
-				}
-				h := health[c.Tag]
-				totalSuccess += h.SuccessCount
-				if h.CheckedAt != nil && h.CheckedAt.After(latest) {
-					latest = *h.CheckedAt
-				}
-			}
-			if totalSuccess < 3 || latest.IsZero() {
-				t.Fatalf("continuous probes did not refresh transit samples: successes=%d latest=%v", totalSuccess, latest)
-			}
-			// Stop scheduling: once every transit sample is older than the
-			// tier TTL the down landing must no longer be recovered by old
-			// success evidence.
-			clock.now = latest.Add(tc.ttl + 10*time.Second)
-			view, err := a.NodeAccess.View(ctx, "nk_l")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if view.Current != nil || view.State != NodeAccessStateUnavailable {
-				t.Fatalf("after scheduling stopped view current=%+v state=%s, want unavailable", view.Current, view.State)
-			}
-		})
-	}
-}
-
 // TestNodeAccessTierProbeCapPrioritizesOldestMeasured: when real referenced
 // demand in one tick exceeds nodeAccessMaxDuePerTick, the oldest measured (or
 // never-measured) landings are processed first, so repeated ticks cannot starve

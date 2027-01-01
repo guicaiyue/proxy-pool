@@ -68,10 +68,10 @@
   pending_engine|no_candidates|cap_exceeded|budget_exhausted|disabled|
   direct_within_limit|queued|backoff|no_source`）、
   `detail`（人类可读中文说明）、`demand`（任意端口上启用账号指定且未禁用的节点，或最近使用过的落地）、`managed`（该落地是否存在 `node_access_landings` 自动路径配置行，不是恒真标记）、
-  `paths_updated_at`（可空，最近一次成功全池比选时间）、`current`（`NodeAccessPath`，服务端按实际选路状态给出
+  `paths_updated_at`（可空，最近一次成功比选时间）、`current`（`NodeAccessPath`，服务端按实际选路状态给出
   当前新连接使用的路径）、`direct`（直连路径 `[L]` 的测量）、`gain_ms`/`gain_percent`
   （直连基线延迟 - 当前路径延迟；仅直连与当前**两侧都满足近期成功样本**——`state=healthy`、
-  最新实测延迟大于零、非 stale、`checked_at` 在调度层有效期 `NodeAccessCandidateSampleTTL` 内（T1 180s、T2 900s、落地 T3 按 T2 900s）、同目标同口径——
+  最新实测延迟大于零、非 stale、`checked_at` 在 scan-only 有效期 `PolicySnapshot.NodeAccessSampleTTL` 内（默认 8h = 2×4h）、同目标同口径——
   时计算，否则双 `null`；失败/degraded、显式 stale、过期样本会让 `reason_code` 退为
   `direct_unavailable`/`direct_unmeasured` 且 `detail` 说明不可比/过期原因）、`candidates[]`
   （`NodeAccessCandidate`：`tag/hops/prefix/scan_rank/active/selected/health`，`tag` 为内容路径 tag
@@ -79,7 +79,7 @@
   过期样本按有效期展示 `stale=true`）、`measured_at`（当前
   路径最近测量时间）。`NodeAccessPath` 字段：`tag/hops/prefix/direct/scan_rank/selected/latency_ms/
   ewma_ms/p95_ms/state/sample_count/success_count/failure_count/stale/checked_at/source`。
-  `scan_rank` 为最近一次全池比选的名次（1..4，含直连），0 只表示尚未比选的直连；保活不更新名次。
+  `scan_rank` 为最近一次比选的名次（1..4，含直连），0 只表示尚未比选的直连；保活不更新名次。
   `current` 来自 runtime 下一次连接预测（`NodeAccessRuntimeView` 与真实路由共用同一只读选择函数；读取不写选择状态、不发事件、不登记需求），
   无状态时回退同一纯选择函数；前端不自行重算最佳路径，也不用所有候选最小值冒充当前
   路径延迟；未探测、不可用、未切换原因必须区分，不显示 0 或“最快”。节点不存在返回
@@ -191,8 +191,7 @@
   节点访问详情用 `GET /nodes/{key}/access`。`managed=true` 代表已纳管；`cap_exceeded` / `capacity` 表示已保存比选结果但正式引擎仅发布直连，不表示等待比选。路径切换事件为 `node.access_path_switched`
   （payload 含 `landing_node_key`、`old_tag`/`new_tag`、`old_hops`/`new_hops`、`old_prefix`/`new_prefix`、
   `old_state`/`new_state`、`reason`）；`node.access_measured` 的 data 仅含
-  `node_key` 与 `measured_at`）。保活任务每 10s 检查到期落地，T1 周期 60s，T2 和 T3 周期 300s。新建首轮不等槽位。
-  分层探测优先给当前路径保活，其余按比选顺序检查，复用足够新鲜的样本，失败路径按 cooldown 退避。
+  `node_key` 与 `measured_at`）。scan-only 模式下不再运行分层保活；每 4 小时一次比选是唯一周期测量，新建落地立即排队。手动分层探测入口仅用于调试，不再是周期任务。
 - `GET /zones`、`PATCH /zones/{country}`（`{zone}`）、`POST /zones/sync`（202）。
 - `GET /relays`：当前中继池 `items[]`，包含节点标识、名称、国家、状态、直连延迟、使用次数 `usage_count`（进程内成功业务拨号，排除探测）、`active_connections`、当前选用它的 `landing_count` 与 `landing_keys`。不返回代理配置或凭据。
 - `GET/PATCH /settings`：白名单键 + `If-Match` revision；响应不含任何密钥

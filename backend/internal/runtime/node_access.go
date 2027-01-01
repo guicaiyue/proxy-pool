@@ -79,7 +79,11 @@ func (m *Manager) computeNodeAccessSelection(p *domain.PolicySnapshot, health do
 	if q := m.quality.Load(); q != nil {
 		tier = q.Tier(landing.LandingNodeKey)
 	}
-	res := nodeAccessSelectionResult{ttl: domain.NodeAccessCandidateSampleTTL(tier), scanAt: cur.scanAt}
+	ttl := p.NodeAccessSampleTTL
+	if ttl <= 0 {
+		ttl = domain.NodeAccessCandidateSampleTTL(tier)
+	}
+	res := nodeAccessSelectionResult{ttl: ttl, scanAt: cur.scanAt}
 	lookup := m.nodeRouteLookup(p)
 	route, ok := lookup(landing.LandingNodeKey)
 	if !ok || route.Disabled {

@@ -587,6 +587,19 @@ func (s *memStore) GetHealthIndex(ctx context.Context) (domain.HealthIndex, erro
 	}
 	return out, nil
 }
+func (s *memStore) UpdateNodeHealth(ctx context.Context, key domain.NodeKey, mutate func(*domain.Health) error) (domain.Health, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	h := s.health[key]
+	if err := mutate(&h); err != nil {
+		return domain.Health{}, err
+	}
+	if s.health == nil {
+		s.health = domain.HealthIndex{}
+	}
+	s.health[key] = h
+	return h, nil
+}
 func (s *memStore) GetSettings(ctx context.Context) (domain.Settings, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

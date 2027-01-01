@@ -326,6 +326,10 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 	if err != nil {
 		return NodeAccessView{}, mapStoreErr(err)
 	}
+	settings := domain.DefaultSettings()
+	if got, settingsErr := s.store.GetSettings(ctx); settingsErr == nil {
+		settings = got
+	}
 	entries, err := s.store.ListEntries(ctx)
 	if err != nil {
 		return NodeAccessView{}, mapStoreErr(err)
@@ -386,7 +390,7 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 	if q, ok, err := s.store.GetNodeQualityState(ctx, key); err == nil && ok && q.Tier.Valid() {
 		tier = q.Tier
 	}
-	staleAfter := domain.NodeAccessCandidateSampleTTL(tier)
+	staleAfter := domain.NodeAccessSampleTTLForScanInterval(time.Duration(settings.RelayScanIntervalS) * time.Second)
 	// Keep the current path's validity separate from dormant backup samples.
 	var directCand *domain.NodeAccessPath
 	var anyTransitData bool

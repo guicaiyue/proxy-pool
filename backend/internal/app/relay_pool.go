@@ -36,12 +36,9 @@ func (p *relayPool) update(configs []domain.NodeConfig, health domain.HealthInde
 	if maxLatency <= 0 {
 		maxLatency = int64(domain.DefaultSettings().RelayMaxLatencyMS)
 	}
-	interval := settings.ProbeIntervalS
-	if interval <= 0 {
-		interval = domain.DefaultSettings().ProbeIntervalS
-	}
-	// Allow missed sweeps but expire evidence independently of Stale flags.
-	cutoff := now.Add(-3 * time.Duration(interval) * time.Second)
+	// Scan-only mode: node health is refreshed by the 4h direct [L] measurement,
+	// so the pool keeps evidence until the next scan plus margin.
+	cutoff := now.Add(-domain.NodeAccessSampleTTLForScanInterval(time.Duration(settings.RelayScanIntervalS) * time.Second))
 
 	p.mu.Lock()
 	defer p.mu.Unlock()

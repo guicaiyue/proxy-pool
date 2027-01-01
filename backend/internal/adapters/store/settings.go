@@ -24,7 +24,6 @@ type settingsDoc struct {
 	ProbeIPURLs               []string `json:"probe_ip_urls"`
 	ProbeTimeoutMS            int      `json:"probe_timeout_ms"`
 	ProbeConcurrency          int      `json:"probe_concurrency"`
-	ProbeIntervalS            int      `json:"probe_interval_s"`
 	ProbeDownAfter            int      `json:"probe_down_after"`
 	ProbeRoundSuspectRatio    float64  `json:"probe_round_suspect_ratio"`
 	RelayPoolSize             int      `json:"relay_pool_size"`
@@ -70,7 +69,6 @@ func docFromSettings(s domain.Settings, pepper []byte) settingsDoc {
 		ProbeIPURLs:               append([]string{}, s.ProbeIPURLs...),
 		ProbeTimeoutMS:            s.ProbeTimeoutMS,
 		ProbeConcurrency:          s.ProbeConcurrency,
-		ProbeIntervalS:            s.ProbeIntervalS,
 		ProbeDownAfter:            s.ProbeDownAfter,
 		ProbeRoundSuspectRatio:    s.ProbeRoundSuspectRatio,
 		RelayPoolSize:             s.RelayPoolSize,
@@ -112,7 +110,6 @@ func settingsFromDoc(d settingsDoc, rev string) (domain.Settings, error) {
 		ProbeIPURLs:               append([]string{}, d.ProbeIPURLs...),
 		ProbeTimeoutMS:            d.ProbeTimeoutMS,
 		ProbeConcurrency:          d.ProbeConcurrency,
-		ProbeIntervalS:            d.ProbeIntervalS,
 		ProbeDownAfter:            d.ProbeDownAfter,
 		ProbeRoundSuspectRatio:    d.ProbeRoundSuspectRatio,
 		RelayPoolSize:             d.RelayPoolSize,

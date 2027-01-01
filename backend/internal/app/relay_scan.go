@@ -12,6 +12,17 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
+// relayScanRelayLimit is the number of leading relay-pool members measured by
+// one 4h scan. The direct path is always measured in addition to these.
+const relayScanRelayLimit = 3
+
+func relayScanMembers(members []domain.NodeKey) []domain.NodeKey {
+	if len(members) > relayScanRelayLimit {
+		return members[:relayScanRelayLimit]
+	}
+	return members
+}
+
 // A measured row contains one direct sample followed by every eligible relay
 // except the landing itself. The temporary paths never enter the policy.
 type relayMeasurement struct {
@@ -26,7 +37,7 @@ func relayProbeInput(batch []relayScanJob, members []domain.NodeKey, configs []d
 	rows := make([]relayMeasurement, 0, len(batch))
 	for _, job := range batch {
 		paths := relayPaths(job.key, members)
-		if len(paths) < 2 {
+		if len(paths) < 1 {
 			continue
 		}
 		needed[job.key] = true
@@ -152,8 +163,8 @@ func (s *NodeAccessService) commitRelayMeasurement(ctx context.Context, r relayM
 		return false, err
 	}
 	at := s.clock.Now()
-	interval := domain.NodeAccessTierInterval(r.job.tier)
-	ttl := domain.NodeAccessCandidateSampleTTL(r.job.tier)
+	interval := time.Duration(settings.RelayScanIntervalS) * time.Second
+	ttl := domain.NodeAccessSampleTTLForScanInterval(interval)
 	measured := domain.PathHealthIndex{}
 	l.Paths = nil
 	for _, i := range indices {
@@ -170,8 +181,49 @@ func (s *NodeAccessService) commitRelayMeasurement(ctx context.Context, r relayM
 		}
 		l.Paths = append(l.Paths, path)
 	}
-	aggregate := aggregateNodeAccessHealth(key, l.Paths, measured, routes, health, at, ttl)
-	return s.store.CommitRelayScan(ctx, l, measured, aggregate, at)
+	// Fold the direct [L] result into node health before deriving the landing
+	// aggregate, so a recovered direct path is not masked by a stale down node.
+	direct := r.results[0]
+	nodeHealth := health
+	if !direct.At.IsZero() {
+		next := domain.ApplyProbe(health[key], domain.ProbeResult{
+			OK:        direct.OK,
+			LatencyMS: direct.LatencyMS,
+			Error:     direct.Error,
+			At:        direct.At,
+			Source:    domain.RelayScanSource,
+		}, scanNodeProbePolicy(settings))
+		nodeHealth = make(domain.HealthIndex, len(health)+1)
+		for k, v := range health {
+			nodeHealth[k] = v
+		}
+		nodeHealth[key] = next
+	}
+	aggregate := aggregateNodeAccessHealth(key, l.Paths, measured, routes, nodeHealth, at, ttl)
+	if _, err := s.store.CommitRelayScan(ctx, l, measured, aggregate, at); err != nil {
+		return false, err
+	}
+	// The direct [L] row is also the node-level direct measurement. Refresh node
+	// health in the same full-pool comparison so the relay pool and the direct
+	// path bootstrap use the same 4h evidence.
+	if !direct.At.IsZero() {
+		if _, err := s.store.UpdateNodeHealth(ctx, key, func(h *domain.Health) error {
+			*h = nodeHealth[key]
+			return nil
+		}); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// scanNodeProbePolicy is the node-health state machine for the scan-only
+// cadence: one failed 4h direct measurement is a confirmed down, because there
+// is no faster retry signal to wait for.
+func scanNodeProbePolicy(settings domain.Settings) domain.ProbePolicy {
+	p := probePolicy(settings)
+	p.DownAfter = 1
+	return p
 }
 
 // Only the publication step serializes with discovery. Hold the landing lock
@@ -179,6 +231,7 @@ func (s *NodeAccessService) commitRelayMeasurement(ctx context.Context, r relayM
 func (s *NodeAccessService) runRelayBatch(ctx context.Context, factory RelayProbeFactory, batch []relayScanJob) error {
 	q := s.scans
 	members := s.relayMembers()
+	scanMembers := relayScanMembers(members)
 	settings, err := s.store.GetSettings(ctx)
 	if err != nil {
 		return err
@@ -187,7 +240,7 @@ func (s *NodeAccessService) runRelayBatch(ctx context.Context, factory RelayProb
 	if err != nil {
 		return err
 	}
-	input, rows := relayProbeInput(batch, members, configs, settings)
+	input, rows := relayProbeInput(batch, scanMembers, configs, settings)
 	if len(rows) == 0 {
 		return nil
 	}
@@ -210,7 +263,7 @@ func (s *NodeAccessService) runRelayBatch(ctx context.Context, factory RelayProb
 	if currentSettings.Revision != settings.Revision {
 		return errors.New("settings changed during relay comparison")
 	}
-	currentInput, _ := relayProbeInput(batch, members, current, settings)
+	currentInput, _ := relayProbeInput(batch, scanMembers, current, settings)
 	if nodeCatalogFingerprint(currentInput.Nodes) != nodeCatalogFingerprint(input.Nodes) {
 		return errors.New("relay catalog changed during measurement")
 	}
@@ -218,7 +271,7 @@ func (s *NodeAccessService) runRelayBatch(ctx context.Context, factory RelayProb
 	if err != nil {
 		return err
 	}
-	for _, key := range members {
+	for _, key := range scanMembers {
 		if !health.Usable(key) {
 			return errors.New("relay went down during measurement")
 		}
@@ -268,6 +321,6 @@ func (s *NodeAccessService) runRelayBatch(ctx context.Context, factory RelayProb
 			return err
 		}
 	}
-	s.logNodeAccess(ctx, "info", "relay comparison finished", map[string]any{"landings": len(rows), "committed": len(written), "relays": len(members), "paths_changed": changed})
+	s.logNodeAccess(ctx, "info", "relay comparison finished", map[string]any{"landings": len(rows), "committed": len(written), "relays": len(scanMembers), "paths_changed": changed})
 	return firstErr
 }

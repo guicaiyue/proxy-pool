@@ -408,7 +408,6 @@ export function settingsFixture(): Schemas['Settings'] {
     probe_ip_urls: ['https://api.example.invalid/ip'],
     probe_timeout_ms: 5000,
     probe_concurrency: 8,
-    probe_interval_s: 900,
     probe_down_after: 3,
     probe_round_suspect_ratio: 0.8,
     engine_drain_timeout_s: 30,

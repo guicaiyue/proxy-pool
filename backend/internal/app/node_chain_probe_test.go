@@ -533,7 +533,6 @@ func TestProbeNodeAccessPathMarksStalePaths(t *testing.T) {
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
 	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
-	store.settings.ProbeIntervalS = 300
 	prober := newNodeFakeProber()
 	engine := &currentPathEngine{fakeEngine: &fakeEngine{}, tag: "n:nk_l"}
 	a, clock := newNodeProbeApp(t, store, prober, engine)

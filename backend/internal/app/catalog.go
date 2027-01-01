@@ -221,16 +221,21 @@ func (c *CatalogService) buildPolicyRound(ctx context.Context, limits *relayLimi
 	if err != nil {
 		return domain.PolicySnapshot{}, nil, mapStoreErr(err)
 	}
+	settings := domain.DefaultSettings()
+	if got, err := c.store.GetSettings(ctx); err == nil {
+		settings = got
+	}
 	routes := nodeRoutesFromConfigs(configs)
 	sort.Slice(routes, func(i, j int) bool { return routes[i].Key < routes[j].Key })
 
 	snap := domain.PolicySnapshot{
-		GeneratedAt:        c.clock.Now(),
-		Entries:            entries,
-		Accounts:           accounts,
-		NodeAccessLandings: landings,
-		Zones:              zones,
-		Nodes:              routes,
+		GeneratedAt:         c.clock.Now(),
+		NodeAccessSampleTTL: domain.NodeAccessSampleTTLForScanInterval(time.Duration(settings.RelayScanIntervalS) * time.Second),
+		Entries:             entries,
+		Accounts:            accounts,
+		NodeAccessLandings:  landings,
+		Zones:               zones,
+		Nodes:               routes,
 	}
 	limited := c.limitRelayOutbounds(snap)
 	if limits != nil {

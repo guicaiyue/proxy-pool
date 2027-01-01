@@ -997,7 +997,6 @@ func settingsToGen(s domain.Settings) gen.Settings {
 		ProbeIpUrls:               ipURLs,
 		ProbeTimeoutMs:            s.ProbeTimeoutMS,
 		ProbeConcurrency:          s.ProbeConcurrency,
-		ProbeIntervalS:            s.ProbeIntervalS,
 		ProbeDownAfter:            s.ProbeDownAfter,
 		ProbeRoundSuspectRatio:    float32(s.ProbeRoundSuspectRatio),
 		EngineDrainTimeoutS:       s.EngineDrainTimeoutS,
@@ -1317,9 +1316,6 @@ func settingsPatchToMap(in gen.SettingsPatch) map[string]any {
 	}
 	if in.ProbeConcurrency != nil {
 		m["probe_concurrency"] = *in.ProbeConcurrency
-	}
-	if in.ProbeIntervalS != nil {
-		m["probe_interval_s"] = *in.ProbeIntervalS
 	}
 	if in.ProbeDownAfter != nil {
 		m["probe_down_after"] = *in.ProbeDownAfter

@@ -136,14 +136,6 @@ const FIELDS: FieldDef[] = [
     min: 1,
   },
   {
-    key: 'probe_interval_s',
-    label: '探测间隔（秒）',
-    kind: 'number',
-    group: '探测',
-    integer: true,
-    min: 1,
-  },
-  {
     key: 'probe_down_after',
     label: '连续失败下线阈值',
     kind: 'number',

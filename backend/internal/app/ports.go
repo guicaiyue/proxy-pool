@@ -694,11 +694,10 @@ type Prober interface {
 }
 
 // Scheduler is implemented by adapters/scheduler. The adapter calls back into
-// app services (source refresh, probe sweep) on its own cadence.
+// app services (source refresh, node-access reconcile) on its own cadence.
 type Scheduler interface {
 	EnsureSource(source domain.Source) error
 	RemoveSource(sourceID int64) error
-	EnsureProbe(interval time.Duration) error
 	Start(ctx context.Context) error
 	Stop(ctx context.Context) error
 }

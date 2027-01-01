@@ -42,7 +42,7 @@ tools/archtest           依赖方向 + 直接调用断言
   外键开）保存 settings、sources、source runs、source_nodes、nodes、entries、
    accounts、node_access_landings、node_access_paths、node_access_path_health、target_health、
    node_profiles、node_reachability、zones、operations、events、logs、account_failover_switches 等。
-    新库使用单一基线 `migrations/0001_init.sql`。全池比选只使用本模型的排名和样本，不沿用旧算法生成的路径。
+    新库使用单一基线 `migrations/0001_init.sql`。4h 比选只使用本模型的排名和样本，不沿用旧算法生成的路径。
    订阅原文按 sha256 存 `data/blobs/sha256/...`。
 2. **Source 刷新**（`app.SourceService.Refresh`）：抓取 → 转换 → 与上一轮
    source 节点做 diff → 节点数骤降（默认 `< prev * 0.6` 或 0）判为 suspect，
@@ -113,13 +113,13 @@ tools/archtest           依赖方向 + 直接调用断言
    - **落地访问路径与分层探测（node-access）**：每个纳管落地一行 `node_access_landings`
      （PK `landing_node_key`，行存在即纳管，无 `mode`/`enabled`/`managed`/`name`/`id`），路径存
      `node_access_paths`（PK `(landing_node_key, tag)`，`tag` 即内容标签 `PathTerminalTag`：直连 `n:<L>`、中转 `p:<R>/<L>`）。
-     `poold` 使用进程内稳定中继池（`app/relay_pool.go`），只接纳有现存来源、配置有效且启用的节点，复用节点巡检数据。仅在有空位时以直连延迟和 key 排序补位，默认上限 10、准入要求直连延迟低于 400ms；
+     `poold` 使用进程内稳定中继池（`app/relay_pool.go`），只接纳有现存来源、配置有效且启用的节点，复用每 4 小时一次比选写入的直连 `[L]` 样本/节点健康。仅在有空位时以直连延迟和 key 排序补位，默认上限 10、准入要求直连延迟低于 400ms；
      已入池成员不因排名波动换出，连续两个不同时间的超限或降级样本才淘汰。禁用、删除、down、样本过期直接移出。
-      新纳管落地立即排队；已有落地默认每 4 小时按直连基线判断，延迟 ≥ 700ms、超过匹配端口中最严的延迟上限或直连不可用时重新全池比选。
-      `app/relay_scan.go` 用独立的临时引擎实测直连 `[L]` 和全部非自身 `[relay,L]`，共享全局并发限制，保留直连及端到端延迟最快的最多 3 条成功中继。
+      新纳管落地立即排队；已有落地每 4 小时强制重新比选，不再按直连基线条件触发。
+      `app/relay_scan.go` 用独立的临时引擎实测直连 `[L]` 和当前稳定中继池**前 3 个**非自身 `[relay,L]`（不再扫全池），共享全局并发限制，按端到端延迟取最短；直连及最多 3 条成功中继写入 `scan_rank`。
       正式路径的 `scan_rank` 为 1..4，含直连；0 只用于未比选的直连。端口只认活动引擎实际选择的路径及新鲜样本。
-     节点质量保留 T1/T2/T3 三档。路径保活只有两个任务，每 10s 检查一次到期项：T1 周期 60s，T2 周期 300s。
-     `domain.NodeAccessSchedulingTier` 将 T3 和未评级落地交给 T2 保活，不改变端口筛选使用的实际质量等级。
+     节点质量保留 T1/T2/T3 三档，但**scan-only 模式不再运行分层路径保活**：每 4 小时一次比选是唯一周期测量，负责刷新直连/中继路径样本与节点健康。
+     `domain.NodeAccessSchedulingTier` 将 T3 和未评级落地归入 T2 调度层；**以下分层槽位/每轮 32 个落地等细节只适用于手动 `ProbeNodeAccessForTier` 调试，不再有周期任务**。
      未测落地首轮立即到期；已测落地按 `landing_node_key` 分桶，进入新周期且距上次开始至少半周期时可补测。
      空轮只读落地列表与质量等级，有到期项才补读完整快照。过滤缺失、禁用节点后，每轮每层最多处理 32 个落地，
      优先未测或最久未测者，同时间按落地 key 排序。同一落地的探测按 key 合并：
@@ -135,18 +135,18 @@ tools/archtest           依赖方向 + 直接调用断言
      `node_key`/`measured_at`）+ 异步 failover/retest/Wake，`app/catalog.go:843-875`）。探测不改变路径集合、内容 tag 与 `EngineHash`；
      删除落地/`ErrNotFound` 调 `nodeFlights.forget(landing)`（连调度锚点一并清，`node_access_flight.go:209-225`），catalog 刷新与
      节点健康探测后调 `forgetAll`（只清复用结果，保留 1h 内空闲落地的 `lastStart` 调度锚点，`node_access_flight.go:237-253`、
-      `app/catalog.go:396`、`app/probes.go:515,941`）。全池比选由 `RunRelayScans(ctx, factory)` 独立执行，不持落地锁做网络 I/O；
+      `app/catalog.go:396`、`app/probes.go:515,941`）。4h 比选由 `RunRelayScans(ctx, factory)` 独立执行，不持落地锁做网络 I/O；
       正式路径集合或排名变化发布新策略，只有出站规格变化才重建引擎。落地不可用返回
      `target_unavailable` 不换出口。选中内容 tag 变化发布 `node.access_path_switched`，节点 tier 变化发布 `node.tier_changed`。
-     `BindNodeAccessTierProber` 绑定 `ProbeNodeAccessForTier`，任务名 `node_access_tier1`、`node_access_tier2`；失败写总线告警，常规成功只记进程 debug。
+     `ProbeNodeAccessForTier` 仅保留为手动/调试入口，不再注册 `node_access_tier1`、`node_access_tier2` 周期任务；失败写总线告警，常规成功只记进程 debug。
    - **节点自动访问（落地自动路径配置）**：端口先按策略或账号指定选定落地节点 `L`，再自动
      使用该落地的受管路径（`node_access_landings` 行存在即纳管，PK `landing_node_key`、同落地唯一、无 `id/name/enabled/mode/managed`
      与名称字段；路径存 `node_access_paths`，内容 `tag` 标识路径、无 `slot`/`path_key`）。
      `app.NodeAccessService.Reconcile` 只按节点是否启用、配置有效、有现存来源决定是否纳管。常规定时检查每 10s 一轮，新增节点主动唤醒；创建时原子写直连路径，`paths_updated_at=NULL` 表示待比选。禁用、失去来源或配置失效时按落地加锁复核并清理。账号、端口需求和出站预算不决定数据库记录去留。
-     全池比选由独立引擎分批执行，网络测量不持协调锁；提交与 `Reconcile` 串行。`CommitRelayScan` 校验创建时间、revision 及上轮时间，原子写路径、样本、聚合健康与比选时间。退池只裁剪失效中继，不改变其余排名或比选时间。
+     4h 比选由独立引擎分批执行，网络测量不持协调锁；提交与 `Reconcile` 串行。`CommitRelayScan` 校验创建时间、revision 及上轮时间，原子写路径、样本、聚合健康与比选时间。退池只裁剪失效中继，不改变其余排名或比选时间。
      正式策略发布时才限制有中继出站的落地数（默认 4096/4 = 1024）。超额落地只发布直连，保留比选结果，详情显示 `cap_exceeded`。仅直连落地不占中继名额。无端口候选时拒绝连接，不凭失败请求登记使用需求。服务可达性复测由端口自身维护，不影响落地纳管。
-     落地 T3 统一按 T2 保活；新建首轮不等调度槽位。
-     样本有效期按实际分层调度推导（`domain.NodeAccessCandidateSampleTTL`：T1 180s、T2 900s、落地 T3 按 T2 900s，`domain/node_access_schedule.go:73-75`；`CandidateSampleFresh`/`CandidateSampleLatency`）：过期、显式 stale 与失败后旧 EWMA
+     新建首轮不等调度槽位。
+     scan-only 样本有效期由 `PolicySnapshot.NodeAccessSampleTTL` 给出（`2 × relay_scan_interval_s`，默认 8h；`domain.NodeAccessSampleTTLForScanInterval`），不再按 T1/T2 分层调度推导；过期、显式 stale 与失败后旧 EWMA
      不能恢复 down 落地、不算已测，且任一侧失效时详情收益 `gain_ms/gain_percent` 双 null
      并给出不可比原因；详情预测与真实拨号共用同一只读选择函数（不写选择状态、不发事件、不登记需求）；有变化时只调用一次 `catalog.Refresh`；路径刷新失败不破坏已有落地行。落地与路径持久化复用
      `node_access_landings`/`node_access_paths`/`node_access_path_health` 三表与 `app.Store` 的 11 个 `NodeAccess*` 方法（`app/ports.go:114-137`），
@@ -157,6 +157,8 @@ tools/archtest           依赖方向 + 直接调用断言
       落地 health down 时须有独立有效端到端样本才可参与；选中内容 tag 变化发布
       `node.access_path_switched`（payload 为 `landing_node_key/old_tag/new_tag/old_hops/new_hops/old_prefix/new_prefix/old_state/new_state/reason`）。
    - **节点健康 sweep 稳态降耗（v3 Phase A）**：`ProbeService.Sweep` 按节点现有
+     **scan-only 变更**：周期 `probe.sweep` 已移除；`Sweep`/`ProbeNode` 只保留手动触发。节点健康改由每 4 小时一次比选中的直连 `[L]` 结果通过 `UpdateNodeHealth` 写入（`app/relay_scan.go`）：一次直连失败即 `down`（不再等 3 次/12h），成功即恢复；稳定中继池与直连兜底读取同一份 4h 样本。下列 sweep 细节只适用于手动探测。
+     `ProbeService.Sweep` 按节点现有
      profile 选择探测选项。profile 新鲜且完整（`exit_ip` 非空、`network_type` 非空
      且非 `unknown`、至少一个 geo 标识 `country`/`asn`/`latitude`、`updated_at`
      非零且不在未来）时跳过出口 IP/profile/geo 请求（`withoutProfile` 只清空画像
@@ -247,7 +249,7 @@ tools/archtest           依赖方向 + 直接调用断言
   `resolveNodeAccess` 经 `findAccessLanding` 查落地。已纳管时用 `evalNodeAccess` 按当前引擎各跳 tag 就绪情况、
   新鲜样本、比选排名、当前选择与端口限值选出路径，拨其内容 tag（直连 `n:<L>`，中继 `p:<R>/<L>`）。
   `RuntimeDialers` 对路径探测用 `target.Tag` 直接 `DialTag`，`pathProbeOptions` 只取全局第一个心跳目标并跳过画像。
-  tag 不存在视为基础设施失败，跳过样本。路径健康 `source` 区分自测（`active`）、全池比选（`relay_scan`）与巡检复用（`sweep`）。
+  tag 不存在视为基础设施失败，跳过样本。路径健康 `source` 区分自测（`active`）、4h 比选（`relay_scan`）与巡检复用（`sweep`）。
   已纳管但无可用路径时拒绝连接。仅在没有落地行、节点可用且 `n:<L>` 就绪时才允许非受管直连，绝不换落地。
   端口无候选时不登记探索需求。近期使用记录只影响正式中继发布优先级。落地恢复、选路和详情收益共用近期成功样本有效期
   （`NodeAccessCandidateSampleTTL`），过期、显式 stale 与失败样本不能作为证据。每次拨号

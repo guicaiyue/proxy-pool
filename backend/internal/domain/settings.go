@@ -36,7 +36,6 @@ type Settings struct {
 	ProbeIPURLs               []string `json:"probe_ip_urls"`
 	ProbeTimeoutMS            int      `json:"probe_timeout_ms"`
 	ProbeConcurrency          int      `json:"probe_concurrency"`
-	ProbeIntervalS            int      `json:"probe_interval_s"`
 	ProbeDownAfter            int      `json:"probe_down_after"`
 	ProbeRoundSuspectRatio    float64  `json:"probe_round_suspect_ratio"`
 	RelayPoolSize             int      `json:"relay_pool_size"`
@@ -67,7 +66,6 @@ func DefaultSettings() Settings {
 		ProbeIPURLs:               []string{"https://api.ipify.org?format=json"},
 		ProbeTimeoutMS:            8000,
 		ProbeConcurrency:          16,
-		ProbeIntervalS:            300,
 		ProbeDownAfter:            3,
 		ProbeRoundSuspectRatio:    0.8,
 		RelayPoolSize:             10,
@@ -109,9 +107,6 @@ func (s Settings) Validate() error {
 	}
 	if s.ProbeConcurrency < 1 || s.ProbeConcurrency > 128 {
 		return fmt.Errorf("%w: probe_concurrency must be 1..128", ErrInvalid)
-	}
-	if s.ProbeIntervalS < 10 || s.ProbeIntervalS > 86400 {
-		return fmt.Errorf("%w: probe_interval_s must be 10..86400", ErrInvalid)
 	}
 	if s.ProbeDownAfter < 1 || s.ProbeDownAfter > 100 {
 		return fmt.Errorf("%w: probe_down_after must be 1..100", ErrInvalid)

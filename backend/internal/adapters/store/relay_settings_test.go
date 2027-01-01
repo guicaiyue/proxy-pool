@@ -15,13 +15,13 @@ func TestRelaySettingsExistingControlDocumentAndRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeRawSettingsDoc(t, st, map[string]any{"pepper": base64.StdEncoding.EncodeToString(initial.Pepper), "probe_interval_s": 90})
+	writeRawSettingsDoc(t, st, map[string]any{"pepper": base64.StdEncoding.EncodeToString(initial.Pepper)})
 	legacy, err := st.GetSettings(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if legacy.ProbeIntervalS != 90 || legacy.RelayPoolSize != 10 || legacy.RelayMaxLatencyMS != 400 || legacy.RelayScanIntervalS != 14400 || legacy.RelayLandingMinLatencyMS != 700 {
-		t.Fatal("missing relay defaults or existing probe interval lost")
+	if legacy.RelayPoolSize != 10 || legacy.RelayMaxLatencyMS != 400 || legacy.RelayScanIntervalS != 14400 || legacy.RelayLandingMinLatencyMS != 700 {
+		t.Fatal("missing relay defaults")
 	}
 	_, err = st.UpdateSettings(ctx, legacy.Revision, func(s *domain.Settings) error {
 		s.RelayPoolSize, s.RelayMaxLatencyMS, s.RelayLandingMinLatencyMS, s.RelayScanIntervalS = 7, 64, 155, 7200

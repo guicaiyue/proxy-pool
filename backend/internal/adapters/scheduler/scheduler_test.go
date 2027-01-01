@@ -1,16 +1,11 @@
 package scheduler
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"log/slog"
-	"strings"
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/go-co-op/gocron/v2"
 
 	"github.com/guicaiyue/proxy-pool/backend/internal/app"
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
@@ -144,46 +139,6 @@ func (f *fakeSweeper) count() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.calls
-}
-
-type fakeTierProber struct {
-	mu      sync.Mutex
-	calls   map[domain.NodeTier]int
-	started chan domain.NodeTier
-	block   chan struct{}
-	err     error
-}
-
-func newFakeTierProber() *fakeTierProber {
-	return &fakeTierProber{
-		calls:   map[domain.NodeTier]int{},
-		started: make(chan domain.NodeTier, 32),
-	}
-}
-
-func (f *fakeTierProber) ProbeNodeAccessForTier(ctx context.Context, tier domain.NodeTier) error {
-	f.mu.Lock()
-	f.calls[tier]++
-	block := f.block
-	f.mu.Unlock()
-	select {
-	case f.started <- tier:
-	default:
-	}
-	if block != nil {
-		select {
-		case <-block:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	return f.err
-}
-
-func (f *fakeTierProber) count(tier domain.NodeTier) int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.calls[tier]
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -370,207 +325,6 @@ func TestTriggerProbeSingleFlight(t *testing.T) {
 	}
 }
 
-type failRegistration struct {
-	gocron.Scheduler
-	remaining int
-}
-
-func (f *failRegistration) NewJob(def gocron.JobDefinition, task gocron.Task, opts ...gocron.JobOption) (gocron.Job, error) {
-	f.remaining--
-	if f.remaining == 0 {
-		return nil, errors.New("injected registration failure")
-	}
-	return f.Scheduler.NewJob(def, task, opts...)
-}
-
-func TestStartRollsBackJobsOnTierRegistrationFailure(t *testing.T) {
-	s := newTestScheduler(t, &fakeStore{}, &fakeClock{}, time.Hour)
-	// Fail registering T2, after the source scan and T1 were registered.
-	s.sched = &failRegistration{Scheduler: s.sched, remaining: 3}
-	defer func() { _ = s.Stop(context.Background()) }()
-	if err := s.Start(context.Background()); err == nil || !strings.Contains(err.Error(), "node_access_tier2") {
-		t.Fatalf("Start error = %v, want T2 registration failure", err)
-	}
-	if s.IsRunning() || len(s.sched.Jobs()) != 0 {
-		t.Fatal("failed Start left scheduler running or retained startup jobs")
-	}
-	if err := s.Start(context.Background()); err != nil {
-		t.Fatalf("retry Start: %v", err)
-	}
-	if got := len(s.sched.Jobs()); got != 3 {
-		t.Fatalf("retry registered %d jobs, want source scan and both tier jobs", got)
-	}
-}
-
-func TestNodeAccessTierJobs(t *testing.T) {
-	clock := &fakeClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
-	s := newTestScheduler(t, &fakeStore{}, clock, time.Hour)
-	if s.Trigger("node_access_tier1", 0) {
-		t.Fatal("tier probe without a bound prober must return false")
-	}
-	prober := newFakeTierProber()
-	prober.block = make(chan struct{})
-	s.BindNodeAccessTierProber(prober)
-	for range 2 {
-		if err := s.Start(context.Background()); err != nil {
-			t.Fatalf("Start: %v", err)
-		}
-	}
-	defer func() { _ = s.Stop(context.Background()) }()
-
-	want := map[string]domain.NodeTier{
-		"node_access_tier1": domain.NodeTierT1,
-		"node_access_tier2": domain.NodeTierT2,
-	}
-	for _, job := range s.sched.Jobs() {
-		if job.Name() == "sources.scan" {
-			continue
-		}
-		tier, ok := want[job.Name()]
-		if !ok {
-			t.Fatalf("unexpected or duplicate job %s", job.Name())
-		}
-		delete(want, job.Name())
-		if err := job.RunNow(); err != nil {
-			t.Fatalf("run registered job %s: %v", job.Name(), err)
-		}
-		select {
-		case got := <-prober.started:
-			if got != tier {
-				t.Fatalf("job %s dispatched tier %d, want %d", job.Name(), got, tier)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("job %s did not start", job.Name())
-		}
-		if s.Trigger(job.Name(), 0) {
-			t.Fatalf("overlapping probe for %s must be rejected", job.Name())
-		}
-	}
-	if len(want) != 0 {
-		t.Fatalf("missing job registrations: %v", want)
-	}
-	if s.Trigger("node_access_tier3", 0) {
-		t.Fatal("there is no T3 scheduler job")
-	}
-
-	// Both tiers are blocked until shutdown cancels their shared context.
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if err := s.Stop(ctx); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-	if s.singleBusy("node_access_tier1") || s.singleBusy("node_access_tier2") {
-		t.Fatal("Stop returned before the tier probes finished")
-	}
-	if s.Trigger("node_access_tier1", 0) || s.Trigger("node_access_tier2", 0) {
-		t.Fatal("tier probes must not start after Stop")
-	}
-}
-
-type captureLogBus struct {
-	mu   sync.Mutex
-	logs []domain.LogEntry
-}
-
-func (b *captureLogBus) Publish(context.Context, domain.Event) error { return nil }
-
-func (b *captureLogBus) PublishLog(_ context.Context, entry domain.LogEntry) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.logs = append(b.logs, entry)
-}
-
-func (b *captureLogBus) Subscribe([]string, int64) (<-chan app.StreamMessage, func()) {
-	ch := make(chan app.StreamMessage)
-	return ch, func() {}
-}
-
-func (b *captureLogBus) LatestSeq() int64 { return 0 }
-
-func (b *captureLogBus) snapshot() []domain.LogEntry {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return append([]domain.LogEntry(nil), b.logs...)
-}
-
-func TestNodeAccessTierProbeSuccessDoesNotPublishBusLog(t *testing.T) {
-	clock := &fakeClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
-	store := &fakeStore{}
-	bus := &captureLogBus{}
-	var debugBuf bytes.Buffer
-	logger := slog.New(slog.NewTextHandler(&debugBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	s, err := New(Options{Store: store, Clock: clock, Bus: bus, Logger: logger, TickInterval: time.Hour})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	prober := newFakeTierProber()
-	s.BindNodeAccessTierProber(prober)
-	if !s.Trigger("node_access_tier1", 0) {
-		t.Fatal("trigger failed")
-	}
-	waitFor(t, "tier probe to complete", func() bool { return !s.singleBusy("node_access_tier1") })
-	if got := prober.count(domain.NodeTierT1); got != 1 {
-		t.Fatalf("T1 calls = %d, want 1", got)
-	}
-	if logs := bus.snapshot(); len(logs) != 0 {
-		t.Fatalf("successful tier probe published %d bus logs: %+v", len(logs), logs)
-	}
-	if !strings.Contains(debugBuf.String(), "node-access tier probe finished") {
-		t.Fatalf("debug logger missing tier success line: %s", debugBuf.String())
-	}
-
-	// Errors keep the warn bus log.
-	prober.err = errors.New("probe chain failed")
-	if !s.Trigger("node_access_tier2", 0) {
-		t.Fatal("trigger failed")
-	}
-	waitFor(t, "failed tier probe to complete", func() bool { return !s.singleBusy("node_access_tier2") })
-	logs := bus.snapshot()
-	if len(logs) != 1 {
-		t.Fatalf("failed tier probe bus logs = %d, want 1", len(logs))
-	}
-	if logs[0].Level != "warn" || logs[0].Message != "node-access tier probe failed" {
-		t.Fatalf("failed tier probe log = %+v", logs[0])
-	}
-	if logs[0].Attrs["error"] != "probe chain failed" {
-		t.Fatalf("failed tier probe log attrs = %#v", logs[0].Attrs)
-	}
-	if err := s.Stop(context.Background()); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-}
-
-func TestProbeScheduleFromSettingsAndEnsureProbe(t *testing.T) {
-	clock := &fakeClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
-	store := &fakeStore{settings: domain.Settings{ProbeIntervalS: 3600}}
-	s := newTestScheduler(t, store, clock, time.Hour)
-	sw := &fakeSweeper{started: make(chan struct{}, 16)}
-	s.Bind(nil, sw)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := s.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	// Replace the long default schedule with a short one; EnsureProbe must
-	// remove the old job and register the new cadence.
-	if err := s.EnsureProbe(10 * time.Millisecond); err != nil {
-		t.Fatalf("EnsureProbe: %v", err)
-	}
-	waitFor(t, "scheduled probe sweep", func() bool { return sw.count() >= 2 })
-	if err := s.EnsureProbe(0); err != nil {
-		t.Fatalf("EnsureProbe(0): %v", err)
-	}
-	time.Sleep(30 * time.Millisecond)
-	after := sw.count()
-	time.Sleep(40 * time.Millisecond)
-	if got := sw.count(); got != after {
-		t.Fatalf("probe schedule still firing after removal: %d -> %d", after, got)
-	}
-	if err := s.Stop(context.Background()); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-}
-
 func TestStartStopLifecycle(t *testing.T) {
 	clock := &fakeClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
 	store := &fakeStore{}
@@ -599,9 +353,6 @@ func TestStartStopLifecycle(t *testing.T) {
 	}
 	if err := s.Start(ctx); err == nil {
 		t.Fatal("Start after Stop must fail")
-	}
-	if err := s.EnsureProbe(time.Second); err == nil {
-		t.Fatal("EnsureProbe after Stop must fail")
 	}
 }
 

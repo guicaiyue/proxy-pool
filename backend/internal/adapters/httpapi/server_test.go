@@ -363,17 +363,17 @@ func TestIfMatchPreconditionAndETag(t *testing.T) {
 	}
 	settings := decodeMap(t, body)
 	srev := settings["revision"].(string)
-	resp, body = env.do(http.MethodPatch, "/api/v1/settings", map[string]any{"probe_interval_s": 120}, map[string]string{"If-Match": `"wrong"`})
+	resp, body = env.do(http.MethodPatch, "/api/v1/settings", map[string]any{"probe_down_after": 2}, map[string]string{"If-Match": `"wrong"`})
 	p = requireProblem(t, resp, body, http.StatusPreconditionFailed, "precondition_failed")
 	if p.Revision == nil || *p.Revision != srev {
 		t.Fatalf("settings problem revision = %v, want %q", p.Revision, srev)
 	}
-	resp, body = env.do(http.MethodPatch, "/api/v1/settings", map[string]any{"probe_interval_s": 120}, map[string]string{"If-Match": `"` + srev + `"`})
+	resp, body = env.do(http.MethodPatch, "/api/v1/settings", map[string]any{"probe_down_after": 2}, map[string]string{"If-Match": `"` + srev + `"`})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("patch settings: %d %s", resp.StatusCode, body)
 	}
 	patched := decodeMap(t, body)
-	if int(patched["probe_interval_s"].(float64)) != 120 {
+	if int(patched["probe_down_after"].(float64)) != 2 {
 		t.Fatalf("settings not updated: %v", patched)
 	}
 

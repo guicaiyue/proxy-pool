@@ -3,13 +3,11 @@
 // Source refreshes are driven by each source's schedule interval and
 // next_attempt_at backoff deadline: a lightweight scan job wakes on a short
 // tick, selects every enabled source whose next_attempt_at is due, and calls
-// app.SourceService.Refresh with trigger "schedule". Probe sweeps run on their
-// own periodic gocron job created from settings.ProbeIntervalS via
-// EnsureProbe. All kinds of work are single-flight per target so a slow run
-// never piles up duplicate executions.
-//
-// Node-access probes run as independent T1 and T2 jobs. The app decides
-// which landings are due on each tick; T3 landings are covered by T2.
+// app.SourceService.Refresh with trigger "schedule". In scan-only mode there is
+// no periodic node sweep and no T1/T2 path keepalive; the full-pool comparison
+// is driven by node-access reconcile, and a manual probe sweep is still available
+// through TriggerProbe. All kinds of work are single-flight per target so a slow
+// run never piles up duplicate executions.
 package scheduler
 
 import (
@@ -38,11 +36,6 @@ type SourceRefresher interface {
 // Sweeper is the subset of app.ProbeService the scheduler needs.
 type Sweeper interface {
 	Sweep(ctx context.Context, keys ...domain.NodeKey) (app.SweepResult, error)
-}
-
-// NodeAccessTierProber handles the work for a node-access tier tick.
-type NodeAccessTierProber interface {
-	ProbeNodeAccessForTier(ctx context.Context, tier domain.NodeTier) error
 }
 
 // NodeAccessReconciler is the subset of app.NodeAccessService the periodic
@@ -102,11 +95,8 @@ type Scheduler struct {
 	baseStop   context.CancelFunc
 	sources    SourceRefresher
 	sweeper    Sweeper
-	tierProber NodeAccessTierProber
 	nodeAccess NodeAccessReconciler
 	failover   FailoverReconciler
-	probeJob   uuid.UUID
-	probeSet   bool
 	inflight   map[string]struct{}
 	wg         sync.WaitGroup
 	stopOnce   sync.Once
@@ -157,13 +147,6 @@ func (s *Scheduler) Bind(sources SourceRefresher, sweeper Sweeper) {
 	s.mu.Unlock()
 }
 
-// BindNodeAccessTierProber attaches the prober invoked by the T1 and T2 jobs.
-func (s *Scheduler) BindNodeAccessTierProber(prober NodeAccessTierProber) {
-	s.mu.Lock()
-	s.tierProber = prober
-	s.mu.Unlock()
-}
-
 // BindNodeAccessReconciler attaches the managed node-access reconciler invoked
 // by the periodic node-access job. It is separate from Bind so existing
 // callers keep their wiring unchanged.
@@ -205,48 +188,6 @@ func (s *Scheduler) RemoveSource(sourceID int64) error {
 	return nil
 }
 
-// EnsureProbe (re)registers the periodic probe sweep job. A non-positive
-// interval removes the probe schedule.
-func (s *Scheduler) EnsureProbe(interval time.Duration) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return errors.New("scheduler: stopped")
-	}
-	if interval <= 0 {
-		if s.probeSet {
-			_ = s.sched.RemoveJob(s.probeJob)
-			s.probeSet = false
-		}
-		return nil
-	}
-	if s.probeSet {
-		if err := s.sched.RemoveJob(s.probeJob); err != nil && !errors.Is(err, gocron.ErrJobNotFound) {
-			// Removing an already-gone job is harmless; keep going.
-			s.logger.Debug("scheduler: remove previous probe job", "error", err)
-		}
-		s.probeSet = false
-	}
-	job, err := s.sched.NewJob(
-		gocron.DurationJob(interval),
-		gocron.NewTask(func() { s.TriggerProbe() }),
-		gocron.WithName("probe.sweep"),
-		gocron.WithTags("probe"),
-		gocron.WithSingletonMode(gocron.LimitModeReschedule),
-	)
-	if err != nil {
-		return fmt.Errorf("scheduler: register probe sweep: %w", err)
-	}
-	s.probeJob = job.ID()
-	s.probeSet = true
-	return nil
-}
-
-const (
-	nodeAccessTier1Job = "node_access_tier1"
-	nodeAccessTier2Job = "node_access_tier2"
-)
-
 // Start begins background scheduling. It is idempotent while running.
 func (s *Scheduler) Start(ctx context.Context) error {
 	s.mu.Lock()
@@ -267,27 +208,9 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	}
 	s.baseCtx, s.baseStop = context.WithCancel(ctx)
 	s.started = true
-	baseCtx := s.baseCtx
 	s.mu.Unlock()
 
 	s.sched.Start()
-
-	// Seed the probe sweep schedule from persisted settings
-	// when the caller did not register them already (e.g. at startup).
-	if settings, err := s.store.GetSettings(baseCtx); err == nil {
-		if settings.ProbeIntervalS > 0 {
-			s.mu.Lock()
-			set := s.probeSet
-			s.mu.Unlock()
-			if !set {
-				if err := s.EnsureProbe(time.Duration(settings.ProbeIntervalS) * time.Second); err != nil {
-					s.logger.Warn("scheduler: initial probe schedule", "error", err)
-				}
-			}
-		}
-	} else {
-		s.logger.Warn("scheduler: load settings for schedules", "error", err)
-	}
 
 	// Run one scan so due sources and never-run sources start promptly.
 	go s.scanDue()
@@ -324,19 +247,6 @@ func (s *Scheduler) registerStartupJobs() error {
 	}
 	if s.failover != nil {
 		if err := register("failover.reconcile", "failover", FailoverInterval, s.triggerFailover); err != nil {
-			return err
-		}
-	}
-	for _, job := range []struct {
-		name string
-		tier domain.NodeTier
-	}{
-		{nodeAccessTier1Job, domain.NodeTierT1},
-		{nodeAccessTier2Job, domain.NodeTierT2},
-	} {
-		if err := register(job.name, "node_access", domain.NodeAccessTierTick(job.tier), func() {
-			s.triggerNodeAccessTierProbe(job.name, job.tier)
-		}); err != nil {
 			return err
 		}
 	}
@@ -408,17 +318,13 @@ func (s *Scheduler) TriggerProbe() bool {
 	return s.startProbe(ctx)
 }
 
-// Trigger dispatches a one-off source, probe or node-access tier job.
+// Trigger dispatches a one-off source or probe job.
 func (s *Scheduler) Trigger(kind string, sourceID int64) bool {
 	switch kind {
 	case "source":
 		return s.TriggerSource(sourceID)
 	case "probe":
 		return s.TriggerProbe()
-	case nodeAccessTier1Job:
-		return s.triggerNodeAccessTierProbe(nodeAccessTier1Job, domain.NodeTierT1)
-	case nodeAccessTier2Job:
-		return s.triggerNodeAccessTierProbe(nodeAccessTier2Job, domain.NodeTierT2)
 	default:
 		return false
 	}
@@ -602,39 +508,6 @@ func (s *Scheduler) triggerFailover() {
 			}
 		}
 	}()
-}
-
-func (s *Scheduler) triggerNodeAccessTierProbe(key string, tier domain.NodeTier) bool {
-	s.mu.Lock()
-	prober := s.tierProber
-	if _, busy := s.inflight[key]; busy || s.closed || prober == nil {
-		s.mu.Unlock()
-		return false
-	}
-	ctx := s.baseCtx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	s.inflight[key] = struct{}{}
-	s.wg.Add(1)
-	s.mu.Unlock()
-	go func() {
-		defer s.wg.Done()
-		defer s.finish(key)
-		attrs := map[string]any{"tier": int(tier)}
-		if err := prober.ProbeNodeAccessForTier(ctx, tier); err != nil {
-			if ctx.Err() == nil {
-				s.logger.Warn("scheduler: node-access tier probe failed", "tier", int(tier), "error", err)
-				attrs["error"] = err.Error()
-				s.publishLog(ctx, "warn", "node-access tier probe failed", attrs)
-			}
-			return
-		}
-		// Success is routine (every 10s per tier): keep it on the process
-		// debug logger only so it does not write a logs row / SSE message.
-		s.logger.Debug("scheduler: node-access tier probe finished", "tier", int(tier))
-	}()
-	return true
 }
 
 func (s *Scheduler) publishLog(ctx context.Context, level, message string, attrs map[string]any) {

@@ -82,24 +82,14 @@ func (s *NodeAccessService) pruneRelayPaths(ctx context.Context, l domain.NodeAc
 	return s.store.ReplaceNodeAccessPaths(ctx, l.LandingNodeKey, l.Revision, keep, nil)
 }
 
-func relayScanDue(n relayScanTarget, h domain.Health, settings domain.Settings, now, last time.Time) bool {
+func relayScanDue(_ relayScanTarget, _ domain.Health, settings domain.Settings, now, last time.Time) bool {
 	if now.Sub(last) < time.Duration(settings.RelayScanIntervalS)*time.Second {
 		return false
 	}
-	// Always compare the direct baseline, not the already optimized latency.
-	// A working relay must not hide the very landing we want to re-evaluate.
-	if h.State == domain.HealthDown {
-		return true
-	}
-	ms := n.directMS
-	if ms <= 0 {
-		// A stale low direct latency must not suppress this comparison.
-		if h.State != domain.HealthHealthy || h.LatencyMS == nil || h.CheckedAt == nil || h.Stale || now.Sub(*h.CheckedAt) > healthSampleTTL {
-			return true
-		}
-		ms = *h.LatencyMS
-	}
-	return ms <= 0 || ms >= int64(settings.RelayLandingMinLatencyMS) || (n.limitMS > 0 && ms > n.limitMS)
+	// Scan-only mode: every measured landing is re-evaluated once per interval,
+	// regardless of its current direct latency. The interval is the only
+	// freshness source for path samples.
+	return true
 }
 
 func (q *relayScanner) schedule(now time.Time, targets map[domain.NodeKey]relayScanTarget, health domain.HealthIndex, settings domain.Settings) {
@@ -215,14 +205,10 @@ func (s *NodeAccessService) RunRelayScans(ctx context.Context, factory RelayProb
 				break
 			}
 			if batch[0].seed {
-				keys := make([]domain.NodeKey, len(batch))
-				for i, job := range batch {
-					keys[i] = job.key
-				}
-				result, err := q.probes.Sweep(ctx, keys...)
-				q.finish(batch, s.clock.Now(), err != nil || !result.Applied || result.Suspect || result.Total == 0)
+				err := s.runRelayBatch(ctx, factory, batch)
+				q.finish(batch, s.clock.Now(), err != nil)
 				if err != nil {
-					s.logNodeAccess(ctx, "warn", "relay seed probe failed", map[string]any{"error": err.Error()})
+					s.logNodeAccess(ctx, "warn", "relay seed scan failed", map[string]any{"error": err.Error()})
 				}
 				if ctx.Err() == nil {
 					_, _ = s.Reconcile(ctx)

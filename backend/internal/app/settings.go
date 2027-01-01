@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"strings"
-	"time"
 
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
@@ -19,7 +18,6 @@ var settingsKeys = map[string]bool{
 	"probe_ip_urls":                true,
 	"probe_timeout_ms":             true,
 	"probe_concurrency":            true,
-	"probe_interval_s":             true,
 	"probe_down_after":             true,
 	"probe_round_suspect_ratio":    true,
 	"engine_drain_timeout_s":       true,
@@ -108,9 +106,6 @@ func (s *SettingsService) Patch(ctx context.Context, expectRevision string, patc
 	if err != nil {
 		return domain.Settings{}, mapStoreErr(err)
 	}
-	if s.scheduler != nil && updated.ProbeIntervalS > 0 {
-		_ = s.scheduler.EnsureProbe(time.Duration(updated.ProbeIntervalS) * time.Second)
-	}
 	if s.catalog != nil {
 		_ = s.catalog.Refresh(ctx)
 		if s.catalog.nodeAccess != nil &&
@@ -190,12 +185,6 @@ func applySetting(st *domain.Settings, key string, raw any) error {
 			return ValidationErrorf(key, "must be an integer")
 		}
 		st.ProbeConcurrency = v
-	case "probe_interval_s":
-		v, ok := asInt(raw)
-		if !ok {
-			return ValidationErrorf(key, "must be an integer")
-		}
-		st.ProbeIntervalS = v
 	case "probe_down_after":
 		v, ok := asInt(raw)
 		if !ok {

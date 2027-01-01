@@ -32,7 +32,6 @@ const baseSettings: Settings = {
   probe_ip_urls: ['https://api.ipify.org?format=json'],
   probe_timeout_ms: 8000,
   probe_concurrency: 16,
-  probe_interval_s: 300,
   probe_down_after: 3,
   probe_round_suspect_ratio: 0.8,
   engine_drain_timeout_s: 30,

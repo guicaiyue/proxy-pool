@@ -46,7 +46,10 @@ func TestRelayPoolAdmission(t *testing.T) {
 		{key: "stale", mutate: func(h *domain.Health) { h.Stale = true }},
 		{key: "missing-time", mutate: func(h *domain.Health) { h.CheckedAt = nil }},
 		{key: "missing-latency", mutate: func(h *domain.Health) { h.LatencyMS = nil }},
-		{key: "expired", mutate: func(h *domain.Health) { at := now.Add(-16 * time.Minute); h.CheckedAt = &at }},
+		{key: "expired", mutate: func(h *domain.Health) {
+			at := now.Add(-domain.NodeAccessScanSampleTTL - time.Second)
+			h.CheckedAt = &at
+		}},
 		{key: "future", mutate: func(h *domain.Health) { at := now.Add(time.Second); h.CheckedAt = &at }},
 		{key: "at-limit", mutate: func(h *domain.Health) { *h.LatencyMS = 400 }},
 		{key: "slow", mutate: func(h *domain.Health) { *h.LatencyMS = 401 }},
@@ -119,7 +122,7 @@ func TestRelayPoolImmediateChanges(t *testing.T) {
 				h.State = domain.HealthDown
 				health["a"] = h
 			case "expired":
-				at = now.Add(15*time.Minute + time.Second)
+				at = now.Add(domain.NodeAccessScanSampleTTL + time.Second)
 			case "tightened":
 				settings.RelayMaxLatencyMS = 60
 			}

@@ -171,7 +171,7 @@ describe('EventsPage', () => {
         seq: 3,
         type: 'settings.changed',
         at: '2026-12-18T05:13:00Z',
-        data: { keys: ['probe_interval_s'] },
+        data: { keys: ['probe_down_after'] },
       });
     });
     expect(within(list).queryByText('settings.changed')).not.toBeInTheDocument();
@@ -180,7 +180,7 @@ describe('EventsPage', () => {
     await user.click(screen.getByRole('button', { name: '继续' }));
     expect(await within(list).findByText('settings.changed')).toBeInTheDocument();
     expect(screen.queryByTestId('events-pending')).not.toBeInTheDocument();
-    expect(within(list).getByText(/probe_interval_s/)).toBeInTheDocument();
+    expect(within(list).getByText(/probe_down_after/)).toBeInTheDocument();
   });
 
   it('refetches history after stream.gap', async () => {

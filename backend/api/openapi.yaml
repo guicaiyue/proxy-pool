@@ -3453,7 +3453,6 @@ components:
         - probe_ip_urls
         - probe_timeout_ms
         - probe_concurrency
-        - probe_interval_s
         - probe_down_after
         - probe_round_suspect_ratio
         - engine_drain_timeout_s
@@ -3499,8 +3498,6 @@ components:
         probe_timeout_ms:
           type: integer
         probe_concurrency:
-          type: integer
-        probe_interval_s:
           type: integer
         probe_down_after:
           type: integer
@@ -3588,8 +3585,6 @@ components:
         probe_timeout_ms:
           type: integer
         probe_concurrency:
-          type: integer
-        probe_interval_s:
           type: integer
         probe_down_after:
           type: integer

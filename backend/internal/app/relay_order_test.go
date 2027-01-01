@@ -14,12 +14,12 @@ func TestRelayComparisonRejectsObsoleteInputs(t *testing.T) {
 	last := now.Add(-4 * time.Hour)
 	h := relayPoolTestHealth(now, 60)
 	settings := domain.DefaultSettings()
-	if relayScanDue(relayScanTarget{}, h, settings, now, last) {
-		t.Fatal("a recent low direct latency should avoid comparison")
+	if !relayScanDue(relayScanTarget{}, h, settings, now, last) {
+		t.Fatal("the full-pool comparison is due once the 4h interval has passed")
 	}
 	h.CheckedAt = &last
 	if !relayScanDue(relayScanTarget{}, h, settings, now, last) {
-		t.Fatal("an expired direct sample suppressed a due comparison")
+		t.Fatal("a stale direct sample must not suppress the due comparison")
 	}
 	configs := []domain.NodeConfig{relayPoolTestConfig("L")}
 	before := nodeCatalogFingerprint(configs)
