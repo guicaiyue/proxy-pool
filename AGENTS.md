@@ -34,4 +34,3 @@
 - **历史发布记录**：`v2026.12.31-1` 及更早的发布、线上实测与备份回滚记录见 [docs/releases.md](docs/releases.md)。
 
 - **2026-12-31 清理**：删 5 个已合并 worktree 与 46 个已合入本地分支（保留未合入的 `backup/master-before-rewrite` 等旧分支）、39 个已删 remote `https-origin` 的残留 ref；项目根旧实现残留目录已删；NAS 旧备份只留 `data.backup-20261231-1536` 与 `.env.bak-20261231-1536`、旧镜像只留 `v2026.12.31-1`；临时报告目录 `~/work/tmp/2026-12-30/pp-refactor` 已删。
-- **历史发布记录**：`v2026.12.30` 及更早的发布、线上实测与备份回滚记录见 [docs/releases.md](docs/releases.md)。
