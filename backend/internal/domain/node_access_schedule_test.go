@@ -10,7 +10,7 @@ func TestNodeAccessTierIntervalsAndTicks(t *testing.T) {
 	intervals := map[NodeTier]time.Duration{
 		NodeTierT1:  60 * time.Second,
 		NodeTierT2:  300 * time.Second,
-		NodeTierT3:  900 * time.Second,
+		NodeTierT3:  300 * time.Second,
 		NodeTier(0): 300 * time.Second,
 	}
 	for tier, want := range intervals {
@@ -21,7 +21,7 @@ func TestNodeAccessTierIntervalsAndTicks(t *testing.T) {
 	ticks := map[NodeTier]time.Duration{
 		NodeTierT1:  10 * time.Second,
 		NodeTierT2:  10 * time.Second,
-		NodeTierT3:  900 * time.Second,
+		NodeTierT3:  10 * time.Second,
 		NodeTier(0): 10 * time.Second,
 	}
 	for tier, want := range ticks {
@@ -331,77 +331,6 @@ func TestNodeAccessProbeCycle(t *testing.T) {
 	}
 }
 
-func TestNodeAccessCandidateCooldown(t *testing.T) {
-	interval := NodeAccessTierT2Interval
-	staleAfter := 900 * time.Second
-	// Without the staleAfter cap the backoff grows exponentially up to 30m.
-	e1 := NodeAccessCandidateCooldown(interval, 1, 0)
-	e2 := NodeAccessCandidateCooldown(interval, 2, 0)
-	e3 := NodeAccessCandidateCooldown(interval, 3, 0)
-	if e1 <= 0 || e2 <= e1 || e3 <= e2 {
-		t.Fatalf("cooldown not increasing: %v %v %v", e1, e2, e3)
-	}
-	c1 := NodeAccessCandidateCooldown(interval, 1, staleAfter)
-	c2 := NodeAccessCandidateCooldown(interval, 2, staleAfter)
-	c3 := NodeAccessCandidateCooldown(interval, 3, staleAfter)
-	if c1 <= 0 || c2 < c1 || c3 < c2 {
-		t.Fatalf("capped cooldown not monotonic: %v %v %v", c1, c2, c3)
-	}
-	maxAllowed := staleAfter / 2
-	if maxAllowed > NodeAccessCandidateCooldownMax {
-		maxAllowed = NodeAccessCandidateCooldownMax
-	}
-	for _, d := range []time.Duration{c1, c2, c3, NodeAccessCandidateCooldown(interval, 9, staleAfter)} {
-		if d > maxAllowed {
-			t.Fatalf("cooldown %v exceeds min(30m, staleAfter/2)=%v", d, maxAllowed)
-		}
-	}
-	if got := NodeAccessCandidateCooldown(interval, 0, staleAfter); got != 0 {
-		t.Fatalf("zero failures cooldown = %v, want 0", got)
-	}
-	if got := NodeAccessCandidateCooldown(interval, -1, staleAfter); got != 0 {
-		t.Fatalf("negative failures cooldown = %v, want 0", got)
-	}
-	// staleAfter <= 0 uses only the 30m cap.
-	if got := NodeAccessCandidateCooldown(interval, 3, 0); got != NodeAccessCandidateCooldownMax {
-		t.Fatalf("staleAfter<=0 cooldown = %v, want 30m cap %v", got, NodeAccessCandidateCooldownMax)
-	}
-	// T1 failures are capped by staleAfter/2 as well (min applies).
-	if got := NodeAccessCandidateCooldown(NodeAccessTierT1Interval, 3, staleAfter); got > maxAllowed {
-		t.Fatalf("T1 cooldown = %v, want <= %v", got, maxAllowed)
-	}
-}
-
-func TestNodeAccessCandidateScoreExport(t *testing.T) {
-	latA := int64(100)
-	latB := int64(200)
-	hA := NodeAccessPathHealth{State: HealthHealthy, LatencyMS: &latA, EWMAms: 100, SampleCount: 5}
-	hB := NodeAccessPathHealth{State: HealthHealthy, LatencyMS: &latB, EWMAms: 200, SampleCount: 5}
-	sa, ma := NodeAccessCandidateScore(hA, true)
-	sb, mb := NodeAccessCandidateScore(hB, true)
-	if !ma || !mb {
-		t.Fatalf("measured flags = %v/%v, want both true", ma, mb)
-	}
-	if sa >= sb {
-		t.Fatalf("scores a=%v b=%v, want lower latency lower score", sa, sb)
-	}
-	// Unmeasured sorts after measured on equal/absent data.
-	su, mu := NodeAccessCandidateScore(NodeAccessPathHealth{State: HealthUnknown}, false)
-	if mu {
-		t.Fatalf("missing health reported measured: score=%v", su)
-	}
-	routes := []NodeRoute{{Key: "nk_land"}, {Key: "nk_a"}, {Key: "nk_b"}}
-	health := HealthIndex{"nk_land": {State: HealthHealthy}, "nk_a": {State: HealthHealthy}, "nk_b": {State: HealthHealthy}}
-	viaB := testPath("nk_land", "nk_b", "nk_land")
-	viaA := testPath("nk_land", "nk_a", "nk_land")
-	cands := []NodeAccessPath{viaB, viaA}
-	ph := PathHealthIndex{viaB.Tag: hB, viaA.Tag: hA}
-	chosen, ok := SelectNodeAccessCandidate(cands, ph, routes, health, "nk_land", NodeAccessSelection{}, time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC), 0, 0)
-	if !ok || chosen.Tag != "p:nk_a/nk_land" {
-		t.Fatalf("selection = %+v ok=%v, want p:nk_a/nk_land (consistent with score export)", chosen, ok)
-	}
-}
-
 // TestNodeAccessCandidateSampleTTLFollowsSchedule pins the sample-validity rule
 // to the actual tier probe cadence: T1 180s, T2 900s, a T3 (NodeTierBad)
 // landing scheduled at the T2 cadence (900s) and unknown tiers falling back to
@@ -425,20 +354,5 @@ func TestNodeAccessCandidateSampleTTLFollowsSchedule(t *testing.T) {
 		if got := NodeAccessSchedulingTier(tc.tier); got != tc.wantTier {
 			t.Errorf("%s: scheduling tier = %v, want %v", tc.name, got, tc.wantTier)
 		}
-	}
-}
-
-// TestNodeAccessOutboundCost pins the reservation: it is always
-// NodeAccessCandidateLimit x (NodeAccessMaxHops - 1) = 4 because hop 0 reuses
-// the shared node outbound; there is no per-path shape that changes it.
-func TestNodeAccessOutboundCost(t *testing.T) {
-	if got := NodeAccessOutboundCost(); got != 4 {
-		t.Fatalf("NodeAccessOutboundCost() = %d, want 4", got)
-	}
-	if got := NodeAccessOutboundCost(); got != NodeAccessCandidateLimit*(NodeAccessMaxHops-1) {
-		t.Fatalf("NodeAccessOutboundCost() = %d, want %d", got, NodeAccessCandidateLimit*(NodeAccessMaxHops-1))
-	}
-	if NodeAccessCandidateLimit != 4 || NodeAccessMaxHops != 2 {
-		t.Fatalf("limits = %d/%d, want 4/2", NodeAccessCandidateLimit, NodeAccessMaxHops)
 	}
 }

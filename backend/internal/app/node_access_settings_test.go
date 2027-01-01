@@ -11,23 +11,6 @@ import (
 
 func int64Ptr(v int64) *int64 { return &v }
 
-func TestSettingsNodeAccessToleranceWhitelist(t *testing.T) {
-	store := newMemStore()
-	store.settings.Revision = "set_1"
-	a := newTestApp(t, store, &fakeEngine{})
-	ctx := context.Background()
-	updated, err := a.Settings.Patch(ctx, "set_1", map[string]any{"node_access_tolerance_ms": 75})
-	if err != nil {
-		t.Fatalf("patch node_access_tolerance_ms: %v", err)
-	}
-	if updated.NodeAccessToleranceMS != 75 {
-		t.Fatalf("node access tolerance = %d", updated.NodeAccessToleranceMS)
-	}
-	if _, err := a.Settings.Patch(ctx, updated.Revision, map[string]any{"node_access_tolerance_ms": 6000}); err == nil {
-		t.Fatal("out-of-range node_access_tolerance_ms accepted")
-	}
-}
-
 func TestApplyNodeAccessPathProbeSamplesAndP95(t *testing.T) {
 	policy := domain.DefaultProbePolicy()
 	base := time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC)
@@ -91,44 +74,12 @@ func TestApplyNodeAccessPathProbeSamplesAndP95(t *testing.T) {
 	}
 }
 
-func TestSettingsNodeAccessProbeIntervalPatch(t *testing.T) {
+func TestSettingsRetiredNodeAccessKeysRejected(t *testing.T) {
 	store := newMemStore()
 	store.settings.Revision = "set_1"
 	a := newTestApp(t, store, &fakeEngine{})
 	ctx := context.Background()
-	updated, err := a.Settings.Patch(ctx, "set_1", map[string]any{"node_access_probe_interval_s": 600})
-	if err != nil {
-		t.Fatalf("patch node_access_probe_interval_s: %v", err)
-	}
-	if updated.NodeAccessProbeIntervalS != 600 {
-		t.Fatalf("node_access_probe_interval_s = %d, want 600", updated.NodeAccessProbeIntervalS)
-	}
-	for _, bad := range []any{86401, -1, "600"} {
-		if _, err := a.Settings.Patch(ctx, updated.Revision, map[string]any{"node_access_probe_interval_s": bad}); err == nil {
-			t.Fatalf("node_access_probe_interval_s=%v accepted", bad)
-		}
-	}
-	// 0 stays a valid value (reuse probe_interval_s for node-access stale
-	// windows).
-	zero, err := a.Settings.Patch(ctx, updated.Revision, map[string]any{"node_access_probe_interval_s": 0})
-	if err != nil {
-		t.Fatalf("patch node_access_probe_interval_s=0: %v", err)
-	}
-	if zero.NodeAccessProbeIntervalS != 0 {
-		t.Fatalf("node_access_probe_interval_s = %d, want 0", zero.NodeAccessProbeIntervalS)
-	}
-}
-
-// TestSettingsLegacyAutoChainKeysRejected pins design §3.4: the settings API
-// whitelist only accepts the node_access_* keys, so the retired auto_chain_*
-// keys must be rejected as unknown settings with a validation error rather
-// than silently accepted or aliased.
-func TestSettingsLegacyAutoChainKeysRejected(t *testing.T) {
-	store := newMemStore()
-	store.settings.Revision = "set_1"
-	a := newTestApp(t, store, &fakeEngine{})
-	ctx := context.Background()
-	for _, legacy := range []string{"auto_chain_tolerance_ms", "auto_chain_probe_interval_s"} {
+	for _, legacy := range []string{"node_access_tolerance_ms", "node_access_probe_interval_s", "auto_chain_tolerance_ms", "auto_chain_probe_interval_s"} {
 		_, err := a.Settings.Patch(ctx, "set_1", map[string]any{legacy: 10})
 		if err == nil {
 			t.Fatalf("legacy setting key %s must be rejected by API whitelist", legacy)
@@ -144,9 +95,5 @@ func TestSettingsLegacyAutoChainKeysRejected(t *testing.T) {
 	}
 	if got.Revision != "set_1" {
 		t.Fatalf("settings revision after rejected legacy patches = %q, want set_1", got.Revision)
-	}
-	if got.NodeAccessToleranceMS != domain.DefaultSettings().NodeAccessToleranceMS ||
-		got.NodeAccessProbeIntervalS != domain.DefaultSettings().NodeAccessProbeIntervalS {
-		t.Fatalf("rejected legacy patches mutated node-access settings: %+v", got)
 	}
 }

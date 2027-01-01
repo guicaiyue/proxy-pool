@@ -407,15 +407,15 @@ func TestProbeServiceGlobalLimiterAcrossEntryPoints(t *testing.T) {
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		errs <- a.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierNormal)
+		errs <- a.Probes.ProbeNodeAccessForTier(ctx, domain.NodeTierNormal)
 	}()
 	go func() {
 		defer wg.Done()
-		errs <- a.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierHigh)
+		errs <- a.Probes.ProbeNodeAccessForTier(ctx, domain.NodeTierHigh)
 	}()
 	go func() {
 		defer wg.Done()
-		_, err := a.Probes.ProbeNodeAccessLanding(ctx, landingT2.LandingNodeKey)
+		_, _, err := a.Probes.ProbeNodeAccessLanding(ctx, landingT2.LandingNodeKey)
 		errs <- err
 	}()
 	wg.Wait()

@@ -16,6 +16,15 @@ type fixedClock struct{ now time.Time }
 
 func (c *fixedClock) Now() time.Time { return c.now }
 
+// measuredTestPaths seeds persistent scan ranks from an explicit fixture order.
+func measuredTestPaths(landing domain.NodeKey, relays ...domain.NodeKey) []domain.NodeAccessPath {
+	paths := relayPaths(landing, relays)
+	for i := range paths {
+		paths[i].ScanRank = i + 1
+	}
+	return paths
+}
+
 // memStore embeds Store so tests only implement the methods they exercise.
 type memStore struct {
 	Store
@@ -131,6 +140,71 @@ func (s *memStore) CreateNodeAccessLanding(ctx context.Context, landing domain.N
 	return out, nil
 }
 
+func (s *memStore) CreateRelayLanding(_ context.Context, key domain.NodeKey, direct domain.NodeAccessPath) (domain.NodeAccessLanding, error) {
+	if direct.RelayNodeKey != "" {
+		return domain.NodeAccessLanding{}, domain.ErrInvalid
+	}
+	paths, err := normalizeMemPaths(key, []domain.NodeAccessPath{direct})
+	if err != nil {
+		return domain.NodeAccessLanding{}, err
+	}
+	landing := domain.NodeAccessLanding{LandingNodeKey: key, Revision: "1", Hops: []domain.NodeKey{}, CreatedAt: time.Now().UTC()}
+	s.chainMu.Lock()
+	defer s.chainMu.Unlock()
+	if s.landingIndexLocked(key) >= 0 {
+		return domain.NodeAccessLanding{}, domain.ErrConflict
+	}
+	s.landings = append(s.landings, landing)
+	_, err = s.replaceMemPathsLocked(key, paths, nil)
+	return landing, err
+}
+
+func (s *memStore) CommitRelayScan(_ context.Context, landing domain.NodeAccessLanding, health domain.PathHealthIndex, aggregate domain.Health, at time.Time) (bool, error) {
+	key := landing.LandingNodeKey
+	paths, err := normalizeMemPaths(key, landing.Paths)
+	if err != nil || len(paths) > domain.NodeAccessCandidateLimit {
+		return false, domain.ErrInvalid
+	}
+	normalized := make(domain.PathHealthIndex, len(paths))
+	for _, p := range paths {
+		h, ok := health[p.Tag]
+		if !ok {
+			return false, domain.ErrInvalid
+		}
+		normalized[p.Tag], err = normalizeMemHealth(h)
+		if err != nil {
+			return false, err
+		}
+	}
+	if _, ok := normalized[domain.PathTerminalTag([]domain.NodeKey{key})]; !ok {
+		return false, domain.ErrInvalid
+	}
+	s.chainMu.Lock()
+	defer s.chainMu.Unlock()
+	i := s.landingIndexLocked(key)
+	if i < 0 {
+		return false, domain.ErrNotFound
+	}
+	current := &s.landings[i]
+	left, right := current.PathsUpdatedAt, landing.PathsUpdatedAt
+	sameRefresh := (left == nil && right == nil) || (left != nil && right != nil && left.Equal(*right))
+	if current.Revision != landing.Revision || !current.CreatedAt.Equal(landing.CreatedAt) || !sameRefresh {
+		return false, &domain.PreconditionError{Revision: current.Revision}
+	}
+	changed, err := s.replaceMemPathsLocked(key, paths, &at)
+	if err != nil {
+		return false, err
+	}
+	if s.pathHealth[key] == nil {
+		s.pathHealth[key] = make(domain.PathHealthIndex)
+	}
+	for tag, h := range normalized {
+		s.pathHealth[key][tag] = h
+	}
+	current.Health = aggregate
+	return changed, nil
+}
+
 func normalizeMemPaths(landing domain.NodeKey, paths []domain.NodeAccessPath) ([]domain.NodeAccessPath, error) {
 	out := make([]domain.NodeAccessPath, len(paths))
 	seen := map[string]bool{}
@@ -170,8 +244,8 @@ func (s *memStore) replaceMemPathsLocked(landing domain.NodeKey, normalized []do
 	}
 	changed := len(oldActive) != len(newActive)
 	if !changed {
-		for t := range oldActive {
-			if !newActive[t] {
+		for _, p := range normalized {
+			if !oldActive[p.Tag] || existing[posByTag[p.Tag]].ScanRank != p.ScanRank {
 				changed = true
 				break
 			}

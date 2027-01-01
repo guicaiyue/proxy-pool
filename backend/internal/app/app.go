@@ -34,10 +34,8 @@ type Deps struct {
 	// domain.DefaultReachabilityTargets(); tests and e2e point the same target
 	// keys at local servers instead of the real providers.
 	ReachabilityTargets []domain.ReachabilityTarget
-	// NodeAccessMaxLandings overrides how many managed node-access chains are
-	// kept at once. Zero keeps NodeAccessMaxLandings, which is what the
-	// outbound budget can hold; the rotation regression tests lower it to put
-	// a small fixture under capacity pressure.
+	// NodeAccessMaxLandings can lower the number of landings with published
+	// relay outbounds. It never limits discovery or isolated measurements.
 	NodeAccessMaxLandings int
 }
 
@@ -69,8 +67,7 @@ type App struct {
 	Operations    *OperationService
 	Probes        *ProbeService
 	Connections   *ConnectionService
-	// NodeAccess maintains the managed node-access chains of demanded landing
-	// nodes and renders the node access view.
+	// NodeAccess maintains landing paths and renders the node access view.
 	NodeAccess *NodeAccessService
 	// Reachability is the on-demand AI-entry reachability check. It is nil
 	// when the store, the prober or the engine runtime lacks the optional
@@ -111,8 +108,7 @@ func New(deps Deps) (*App, error) {
 		scheduler:       deps.Scheduler,
 		bus:             bus,
 	}
-	nodeFlights := newNodeChainProbeCoordinator()
-	budgetGate := &nodeAccessBudgetGate{}
+	nodeFlights := newNodeAccessProbeCoordinator()
 	a.Catalog = &CatalogService{clock: a.clock, store: a.store, bus: a.bus, engine: a.engine, nodeFlights: nodeFlights}
 	a.EngineService = &EngineService{clock: a.clock, store: a.store, bus: a.bus, engine: a.engine, catalog: a.Catalog}
 	a.Catalog.engineSvc = a.EngineService
@@ -126,25 +122,10 @@ func New(deps Deps) (*App, error) {
 	a.Sources = &SourceService{clock: a.clock, store: a.store, bus: a.bus, fetcher: a.fetcher, converter: a.converter, blobs: a.blobs, flight: a.flight, scheduler: a.scheduler, catalog: a.Catalog}
 	a.Operations = &OperationService{clock: a.clock, store: a.store, bus: a.bus}
 	a.Probes = &ProbeService{clock: a.clock, store: a.store, bus: a.bus, prober: a.prober, geo: a.geo, catalog: a.Catalog, nodeFlights: nodeFlights, logger: deps.Logger}
-	a.NodeAccess = newNodeAccessService(a.clock, a.store, a.bus, a.Catalog, a.engine, nodeFlights, budgetGate, deps.NodeAccessMaxLandings)
-	a.NodeAccess.SetLandingProbeOutcome(func(ctx context.Context, landing domain.NodeKey) (nodeAccessProbeOutcome, error) {
-		before := a.NodeAccess.landingSampleCount(ctx, landing)
-		_, outcome, err := a.Probes.probeNodeAccessLandingWithOutcome(ctx, landing)
-		if err != nil {
-			return nodeAccessProbeOutcome{}, err
-		}
-		if a.NodeAccess.landingSampleCount(ctx, landing) > before {
-			return nodeAccessProbeOutcome{Probed: true}, nil
-		}
-		// Reused only means this call joined another flight; it does not prove
-		// that the shared result carried a sample. A zero-sample failure can
-		// also be reused (inflight wait or cached window), so only Sampled may
-		// suppress the measurement waiting reason.
-		if outcome.Sampled {
-			return nodeAccessProbeOutcome{Reused: true}, nil
-		}
-		return nodeAccessProbeOutcome{}, nil
-	})
+	a.NodeAccess = &NodeAccessService{
+		clock: a.clock, store: a.store, bus: a.bus, catalog: a.Catalog, engine: a.engine,
+		probes: a.Probes, scans: newRelayScanner(a.Probes), maxLandings: deps.NodeAccessMaxLandings,
+	}
 	a.Catalog.nodeAccess = a.NodeAccess
 	a.Connections = &ConnectionService{registry: deps.Connections}
 	// Optional capability wiring: the reachability check needs the persisted
@@ -170,7 +151,6 @@ func New(deps Deps) (*App, error) {
 	a.Failover.SetEntries(a.Entries)
 	a.Failover.SetAccounts(a.Accounts)
 	a.Failover.SetReachability(a.Reachability)
-	a.Failover.SetNodeAccess(a.NodeAccess)
 	a.Failover.SetNodeProber(a.Probes.ProbeNode)
 	a.Catalog.failover = a.Failover
 	a.Entries.failover = a.Failover

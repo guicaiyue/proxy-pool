@@ -1,7 +1,7 @@
 import { queryOptions } from '@tanstack/react-query';
 import { isApiError } from '@proxy-pool/api-client';
 import type { components } from '@proxy-pool/api-client/schema';
-import { apiClient } from '../../shared/api/client';
+import { apiClient } from './client';
 
 type Schemas = components['schemas'];
 

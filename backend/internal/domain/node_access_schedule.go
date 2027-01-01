@@ -5,83 +5,55 @@ import (
 	"time"
 )
 
-// Node-access path selection and tiered probe scheduling constants. Values are
-// unchanged from the legacy node-chain model.
 const (
-	// NodeAccessDwell is the minimum time the currently selected path is kept
-	// before a better candidate may replace it.
-	NodeAccessDwell = 120 * time.Second
-	// NodeAccessSwitchCooldown is the minimum interval between non-forced
-	// switches. It is advisory for the runtime selection loop.
-	NodeAccessSwitchCooldown = 60 * time.Second
-
 	// NodeAccessTierT1Interval is the semantic probe period for T1 landings.
 	NodeAccessTierT1Interval = 60 * time.Second
 	// NodeAccessTierT2Interval is the semantic probe period for T2 landings.
 	NodeAccessTierT2Interval = 300 * time.Second
-	// NodeAccessTierT3Interval is the semantic probe period for T3 landings.
-	NodeAccessTierT3Interval = 900 * time.Second
 
 	// NodeAccessTierT1Tick is the scheduler job tick for T1.
 	NodeAccessTierT1Tick = 10 * time.Second
 	// NodeAccessTierT2Tick is the scheduler job tick for T2.
 	NodeAccessTierT2Tick = 10 * time.Second
-	// NodeAccessTierT3Tick is the scheduler job tick for T3.
-	NodeAccessTierT3Tick = 900 * time.Second
-
-	// NodeAccessCandidateCooldownMax caps candidate failure backoff.
-	NodeAccessCandidateCooldownMax = 30 * time.Minute
 )
 
-// NodeAccessSelection is the runtime state of a landing's selected path. Tag
-// identifies the selected path by content tag; Since is when it became
-// selected (zero before the first selection).
+// NodeAccessSelection identifies the currently selected path by content tag.
 type NodeAccessSelection struct {
-	Tag   string    `json:"tag"`
-	Since time.Time `json:"since"`
+	Tag string `json:"tag"`
 }
 
 // NodeAccessTierInterval returns the semantic probe interval for a landing's
-// tier. Unknown/invalid tiers fall back to the T2 cadence.
+// tier. T3 and unknown/invalid tiers use the T2 cadence.
 func NodeAccessTierInterval(tier NodeTier) time.Duration {
 	switch tier {
 	case NodeTierT1:
 		return NodeAccessTierT1Interval
-	case NodeTierT3:
-		return NodeAccessTierT3Interval
 	default:
 		return NodeAccessTierT2Interval
 	}
 }
 
-// NodeAccessSchedulingTier returns the tier that schedules a landing's path
-// probes. A landing whose quality tier is T3 (NodeTierBad) runs at the T2
-// cadence so transit paths to it keep being explored. Invalid tiers fall back
-// to T2 (NodeTierNormal).
+// NodeAccessSchedulingTier assigns each landing to exactly one keepalive job.
+// T3 and unrated landings share T2 without changing their routing quality.
 func NodeAccessSchedulingTier(tier NodeTier) NodeTier {
-	if !tier.Valid() {
-		return NodeTierNormal
+	if tier == NodeTierHigh {
+		return NodeTierHigh
 	}
-	if tier == NodeTierBad {
-		return NodeTierNormal
-	}
-	return tier
+	return NodeTierNormal
 }
 
 // NodeAccessCandidateSampleTTL is the freshness window for path samples: three
 // semantic probe periods of the scheduling tier (T1 = 180s, T2/T3 = 900s).
 func NodeAccessCandidateSampleTTL(tier NodeTier) time.Duration {
-	return 3 * NodeAccessTierInterval(NodeAccessSchedulingTier(tier))
+	return 3 * NodeAccessTierInterval(tier)
 }
 
 // NodeAccessTierTick returns the scheduler job tick for a tier.
-// Unknown/invalid tiers fall back to the T2 tick.
+// T3 and unknown/invalid tiers use the T2 tick.
 func NodeAccessTierTick(tier NodeTier) time.Duration {
 	switch tier {
 	case NodeTierT1:
 		return NodeAccessTierT1Tick
-	case NodeTierT3:
-		return NodeAccessTierT3Tick
 	default:
 		return NodeAccessTierT2Tick
 	}
@@ -168,35 +140,4 @@ func NodeAccessProbeDue(lastProbeStart *time.Time, landing NodeKey, interval, ti
 		return false
 	}
 	return nodeAccessProbeCycle(landing, interval, tick, now) > nodeAccessProbeCycle(landing, interval, tick, *lastProbeStart)
-}
-
-// NodeAccessCandidateCooldown returns the failure backoff for one path:
-// min(interval * 2^min(consecutiveFailures, 3), 30m, staleAfter/2). A
-// non-positive failure count or interval returns 0. When staleAfter <= 0 only
-// the 30m cap applies.
-func NodeAccessCandidateCooldown(interval time.Duration, consecutiveFailures int, staleAfter time.Duration) time.Duration {
-	if consecutiveFailures <= 0 || interval <= 0 {
-		return 0
-	}
-	shift := consecutiveFailures
-	if shift > 3 {
-		shift = 3
-	}
-	d := interval << uint(shift)
-	if d <= 0 {
-		d = NodeAccessCandidateCooldownMax
-	}
-	maxCooldown := NodeAccessCandidateCooldownMax
-	if staleAfter > 0 {
-		if half := staleAfter / 2; half < maxCooldown {
-			maxCooldown = half
-		}
-	}
-	if maxCooldown <= 0 {
-		return 0
-	}
-	if d > maxCooldown {
-		d = maxCooldown
-	}
-	return d
 }

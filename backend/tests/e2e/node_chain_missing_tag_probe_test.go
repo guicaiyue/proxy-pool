@@ -37,14 +37,14 @@ func (p *outcomeCaptureProber) snapshot() []app.ProbeOutcome {
 	return append([]app.ProbeOutcome(nil), p.outcomes...)
 }
 
-// TestNodeChainProbeMissingTagDialsTagAndSkipsWithoutFailure pins the probe
+// TestNodeAccessProbeMissingTagDialsTagAndSkipsWithoutFailure pins the probe
 // behavior after removing candidate path-identity verification: candidate
 // probes dial the content-derived tag through DialTag, and when that tag is not
 // in the active engine generation DialTag reports "outbound not available",
-// which isNodeChainProbeInfraFailure treats as infrastructure — the candidate
+// which isNodeAccessProbeInfraFailure treats as infrastructure — the candidate
 // sample is skipped, no failure is recorded, and the round neither writes chain
 // health nor enters the reuse window.
-func TestNodeChainProbeMissingTagDialsTagAndSkipsWithoutFailure(t *testing.T) {
+func TestNodeAccessProbeMissingTagDialsTagAndSkipsWithoutFailure(t *testing.T) {
 	ctx := context.Background()
 	clock := newManualClock(time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC))
 	capture := &outcomeCaptureProber{}
@@ -94,15 +94,19 @@ func TestNodeChainProbeMissingTagDialsTagAndSkipsWithoutFailure(t *testing.T) {
 	if got := domain.PathTerminalTag(hops); got != wantTag {
 		t.Fatalf("terminal tag = %q, want %q", got, wantTag)
 	}
-	if _, err := st.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: landing}, clock.Now(), func(created domain.NodeAccessLanding) []domain.NodeAccessPath {
-		return []domain.NodeAccessPath{{
-			LandingNodeKey: created.LandingNodeKey,
-			RelayNodeKey:   hops[0],
-			Hops:           hops,
-			Tag:            wantTag,
-			Active:         true,
-		}}
-	}); err != nil {
+	created, err := st.CreateNodeAccessLanding(ctx, domain.NodeAccessLanding{LandingNodeKey: landing})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := clock.Now()
+	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{{
+		LandingNodeKey: landing,
+		RelayNodeKey:   hops[0],
+		Hops:           hops,
+		Tag:            wantTag,
+		Active:         true,
+		ScanRank:       1,
+	}}, &at); err != nil {
 		t.Fatal(err)
 	}
 
@@ -122,7 +126,7 @@ func TestNodeChainProbeMissingTagDialsTagAndSkipsWithoutFailure(t *testing.T) {
 	}
 
 	// DialTag's own missing-tag error message is recognized by
-	// isNodeChainProbeInfraFailure ("outbound not available").
+	// isNodeAccessProbeInfraFailure ("outbound not available").
 	_, derr := stack.mgr.DialTag(ctx, wantTag, "tcp", "127.0.0.1", 80)
 	if derr == nil || !strings.Contains(derr.Error(), "outbound not available") {
 		t.Fatalf("DialTag missing tag error = %v, want message containing 'outbound not available'", derr)
@@ -132,7 +136,7 @@ func TestNodeChainProbeMissingTagDialsTagAndSkipsWithoutFailure(t *testing.T) {
 	// attempt a fresh probe (not reuse a cached result or advance due), skip the
 	// missing tag via infrastructure failure handling, and write no health.
 	for round := 1; round <= 2; round++ {
-		if _, err := stack.app.Probes.ProbeNodeAccessLanding(ctx, landing); err != nil {
+		if _, _, err := stack.app.Probes.ProbeNodeAccessLanding(ctx, landing); err != nil {
 			t.Fatalf("ProbeNodeAccessLanding round %d: %v", round, err)
 		}
 		outcomes := capture.snapshot()

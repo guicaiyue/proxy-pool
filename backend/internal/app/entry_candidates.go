@@ -27,9 +27,6 @@ type candidateView struct {
 	// effective path of every node (managed path when selected, else direct).
 	services  domain.ServiceIndex
 	effective map[domain.NodeKey]domain.EffectivePathObservation
-	// direct is the effective path without any managed chain, from the same
-	// snapshot as effective. It is used only by managed-chain retention.
-	direct map[domain.NodeKey]domain.EffectivePathObservation
 	// generation is the runtime observation generation the view was read at
 	// (0 when the view came from the store fallback).
 	generation uint64
@@ -62,11 +59,11 @@ func effectivePathType(ep domain.EffectivePathObservation) string {
 // entryCandidateCounts partitions the nodes a port could use: durable filter
 // axes and quality tier, a present source, a known usable effective path and,
 // when the engine was checked, an active outbound. MaxLatencyMS is reported as
-// ToExploreCount (no fresh effective sample) or OverLimitCount (fresh sample
+// UnmeasuredCount (no fresh effective sample) or OverLimitCount (fresh sample
 // still over the limit) instead of silently dropping the node; required
 // services are deliberately not part of this partition because their evidence
 // is re-tested after the path is measured.
-func entryCandidateCounts(view candidateView, filter domain.Filter) (eligible, toExplore, overLimit int) {
+func entryCandidateCounts(view candidateView, filter domain.Filter) (eligible, unmeasured, overLimit int) {
 	for _, route := range view.routes {
 		if route.Disabled {
 			continue
@@ -86,20 +83,20 @@ func entryCandidateCounts(view candidateView, filter domain.Filter) (eligible, t
 		}
 		eligible++
 		if !ep.LatencyFresh || ep.LatencyMS == nil {
-			toExplore++
+			unmeasured++
 			continue
 		}
 		if filter.MaxLatencyMS != nil && *ep.LatencyMS > *filter.MaxLatencyMS {
 			overLimit++
 		}
 	}
-	return eligible, toExplore, overLimit
+	return eligible, unmeasured, overLimit
 }
 
 // entryCandidateCountsFromObservations is the failover-entry variant of the
 // same partition, computed from the snapshot observations the failover
 // preview already built.
-func entryCandidateCountsFromObservations(observations []domain.LandingObservation, filter domain.Filter) (eligible, toExplore, overLimit int) {
+func entryCandidateCountsFromObservations(observations []domain.LandingObservation, filter domain.Filter) (eligible, unmeasured, overLimit int) {
 	for _, obs := range observations {
 		if obs.Route.Disabled || obs.SourceMissing {
 			continue
@@ -119,14 +116,14 @@ func entryCandidateCountsFromObservations(observations []domain.LandingObservati
 		}
 		eligible++
 		if !obs.Path.LatencyFresh || obs.Path.LatencyMS == nil {
-			toExplore++
+			unmeasured++
 			continue
 		}
 		if filter.MaxLatencyMS != nil && *obs.Path.LatencyMS > *filter.MaxLatencyMS {
 			overLimit++
 		}
 	}
-	return eligible, toExplore, overLimit
+	return eligible, unmeasured, overLimit
 }
 
 // Candidates returns the live candidate set of one entry: filter ∧ health ∧
@@ -182,7 +179,7 @@ func (s *EntryService) Candidates(ctx context.Context, id int64) (EntryCandidate
 
 	now := s.clock.Now()
 	matched := domain.SelectEntryCandidates(view.routes, view.health, view.quality, view.services, view.effective, entry.Filter, now)
-	out.EligibleCount, out.ToExploreCount, out.OverLimitCount = entryCandidateCounts(view, entry.Filter)
+	out.EligibleCount, out.UnmeasuredCount, out.OverLimitCount = entryCandidateCounts(view, entry.Filter)
 
 	nameByKey := make(map[domain.NodeKey]string, len(configs))
 	for _, cfg := range configs {
@@ -359,7 +356,6 @@ func readCandidateView(ctx context.Context, clock Clock, store Store, engine Eng
 					reachable:        v.Reachable,
 					services:         v.Services,
 					effective:        v.Effective,
-					direct:           v.Direct,
 					generation:       v.Generation,
 				}
 				if view.services == nil {
@@ -367,9 +363,6 @@ func readCandidateView(ctx context.Context, clock Clock, store Store, engine Eng
 				}
 				if view.effective == nil {
 					view.effective = effectiveFromState(view.routes, view.health, view.outbounds, true, view.reachable, now)
-				}
-				if view.direct == nil {
-					view.direct = effectiveFromState(view.routes, view.health, view.outbounds, true, nil, now)
 				}
 				return view, nil
 			}
@@ -412,9 +405,6 @@ func readCandidateView(ctx context.Context, clock Clock, store Store, engine Eng
 		}
 	}
 	view.effective = effectiveFromState(view.routes, view.health, view.outbounds, view.outboundsChecked, view.reachable, now)
-	// No managed chains exist in the store fallback, so the effective path is
-	// already the direct path; keep an explicit copy for retention decisions.
-	view.direct = effectiveFromState(view.routes, view.health, view.outbounds, view.outboundsChecked, nil, now)
 	view.services = buildServiceIndex(ctx, store, view.routes, now)
 	return view, nil
 }

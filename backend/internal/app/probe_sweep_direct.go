@@ -3,8 +3,8 @@ package app
 import (
 	"context"
 	"errors"
-	"sort"
-	"time"
+	"maps"
+	"slices"
 
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
@@ -16,23 +16,22 @@ const sweepCandidateDefaultProbeTimeoutMS = 8000
 
 // nodeSweepSampleForDirectCandidate reports whether one node heartbeat probe
 // outcome (measured with opts) is comparable to a candidate measurement of the
-// managed chain's direct path [L]. Success requires hitting the first heartbeat
+// landing's direct path [L]. Success requires hitting the first heartbeat
 // target, which must equal the candidate probe target; failures require at
 // least the full configured timeout and must not be infrastructure failures.
 // Probe-level errors and suspect rounds are filtered by the caller.
-func nodeSweepSampleForDirectCandidate(outcome ProbeOutcome, opts ProbeOptions, settings domain.Settings) (usable bool) {
-	candOpts := (&ProbeService{}).chainCandidateProbeOptions(settings)
+func nodeSweepSampleForDirectCandidate(outcome ProbeOutcome, opts, pathOpts ProbeOptions) bool {
 	if outcome.OK {
-		if outcome.LatencyTargetIndex != 1 || len(candOpts.LatencyURLs) != 1 {
+		if outcome.LatencyTargetIndex != 1 || len(pathOpts.LatencyURLs) != 1 {
 			return false
 		}
-		target := candOpts.LatencyURLs[0]
+		target := pathOpts.LatencyURLs[0]
 		return target != "" && outcome.LatencyURL == target
 	}
-	if isNodeChainProbeInfraFailure(outcome.Error) {
+	if isNodeAccessProbeInfraFailure(outcome.Error) {
 		return false
 	}
-	fullMS := settings.ProbeTimeoutMS
+	fullMS := pathOpts.TimeoutMS
 	if fullMS <= 0 {
 		fullMS = sweepCandidateDefaultProbeTimeoutMS
 	}
@@ -43,17 +42,10 @@ func nodeSweepSampleForDirectCandidate(outcome ProbeOutcome, opts ProbeOptions, 
 	return sampleMS >= fullMS
 }
 
-type sweepLandingOutcome struct {
-	outcome ProbeOutcome
-	at      time.Time
-}
-
 // recordSweepDirectCandidateSamples folds usable node heartbeat samples into
 // the active direct path of node access landings for those landing nodes.
-// It never returns an error: path-side failures are skipped (ErrNotFound /
-// ErrConflict silently) or logged at debug level. Reads ListNodeAccessLandings and
-// ListAllNodeAccessPaths at most once per call and locks one landing at a time,
-// reading fresh path health and writing the new sample under that lock.
+// The path list already contains only managed, active paths. Re-read health
+// under each landing lock to avoid overwriting a more recent comparison.
 func (s *ProbeService) recordSweepDirectCandidateSamples(
 	ctx context.Context,
 	targets []domain.NodeKey,
@@ -61,9 +53,10 @@ func (s *ProbeService) recordSweepDirectCandidateSamples(
 	errs []error,
 	optsList []ProbeOptions,
 	settings domain.Settings,
-	qualityByKey map[domain.NodeKey]domain.NodeTier,
+	qualityByKey domain.QualityIndex,
 ) {
-	byLanding := make(map[domain.NodeKey]sweepLandingOutcome, len(targets))
+	pathOpts := pathProbeOptions(settings)
+	byLanding := make(map[domain.NodeKey]ProbeOutcome, len(targets))
 	for i, key := range targets {
 		if i >= len(outcomes) || i >= len(optsList) || key == "" {
 			continue
@@ -71,35 +64,16 @@ func (s *ProbeService) recordSweepDirectCandidateSamples(
 		if errs != nil && i < len(errs) && errs[i] != nil {
 			continue
 		}
-		if !nodeSweepSampleForDirectCandidate(outcomes[i], optsList[i], settings) {
+		sample := outcomes[i]
+		if !nodeSweepSampleForDirectCandidate(sample, optsList[i], pathOpts) {
 			continue
 		}
-		at := outcomes[i].At
-		if at.IsZero() {
-			at = s.clock.Now()
+		if sample.At.IsZero() {
+			sample.At = s.clock.Now()
 		}
-		byLanding[key] = sweepLandingOutcome{outcome: outcomes[i], at: at}
+		byLanding[key] = sample
 	}
 	if len(byLanding) == 0 {
-		return
-	}
-
-	landings, err := s.store.ListNodeAccessLandings(ctx)
-	if err != nil {
-		s.logDebug("sweep direct path landing list failed", map[string]any{"error": err.Error()})
-		return
-	}
-	eligible := make([]domain.NodeAccessLanding, 0)
-	for _, l := range landings {
-		if l.LandingNodeKey == "" {
-			continue
-		}
-		if _, ok := byLanding[l.LandingNodeKey]; !ok {
-			continue
-		}
-		eligible = append(eligible, l)
-	}
-	if len(eligible) == 0 {
 		return
 	}
 
@@ -108,74 +82,52 @@ func (s *ProbeService) recordSweepDirectCandidateSamples(
 		s.logDebug("sweep direct path list failed", map[string]any{"error": err.Error()})
 		return
 	}
-	type landingPath struct {
-		landing domain.NodeKey
-		path    domain.NodeAccessPath
-	}
-	pending := make([]landingPath, 0, len(eligible))
-	for _, l := range eligible {
-		for _, cand := range allPaths[l.LandingNodeKey] {
-			if cand.Active && len(cand.Hops) == 1 && cand.Hops[0] == l.LandingNodeKey {
-				pending = append(pending, landingPath{landing: l.LandingNodeKey, path: cand})
-				break
-			}
-		}
-	}
-	if len(pending) == 0 {
-		return
-	}
-	sort.Slice(pending, func(i, j int) bool { return pending[i].landing < pending[j].landing })
-
-	tiers := qualityByKey
-	if tiers == nil {
-		tiers = map[domain.NodeKey]domain.NodeTier{}
-		if states, terr := s.store.ListNodeQualityStates(ctx); terr == nil {
-			for _, st := range states {
-				if st.Tier.Valid() {
-					tiers[st.NodeKey] = st.Tier
-				}
-			}
-		}
+	if qualityByKey == nil && len(allPaths) > 0 {
+		states, _ := s.store.ListNodeQualityStates(ctx)
+		qualityByKey = domain.NewQualityIndex(states)
 	}
 
 	policy := probePolicy(settings)
-	written := make([]domain.NodeKey, 0, len(pending))
-	for _, p := range pending {
-		sample := byLanding[p.landing]
-		landingTier := tiers[p.landing]
-		if !landingTier.Valid() {
-			landingTier = domain.NodeTierNormal
+	written := make([]domain.NodeKey, 0, len(byLanding))
+	for _, key := range slices.Sorted(maps.Keys(byLanding)) {
+		path, ok := findUsableNodeAccessPath(allPaths[key], domain.NodeOutboundTag(key))
+		if !ok || !path.Active || len(path.Hops) != 1 || path.Hops[0] != key {
+			continue
 		}
-		tierInterval := domain.NodeAccessTierInterval(domain.NodeAccessSchedulingTier(landingTier))
-		staleAfter := nodeAccessSampleTTL(landingTier)
+		sample := byLanding[key]
+		landingTier := qualityByKey.Tier(key)
+		tierInterval := domain.NodeAccessTierInterval(landingTier)
+		staleAfter := domain.NodeAccessCandidateSampleTTL(landingTier)
 
-		unlock := lockNodeAccessLanding(p.landing)
-		healthIdx, herr := s.store.GetNodeAccessPathHealth(ctx, p.landing)
+		unlock := lockNodeAccessLanding(key)
+		healthIdx, herr := s.store.GetNodeAccessPathHealth(ctx, key)
 		if herr != nil {
 			unlock()
 			if !errors.Is(herr, domain.ErrNotFound) {
 				s.logDebug("sweep direct path health read failed", map[string]any{
-					"landing_node_key": string(p.landing), "error": herr.Error(),
+					"landing_node_key": string(key), "error": herr.Error(),
 				})
 			}
 			continue
 		}
-		prev, _ := nodeAccessPathHealthFor(p.path, healthIdx)
-		next := applyNodeAccessCandidateSample(prev, sample.outcome, sample.at, policy, tierInterval, staleAfter, "sweep")
-		werr := s.store.SetNodeAccessPathHealthBatch(ctx, p.landing, map[string]domain.NodeAccessPathHealth{
-			p.path.Tag: next,
-		})
+		prev := healthIdx[path.Tag]
+		if prev.CheckedAt != nil && prev.CheckedAt.After(sample.At) {
+			unlock()
+			continue
+		}
+		next := applyNodeAccessCandidateSample(prev, sample, sample.At, policy, tierInterval, staleAfter, "sweep")
+		werr := s.store.SetNodeAccessPathHealthBatch(ctx, key, domain.PathHealthIndex{path.Tag: next})
 		unlock()
 
 		if werr != nil {
 			if !errors.Is(werr, domain.ErrNotFound) && !errors.Is(werr, domain.ErrConflict) {
 				s.logDebug("sweep direct path health write failed", map[string]any{
-					"landing_node_key": string(p.landing), "error": werr.Error(),
+					"landing_node_key": string(key), "error": werr.Error(),
 				})
 			}
 			continue
 		}
-		written = append(written, p.landing)
+		written = append(written, key)
 	}
 	if len(written) > 0 && s.catalog != nil {
 		if err := s.catalog.PushNodeAccessPathHealthBatch(ctx, written); err != nil {

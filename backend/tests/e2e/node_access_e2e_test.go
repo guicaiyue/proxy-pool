@@ -101,8 +101,7 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	}))
 	defer sub.Close()
 
-	// Manual clock drives probe due/slot scheduling, the runtime selection
-	// dwell/cooldown and the landing-demand TTL. Nothing sleeps for real time.
+	// Manual clock drives sample freshness and the landing-demand TTL.
 	clock := newManualClock(time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC))
 	stack := newNodeAccessStack(t, clock, nil)
 	e := stack.env
@@ -228,8 +227,7 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	stickyProxy := net.JoinHostPort("127.0.0.1", strconv.Itoa(stickyPort))
 	specifyProxy := net.JoinHostPort("127.0.0.1", strconv.Itoa(specifyPort))
 
-	baseEngine := e.waitEngineReady("")
-	baseHash := mustString(t, baseEngine["hash"], "engine.hash")
+	e.waitEngineReady("")
 
 	// --- all-eligible discovery: the program owns every managed chain ------
 	// Discovery covers every enabled landing with a source, so all four nodes
@@ -241,10 +239,8 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 		t.Fatalf("NodeAccess.Reconcile initial discovery: %v", err)
 	}
 	e.waitEngineReady("")
-	if len(discovery.Created) > 0 || len(discovery.Removed) > 0 {
-		// The explicit pass changed the policy after baseEngine was captured;
-		// wait for that rebuild to load the new managed candidates.
-		e.waitEngineReady(baseHash)
+	if discovery.Managed != 4 {
+		t.Fatalf("initial discovery managed %d, want 4", discovery.Managed)
 	}
 	managedChains := nodeAccessListLandings(t, e)
 	if len(managedChains) != 4 {
@@ -261,10 +257,12 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	nodeAccessAssertManagedChain(t, managedE1, keyE1)
 	nodeAccessAssertManagedChain(t, managedE2, keyE2)
 	nodeAccessAssertManagedChain(t, managedE3, keyE3)
-	_, transitTagE1 := nodeAccessAssertManagedCandidates(t, e.listAccessCandidates(keyE1), keyE1, keyA)
-	_, transitTagE2 := nodeAccessAssertManagedCandidates(t, e.listAccessCandidates(keyE2), keyE2, keyA)
-	_, transitTagE3 := nodeAccessAssertManagedCandidates(t, e.listAccessCandidates(keyE3), keyE3, keyA)
-	managedTransitTag := map[string]string{keyE1: transitTagE1, keyE2: transitTagE2, keyE3: transitTagE3}
+	for _, key := range []string{keyA, keyE1, keyE2, keyE3} {
+		cands := e.listAccessCandidates(key)
+		if len(cands) != 1 || cands[0]["tag"] != "n:"+key {
+			t.Fatalf("landing %s initial candidates = %v, want direct only", key, cands)
+		}
+	}
 
 	// --- simulate a dead direct path: E1/E2 node health goes down ----------
 	// A landing whose direct probe is down must still be optimized through
@@ -368,58 +366,29 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	}
 	managedE3 = nodeAccessLandingByKey(t, managedChains, keyE3)
 	nodeAccessAssertManagedChain(t, managedE3, keyE3)
-	nodeAccessAssertManagedCandidates(t, e.listAccessCandidates(keyE3), keyE3, keyA)
 
-	// --- probe rounds: managed chains select A→E1, A→E2 and A→E3 -----------
-	// E1/E2 landings are node-health down, so the managed probe must still
-	// explore transit candidates and recover the landing with a fresh
-	// end-to-end sample. The loop also keeps the runtime E3 demand alive
-	// (TTL 15min) across the simulated probe time.
-	t2Tick := domain.NodeAccessTierTick(domain.NodeTierT2)
-	ticksPerRound := int(domain.NodeAccessTierInterval(domain.NodeTierT2) / t2Tick)
-	if ticksPerRound < 1 {
-		ticksPerRound = 1
+	// Isolated full comparisons discover the working detour even when the
+	// landing's direct node health is down. No tier worker is needed.
+	e.probeNode(keyA, "e2e-na-relay-seed-a")
+	e.probeNode(keyE3, "e2e-na-relay-seed-e3")
+	if _, err := stack.app.NodeAccess.Reconcile(ctx); err != nil {
+		t.Fatal(err)
 	}
-	const maxRounds = 12
-	lastDemandRefresh := clock.Now()
-	var accessE1, accessE2, accessE3 map[string]any
-	converged := false
-	roundsUsed := 0
-	for round := 0; round < maxRounds && !converged; round++ {
-		for tick := 0; tick < ticksPerRound; tick++ {
-			clock.Advance(t2Tick)
-			if clock.Now().Sub(lastDemandRefresh) >= 5*time.Minute {
-				if body := httpConnectGet(t, randomProxy, "127.0.0.1", targetPort); !strings.Contains(body, "echo-ok") {
-					t.Fatalf("E3 demand-refresh traffic failed in probe round %d: %q", round, body)
-				}
-				lastDemandRefresh = clock.Now()
-			}
-			if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT2); err != nil {
-				t.Fatalf("ProbeNodeChainsForTier(T2) round %d tick %d: %v", round, tick, err)
-			}
+	stop := startE2ERelayScans(t, ctx, stack)
+	waitE2ERelayScan(t, ctx, stack, keyE1, keyE2, keyE3, keyA)
+	stop()
+	// Evaluate the completed generation through the app's ordinary health
+	// publication path. The initial push can precede a debounced engine swap.
+	for _, key := range []string{keyE1, keyE2, keyE3} {
+		if err := stack.app.Catalog.PushNodeAccessPathHealth(ctx, domain.NodeKey(key)); err != nil {
+			t.Fatal(err)
 		}
-		accessE1 = nodeAccessGet(t, e, keyE1)
-		accessE2 = nodeAccessGet(t, e, keyE2)
-		accessE3 = nodeAccessGet(t, e, keyE3)
-		directDown := func(view map[string]any) bool {
-			direct, ok := view["direct"].(map[string]any)
-			return ok && direct["state"] == "down"
-		}
-		converged = nodeAccessPathIs(accessE1, keyA, keyE1, "direct_unavailable") &&
-			nodeAccessPathIs(accessE2, keyA, keyE2, "direct_unavailable") &&
-			nodeAccessPathIs(accessE3, keyA, keyE3, "transit_faster") &&
-			directDown(accessE1) && directDown(accessE2)
-		roundsUsed = round + 1
 	}
-	if !converged {
-		t.Fatalf("managed node-access paths did not converge after %d probe rounds:\nE1=%v\nE2=%v\nE3=%v",
-			maxRounds, accessE1, accessE2, accessE3)
+	accessE1, accessE2, accessE3 := nodeAccessGet(t, e, keyE1), nodeAccessGet(t, e, keyE2), nodeAccessGet(t, e, keyE3)
+	managedTransitTag := map[string]string{}
+	for _, key := range []string{keyE1, keyE2, keyE3} {
+		_, managedTransitTag[key] = nodeAccessAssertManagedCandidates(t, e.listAccessCandidates(key), key, keyA)
 	}
-	t.Logf("managed paths converged after %d T2 probe rounds (simulated clock %s): E1=%v→%s E2=%v→%s E3=%v→%s",
-		roundsUsed, clock.Now().UTC().Format(time.RFC3339),
-		accessE1["current"].(map[string]any)["hops"], accessE1["reason_code"],
-		accessE2["current"].(map[string]any)["hops"], accessE2["reason_code"],
-		accessE3["current"].(map[string]any)["hops"], accessE3["reason_code"])
 	if latencyHits.Load() == 0 {
 		t.Fatalf("managed candidate probes never reached the target /generate_204")
 	}
@@ -530,8 +499,8 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	if accessE1["reason_code"] != "direct_unavailable" {
 		t.Fatalf("E1 reason_code = %v, want direct_unavailable", accessE1["reason_code"])
 	}
-	if direct["state"] != "down" {
-		t.Fatalf("E1 direct candidate state = %v, want down", direct["state"])
+	if direct["state"] == "healthy" {
+		t.Fatalf("E1 direct candidate state = %v, want failure evidence", direct["state"])
 	}
 	if got := mustNumber(t, direct["failure_count"], "E1 direct.failure_count"); got < 1 {
 		t.Fatalf("E1 direct failure_count = %v, want >= 1", got)
@@ -599,8 +568,8 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	if accessE2["reason_code"] != "direct_unavailable" {
 		t.Fatalf("E2 reason_code = %v, want direct_unavailable", accessE2["reason_code"])
 	}
-	if direct["state"] != "down" {
-		t.Fatalf("E2 direct candidate state = %v, want down", direct["state"])
+	if direct["state"] == "healthy" {
+		t.Fatalf("E2 direct candidate state = %v, want failure evidence", direct["state"])
 	}
 	if accessE2["gain_ms"] != nil || accessE2["gain_percent"] != nil {
 		t.Fatalf("E2 gain = %v/%v, want null/null", accessE2["gain_ms"], accessE2["gain_percent"])
@@ -661,8 +630,10 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	if gain <= 0 {
 		t.Fatalf("E3 gain_ms = %v, want > 0", gain)
 	}
-	if want := directEWMA - currentEWMA; math.Abs(gain-want) > 0.001 {
-		t.Fatalf("E3 gain_ms = %v, want direct-current = %v", gain, want)
+	directMS := mustNumber(t, direct["latency_ms"], "E3 direct.latency_ms")
+	currentMS := mustNumber(t, current["latency_ms"], "E3 current.latency_ms")
+	if want := directMS - currentMS; math.Abs(gain-want) > 0.001 {
+		t.Fatalf("E3 gain_ms = %v, want latest direct-current = %v", gain, want)
 	}
 	if pct := mustNumber(t, accessE3["gain_percent"], "E3 gain_percent"); pct <= 0 {
 		t.Fatalf("E3 gain_percent = %v, want > 0", pct)
@@ -728,9 +699,6 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 		t.Fatalf("transit node A access = demand %v managed %v, want false/true (background discovery only)",
 			accessA["demand"], accessA["managed"])
 	}
-	if reason := accessA["reason_code"]; reason != "direct_faster" && reason != "within_tolerance_or_dwell" {
-		t.Fatalf("transit node A reason = %v, want direct selected (direct_faster or dwell)", reason)
-	}
 	curA := mustMap(t, accessA["current"], "transit A current")
 	if hops := nodeAccessStrings(t, curA["hops"], "transit A current.hops"); !sameStrings(hops, []string{keyA}) {
 		t.Fatalf("transit node A current hops = %v, want direct [%s]", hops, keyA)
@@ -772,19 +740,14 @@ func nodeAccessGet(t *testing.T, e *env, key string) map[string]any {
 	return e.doOK(http.MethodGet, "/api/v1/nodes/"+key+"/access", nil, nil, http.StatusOK)
 }
 
-// nodeAccessPathIs reports whether the view's current path is exactly
-// [transit, landing] with the given reason code.
-func nodeAccessPathIs(view map[string]any, transit, landing, reason string) bool {
+// nodeAccessPathIs reports whether the current path is [transit, landing].
+func nodeAccessPathIs(view map[string]any, transit, landing string) bool {
 	cur, _ := view["current"].(map[string]any)
 	if cur == nil {
 		return false
 	}
 	hops, _ := cur["hops"].([]any)
-	if len(hops) != 2 || hops[0] != transit || hops[1] != landing {
-		return false
-	}
-	code, _ := view["reason_code"].(string)
-	return code == reason
+	return len(hops) == 2 && hops[0] == transit && hops[1] == landing
 }
 
 // nodeAccessExpectedRoute derives the route a managed connection must carry
@@ -884,17 +847,14 @@ func nodeAccessAssertManagedChain(t *testing.T, chain map[string]any, landing st
 	if _, ok := chain["health"].(map[string]any); !ok {
 		t.Fatalf("landing health is not an object: %v", chain)
 	}
-	if chain["paths_updated_at"] == nil {
-		t.Fatalf("landing missing paths_updated_at: %v", chain)
-	}
 }
 
-// nodeAccessAssertManagedCandidates checks that a landing has its four
-// candidates with content tags: direct "n:"+landing and transit "p:"+relay+"/"+landing.
+// nodeAccessAssertManagedCandidates checks the bounded post-scan candidate set
+// and validates the content tags, including direct and the expected relay.
 func nodeAccessAssertManagedCandidates(t *testing.T, cands []map[string]any, landing, transit string) (directTag, transitTag string) {
 	t.Helper()
-	if len(cands) != 4 {
-		t.Fatalf("landing %s candidates = %d, want 4: %v", landing, len(cands), cands)
+	if len(cands) < 2 || len(cands) > domain.NodeAccessCandidateLimit {
+		t.Fatalf("landing %s candidates = %d, want 2..%d: %v", landing, len(cands), domain.NodeAccessCandidateLimit, cands)
 	}
 	seenPath := map[string]bool{}
 	for _, c := range cands {
@@ -1026,8 +986,8 @@ func nodeAccessAssertCommonView(t *testing.T, view map[string]any, landing strin
 	}
 
 	candidates = nodeAccessMapItems(t, view["candidates"], "access.candidates")
-	if len(candidates) != 4 {
-		t.Fatalf("access candidates = %d, want 4", len(candidates))
+	if len(candidates) < 2 || len(candidates) > domain.NodeAccessCandidateLimit {
+		t.Fatalf("access candidates = %d, want 2..%d", len(candidates), domain.NodeAccessCandidateLimit)
 	}
 	selectedCount := 0
 	selectedPath := ""

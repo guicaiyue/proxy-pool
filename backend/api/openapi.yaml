@@ -771,17 +771,13 @@ paths:
           type: string
     post:
       operationId: measureNodeAccess
-      summary: Raise one landing's automatic path discovery priority and measure now
+      summary: Measure one landing's automatic access paths now
       description: >
-        Explicit manual "measure now" action. Raises this landing's priority in
-        the same background discovery queue (clearing a no-benefit backoff),
-        runs one reconcile pass and, when a managed chain is available, runs
-        the existing single-chain probe once. It changes no account, port or
-        chain configuration and never runs inside a dial request. Returns 202
-        with an operation; the operation result carries node_key, created,
-        managed, probed, waiting_reason and the refreshed NodeAccessView. If
-        no capacity is available the landing keeps its boosted queue position
-        and waiting_reason explains the capacity/budget wait.
+        Explicit manual "measure now" action for a single landing. It does
+        not reserve or preempt production relay capacity, changes no account
+        or port configuration, and never runs inside a dial request. Returns
+        202 with an operation; the operation result carries node_key, created,
+        managed, probed, waiting_reason and the refreshed NodeAccessView.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       responses:
@@ -1371,6 +1367,21 @@ paths:
                 $ref: '#/components/schemas/Zone'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/relays:
+    get:
+      operationId: getRelays
+      summary: Get the relay pool overview
+      responses:
+        '200':
+          description: Relay pool overview
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RelayOverview'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '500':
@@ -2374,7 +2385,7 @@ components:
             or absent.
     EntryCandidates:
       type: object
-      required: [entry_id, items, missing_outbound, engine_checked, view_source, quality_state, quality_source, quality_updated_at, generated_at, candidate_count, known_exit_count, unknown_exit_count, eligible_count, to_explore_count, over_limit_count]
+      required: [entry_id, items, missing_outbound, engine_checked, view_source, quality_state, quality_source, quality_updated_at, generated_at, candidate_count, known_exit_count, unknown_exit_count, eligible_count, unmeasured_count, over_limit_count]
       properties:
         entry_id:
           type: integer
@@ -2438,13 +2449,13 @@ components:
             family, sources, tags, quality tiers), have a present source, a
             known usable effective path and (when checked) an active outbound.
             Excludes the latency gate and required-service evidence, so
-            eligible_count = admitted + to_explore_count + over_limit_count +
+            eligible_count = admitted + unmeasured_count + over_limit_count +
             service-pending nodes with a fresh in-limit path.
-        to_explore_count:
+        unmeasured_count:
           type: integer
           description: >-
             Subset of eligible_count whose effective path has no fresh latency
-            sample yet (including paths waiting for background discovery).
+            sample yet.
         over_limit_count:
           type: integer
           description: >-
@@ -2798,7 +2809,7 @@ components:
           $ref: '#/components/schemas/Health'
     NodeAccessView:
       type: object
-      required: [node_key, state, reason_code, demand, candidates, stale, queued_count, untested_count, transit_measured]
+      required: [node_key, state, reason_code, demand, candidates, stale, transit_measured]
       properties:
         node_key:
           type: string
@@ -2808,8 +2819,7 @@ components:
           description: >
             optimized: the current new-connection path uses a transit prefix.
             direct: the current path is the direct landing. unmeasured: no
-            usable path measurement yet (for example not demanded and never
-            probed). unavailable: no usable path and the direct landing is
+            usable path measurement yet. unavailable: no usable path and the direct landing is
             down. disabled: the node is disabled.
         reason_code:
           type: string
@@ -2818,33 +2828,25 @@ components:
             - direct_faster
             - direct_unmeasured
             - transit_unmeasured
-            - within_tolerance_or_dwell
+            - primary_retained
             - direct_unavailable
             - landing_unavailable
             - no_usable_path
             - pending_engine
-            - not_demanded
             - no_candidates
             - cap_exceeded
-            - budget_exhausted
             - disabled
-            - direct_within_limit
-            - queued
-            - backoff
             - no_source
           description: >
             Why the view is in its state: transit_faster / direct_unavailable
             (optimized through transit), direct_faster / direct_unmeasured /
-            transit_unmeasured / within_tolerance_or_dwell (direct or transit
-            kept), pending_engine (engine build or candidate outbound tags not
-            ready), direct_within_limit (fresh direct baseline already meets
-            every matching port's latency limit, so no exploration wait is
-            needed), queued (eligible and queued for a discovery slot),
-            backoff (no-benefit exploration backoff), no_source (no present
-            source or invalid config, excluded from discovery), not_demanded
-            (legacy reason, no longer emitted for eligible nodes),
-            no_candidates, cap_exceeded / budget_exhausted (managed-chain cap
-            or shared outbound budget), landing_unavailable / no_usable_path
+            transit_unmeasured / primary_retained (direct or transit kept),
+            pending_engine (engine build or candidate outbound tags not
+            ready), no_source (no present source or invalid config),
+            no_candidates, cap_exceeded (the landing is managed and can be
+            compared, but production relay paths are not published because of
+            the capacity limit; production uses only direct access),
+            landing_unavailable / no_usable_path
             (unavailable), disabled.
         detail:
           type: string
@@ -2882,7 +2884,7 @@ components:
           description: >
             direct baseline latency minus current path latency, computed only
             when both carry a valid end-to-end sample with the same measure
-            (EWMA when positive, otherwise latency_ms); null otherwise.
+            (latest successful latency_ms); null otherwise.
         gain_percent:
           type: number
           nullable: true
@@ -2904,37 +2906,18 @@ components:
         waiting_reason:
           type: string
           nullable: true
-          enum: [capacity, budget, backoff, measurement, dwell, pending_engine, no_source, queued]
+          enum: [capacity, measurement, pending_engine, no_source]
           description: >
-            Why the landing is waiting instead of settled: capacity / budget
-            (the managed-chain cap or shared outbound budget has no rotatable
-            slot), backoff (no-benefit dwell finished), measurement (waiting
-            for candidate probes or a stale/direct sample refresh), dwell
-            (faster transit exists but selection keeps the current path),
-            pending_engine (engine build/tags not ready), no_source (excluded
-            from discovery), queued (queued for the next rotation). Null/omitted
+            Why the landing is waiting instead of settled: capacity
+            (production relay paths are not published because of the capacity
+            limit; comparison is not blocked), measurement (waiting
+            for candidate probes or a stale/direct sample refresh),
+            pending_engine (engine build/tags not ready), no_source (no present
+            source or invalid config). Null/omitted
             when the current result is settled.
         waiting_detail:
           type: string
           description: Human-readable Chinese explanation of waiting_reason.
-        last_attempt_at:
-          type: string
-          format: date-time
-          nullable: true
-          description: >
-            When this landing last entered a managed discovery batch (or the
-            chain candidates were last refreshed when no attempt is recorded).
-        queued_count:
-          type: integer
-          description: >
-            Eligible landings currently without a kept managed chain and not in
-            backoff (the global rotation queue size, including this landing
-            when waiting).
-        untested_count:
-          type: integer
-          description: >
-            Active candidates of this landing's managed chain that have no
-            sample yet (or 0 when no chain exists).
         transit_best_ms:
           type: integer
           format: int64
@@ -2948,7 +2931,7 @@ components:
           description: Number of transit candidates with a fresh sample.
     NodeAccessPath:
       type: object
-      required: [tag, hops, prefix, direct]
+      required: [tag, hops, prefix, direct, scan_rank]
       properties:
         tag:
           type: string
@@ -2964,6 +2947,11 @@ components:
           description: Transit prefix; an empty array means the direct landing.
         direct:
           type: boolean
+        scan_rank:
+          type: integer
+          minimum: 0
+          maximum: 4
+          description: Rank in the relay scan (1..4, including the direct path); 0 if unranked.
         selected:
           type: boolean
         latency_ms:
@@ -2994,7 +2982,7 @@ components:
           type: string
     NodeAccessCandidate:
       type: object
-      required: [tag, hops, prefix, active, selected, health]
+      required: [tag, hops, prefix, active, selected, health, scan_rank]
       properties:
         tag:
           type: string
@@ -3009,6 +2997,11 @@ components:
             type: string
         active:
           type: boolean
+        scan_rank:
+          type: integer
+          minimum: 0
+          maximum: 4
+          description: Rank in the relay scan (1..4, including the direct path); 0 if unranked.
         selected:
           type: boolean
         health:
@@ -3041,7 +3034,6 @@ components:
         - checked_at
         - stale
         - source
-        - cooldown_until
         - updated_at
       properties:
         state:
@@ -3074,10 +3066,6 @@ components:
           type: boolean
         source:
           type: string
-        cooldown_until:
-          type: string
-          format: date-time
-          nullable: true
         updated_at:
           type: string
           format: date-time
@@ -3416,6 +3404,45 @@ components:
       properties:
         zone:
           type: string
+    RelayOverview:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/RelayItem'
+    RelayItem:
+      type: object
+      required: [node_key, name, country, state, latency_ms, usage_count, active_connections, landing_count, landing_keys]
+      properties:
+        node_key:
+          type: string
+        name:
+          type: string
+        country:
+          type: string
+        state:
+          type: string
+        latency_ms:
+          type: number
+          nullable: true
+        usage_count:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Successful business dials via this relay in the current process.
+        active_connections:
+          type: integer
+          minimum: 0
+        landing_count:
+          type: integer
+          minimum: 0
+          description: Number of landings currently selecting this relay.
+        landing_keys:
+          type: array
+          items:
+            type: string
     Settings:
       type: object
       required:
@@ -3441,7 +3468,6 @@ components:
         - probe_geo_url
         - probe_geo_fallback_url
         - probe_geo_ttl_s
-        - node_access_tolerance_ms
         - log_level
       properties:
         revision:
@@ -3508,17 +3534,26 @@ components:
           type: string
         probe_geo_ttl_s:
           type: integer
-        node_access_tolerance_ms:
+        relay_pool_size:
           type: integer
-          minimum: 0
-          maximum: 5000
-          default: 50
-          description: Hysteresis in milliseconds (0..5000, default 50) before switching a node-access path to a faster candidate.
-        node_access_probe_interval_s:
+          minimum: 1
+          maximum: 16
+          description: Maximum number of relays in the pool, default 10.
+        relay_max_latency_ms:
           type: integer
-          minimum: 0
+          minimum: 1
+          maximum: 60000
+          description: Relay admission requires direct latency strictly below this threshold in milliseconds, default 400.
+        relay_landing_min_latency_ms:
+          type: integer
+          minimum: 1
+          maximum: 60000
+          description: Direct landing latency in milliseconds at or above which all relay candidates are compared, default 700.
+        relay_scan_interval_s:
+          type: integer
+          minimum: 600
           maximum: 86400
-          description: Slow path candidate refresh base interval in seconds (0..86400, default 0 reuses probe_interval_s). Controls only the slow candidate refresh interval max(10*d, 600s) and the legacy global sample TTL, not the T1/T2/T3 tier periods.
+          description: Relay scan interval in seconds, default 14400.
         log_level:
           type: string
           enum: [debug, info, warn, error]
@@ -3588,16 +3623,26 @@ components:
           type: string
         probe_geo_ttl_s:
           type: integer
-        node_access_tolerance_ms:
+        relay_pool_size:
           type: integer
-          minimum: 0
-          maximum: 5000
-          description: Hysteresis in milliseconds (0..5000, default 50) before switching a node-access path to a faster candidate.
-        node_access_probe_interval_s:
+          minimum: 1
+          maximum: 16
+          description: Maximum number of relays in the pool, default 10.
+        relay_max_latency_ms:
           type: integer
-          minimum: 0
+          minimum: 1
+          maximum: 60000
+          description: Relay admission requires direct latency strictly below this threshold in milliseconds, default 400.
+        relay_landing_min_latency_ms:
+          type: integer
+          minimum: 1
+          maximum: 60000
+          description: Direct landing latency in milliseconds at or above which all relay candidates are compared, default 700.
+        relay_scan_interval_s:
+          type: integer
+          minimum: 600
           maximum: 86400
-          description: Slow path candidate refresh base interval in seconds (0..86400, default 0 reuses probe_interval_s). Controls only max(10*d, 600s) slow refresh and legacy global sample TTL, not T1/T2/T3 tier periods.
+          description: Relay scan interval in seconds, default 14400.
         log_level:
           type: string
           enum: [debug, info, warn, error]

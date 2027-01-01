@@ -112,10 +112,10 @@ type Store interface {
 	// Node access landings and paths.
 	ListNodeAccessLandings(ctx context.Context) ([]domain.NodeAccessLanding, error)
 	GetNodeAccessLanding(ctx context.Context, landing domain.NodeKey) (domain.NodeAccessLanding, error)
-	// CreateNodeAccessLandingWithPaths creates a landing and writes its initial
-	// active paths together with the refresh time in one transaction. A failed
-	// path write rolls the landing row back.
-	CreateNodeAccessLandingWithPaths(ctx context.Context, landing domain.NodeAccessLanding, now time.Time, build func(domain.NodeAccessLanding) []domain.NodeAccessPath) (domain.NodeAccessLanding, error)
+	// Creation publishes only the direct baseline. Only a completed comparison
+	// may publish ranked relays, their health and the scan time together.
+	CreateRelayLanding(context.Context, domain.NodeKey, domain.NodeAccessPath) (domain.NodeAccessLanding, error)
+	CommitRelayScan(context.Context, domain.NodeAccessLanding, domain.PathHealthIndex, domain.Health, time.Time) (bool, error)
 	// ReplaceNodeAccessPaths atomically reconciles active paths for a landing
 	// guarded by expectRevision. Absent paths are soft-disabled (active=0)
 	// keeping their health rows; revision is not bumped. Returns whether the
@@ -317,11 +317,6 @@ type RoutingView struct {
 	// managed path a new connection would select, else the direct route).
 	// Candidate views, pool decisions and routing all read this one map.
 	Effective map[domain.NodeKey]domain.EffectivePathObservation
-	// Direct is the path each landing would use without its managed chain,
-	// computed from the same policy/health/outbound snapshot as Effective.
-	// Discovery uses it to decide whether removing a chain would lose a port
-	// admission; it is not a second routing source.
-	Direct map[domain.NodeKey]domain.EffectivePathObservation
 	// Generation increases whenever routing state that affects a decision is
 	// published (policy, health, quality, path health, services, outbounds).
 	// Optimistic failover commits compare it to abandon stale candidate sets.
@@ -513,12 +508,12 @@ type EntryCandidates struct {
 	// EligibleCount counts nodes that satisfy the durable filter axes, a known
 	// usable effective path, a present source and (when checked) an active
 	// outbound. It intentionally excludes the latency gate and required-service
-	// evidence, so EligibleCount = admitted + ToExploreCount + OverLimitCount +
+	// evidence, so EligibleCount = admitted + UnmeasuredCount + OverLimitCount +
 	// service-pending fresh nodes.
 	EligibleCount int `json:"eligible_count"`
-	// ToExploreCount is the subset of EligibleCount whose effective path has no
+	// UnmeasuredCount is the subset of EligibleCount whose effective path has no
 	// fresh latency sample yet.
-	ToExploreCount int `json:"to_explore_count"`
+	UnmeasuredCount int `json:"unmeasured_count"`
 	// OverLimitCount is the subset of EligibleCount with a fresh effective
 	// latency above the entry's max_latency_ms.
 	OverLimitCount int `json:"over_limit_count"`
@@ -548,20 +543,6 @@ type PathHealthSetter interface {
 // content tag, without dropping other paths and without rebuilding the engine.
 type PathHealthUpdater interface {
 	UpdatePathHealth(index domain.PathHealthIndex)
-}
-
-// CandidateSampleTTLSetter is an optional runtime capability used to publish
-// how long a successful candidate path sample stays fresh (three node-chain
-// probe intervals). Runtime routing/selection and the node-access view share
-// this validity window.
-type CandidateSampleTTLSetter interface {
-	SetCandidateSampleTTL(d time.Duration)
-}
-
-// NodeAccessToleranceSetter is an optional runtime capability used to publish
-// the hysteresis tolerance for node-access path selection without rebuilding.
-type NodeAccessToleranceSetter interface {
-	SetNodeAccessTolerance(toleranceMS int)
 }
 
 // ListenerManager is implemented by internal/runtime or internal/entry. Sync

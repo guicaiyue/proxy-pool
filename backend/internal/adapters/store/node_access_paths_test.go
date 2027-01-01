@@ -55,9 +55,9 @@ func TestNodeAccessTableExactColumnSets(t *testing.T) {
 	if got := naTableColumns(t, st, "node_access_landings"); !reflect.DeepEqual(got, wantLandings) {
 		t.Fatalf("node_access_landings columns = %v, want %v", got, wantLandings)
 	}
-	wantPaths := []string{"landing_node_key", "relay_node_key", "hops", "tag", "active", "created_at", "updated_at"}
+	wantPaths := []string{"landing_node_key", "relay_node_key", "hops", "tag", "active", "created_at", "updated_at", "scan_rank"}
 	gotPaths := naTableColumns(t, st, "node_access_paths")
-	if !reflect.DeepEqual(gotPaths, wantPaths) || len(gotPaths) != 7 {
+	if !reflect.DeepEqual(gotPaths, wantPaths) {
 		t.Fatalf("node_access_paths columns = %v, want %v", gotPaths, wantPaths)
 	}
 	for _, forbidden := range []string{"id", "slot", "chain_id", "path_key"} {
@@ -85,7 +85,7 @@ func TestNodeAccessTableExactColumnSets(t *testing.T) {
 	}
 }
 
-func TestCreateNodeAccessLandingAndWithPathsAtomicity(t *testing.T) {
+func TestCreateNodeAccessLanding(t *testing.T) {
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 	landing := domain.NodeKey("nk_l")
@@ -108,62 +108,36 @@ func TestCreateNodeAccessLandingAndWithPathsAtomicity(t *testing.T) {
 		t.Fatalf("missing landing Get err = %v, want ErrNotFound", err)
 	}
 
-	// CreateNodeAccessLandingWithPaths: invalid path in build rolls back the landing row.
+	// A malformed direct path must roll back creation, not leave an empty row.
 	badBuildLanding := domain.NodeKey("nk_bad_build")
-	_, err = st.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: badBuildLanding},
-		time.Date(2026, 12, 22, 1, 0, 0, 0, time.UTC), func(l domain.NodeAccessLanding) []domain.NodeAccessPath {
-			p := naTestPath(l.LandingNodeKey, "r1")
-			p.Tag = "wrong-tag"
-			return []domain.NodeAccessPath{naTestPath(l.LandingNodeKey), p}
-		})
+	p := naTestPath(badBuildLanding)
+	p.Tag = "wrong-tag"
+	_, err = st.CreateRelayLanding(ctx, badBuildLanding, p)
 	if !errors.Is(err, domain.ErrInvalid) {
-		t.Fatalf("WithPaths invalid build err = %v, want ErrInvalid", err)
+		t.Fatalf("invalid direct path err = %v, want ErrInvalid", err)
 	}
 	if _, err := st.GetNodeAccessLanding(ctx, badBuildLanding); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("half-created landing remained after invalid build: %v", err)
 	}
+	if _, err := st.CreateRelayLanding(ctx, landing, naTestPath(landing)); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("duplicate create err = %v, want ErrConflict", err)
+	}
+}
 
-	// Mid-write failure via trigger also rolls back the landing row.
-	if _, err := st.writeDB.Exec(`CREATE TRIGGER fail_na_path_insert BEFORE INSERT ON node_access_paths
-		WHEN NEW.tag LIKE 'p:%'
-		BEGIN SELECT RAISE(ABORT, 'forced path write failure'); END`); err != nil {
-		t.Fatal(err)
-	}
-	now := time.Date(2026, 12, 22, 2, 0, 0, 0, time.UTC)
-	atomicLanding := domain.NodeKey("nk_atomic_create")
-	_, err = st.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: atomicLanding}, now,
-		func(l domain.NodeAccessLanding) []domain.NodeAccessPath {
-			return []domain.NodeAccessPath{naTestPath(l.LandingNodeKey), naTestPath(l.LandingNodeKey, "r1")}
-		})
-	if err == nil || !strings.Contains(err.Error(), "forced path write failure") {
-		t.Fatalf("expected forced path write failure, got %v", err)
-	}
-	if _, err := st.GetNodeAccessLanding(ctx, atomicLanding); !errors.Is(err, domain.ErrNotFound) {
-		t.Fatalf("landing escaped failed WithPaths transaction: %v", err)
-	}
-	if _, err := st.writeDB.Exec(`DROP TRIGGER fail_na_path_insert`); err != nil {
-		t.Fatal(err)
-	}
-	got, err := st.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: atomicLanding}, now,
-		func(l domain.NodeAccessLanding) []domain.NodeAccessPath {
-			return []domain.NodeAccessPath{naTestPath(l.LandingNodeKey, "r1"), naTestPath(l.LandingNodeKey)}
-		})
+// Seed the path-table layout for storage tests without simulating a scan.
+func seedPathRows(ctx context.Context, st *Store, key domain.NodeKey, at time.Time, relays ...domain.NodeKey) (domain.NodeAccessLanding, error) {
+	l, err := st.CreateRelayLanding(ctx, key, naTestPath(key))
 	if err != nil {
-		t.Fatalf("retry WithPaths: %v", err)
+		return l, err
 	}
-	if got.Revision != "1" || got.PathsUpdatedAt == nil || !got.PathsUpdatedAt.Equal(now) {
-		t.Fatalf("WithPaths landing revision/paths_updated_at = %q/%v", got.Revision, got.PathsUpdatedAt)
+	paths := []domain.NodeAccessPath{naTestPath(key)}
+	for _, relay := range relays {
+		paths = append(paths, naTestPath(key, relay))
 	}
-	list, err := st.ListNodeAccessPaths(ctx, atomicLanding)
-	if err != nil || len(list) != 2 || list[0].Tag != "n:nk_atomic_create" || list[1].Tag != "p:r1/nk_atomic_create" {
-		t.Fatalf("WithPaths active paths = %+v, %v", list, err)
+	if _, err := st.ReplaceNodeAccessPaths(ctx, key, l.Revision, paths, &at); err != nil {
+		return l, err
 	}
-	if _, err := st.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: atomicLanding}, now, nil); !errors.Is(err, domain.ErrConflict) {
-		t.Fatalf("duplicate WithPaths err = %v, want ErrConflict", err)
-	}
-	if _, err := st.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: "nk_zero_now"}, time.Time{}, nil); !errors.Is(err, domain.ErrInvalid) {
-		t.Fatalf("zero now err = %v, want ErrInvalid", err)
-	}
+	return st.GetNodeAccessLanding(ctx, key)
 }
 
 func TestReplaceNodeAccessPathsSoftDeactivateReactivateAndRevision(t *testing.T) {
@@ -172,13 +146,7 @@ func TestReplaceNodeAccessPathsSoftDeactivateReactivateAndRevision(t *testing.T)
 	landing := domain.NodeKey("nk_l")
 	l0 := domain.NodeKey("nk_l")
 	t0 := time.Date(2026, 12, 22, 3, 0, 0, 0, time.UTC)
-	c, err := st.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: landing}, t0,
-		func(l domain.NodeAccessLanding) []domain.NodeAccessPath {
-			return []domain.NodeAccessPath{
-				naTestPath(l.LandingNodeKey), naTestPath(l.LandingNodeKey, "r1"),
-				naTestPath(l.LandingNodeKey, "r2"), naTestPath(l.LandingNodeKey, "r3"),
-			}
-		})
+	c, err := seedPathRows(ctx, st, landing, t0, "r1", "r2", "r3")
 	if err != nil || c.LandingNodeKey != l0 {
 		t.Fatalf("create landing: %+v %v", c, err)
 	}
@@ -334,10 +302,7 @@ func TestReplaceNodeAccessPathsTimestampFailureRollsBack(t *testing.T) {
 	st, _ := openTestStore(t)
 	landing := domain.NodeKey("nk_stamp")
 	now := time.Date(2026, 12, 22, 4, 0, 0, 0, time.UTC)
-	created, err := st.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: landing}, now,
-		func(l domain.NodeAccessLanding) []domain.NodeAccessPath {
-			return []domain.NodeAccessPath{naTestPath(l.LandingNodeKey), naTestPath(l.LandingNodeKey, "r1")}
-		})
+	created, err := seedPathRows(ctx, st, landing, now, "r1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -432,10 +397,7 @@ func TestNodeAccessPathHealthSingleAndBatchGuards(t *testing.T) {
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 	landing := domain.NodeKey("nk_h")
-	created, err := st.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: landing},
-		time.Date(2026, 12, 22, 5, 0, 0, 0, time.UTC), func(l domain.NodeAccessLanding) []domain.NodeAccessPath {
-			return []domain.NodeAccessPath{naTestPath(l.LandingNodeKey), naTestPath(l.LandingNodeKey, "r1")}
-		})
+	created, err := seedPathRows(ctx, st, landing, time.Date(2026, 12, 22, 5, 0, 0, 0, time.UTC), "r1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -575,14 +537,7 @@ func TestListAllNodeAccessPathsFixedTwoSQL(t *testing.T) {
 
 	mkLanding := func(key domain.NodeKey, relays ...domain.NodeKey) {
 		t.Helper()
-		_, err := st.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: key}, now,
-			func(l domain.NodeAccessLanding) []domain.NodeAccessPath {
-				paths := []domain.NodeAccessPath{naTestPath(key)}
-				for _, r := range relays {
-					paths = append(paths, naTestPath(key, r))
-				}
-				return paths
-			})
+		_, err := seedPathRows(ctx, st, key, now, relays...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -656,10 +611,7 @@ func TestSetNodeAccessLandingHealthAndDeleteLandingIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: "nk_cascade"}, now,
-		func(c domain.NodeAccessLanding) []domain.NodeAccessPath {
-			return []domain.NodeAccessPath{naTestPath(c.LandingNodeKey), naTestPath(c.LandingNodeKey, "r1")}
-		}); err != nil {
+	if _, err := seedPathRows(ctx, st, "nk_cascade", now, "r1"); err != nil {
 		t.Fatal(err)
 	}
 	_ = l

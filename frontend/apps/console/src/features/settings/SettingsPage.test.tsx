@@ -6,7 +6,7 @@ import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { authStore } from '../../shared/auth/auth-store';
 import { server } from '../../shared/test-utils/server';
-import type { Settings } from './api';
+import type { Settings } from '../../shared/api/settings';
 import { SettingsPage } from './SettingsPage';
 
 vi.mock('../../shared/api/client', async () => {
@@ -48,7 +48,6 @@ const baseSettings: Settings = {
     'http://ip-api.com/batch?fields=status,message,query,countryCode,city,lat,lon,timezone,isp,org,as,asname,proxy,hosting,mobile',
   probe_geo_fallback_url: 'https://ipwho.is/{ip}',
   probe_geo_ttl_s: 21600,
-  node_access_tolerance_ms: 50,
   log_level: 'info',
 };
 

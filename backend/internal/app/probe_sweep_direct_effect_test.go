@@ -141,8 +141,10 @@ func TestSweepDirectReuseEffectSimulation(t *testing.T) {
 			hopsList = append(hopsList, []domain.NodeKey{relay, landing})
 		}
 		cands := make([]domain.NodeAccessPath, 0, len(hopsList))
-		for _, hops := range hopsList {
-			cands = append(cands, testPath(landing, hops...))
+		for i, hops := range hopsList {
+			path := testPath(landing, hops...)
+			path.ScanRank = i + 1
+			cands = append(cands, path)
 			if len(hops) > 1 {
 				relayTags = append(relayTags, domain.PathTerminalTag(hops))
 			}
@@ -174,7 +176,7 @@ func TestSweepDirectReuseEffectSimulation(t *testing.T) {
 				t.Fatalf("Sweep tick=%d res=%+v err=%v", tick, res, err)
 			}
 		}
-		if err := a.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierNormal); err != nil {
+		if err := a.Probes.ProbeNodeAccessForTier(ctx, domain.NodeTierNormal); err != nil {
 			t.Fatalf("tier tick=%d: %v", tick, err)
 		}
 	}

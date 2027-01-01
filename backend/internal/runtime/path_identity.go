@@ -24,16 +24,8 @@ func (v outboundView) hasTag(tag string) bool {
 	return v.valid() && tag != "" && v.h.engine.HasTag(tag)
 }
 
-// candidateReady reports whether every hop tag of the candidate path (the
-// shared n: tag at hop 0 and each content-derived p: tag) exists in the
-// generation. An empty path or any invalid hop key (empty or containing "/")
-// is never ready.
-func (v outboundView) candidateReady(cand domain.NodeAccessPath) bool {
-	return v.candidateReadyWithTags(cand, nil)
-}
-
-// candidateReadyWithTags is candidateReady using precomputed PathHopTag values
-// when hopTags has the same length as cand.Hops; otherwise it computes them.
+// candidateReadyWithTags checks every hop against the active generation,
+// deriving tags from the path when a complete precomputed list is unavailable.
 func (v outboundView) candidateReadyWithTags(cand domain.NodeAccessPath, hopTags []string) bool {
 	if len(cand.Hops) == 0 {
 		return false

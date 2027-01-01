@@ -11,13 +11,14 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
-const (
-	nodeChainNodePoolSize = 16
-	nodeChainUnknownMS    = 1e9
-	nodeChainEWMAAlpha    = 0.3
-)
+const nodeAccessEWMAAlpha = 0.3
 
-func nodeChainNodeValid(cfg domain.NodeConfig) bool {
+// Account bindings can retain a node after its last source disappears. Do
+// not use such nodes as automatic landings or shared relays.
+func nodeAccessEligible(cfg domain.NodeConfig) bool {
+	if cfg.Key == "" || cfg.Disabled || len(cfg.SourceIDs) == 0 {
+		return false
+	}
 	protocol, server, port := cfg.Protocol, cfg.Server, cfg.Port
 	if cfg.Config != nil {
 		if protocol == "" {
@@ -31,13 +32,13 @@ func nodeChainNodeValid(cfg domain.NodeConfig) bool {
 			}
 		}
 		if port == 0 {
-			port = nodeChainConfigInt(cfg.Config["server_port"])
+			port = nodeAccessConfigInt(cfg.Config["server_port"])
 		}
 	}
 	return strings.TrimSpace(protocol) != "" && strings.TrimSpace(server) != "" && port > 0 && port <= 65535
 }
 
-func nodeChainConfigInt(v any) int {
+func nodeAccessConfigInt(v any) int {
 	switch n := v.(type) {
 	case int:
 		return n
@@ -61,29 +62,6 @@ func nodeChainConfigInt(v any) int {
 	return 0
 }
 
-func nodeChainNodePrior(key domain.NodeKey, health domain.HealthIndex) float64 {
-	h, ok := health[key]
-	if !ok || h.State == domain.HealthDown {
-		return nodeChainUnknownMS
-	}
-	if h.LatencyMS != nil && *h.LatencyMS >= 0 {
-		return float64(*h.LatencyMS)
-	}
-	return nodeChainUnknownMS
-}
-
-func sameNodeChainHops(a, b []domain.NodeKey) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
 func nodeRoutesFromConfigs(configs []domain.NodeConfig) []domain.NodeRoute {
 	out := make([]domain.NodeRoute, 0, len(configs))
 	for _, cfg := range configs {
@@ -102,26 +80,7 @@ func nodeRoutesFromConfigs(configs []domain.NodeConfig) []domain.NodeRoute {
 	return out
 }
 
-func pathHealthFromCandidates(candidates []domain.NodeAccessPath) domain.PathHealthIndex {
-	idx := make(domain.PathHealthIndex, len(candidates))
-	for _, c := range candidates {
-		idx[c.Tag] = c.Health
-	}
-	return idx
-}
-
-func selectNodeAccessHopsAt(landing domain.NodeKey, candidates []domain.NodeAccessPath, pathHealth domain.PathHealthIndex, routes []domain.NodeRoute, health domain.HealthIndex, now time.Time, toleranceMS int, staleAfter time.Duration) []domain.NodeKey {
-	if landing == "" {
-		return []domain.NodeKey{}
-	}
-	chosen, ok := domain.SelectNodeAccessCandidate(candidates, pathHealth, routes, health, landing, domain.NodeAccessSelection{}, now, toleranceMS, staleAfter)
-	if !ok {
-		return []domain.NodeKey{}
-	}
-	return append([]domain.NodeKey(nil), chosen.Hops...)
-}
-
-func nodeChainHopsForEvent(hops []domain.NodeKey) []string {
+func nodeAccessHopsForEvent(hops []domain.NodeKey) []string {
 	out := make([]string, 0, len(hops))
 	for _, h := range hops {
 		out = append(out, string(h))
@@ -147,9 +106,9 @@ func applyNodeAccessPathProbe(old domain.NodeAccessPathHealth, outcome ProbeOutc
 		if h.SampleCount > 0 && h.EWMAms > 0 {
 			if old.LatencyMS != nil {
 				delta := math.Abs(float64(lat - *old.LatencyMS))
-				h.JitterMS = nodeChainEWMAAlpha*delta + (1-nodeChainEWMAAlpha)*h.JitterMS
+				h.JitterMS = nodeAccessEWMAAlpha*delta + (1-nodeAccessEWMAAlpha)*h.JitterMS
 			}
-			h.EWMAms = nodeChainEWMAAlpha*float64(lat) + (1-nodeChainEWMAAlpha)*h.EWMAms
+			h.EWMAms = nodeAccessEWMAAlpha*float64(lat) + (1-nodeAccessEWMAAlpha)*h.EWMAms
 		} else {
 			h.EWMAms = float64(lat)
 			h.JitterMS = 0

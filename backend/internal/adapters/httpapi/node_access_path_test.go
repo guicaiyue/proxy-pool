@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	gen "github.com/guicaiyue/proxy-pool/backend/api/gen"
+	"github.com/guicaiyue/proxy-pool/backend/internal/app"
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
@@ -57,58 +57,38 @@ func TestNodeAccessPathHealthRecentSamplesToGen(t *testing.T) {
 	}
 }
 
-func TestSettingsNodeAccessProbeIntervalConversionAndAPI(t *testing.T) {
-	v := 300
-	gs := settingsToGen(domain.Settings{
-		Revision: "r1", DNSStrategy: "prefer_ipv4", LogLevel: "info",
-		NodeAccessProbeIntervalS: v,
+func TestNodeAccessScanRankToGen(t *testing.T) {
+	out := nodeAccessToGen(app.NodeAccessView{
+		ReasonCode: app.NodeAccessReasonPrimaryRetained,
+		Current:    &app.NodeAccessPath{ScanRank: 1},
+		Direct:     &app.NodeAccessPath{ScanRank: 4},
+		Candidates: []app.NodeAccessCandidate{{ScanRank: 1}, {ScanRank: 0}},
 	})
-	if gs.NodeAccessProbeIntervalS == nil || *gs.NodeAccessProbeIntervalS != v {
-		t.Fatalf("settingsToGen node_access_probe_interval_s = %v", gs.NodeAccessProbeIntervalS)
+	if out.Current.ScanRank != 1 || out.Direct.ScanRank != 4 || out.Candidates[0].ScanRank != 1 || out.Candidates[1].ScanRank != 0 {
+		t.Fatalf("scan rank conversion: %+v", out)
 	}
-	m := settingsPatchToMap(gen.SettingsPatch{NodeAccessProbeIntervalS: &v})
-	if got, ok := m["node_access_probe_interval_s"].(int); !ok || got != v {
-		t.Fatalf("settingsPatchToMap node_access_probe_interval_s = %#v", m)
+	if string(out.ReasonCode) != app.NodeAccessReasonPrimaryRetained {
+		t.Fatalf("primary-retained reason lost in conversion: %q", out.ReasonCode)
 	}
-	if got := settingsPatchToMap(gen.SettingsPatch{}); got["node_access_probe_interval_s"] != nil {
-		t.Fatalf("unset patch key present: %#v", got)
-	}
+}
 
+func TestSettingsRetiredNodeAccessKeysAbsentAndRejected(t *testing.T) {
 	env := newTestEnv(t)
 	resp, body := env.do(http.MethodGet, "/api/v1/settings", nil, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("get settings: %d %s", resp.StatusCode, body)
 	}
 	settings := decodeMap(t, body)
-	rawInterval, ok := settings["node_access_probe_interval_s"]
-	if !ok || int(rawInterval.(float64)) != 0 {
-		t.Fatalf("default node_access_probe_interval_s = %v, present=%v", rawInterval, ok)
-	}
 	rev := settings["revision"].(string)
-	resp, body = env.do(http.MethodPatch, "/api/v1/settings", map[string]any{"node_access_probe_interval_s": 600}, map[string]string{"If-Match": `"` + rev + `"`})
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("patch node_access_probe_interval_s: %d %s", resp.StatusCode, body)
-	}
-	patched := decodeMap(t, body)
-	if int(patched["node_access_probe_interval_s"].(float64)) != 600 {
-		t.Fatalf("patched node_access_probe_interval_s = %v", patched["node_access_probe_interval_s"])
-	}
-	resp, body = env.do(http.MethodPatch, "/api/v1/settings", map[string]any{"node_access_probe_interval_s": 86401}, map[string]string{"If-Match": `"` + patched["revision"].(string) + `"`})
-	requireProblem(t, resp, body, http.StatusBadRequest, "validation_failed")
-	resp, body = env.do(http.MethodGet, "/api/v1/settings", nil, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("get settings after invalid patch: %d %s", resp.StatusCode, body)
-	}
-	gotMap := decodeMap(t, body)
-	if int(gotMap["node_access_probe_interval_s"].(float64)) != 600 {
-		t.Fatalf("node_access_probe_interval_s changed by invalid patch: %v", gotMap["node_access_probe_interval_s"])
-	}
-	if _, ok := gotMap["auto_chain_probe_interval_s"]; ok {
-		t.Fatalf("settings response still exposes legacy auto_chain_probe_interval_s: %v", gotMap)
-	}
-	rev2 := gotMap["revision"].(string)
-	for _, legacy := range []string{"auto_chain_probe_interval_s", "auto_chain_tolerance_ms"} {
-		resp, body = env.do(http.MethodPatch, "/api/v1/settings", map[string]any{legacy: 1}, map[string]string{"If-Match": `"` + rev2 + `"`})
+	for _, key := range []string{"node_access_tolerance_ms", "node_access_probe_interval_s", "auto_chain_tolerance_ms", "auto_chain_probe_interval_s"} {
+		if _, exists := settings[key]; exists {
+			t.Errorf("retired setting %q exposed", key)
+		}
+		resp, body = env.do(http.MethodPatch, "/api/v1/settings", map[string]any{key: 1}, map[string]string{"If-Match": `"` + rev + `"`})
 		requireProblem(t, resp, body, http.StatusBadRequest, "validation_failed")
+	}
+	resp, body = env.do(http.MethodGet, "/api/v1/settings", nil, nil)
+	if resp.StatusCode != http.StatusOK || decodeMap(t, body)["revision"] != rev {
+		t.Fatalf("settings changed after rejected PATCH: %d %s", resp.StatusCode, body)
 	}
 }

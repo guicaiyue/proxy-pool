@@ -435,6 +435,8 @@ func socks5Dialer(proxyAddr, user, pass string) DialFunc {
 		if err != nil {
 			return nil, err
 		}
+		unregister := app.RegisterEntryProbe(conn)
+		defer unregister()
 		if dl, ok := ctx.Deadline(); ok {
 			_ = conn.SetDeadline(dl)
 		}

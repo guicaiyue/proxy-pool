@@ -327,23 +327,4 @@ func (s *ProbeService) cleanupNodeTierStates(ctx context.Context, nodes []domain
 	return nil
 }
 
-// nodeTierFor returns the persisted tier for a node, falling back to T2
-// (normal/trial) when the node has no state or the state cannot be read. It is
-// the lookup helper used by node-chain scheduling; it never mutates state.
-func (s *ProbeService) nodeTierFor(ctx context.Context, key domain.NodeKey) domain.NodeTier {
-	state, ok, err := s.store.GetNodeQualityState(ctx, key)
-	if err != nil || !ok || !state.Tier.Valid() {
-		return domain.NodeTierT2
-	}
-	return state.Tier
-}
-
-// nodeTierFromState maps a possibly-missing persisted state to a valid tier.
-func nodeTierFromState(state domain.NodeQualityState, ok bool) domain.NodeTier {
-	if !ok || !state.Tier.Valid() {
-		return domain.NodeTierT2
-	}
-	return state.Tier
-}
-
 func timePtr(t time.Time) *time.Time { return &t }

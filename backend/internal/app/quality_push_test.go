@@ -25,7 +25,7 @@ func (e *qualityPushEngine) SetQuality(index domain.QualityIndex) {
 }
 
 // statePushEngine records every cheap runtime-state push (health, quality, path
-// health, tolerance) plus the node-access selection evaluations, so a test can
+// health) plus the node-access selection evaluations, so a test can
 // assert which concerns actually reached the runtime when one of them fails.
 type statePushEngine struct {
 	*fakeEngine
@@ -34,8 +34,6 @@ type statePushEngine struct {
 	qualityPushes    int
 	pathHealth       domain.PathHealthIndex
 	pathPushes       int
-	tolerance        int
-	tolerancePushes  int
 	chainEvaluations int
 	policyPushes     int
 }
@@ -71,19 +69,6 @@ func (e *statePushEngine) pathPushed() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.pathPushes
-}
-
-func (e *statePushEngine) SetNodeAccessTolerance(toleranceMS int) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.tolerance = toleranceMS
-	e.tolerancePushes++
-}
-
-func (e *statePushEngine) tolerancePushed() int {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.tolerancePushes
 }
 
 func (e *statePushEngine) EvaluateNodeAccessSelection(domain.NodeKey) (NodeAccessSelectionTransition, bool) {
@@ -215,7 +200,7 @@ func TestPushHealthPublishesQualityIndex(t *testing.T) {
 
 // TestQualityReadFailureKeepsOtherRuntimeStatePushes pins the fault isolation of
 // a runtime-state push: a failing quality-table read must not skip the health
-// push, the path-health push, the auto-chain tolerance update or the node-chain
+// push, the path-health push or the node-access
 // selection evaluation. It also pins the warning/recovery logging: one warning
 // on the first failure, at most one per interval while it persists, and one
 // recovery entry when the read succeeds again.
@@ -238,15 +223,12 @@ func TestQualityReadFailureKeepsOtherRuntimeStatePushes(t *testing.T) {
 	if err := a.Catalog.PushHealth(ctx); err == nil {
 		t.Fatal("PushHealth hid the quality-table failure")
 	}
-	// Health, path health and tolerance still reached the runtime.
+	// Health and path health still reached the runtime.
 	if engine.setHealth == 0 {
 		t.Fatal("quality failure skipped the health push")
 	}
 	if engine.pathPushed() != 1 {
 		t.Fatalf("path health pushes = %d, want 1", engine.pathPushed())
-	}
-	if engine.tolerancePushed() != 1 {
-		t.Fatalf("tolerance pushes = %d, want 1", engine.tolerancePushed())
 	}
 	// Nothing was published, so the runtime keeps whatever it had.
 	if _, pushes := engine.qualityPushed(); pushes != 0 {
@@ -466,9 +448,6 @@ func TestSweepKeepsPathHealthWhenQualityFails(t *testing.T) {
 	if engine.pathPushed() == 0 {
 		t.Fatal("quality failure skipped the path health push of a sweep")
 	}
-	if engine.tolerancePushed() == 0 {
-		t.Fatal("quality failure skipped the tolerance update of a sweep")
-	}
 	if got := len(concernLogEntries(base, concernQuality)); got != 1 {
 		t.Fatalf("quality warnings after one sweep = %d, want 1", got)
 	}
@@ -476,7 +455,7 @@ func TestSweepKeepsPathHealthWhenQualityFails(t *testing.T) {
 
 // TestRefreshRunsEveryStepWhenQualityFails pins the catalog refresh entry point:
 // a quality-table failure does not fail the refresh (it is only a read-only
-// snapshot; routing keeps the last one), but path health, the tolerance update
+// snapshot; routing keeps the last one), but path health
 // and the node-access selection evaluation still run, the engine is still
 // reconciled, and the failure is recorded in the durable log.
 func TestRefreshRunsEveryStepWhenQualityFails(t *testing.T) {
@@ -507,9 +486,6 @@ func TestRefreshRunsEveryStepWhenQualityFails(t *testing.T) {
 	}
 	if engine.pathPushed() != 1 {
 		t.Fatalf("path health pushes during refresh = %d, want 1", engine.pathPushed())
-	}
-	if engine.tolerancePushed() != 1 {
-		t.Fatalf("tolerance pushes during refresh = %d, want 1", engine.tolerancePushed())
 	}
 	if engine.chainEvaluationCount() != 1 {
 		t.Fatalf("node-access evaluations during refresh = %d, want 1", engine.chainEvaluationCount())

@@ -18,6 +18,7 @@ import { Route as AuthEventsRouteImport } from './routes/_auth.events'
 import { Route as AuthLogsRouteImport } from './routes/_auth.logs'
 import { Route as AuthNodesRouteImport } from './routes/_auth.nodes'
 import { Route as AuthPortsRouteImport } from './routes/_auth.ports'
+import { Route as AuthRelaysRouteImport } from './routes/_auth.relays'
 import { Route as AuthSettingsRouteImport } from './routes/_auth.settings'
 import { Route as AuthSourcesRouteImport } from './routes/_auth.sources'
 import { Route as AuthStatusRouteImport } from './routes/_auth.status'
@@ -68,6 +69,11 @@ const AuthPortsRoute = AuthPortsRouteImport.update({
   path: '/ports',
   getParentRoute: () => AuthRoute,
 } as any)
+const AuthRelaysRoute = AuthRelaysRouteImport.update({
+  id: '/relays',
+  path: '/relays',
+  getParentRoute: () => AuthRoute,
+} as any)
 const AuthSettingsRoute = AuthSettingsRouteImport.update({
   id: '/settings',
   path: '/settings',
@@ -103,6 +109,7 @@ export interface FileRoutesByFullPath {
   '/logs': typeof AuthLogsRoute
   '/nodes': typeof AuthNodesRoute
   '/ports': typeof AuthPortsRoute
+  '/relays': typeof AuthRelaysRoute
   '/settings': typeof AuthSettingsRoute
   '/sources': typeof AuthSourcesRouteWithChildren
   '/status': typeof AuthStatusRoute
@@ -117,6 +124,7 @@ export interface FileRoutesByTo {
   '/logs': typeof AuthLogsRoute
   '/nodes': typeof AuthNodesRoute
   '/ports': typeof AuthPortsRoute
+  '/relays': typeof AuthRelaysRoute
   '/settings': typeof AuthSettingsRoute
   '/status': typeof AuthStatusRoute
   '/': typeof AuthIndexRoute
@@ -133,6 +141,7 @@ export interface FileRoutesById {
   '/_auth/logs': typeof AuthLogsRoute
   '/_auth/nodes': typeof AuthNodesRoute
   '/_auth/ports': typeof AuthPortsRoute
+  '/_auth/relays': typeof AuthRelaysRoute
   '/_auth/settings': typeof AuthSettingsRoute
   '/_auth/sources': typeof AuthSourcesRouteWithChildren
   '/_auth/status': typeof AuthStatusRoute
@@ -151,6 +160,7 @@ export interface FileRouteTypes {
     | '/logs'
     | '/nodes'
     | '/ports'
+    | '/relays'
     | '/settings'
     | '/sources'
     | '/status'
@@ -165,6 +175,7 @@ export interface FileRouteTypes {
     | '/logs'
     | '/nodes'
     | '/ports'
+    | '/relays'
     | '/settings'
     | '/status'
     | '/'
@@ -180,6 +191,7 @@ export interface FileRouteTypes {
     | '/_auth/logs'
     | '/_auth/nodes'
     | '/_auth/ports'
+    | '/_auth/relays'
     | '/_auth/settings'
     | '/_auth/sources'
     | '/_auth/status'
@@ -258,6 +270,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthPortsRouteImport
       parentRoute: typeof AuthRoute
     }
+    '/_auth/relays': {
+      id: '/_auth/relays'
+      path: '/relays'
+      fullPath: '/relays'
+      preLoaderRoute: typeof AuthRelaysRouteImport
+      parentRoute: typeof AuthRoute
+    }
     '/_auth/settings': {
       id: '/_auth/settings'
       path: '/settings'
@@ -317,6 +336,7 @@ interface AuthRouteChildren {
   AuthLogsRoute: typeof AuthLogsRoute
   AuthNodesRoute: typeof AuthNodesRoute
   AuthPortsRoute: typeof AuthPortsRoute
+  AuthRelaysRoute: typeof AuthRelaysRoute
   AuthSettingsRoute: typeof AuthSettingsRoute
   AuthSourcesRoute: typeof AuthSourcesRouteWithChildren
   AuthStatusRoute: typeof AuthStatusRoute
@@ -330,6 +350,7 @@ const AuthRouteChildren: AuthRouteChildren = {
   AuthLogsRoute: AuthLogsRoute,
   AuthNodesRoute: AuthNodesRoute,
   AuthPortsRoute: AuthPortsRoute,
+  AuthRelaysRoute: AuthRelaysRoute,
   AuthSettingsRoute: AuthSettingsRoute,
   AuthSourcesRoute: AuthSourcesRouteWithChildren,
   AuthStatusRoute: AuthStatusRoute,

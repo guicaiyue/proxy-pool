@@ -27,8 +27,10 @@ type settingsDoc struct {
 	ProbeIntervalS            int      `json:"probe_interval_s"`
 	ProbeDownAfter            int      `json:"probe_down_after"`
 	ProbeRoundSuspectRatio    float64  `json:"probe_round_suspect_ratio"`
-	NodeAccessToleranceMS     int      `json:"node_access_tolerance_ms"`
-	NodeAccessProbeIntervalS  int      `json:"node_access_probe_interval_s"`
+	RelayPoolSize             int      `json:"relay_pool_size"`
+	RelayMaxLatencyMS         int      `json:"relay_max_latency_ms"`
+	RelayLandingMinLatencyMS  int      `json:"relay_landing_min_latency_ms"`
+	RelayScanIntervalS        int      `json:"relay_scan_interval_s"`
 	EngineDrainTimeoutS       int      `json:"engine_drain_timeout_s"`
 	DefaultSourceUserAgent    string   `json:"default_source_user_agent"`
 	DefaultSourceTimeoutMS    int      `json:"default_source_timeout_ms"`
@@ -71,8 +73,10 @@ func docFromSettings(s domain.Settings, pepper []byte) settingsDoc {
 		ProbeIntervalS:            s.ProbeIntervalS,
 		ProbeDownAfter:            s.ProbeDownAfter,
 		ProbeRoundSuspectRatio:    s.ProbeRoundSuspectRatio,
-		NodeAccessToleranceMS:     s.NodeAccessToleranceMS,
-		NodeAccessProbeIntervalS:  s.NodeAccessProbeIntervalS,
+		RelayPoolSize:             s.RelayPoolSize,
+		RelayMaxLatencyMS:         s.RelayMaxLatencyMS,
+		RelayLandingMinLatencyMS:  s.RelayLandingMinLatencyMS,
+		RelayScanIntervalS:        s.RelayScanIntervalS,
 		EngineDrainTimeoutS:       s.EngineDrainTimeoutS,
 		DefaultSourceUserAgent:    s.DefaultSourceUserAgent,
 		DefaultSourceTimeoutMS:    s.DefaultSourceTimeoutMS,
@@ -111,8 +115,10 @@ func settingsFromDoc(d settingsDoc, rev string) (domain.Settings, error) {
 		ProbeIntervalS:            d.ProbeIntervalS,
 		ProbeDownAfter:            d.ProbeDownAfter,
 		ProbeRoundSuspectRatio:    d.ProbeRoundSuspectRatio,
-		NodeAccessToleranceMS:     d.NodeAccessToleranceMS,
-		NodeAccessProbeIntervalS:  d.NodeAccessProbeIntervalS,
+		RelayPoolSize:             d.RelayPoolSize,
+		RelayMaxLatencyMS:         d.RelayMaxLatencyMS,
+		RelayLandingMinLatencyMS:  d.RelayLandingMinLatencyMS,
+		RelayScanIntervalS:        d.RelayScanIntervalS,
 		EngineDrainTimeoutS:       d.EngineDrainTimeoutS,
 		DefaultSourceUserAgent:    d.DefaultSourceUserAgent,
 		DefaultSourceTimeoutMS:    d.DefaultSourceTimeoutMS,

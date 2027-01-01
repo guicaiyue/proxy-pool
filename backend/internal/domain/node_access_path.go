@@ -13,13 +13,15 @@ import (
 type NodeAccessPath struct {
 	LandingNodeKey NodeKey `json:"landing_node_key"`
 	// RelayNodeKey is "" for the direct [L] path, otherwise Hops[0].
-	RelayNodeKey NodeKey              `json:"relay_node_key"`
-	Hops         []NodeKey            `json:"hops"`
-	Tag          string               `json:"tag"`
-	Active       bool                 `json:"active"`
-	CreatedAt    time.Time            `json:"created_at"`
-	UpdatedAt    time.Time            `json:"updated_at"`
-	Health       NodeAccessPathHealth `json:"health"`
+	RelayNodeKey NodeKey   `json:"relay_node_key"`
+	Hops         []NodeKey `json:"hops"`
+	Tag          string    `json:"tag"`
+	// ScanRank is the full-pool order (1..4); zero permits only direct access.
+	ScanRank  int                  `json:"scan_rank"`
+	Active    bool                 `json:"active"`
+	CreatedAt time.Time            `json:"created_at"`
+	UpdatedAt time.Time            `json:"updated_at"`
+	Health    NodeAccessPathHealth `json:"health"`
 }
 
 // NodeAccessPathSample is one end-to-end probe sample of a materialized path.
@@ -30,8 +32,7 @@ type NodeAccessPathSample struct {
 }
 
 // NodeAccessPathHealth is the rolling health/latency snapshot of one path,
-// keyed by (landing_node_key, tag) in storage. RecentSamples is the P95/score
-// input and must always be preserved.
+// keyed by (landing_node_key, tag) in storage. RecentSamples supports statistics.
 type NodeAccessPathHealth struct {
 	State               HealthState            `json:"state"`
 	LatencyMS           *int64                 `json:"latency_ms"`
@@ -70,56 +71,6 @@ func AppendNodeAccessPathSample(samples []NodeAccessPathSample, sample NodeAcces
 	out = append(out, samples...)
 	out = append(out, sample)
 	return TrimNodeAccessPathSamples(out)
-}
-
-// NodeAccessCandidateScore exposes the shared path scoring rule for path probe
-// planning (lower is better; measured paths win ties).
-func NodeAccessCandidateScore(h NodeAccessPathHealth, ok bool) (float64, bool) {
-	return nodeAccessCandidateScore(h, ok)
-}
-
-func nodeAccessCandidateScore(h NodeAccessPathHealth, ok bool) (float64, bool) {
-	measured := ok && (h.SampleCount > 0 || len(h.RecentSamples) > 0 || h.State == HealthHealthy || h.State == HealthDegraded ||
-		h.EWMAms > 0 || h.P95ms > 0 || h.LatencyMS != nil)
-	base := h.EWMAms
-	if len(h.RecentSamples) > 0 {
-		if nodeAccessRecentSuccessCount(h.RecentSamples) >= candidateP95MinSamples && h.P95ms > 0 {
-			base = h.P95ms
-		}
-	} else if h.SampleCount >= candidateP95MinSamples && h.P95ms > 0 {
-		base = h.P95ms
-	}
-	if base <= 0 && h.LatencyMS != nil {
-		base = float64(*h.LatencyMS)
-	}
-	if base < 0 {
-		base = 0
-	}
-	penalty := 0.0
-	total := h.SuccessCount + h.FailureCount
-	if total > 0 {
-		penalty += float64(h.FailureCount) / float64(total) * candidateFailurePenaltyMS
-	}
-	if h.ConsecutiveFailures > 0 {
-		penalty += float64(h.ConsecutiveFailures) * candidateConsecutiveFailurePenaltyMS
-	}
-	if h.Stale {
-		penalty += candidateStalePenaltyMS
-	}
-	if !measured {
-		return candidateUnmeasuredPenaltyMS + base + penalty, false
-	}
-	return base + penalty, true
-}
-
-func nodeAccessRecentSuccessCount(samples []NodeAccessPathSample) int {
-	n := 0
-	for _, s := range samples {
-		if s.OK {
-			n++
-		}
-	}
-	return n
 }
 
 // ValidateNodeAccessHops checks a persisted path's hops: 1..NodeAccessMaxHops
@@ -178,14 +129,6 @@ func ValidateNodeAccessPath(landing NodeKey, relay NodeKey, tag string, hops []N
 // current health snapshot. Keys are never legacy path_key hashes.
 type PathHealthIndex map[string]NodeAccessPathHealth
 
-const (
-	candidateP95MinSamples               = 5
-	candidateFailurePenaltyMS            = 1000.0
-	candidateConsecutiveFailurePenaltyMS = 250.0
-	candidateStalePenaltyMS              = 500.0
-	candidateUnmeasuredPenaltyMS         = 1e9
-)
-
 // NodeOutboundTag returns the node outbound tag for a node key: n:<key>.
 func NodeOutboundTag(key NodeKey) string {
 	return "n:" + string(key)
@@ -224,20 +167,9 @@ func PathTerminalTag(hops []NodeKey) string {
 	return PathHopTag(hops, len(hops)-1)
 }
 
-// CandidateRecentSuccessCount counts successful samples in a sample window.
-func CandidateRecentSuccessCount(samples []NodeAccessPathSample) int {
-	n := 0
-	for _, s := range samples {
-		if s.OK {
-			n++
-		}
-	}
-	return n
-}
-
 // CandidateP95MS computes the nearest-rank p95 latency over the successful
 // samples (for n successes the ceil(0.95*n)-th smallest latency). Fewer than
-// candidateP95MinSamples successes return 0 so scoring falls back to EWMA.
+// five successes return 0.
 func CandidateP95MS(samples []NodeAccessPathSample) float64 {
 	latencies := make([]int64, 0, len(samples))
 	for _, s := range samples {
@@ -245,7 +177,7 @@ func CandidateP95MS(samples []NodeAccessPathSample) float64 {
 			latencies = append(latencies, s.LatencyMS)
 		}
 	}
-	if len(latencies) < candidateP95MinSamples {
+	if len(latencies) < 5 {
 		return 0
 	}
 	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
@@ -257,17 +189,6 @@ func CandidateP95MS(samples []NodeAccessPathSample) float64 {
 		rank = len(latencies)
 	}
 	return float64(latencies[rank-1])
-}
-
-// NodeAccessCandidateUsable reports whether one candidate path may carry
-// traffic to its fixed landing node for transparent node-access routing.
-// Unlike an explicit landing, a landing whose direct node probe is down is
-// still reachable when the candidate carries a fresh end-to-end sample of its
-// own (that sample is the independent evidence that recovers the landing).
-// Transit hops still require node health usable; the landing only requires the
-// node to exist and not be disabled. A path measured down is never usable.
-func NodeAccessCandidateUsable(hops []NodeKey, landing NodeKey, h NodeAccessPathHealth, hasHealth bool, routes []NodeRoute, nodeHealth HealthIndex, now time.Time, staleAfter time.Duration) bool {
-	return NodeAccessCandidateUsableLookup(hops, landing, h, hasHealth, linearNodeRouteLookup(routes), nodeHealth, now, staleAfter)
 }
 
 // NodeRouteLookup resolves a node route by key, returning false when the node
@@ -287,8 +208,10 @@ func linearNodeRouteLookup(routes []NodeRoute) NodeRouteLookup {
 	}
 }
 
-// NodeAccessCandidateUsableLookup is NodeAccessCandidateUsable with route
-// lookups supplied by lookup instead of scanning a route slice.
+// NodeAccessCandidateUsableLookup reports whether a candidate path can carry
+// traffic to its landing. A fresh end-to-end sample can establish reachability
+// despite a down direct node probe, but the landing must exist and be enabled,
+// and transit hops must be usable. A path measured down is never usable.
 func NodeAccessCandidateUsableLookup(hops []NodeKey, landing NodeKey, h NodeAccessPathHealth, hasHealth bool, lookup NodeRouteLookup, nodeHealth HealthIndex, now time.Time, staleAfter time.Duration) bool {
 	if ValidateNodeAccessHops(hops, landing) != nil {
 		return false
@@ -302,20 +225,16 @@ func NodeAccessCandidateUsableLookup(hops []NodeKey, landing NodeKey, h NodeAcce
 			return false
 		}
 	}
-	if hasHealth && h.State == HealthDown {
-		return false
-	}
-	if nodeFixedHealthUsable(landing, nodeHealth) {
+	if hasHealth && CandidateSampleFresh(h, now, staleAfter) {
 		return true
 	}
-	// Direct health is down: only an independent, fresh end-to-end success
-	// sample proves the landing reachable. Failure-only and expired samples
-	// are not evidence of reachability.
-	return hasHealth && CandidateSampleFresh(h, now, staleAfter)
+	if len(hops) > 1 || hasHealth && (h.State == HealthDown || h.State == HealthDegraded) {
+		return false
+	}
+	return nodeFixedHealthUsable(landing, nodeHealth)
 }
 
-// nodeAccessHopUsableLookup is nodeAccessHopUsable with route lookup supplied by
-// lookup; unknown node health still counts as usable.
+// nodeAccessHopUsableLookup checks a transit hop; unknown node health is usable.
 func nodeAccessHopUsableLookup(key NodeKey, lookup NodeRouteLookup, health HealthIndex) bool {
 	r, ok := lookup(key)
 	if !ok || r.Disabled {
@@ -340,75 +259,30 @@ func CandidateSampleExpired(h NodeAccessPathHealth, now time.Time, maxAge time.D
 	return now.Sub(*h.CheckedAt) > maxAge
 }
 
-// CandidateSampleFresh reports whether h is a recent, successful end-to-end
-// sample: the last probe succeeded (healthy state), it counts a success, it
-// carries a positive latency measure, it was not flagged stale, and its
-// CheckedAt is within maxAge of now. Failure-only samples (even with a fresh
-// CheckedAt and an old EWMA) and aged samples are not fresh evidence.
-//
-// This is the single validity rule shared by down-landing recovery, routing
-// selection scoring, dwell/cooldown checks and the node-detail gain comparison;
-// stale historical smoothing values remain available for statistics only.
+// CandidateSampleFresh reports whether the latest probe is a valid successful
+// end-to-end measurement. Historical statistics are not routing evidence.
 func CandidateSampleFresh(h NodeAccessPathHealth, now time.Time, maxAge time.Duration) bool {
-	_, ok := CandidateSampleLatency(h, now, maxAge)
+	_, ok := candidateSampleLatencyMS(h, now, maxAge)
 	return ok
 }
 
-// CandidateSampleLatency returns the end-to-end latency of a recent successful
-// sample: EWMA when positive, otherwise the last successful latency. ok=false
-// when the sample is not fresh (see CandidateSampleFresh) or has no positive
-// latency measure.
+// RelayScanSource identifies samples produced by a full-pool comparison.
+const RelayScanSource = "relay_scan"
+
+// CandidateSampleLatency returns the latest successful measurement, not EWMA.
 func CandidateSampleLatency(h NodeAccessPathHealth, now time.Time, maxAge time.Duration) (float64, bool) {
-	if h.State != HealthHealthy || h.SuccessCount <= 0 || h.Stale || h.CheckedAt == nil {
+	ms, ok := candidateSampleLatencyMS(h, now, maxAge)
+	return float64(ms), ok
+}
+
+func candidateSampleLatencyMS(h NodeAccessPathHealth, now time.Time, maxAge time.Duration) (int64, bool) {
+	if h.State != HealthHealthy || h.SuccessCount <= 0 || h.Stale || h.CheckedAt == nil || now.Sub(*h.CheckedAt) < -time.Minute || CandidateSampleExpired(h, now, maxAge) {
 		return 0, false
-	}
-	if CandidateSampleExpired(h, now, maxAge) {
-		return 0, false
-	}
-	if h.EWMAms > 0 {
-		return h.EWMAms, true
 	}
 	if h.LatencyMS != nil && *h.LatencyMS > 0 {
-		return float64(*h.LatencyMS), true
+		return *h.LatencyMS, true
 	}
 	return 0, false
-}
-
-// candidateScoreHealth maps one candidate's stored health to the health the
-// shared scoring rule should see. Explicitly stale or aged samples are not
-// trusted as measured evidence (they keep only their historical smoothing
-// value as an unmeasured tie-breaker), while recent failed probes stay
-// measured and keep the existing failure penalties.
-func candidateScoreHealth(h NodeAccessPathHealth, ok bool, now time.Time, maxAge time.Duration) (NodeAccessPathHealth, bool) {
-	if !ok {
-		return h, false
-	}
-	if h.Stale || CandidateSampleExpired(h, now, maxAge) {
-		h.Stale = true
-		return h, false
-	}
-	return h, true
-}
-
-// nodeAccessHopUsable reports whether one transit hop node exists, is not
-// disabled and is node-health usable. Unknown stays usable, matching routing.
-func nodeAccessHopUsable(key NodeKey, routes []NodeRoute, health HealthIndex) bool {
-	for _, r := range routes {
-		if r.Key != key {
-			continue
-		}
-		if r.Disabled {
-			return false
-		}
-		st := HealthUnknown
-		if health != nil {
-			if h, ok := health[key]; ok && h.State != "" {
-				st = h.State
-			}
-		}
-		return st.Usable()
-	}
-	return false
 }
 
 // nodeFixedHealthUsable reports whether the landing node's own health allows
@@ -423,72 +297,84 @@ func nodeFixedHealthUsable(landing NodeKey, health HealthIndex) bool {
 	return st.Usable()
 }
 
-// SelectNodeAccessCandidate selects the best usable candidate path for the
-// transparent optimization of an ordinary landing node. It reuses the exact
-// node-landing scoring, dwell (NodeAccessDwell) and tolerance rules, with two
-// availability differences:
-//   - the landing node only has to exist and not be disabled; a down direct
-//     probe does not by itself exclude the landing,
-//   - when the landing's direct health is down, a candidate is eligible only
-//     with a fresh end-to-end success sample (see NodeAccessCandidateUsable).
-//
-// The selected path always ends at landing.
-func SelectNodeAccessCandidate(candidates []NodeAccessPath, health PathHealthIndex, routes []NodeRoute, nodeHealth HealthIndex, landing NodeKey, current NodeAccessSelection, now time.Time, toleranceMS int, staleAfter time.Duration) (NodeAccessPath, bool) {
-	return SelectNodeAccessCandidateLookup(candidates, health, linearNodeRouteLookup(routes), nodeHealth, landing, current, now, toleranceMS, staleAfter)
-}
-
-// SelectNodeAccessCandidateLookup is SelectNodeAccessCandidate with route
-// lookups supplied by lookup instead of scanning a route slice.
-func SelectNodeAccessCandidateLookup(candidates []NodeAccessPath, health PathHealthIndex, lookup NodeRouteLookup, nodeHealth HealthIndex, landing NodeKey, current NodeAccessSelection, now time.Time, toleranceMS int, staleAfter time.Duration) (NodeAccessPath, bool) {
-	if toleranceMS < 0 {
-		toleranceMS = 0
-	}
-	landingRoute, routeOK := lookup(landing)
-	if strings.TrimSpace(string(landing)) == "" || !routeOK || landingRoute.Disabled {
-		return NodeAccessPath{}, false
-	}
-	var (
-		best         NodeAccessPath
-		bestScore    float64
-		bestMeasured bool
-		haveBest     bool
-		cur          NodeAccessPath
-		curScore     float64
-		haveCur      bool
-	)
-	for _, cand := range candidates {
-		h, ok := health[cand.Tag]
-		if !NodeAccessCandidateUsableLookup(cand.Hops, landing, h, ok, lookup, nodeHealth, now, staleAfter) {
+// NodeAccessLatencyLimit is the strictest limit among enabled ports whose
+// durable filters match the landing. Keepalive and routing must agree about
+// when the current path needs a verified replacement.
+func NodeAccessLatencyLimit(entries []Entry, route NodeRoute, tier NodeTier) int64 {
+	var limit int64
+	for _, entry := range entries {
+		ms := entry.Filter.MaxLatencyMS
+		if !entry.Enabled || ms == nil || *ms <= 0 || limit != 0 && *ms >= limit {
 			continue
 		}
-		if current.Tag != "" && cand.Tag == current.Tag {
-			cur = cand
-		}
-		scoreHealth, scoreOK := candidateScoreHealth(h, ok, now, staleAfter)
-		score, measured := nodeAccessCandidateScore(scoreHealth, scoreOK)
-		if !haveBest || score < bestScore || (score == bestScore && (measured && !bestMeasured || measured == bestMeasured && cand.Tag < best.Tag)) {
-			best = cand
-			bestScore = score
-			bestMeasured = measured
-			haveBest = true
-		}
-		if current.Tag != "" && cand.Tag == current.Tag {
-			curScore = score
-			haveCur = true
+		if entry.Filter.MatchesDurable(route, tier) {
+			limit = *ms
 		}
 	}
-	if !haveBest {
-		return NodeAccessPath{}, false
-	}
-	chosen := best
-	if haveCur {
-		dwellActive := !current.Since.IsZero() && now.Before(current.Since.Add(NodeAccessDwell))
-		if dwellActive || bestScore+float64(toleranceMS) >= curScore {
-			chosen = cur
+	return limit
+}
+
+// SelectNodeAccessCandidate keeps the current usable path unless it exceeds
+// limitMS and a verified replacement meets the limit. If the current path fails,
+// the best usable backup still serves less restrictive ports even when none can
+// meet the strictest limit. Rank zero is only eligible for direct
+// access; it never admits an unranked relay, even with a keepalive sample.
+func SelectNodeAccessCandidate(candidates []NodeAccessPath, health PathHealthIndex, routes []NodeRoute, nodeHealth HealthIndex, landing NodeKey, current NodeAccessSelection, now time.Time, limitMS int64, staleAfter time.Duration) (NodeAccessPath, bool) {
+	return SelectNodeAccessCandidateLookup(candidates, health, linearNodeRouteLookup(routes), nodeHealth, landing, current, now, limitMS, staleAfter)
+}
+
+// SelectNodeAccessCandidateLookup is SelectNodeAccessCandidate with indexed route lookups.
+func SelectNodeAccessCandidateLookup(candidates []NodeAccessPath, health PathHealthIndex, lookup NodeRouteLookup, nodeHealth HealthIndex, landing NodeKey, current NodeAccessSelection, now time.Time, limitMS int64, staleAfter time.Duration) (NodeAccessPath, bool) {
+	var usable, qualified, kept NodeAccessPath
+	for _, cand := range candidates {
+		direct := len(cand.Hops) == 1
+		if !cand.Active || cand.Tag == "" || cand.ScanRank < 0 || cand.ScanRank > NodeAccessCandidateLimit || cand.ScanRank == 0 && !direct {
+			continue
+		}
+		h, hasHealth := health[cand.Tag]
+		if !hasHealth {
+			h = cand.Health
+			hasHealth = h.State != "" || h.CheckedAt != nil
+		}
+		if !NodeAccessCandidateUsableLookup(cand.Hops, landing, h, hasHealth, lookup, nodeHealth, now, staleAfter) {
+			continue
+		}
+		latency, measured := candidateSampleLatencyMS(h, now, staleAfter)
+		// Unranked direct access may bootstrap before its first path probe.
+		// Ranked paths and replacements always need current end-to-end proof.
+		if cand.ScanRank != 0 && !measured {
+			continue
+		}
+		cand.Health = h
+		meetsLimit := limitMS <= 0 || measured && latency <= limitMS
+		if cand.Tag == current.Tag {
+			if meetsLimit {
+				return cand, true
+			}
+			kept = cand
+		}
+		if (current.Tag == "" || measured) && pathRanksBefore(cand, usable) {
+			usable = cand
+		}
+		if meetsLimit && (current.Tag == "" || measured) && pathRanksBefore(cand, qualified) {
+			qualified = cand
 		}
 	}
-	if h, ok := health[chosen.Tag]; ok {
-		chosen.Health = h
+	if qualified.Tag != "" {
+		return qualified, true
 	}
-	return chosen, true
+	if kept.Tag != "" {
+		return kept, true
+	}
+	return usable, usable.Tag != ""
+}
+
+func pathRanksBefore(a, b NodeAccessPath) bool {
+	if b.Tag == "" {
+		return true
+	}
+	if a.ScanRank == b.ScanRank {
+		return a.Tag < b.Tag
+	}
+	return a.ScanRank != 0 && (b.ScanRank == 0 || a.ScanRank < b.ScanRank)
 }

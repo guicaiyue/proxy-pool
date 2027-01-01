@@ -14,7 +14,7 @@ import (
 // automatic node-access feature: the read-only access view, default hiding of
 // managed landings, and the guards that keep managed paths system-maintained.
 func TestNodeAccessEndpointAndManagedLandingAPI(t *testing.T) {
-	env := newNodeChainEnv(t)
+	env := newNodeAccessEnv(t)
 	seedHealthyNode(env.store, "nk_l", "US")
 	seedHealthyNode(env.store, "nk_a", "JP")
 	now := env.clock.Now()
@@ -25,8 +25,8 @@ func TestNodeAccessEndpointAndManagedLandingAPI(t *testing.T) {
 		rev:     1,
 	}
 	env.store.nodeAccessPaths["nk_l"] = []domain.NodeAccessPath{
-		{LandingNodeKey: "nk_l", Hops: []domain.NodeKey{"nk_l"}, Tag: "n:nk_l", Active: true},
-		{LandingNodeKey: "nk_l", RelayNodeKey: "nk_a", Hops: []domain.NodeKey{"nk_a", "nk_l"}, Tag: "p:nk_a/nk_l", Active: true},
+		{LandingNodeKey: "nk_l", Hops: []domain.NodeKey{"nk_l"}, Tag: "n:nk_l", Active: true, ScanRank: 2},
+		{LandingNodeKey: "nk_l", RelayNodeKey: "nk_a", Hops: []domain.NodeKey{"nk_a", "nk_l"}, Tag: "p:nk_a/nk_l", Active: true, ScanRank: 1},
 	}
 	env.store.nodeAccessHealth["nk_l"] = domain.PathHealthIndex{
 		"n:nk_l":      measuredHealth(280, now),
@@ -59,7 +59,7 @@ func TestNodeAccessEndpointAndManagedLandingAPI(t *testing.T) {
 		t.Fatalf("access view paths_updated_at missing: %v", view)
 	}
 	current := mustMap(t, view["current"], "current")
-	if current["tag"] != "p:nk_a/nk_l" || current["direct"] != false || current["selected"] != true {
+	if current["tag"] != "p:nk_a/nk_l" || current["direct"] != false || current["selected"] != true || current["scan_rank"] != float64(1) {
 		t.Fatalf("access current = %v", current)
 	}
 	if hops := nodeAccessStrings(t, current["hops"], "current.hops"); !sameStrings(hops, []string{"nk_a", "nk_l"}) {
@@ -69,7 +69,7 @@ func TestNodeAccessEndpointAndManagedLandingAPI(t *testing.T) {
 		t.Fatalf("access current prefix = %v", prefix)
 	}
 	direct := mustMap(t, view["direct"], "direct")
-	if direct["tag"] != "n:nk_l" || direct["direct"] != true {
+	if direct["tag"] != "n:nk_l" || direct["direct"] != true || direct["scan_rank"] != float64(2) {
 		t.Fatalf("access direct = %v", direct)
 	}
 	gain := mustNumber(t, view["gain_ms"], "gain_ms")
@@ -82,8 +82,10 @@ func TestNodeAccessEndpointAndManagedLandingAPI(t *testing.T) {
 		t.Fatalf("access waiting fields = stale %v waiting_reason %v waiting_detail %v, want false/nil/empty",
 			view["stale"], view["waiting_reason"], view["waiting_detail"])
 	}
-	if view["queued_count"] != float64(0) || view["untested_count"] != float64(0) {
-		t.Fatalf("access counts = queued %v untested %v, want 0/0", view["queued_count"], view["untested_count"])
+	for _, forbidden := range []string{"last_attempt_at", "queued_count", "untested_count"} {
+		if _, has := view[forbidden]; has {
+			t.Fatalf("access view must not expose %s: %v", forbidden, view)
+		}
 	}
 	if best := mustNumber(t, view["transit_best_ms"], "transit_best_ms"); best != 40 {
 		t.Fatalf("transit_best_ms = %v, want 40", best)
@@ -104,14 +106,14 @@ func TestNodeAccessEndpointAndManagedLandingAPI(t *testing.T) {
 			}
 		}
 		if c["tag"] == "n:nk_l" {
-			if mustMap(t, c["health"], "candidate.health")["state"] != "healthy" {
-				t.Fatalf("candidate health = %v", c["health"])
+			if c["scan_rank"] != float64(2) || mustMap(t, c["health"], "candidate.health")["state"] != "healthy" {
+				t.Fatalf("direct candidate = %v", c)
 			}
 		}
 		if c["selected"] == true {
 			selected++
-			if c["tag"] != "p:nk_a/nk_l" {
-				t.Fatalf("selected candidate = %v", c["tag"])
+			if c["tag"] != "p:nk_a/nk_l" || c["scan_rank"] != float64(1) {
+				t.Fatalf("selected candidate = %v", c)
 			}
 		}
 	}
@@ -227,25 +229,25 @@ func TestNodeAccessEndpointAndManagedLandingAPI(t *testing.T) {
 
 // TestNodeAccessMeasureEndpoint covers POST /api/v1/nodes/{key}/access/measure:
 // unknown nodes are 404, a valid call runs an idempotent operation returning
-// the measure outcome plus the refreshed access view, and a node without a
-// managed chain reports its waiting reason instead of probing anything.
+// the measure outcome plus the refreshed access view for an unranked
+// direct-only landing, and an unmanaged node without a source reports why it
+// cannot be measured.
 func TestNodeAccessMeasureEndpoint(t *testing.T) {
-	env := newNodeChainEnv(t)
+	env := newNodeAccessEnv(t)
 	seedHealthyNode(env.store, "nk_l", "US")
 	seedHealthyNode(env.store, "nk_a", "JP")
 	now := env.clock.Now()
 	env.store.mu.Lock()
+	env.store.nodes["nk_l"].cfg.SourceIDs = []int64{1}
 	env.store.nodeAccessLandings["nk_l"] = &fakeNodeAccessLanding{
 		landing: domain.NodeAccessLanding{LandingNodeKey: "nk_l", PathsUpdatedAt: &now},
 		rev:     1,
 	}
 	env.store.nodeAccessPaths["nk_l"] = []domain.NodeAccessPath{
 		{LandingNodeKey: "nk_l", Hops: []domain.NodeKey{"nk_l"}, Tag: "n:nk_l", Active: true},
-		{LandingNodeKey: "nk_l", RelayNodeKey: "nk_a", Hops: []domain.NodeKey{"nk_a", "nk_l"}, Tag: "p:nk_a/nk_l", Active: true},
 	}
 	env.store.nodeAccessHealth["nk_l"] = domain.PathHealthIndex{
-		"n:nk_l":      measuredHealth(280, now),
-		"p:nk_a/nk_l": measuredHealth(40, now),
+		"n:nk_l": measuredHealth(280, now),
 	}
 	env.store.mu.Unlock()
 
@@ -264,7 +266,7 @@ func TestNodeAccessMeasureEndpoint(t *testing.T) {
 	if loc == "" {
 		t.Fatalf("POST measure nk_l missing Location: %s", body)
 	}
-	op := pollNodeChainOperation(t, env, loc)
+	op := pollNodeAccessOperation(t, env, loc)
 	if op["kind"] != "node.access_measure" {
 		t.Fatalf("measure operation kind = %v, want node.access_measure", op["kind"])
 	}
@@ -272,12 +274,20 @@ func TestNodeAccessMeasureEndpoint(t *testing.T) {
 		t.Fatalf("measure operation state = %v, want succeeded: %v", op["state"], op)
 	}
 	result := mustMap(t, op["result"], "measure result")
-	if result["node_key"] != "nk_l" || result["created"] != false || result["managed"] != true {
-		t.Fatalf("measure result = %v, want existing managed chain for nk_l", result)
+	if result["node_key"] != "nk_l" || result["created"] != false || result["managed"] != true || result["probed"] != true {
+		t.Fatalf("measure result = %v, want existing landing probed for nk_l", result)
 	}
 	view := mustMap(t, result["view"], "measure view")
-	if view["node_key"] != "nk_l" || view["managed"] != true || view["state"] != "optimized" {
-		t.Fatalf("measure view = %v, want managed optimized nk_l", view)
+	if view["node_key"] != "nk_l" || view["managed"] != true || view["state"] != "direct" {
+		t.Fatalf("measure view = %v, want managed direct nk_l", view)
+	}
+	candidates, _ := view["candidates"].([]any)
+	if len(candidates) != 1 {
+		t.Fatalf("unranked landing candidates = %v, want only direct", candidates)
+	}
+	direct := mustMap(t, candidates[0], "direct candidate")
+	if direct["tag"] != "n:nk_l" || direct["scan_rank"] != float64(0) {
+		t.Fatalf("unranked direct candidate = %v", direct)
 	}
 	if _, has := view["chain_id"]; has {
 		t.Fatalf("measure view must not expose chain_id: %v", view)
@@ -293,7 +303,7 @@ func TestNodeAccessMeasureEndpoint(t *testing.T) {
 	if resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("POST measure nk_a = %d %s, want 202", resp.StatusCode, body)
 	}
-	op = pollNodeChainOperation(t, env, resp.Header.Get("Location"))
+	op = pollNodeAccessOperation(t, env, resp.Header.Get("Location"))
 	if op["state"] != "succeeded" {
 		t.Fatalf("measure nk_a state = %v, want succeeded: %v", op["state"], op)
 	}

@@ -144,6 +144,7 @@ All authenticated routes are children of the pathless `_auth` layout (guard +
 | `/sources` | `/_auth/sources/` | `features/sources` | `SourcesPage` |
 | `/sources/$id` | `/_auth/sources/$id` | `features/sources` | `SourceDetailPage` |
 | `/nodes` | `/_auth/nodes` | `features/nodes` | `NodesPage` |
+| `/relays` | `/_auth/relays` | `features/relays` | `RelaysPage` |
 | `/ports` | `/_auth/ports` | `features/ports` | `PortsPage` |
 | `/logs` | `/_auth/logs` | `features/logs` | `LogsPage` |
 | `/events` | `/_auth/events` | `features/events` | `EventsPage` |

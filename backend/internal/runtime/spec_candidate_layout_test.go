@@ -164,31 +164,34 @@ func TestCandidateReadyPathTagPresence(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := makeView(tc.tags).candidateReady(cand); got != tc.want {
-				t.Fatalf("candidateReady = %v, want %v", got, tc.want)
+			view := makeView(tc.tags)
+			for _, cached := range [][]string{nil, {hop0Tag, midTag, termTag}} {
+				if got := view.candidateReadyWithTags(cand, cached); got != tc.want {
+					t.Fatalf("ready with cached tags %v = %v, want %v", cached, got, tc.want)
+				}
 			}
 		})
 	}
 
 	// Presence of another path's tags never makes this candidate ready.
 	otherPathTags := []string{"n:nk_other", "p:nk_other/nk_l"}
-	if makeView(otherPathTags).candidateReady(cand) {
+	if makeView(otherPathTags).candidateReadyWithTags(cand, nil) {
 		t.Fatal("candidate reported ready when only another path's tags exist")
 	}
 	// Invalid hop keys (empty or containing "/") yield "" and are never ready.
 	for _, badHops := range [][]domain.NodeKey{{"nk_r1", "a/b", "nk_l"}, {"nk_r1", "", "nk_l"}} {
 		bad := cand
 		bad.Hops = badHops
-		if makeView([]string{"n:nk_r1", "n:a", "n:"}).candidateReady(bad) {
+		if makeView([]string{"n:nk_r1", "n:a", "n:"}).candidateReadyWithTags(bad, nil) {
 			t.Fatalf("candidate with invalid hop key %v reported ready", badHops)
 		}
 	}
 
 	direct := testPath("nk_l", "nk_l")
-	if !makeView([]string{"n:nk_l"}).candidateReady(direct) {
+	if !makeView([]string{"n:nk_l"}).candidateReadyWithTags(direct, nil) {
 		t.Fatal("direct candidate with n:nk_l present should be ready")
 	}
-	if makeView([]string{"n:nk_r1"}).candidateReady(direct) {
+	if makeView([]string{"n:nk_r1"}).candidateReadyWithTags(direct, nil) {
 		t.Fatal("direct candidate without n:nk_l should not be ready")
 	}
 }

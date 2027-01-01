@@ -16,10 +16,11 @@ var _ app.NodeAccessSelectionReader = (*Manager)(nil)
 const (
 	nodeAccessStateUnavailable = "unavailable"
 
-	NodeChainReasonInitial            = "initial"
-	NodeChainReasonFaster             = "faster"
-	NodeChainReasonCurrentUnavailable = "current_unavailable"
-	NodeChainReasonRecovered          = "recovered"
+	nodeAccessReasonInitial            = "initial"
+	nodeAccessReasonScanRank           = "scan_rank"
+	nodeAccessReasonLatencyLimit       = "latency_limit"
+	nodeAccessReasonCurrentUnavailable = "current_unavailable"
+	nodeAccessReasonRecovered          = "recovered"
 )
 
 // nodeAccessSelectionState is the per-landing shared selection state (keyed by
@@ -28,14 +29,14 @@ const (
 // EvaluateNodeAccessSelection, so a route decision that happens before the
 // evaluation cannot hide a transition.
 type nodeAccessSelectionState struct {
-	tag        string
-	hops       []domain.NodeKey
-	since      time.Time
-	lastSwitch time.Time
-	state      string
-	available  bool
-	landing    domain.NodeKey
-	reported   nodeAccessReportedSelection
+	tag       string
+	hops      []domain.NodeKey
+	stickyTag string
+	scanAt    time.Time
+	state     string
+	available bool
+	landing   domain.NodeKey
+	reported  nodeAccessReportedSelection
 }
 
 type nodeAccessReportedSelection struct {
@@ -43,6 +44,7 @@ type nodeAccessReportedSelection struct {
 	hops         []domain.NodeKey
 	state        string
 	hadSelection bool
+	scanAt       time.Time
 }
 
 // pruneNodeAccessSelections drops selection state for landings that no longer
@@ -82,11 +84,10 @@ func (m *Manager) nodeAccessStateLocked(landing domain.NodeKey) *nodeAccessSelec
 }
 
 type nodeAccessEvalResult struct {
-	chosen             domain.NodeAccessPath
-	found              bool
-	landingUnavailable bool
-	transition         app.NodeAccessSelectionTransition
-	changed            bool
+	chosen     domain.NodeAccessPath
+	found      bool
+	transition app.NodeAccessSelectionTransition
+	changed    bool
 }
 
 // dropNodeAccessSelection forgets a landing's selection state. If the landing
@@ -123,8 +124,7 @@ func (m *Manager) dropNodeAccessSelection(landing domain.NodeKey) (app.NodeAcces
 		NewHops:        []domain.NodeKey{},
 		OldState:       oldState,
 		NewState:       nodeAccessStateUnavailable,
-		Reason:         NodeChainReasonCurrentUnavailable,
-		ToleranceMS:    m.NodeAccessTolerance(),
+		Reason:         nodeAccessReasonCurrentUnavailable,
 	}
 	if tr.OldState == "" {
 		tr.OldState = nodeAccessStateUnavailable

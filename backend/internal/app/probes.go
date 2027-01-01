@@ -23,7 +23,7 @@ type SweepResult struct {
 	FinishedAt time.Time `json:"finished_at"`
 }
 
-// ProbeService runs node/chain/entry probes and applies health state.
+// ProbeService runs node/path/entry probes and applies health state.
 type ProbeService struct {
 	clock       Clock
 	store       Store
@@ -31,7 +31,7 @@ type ProbeService struct {
 	prober      Prober
 	geo         GeoResolver
 	catalog     *CatalogService
-	nodeFlights *nodeChainProbeCoordinator
+	nodeFlights *nodeAccessProbeCoordinator
 	logger      *slog.Logger
 
 	tierMu      sync.Mutex
@@ -163,7 +163,7 @@ func (s *ProbeService) probeLimited(ctx context.Context, priority probePriority,
 // probe_ip_url) become a one-element ordered list; after this point only ordered
 // lists reach the adapter, which never re-derives a priority rule from a single
 // value.
-func (s *ProbeService) probeOptions(settings domain.Settings) ProbeOptions {
+func probeOptions(settings domain.Settings) ProbeOptions {
 	return ProbeOptions{
 		LatencyURLs: domain.NormalizeProbeURLs(settings.ProbeLatencyURLs, settings.ProbeLatencyURL),
 		IPURLs:      domain.NormalizeProbeURLs(settings.ProbeIPURLs, settings.ProbeIPURL),
@@ -180,14 +180,7 @@ func withoutProfile(opts ProbeOptions) ProbeOptions {
 	return opts
 }
 
-// singleTargetOptions keeps only the highest-priority target of each non-empty
-// probe group, so fixed chains and entry probes keep their existing
-// single-target behavior — one heartbeat target and one profile target. An empty
-// group stays empty: no default target is invented. Each shortened group is a
-// fresh one-element list, so the shared slices of the input options are never
-// overwritten in place. The ordered fallback lists are reserved for node
-// heartbeats (sweep), recovery probes and auto/node chain candidate
-// measurements.
+// Entry and path probes use only the first configured target per group.
 func singleTargetOptions(opts ProbeOptions) ProbeOptions {
 	if len(opts.LatencyURLs) > 0 {
 		opts.LatencyURLs = []string{opts.LatencyURLs[0]}
@@ -198,22 +191,9 @@ func singleTargetOptions(opts ProbeOptions) ProbeOptions {
 	return opts
 }
 
-// chainCandidateProbeOptions builds probe options for node chain candidate
-// measurements. Every candidate in a round is measured against the same
-// heartbeat target: only the first global target (never the whole global
-// fallback list), so candidates are never compared against different sites
-// within one round. The override is a fresh one-element list and never writes
-// into the shared settings slice; with no configured target LatencyURLs is nil.
-// Candidate measurements are end-to-end latency only and skip the exit-profile
-// lookup.
-func (s *ProbeService) chainCandidateProbeOptions(settings domain.Settings) ProbeOptions {
-	opts := withoutProfile(s.probeOptions(settings))
-	if len(opts.LatencyURLs) > 0 {
-		opts.LatencyURLs = []string{opts.LatencyURLs[0]}
-	} else {
-		opts.LatencyURLs = nil
-	}
-	return opts
+// Compare all paths against the same heartbeat target without exit profiling.
+func pathProbeOptions(settings domain.Settings) ProbeOptions {
+	return singleTargetOptions(withoutProfile(probeOptions(settings)))
 }
 
 // probeTargetLabel returns a log-safe label for a probe target: scheme, host
@@ -301,7 +281,7 @@ func (s *ProbeService) logProbeOutcome(ctx context.Context, message string, base
 	if !out.OK || probeErr != nil {
 		level = "warn"
 	}
-	s.logNodeChainProbe(ctx, level, message, attrs)
+	s.logNodeAccessProbe(ctx, level, message, attrs)
 }
 
 // geoOptions builds control-plane geo lookup options from settings.
@@ -494,7 +474,7 @@ func (s *ProbeService) ProbeNode(ctx context.Context, key domain.NodeKey) (domai
 		return domain.Health{}, mapStoreErr(err)
 	}
 	s.applyProbeConcurrency(settings)
-	probeOpts := s.probeOptions(settings)
+	probeOpts := probeOptions(settings)
 	outcome, err := s.probeLimited(ctx, probePriorityHigh, ProbeTarget{Kind: ProbeTargetNode, NodeKey: key}, probeOpts)
 	if err != nil {
 		return domain.Health{}, InternalError("probe failed", err)
@@ -507,10 +487,10 @@ func (s *ProbeService) ProbeNode(ctx context.Context, key domain.NodeKey) (domai
 	if err != nil {
 		return domain.Health{}, err
 	}
-	// Reuse the heartbeat sample for managed chains landing on this node after
+	// Reuse the heartbeat sample for this landing's direct path after
 	// node health has been persisted. Candidate-side errors never fail ProbeNode.
 	s.recordSweepDirectCandidateSamples(ctx, []domain.NodeKey{key}, []ProbeOutcome{outcome}, nil, []ProbeOptions{probeOpts}, settings, nil)
-	// Node health changes invalidate reusable node-chain probe results once
+	// Node health changes invalidate reusable node-access probe results once
 	// per single-node probe (the sweep invalidates once after its whole loop).
 	s.nodeFlights.forgetAll(s.clock.Now())
 	if s.catalog != nil {
@@ -692,7 +672,7 @@ func (s *ProbeService) Sweep(ctx context.Context, keys ...domain.NodeKey) (resul
 			level = "warn"
 			attrs["error"] = err.Error()
 		}
-		s.logNodeChainProbe(ctx, level, "node probe sweep finished", attrs)
+		s.logNodeAccessProbe(ctx, level, "node probe sweep finished", attrs)
 	}()
 	if s.prober == nil {
 		return SweepResult{}, InternalError("prober is not configured", nil)
@@ -766,14 +746,10 @@ func (s *ProbeService) Sweep(ctx context.Context, keys ...domain.NodeKey) (resul
 		nodeByKey[n.Key] = n
 	}
 	probeNow := s.clock.Now()
-	fullOpts := s.probeOptions(settings)
+	fullOpts := probeOptions(settings)
 	skipOpts := withoutProfile(fullOpts)
-	qualityByKey := make(map[domain.NodeKey]domain.NodeTier)
-	if states, qerr := s.store.ListNodeQualityStates(ctx); qerr == nil {
-		for _, st := range states {
-			qualityByKey[st.NodeKey] = st.Tier
-		}
-	}
+	states, _ := s.store.ListNodeQualityStates(ctx)
+	qualityByKey := domain.NewQualityIndex(states)
 	optsByTarget := make([]ProbeOptions, len(targets))
 	skipProfile := make([]bool, len(targets))
 	for i, key := range targets {
@@ -931,12 +907,12 @@ func (s *ProbeService) Sweep(ctx context.Context, keys ...domain.NodeKey) (resul
 			profileRefreshed = append(profileRefreshed, key)
 		}
 	}
-	// Record comparable heartbeat samples on direct candidates once per chain
+	// Record comparable heartbeat samples on direct paths once per landing
 	// after node health persistence. Candidate failures are non-fatal; suspect
 	// rounds already returned above and probe-error nodes are skipped inside.
 	s.recordSweepDirectCandidateSamples(ctx, targets, outcomes, errs, optsByTarget, settings, qualityByKey)
 	advance(phaseHealth)
-	// Invalidate reusable node-chain probe results once after the whole sweep
+	// Invalidate reusable node-access probe results once after the whole sweep
 	// instead of once per node.
 	s.nodeFlights.forgetAll(s.clock.Now())
 	result.Applied = true
@@ -996,7 +972,7 @@ func (s *ProbeService) ProbeEntry(ctx context.Context, entryID int64) (ProbeOutc
 		break
 	}
 	// An entry probe keeps the existing single-target probe: no fallback list.
-	opts := singleTargetOptions(s.probeOptions(settings))
+	opts := singleTargetOptions(probeOptions(settings))
 	outcome, err := s.probeLimited(ctx, probePriorityHigh, target, opts)
 	if err != nil {
 		return ProbeOutcome{}, InternalError("probe failed", err)

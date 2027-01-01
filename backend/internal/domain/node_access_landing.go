@@ -57,9 +57,3 @@ func (l NodeAccessLanding) Validate() error {
 	}
 	return nil
 }
-
-// NodeAccessOutboundCost returns the reserved outbound count per landing:
-// NodeAccessCandidateLimit x (NodeAccessMaxHops - 1) = 4.
-func NodeAccessOutboundCost() int {
-	return NodeAccessCandidateLimit * (NodeAccessMaxHops - 1)
-}

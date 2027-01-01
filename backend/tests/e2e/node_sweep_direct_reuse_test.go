@@ -64,9 +64,9 @@ func TestNodeSweepDirectCandidateReuseEndToEnd(t *testing.T) {
 
 	upL1 := newInstrumentedSOCKSServer(t)
 	upL2 := newInstrumentedSOCKSServer(t)
-	upT1 := newInstrumentedSOCKSServer(t)
-	upT2 := newInstrumentedSOCKSServer(t)
-	upT3 := newInstrumentedSOCKSServer(t)
+	upT1 := newRewriteSOCKSServer(t, nil, 20*time.Millisecond)
+	upT2 := newRewriteSOCKSServer(t, nil, 40*time.Millisecond)
+	upT3 := newRewriteSOCKSServer(t, nil, 60*time.Millisecond)
 	fixture := "proxies:\n" +
 		proxyYAML("e2e-sdr-l1", upL1.addr) +
 		proxyYAML("e2e-sdr-l2", upL2.addr) +
@@ -134,6 +134,18 @@ func TestNodeSweepDirectCandidateReuseEndToEnd(t *testing.T) {
 		t.Fatalf("NodeAccess.Reconcile: %v", err)
 	}
 	e.waitEngineReady("")
+	for _, key := range relays {
+		e.probeNode(key, "e2e-sdr-seed-"+key)
+	}
+	if _, err := stack.app.NodeAccess.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stop := startE2ERelayScans(t, ctx, stack)
+	waitE2ERelayScan(t, ctx, stack, landings...)
+	stop()
+	// The scan's transit samples will need renewal at the tier horizon,
+	// unlike the direct samples freshly collected by the following sweep.
+	clock.Advance(2 * domain.NodeAccessTierInterval(domain.NodeTierNormal))
 
 	res, err := stack.app.Probes.Sweep(ctx)
 	if err != nil || !res.Applied || res.Suspect {
@@ -182,14 +194,14 @@ func TestNodeSweepDirectCandidateReuseEndToEnd(t *testing.T) {
 
 	// Run T2 ticks until every landing has hit its deterministic slot once.
 	// Direct samples are fresh from the sweep and must be reused, not re-probed
-	// via n:<landing>, so the round spends its 2-path budget on transit paths.
+	// via n:<landing>, so the round dials only the ranked standby.
 	rec.reset()
 	t2Interval := domain.NodeAccessTierInterval(domain.NodeTierNormal)
 	t2Tick := domain.NodeAccessTierTick(domain.NodeTierNormal)
 	probedLandings := map[string]bool{}
 	for i := 0; i < int(t2Interval/t2Tick)+2 && len(probedLandings) < len(landings); i++ {
 		clock.Advance(t2Tick)
-		if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierNormal); err != nil {
+		if err := stack.app.Probes.ProbeNodeAccessForTier(ctx, domain.NodeTierNormal); err != nil {
 			t.Fatalf("tier round tick %d: %v", i, err)
 		}
 		for _, tag := range rec.candidateTags() {
@@ -209,8 +221,8 @@ func TestNodeSweepDirectCandidateReuseEndToEnd(t *testing.T) {
 	if len(candTags) == 0 {
 		t.Fatal("tier rounds probed no relay candidates at all")
 	}
-	// Assert the exact probed tag set for each landing: the two transit p: tags
-	// selected by the round budget, never the direct n:<landing> outbound.
+	// Assert the exact probed tag set for each landing: only the rank-2
+	// standby, never the already fresh direct primary.
 	expectedTransit := map[string]map[string]bool{}
 	for _, landing := range landings {
 		view := e.doOK(http.MethodGet, "/api/v1/nodes/"+landing+"/access", nil, nil, http.StatusOK)
@@ -218,12 +230,12 @@ func TestNodeSweepDirectCandidateReuseEndToEnd(t *testing.T) {
 		for _, raw := range view["candidates"].([]any) {
 			c := mustMap(t, raw, "candidate")
 			tag := mustString(t, c["tag"], "candidate.tag")
-			if strings.HasPrefix(tag, "p:") && strings.HasSuffix(tag, "/"+landing) {
+			if c["scan_rank"] == float64(2) && strings.HasPrefix(tag, "p:") && strings.HasSuffix(tag, "/"+landing) {
 				want[tag] = true
 			}
 		}
-		if len(want) != len(relays) {
-			t.Fatalf("landing %s transit candidates = %d (%v), want %d", landing, len(want), want, len(relays))
+		if len(want) != 1 {
+			t.Fatalf("landing %s rank-2 standby candidates = %v, want one relay", landing, want)
 		}
 		expectedTransit[landing] = want
 	}
@@ -252,8 +264,8 @@ func TestNodeSweepDirectCandidateReuseEndToEnd(t *testing.T) {
 		}
 	}
 	for _, landing := range landings {
-		if len(gotTransit[landing]) != 2 {
-			t.Fatalf("landing %s probed transit tag set = %v, want exactly 2 of %v (budget 2, direct reused)", landing, gotTransit[landing], expectedTransit[landing])
+		if len(gotTransit[landing]) != 1 {
+			t.Fatalf("landing %s probed transit tag set = %v, want %v (direct reused)", landing, gotTransit[landing], expectedTransit[landing])
 		}
 	}
 

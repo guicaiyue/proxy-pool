@@ -57,46 +57,36 @@ func TestNodeAccessRestartAgedTransitUnavailable(t *testing.T) {
 	land.SourceIDs = []int64{src.ID}
 	hop.SourceIDs = []int64{src.ID}
 	applySnapshot(t, st, src.ID, []domain.NodeRecord{land, hop}, domain.SourceRunApplied)
+	// The transit stays materialized after restart only if its first hop is
+	// eligible for the reconstructed relay pool.
+	relayCheckedAt := time.Now().UTC()
+	lat := int64(30)
+	if _, err := st.UpdateNodeHealth(ctx, hop.Key, func(h *domain.Health) error {
+		h.State, h.LatencyMS, h.CheckedAt = domain.HealthHealthy, &lat, &relayCheckedAt
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	a := newRestartReviewApp(t, st)
 	_, err := a.NodeAccess.Reconcile(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	landings, err := st.ListNodeAccessLandings(ctx)
+	landing, err := st.GetNodeAccessLanding(ctx, land.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var foundLanding bool
-	for _, l := range landings {
-		// Discovery now creates a landing for every eligible landing node;
-		// this test is about the landing under the fixed specify account.
-		if l.LandingNodeKey == "nk_land" {
-			foundLanding = true
-		}
-	}
-	if !foundLanding {
-		t.Fatalf("reconcile did not create a landing for nk_land: %+v", landings)
-	}
-	paths, err := st.ListNodeAccessPaths(ctx, "nk_land")
-	if err != nil {
-		t.Fatal(err)
-	}
-	past := time.Now().UTC().Add(-7 * 24 * time.Hour)
-	lat := int64(30)
-	var transitTag string
-	for _, p := range paths {
-		if len(p.Hops) == 2 {
-			transitTag = p.Tag
-			if err := st.SetNodeAccessPathHealth(ctx, "nk_land", p.Tag, domain.NodeAccessPathHealth{
-				State: domain.HealthHealthy, SuccessCount: 2, SampleCount: 2,
-				EWMAms: 30, LatencyMS: &lat, CheckedAt: &past, UpdatedAt: past,
-			}); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	if transitTag == "" {
-		t.Fatal("landing has no transit path")
+	direct, transit := naTestPath(land.Key), naTestPath(land.Key, hop.Key)
+	direct.ScanRank, transit.ScanRank = 2, 1
+	landing.Paths = []domain.NodeAccessPath{direct, transit}
+	scanAt := time.Now().UTC()
+	past := scanAt.Add(-7 * 24 * time.Hour)
+	if changed, err := st.CommitRelayScan(ctx, landing, domain.PathHealthIndex{
+		direct.Tag: {State: domain.HealthDown, CheckedAt: &scanAt},
+		transit.Tag: {State: domain.HealthHealthy, SuccessCount: 2, SampleCount: 2,
+			EWMAms: 30, LatencyMS: &lat, CheckedAt: &past, UpdatedAt: past},
+	}, domain.Health{State: domain.HealthHealthy, CheckedAt: &past}, scanAt); err != nil || !changed {
+		t.Fatalf("seed ranked relay scan: changed=%v err=%v", changed, err)
 	}
 	if _, err := st.UpdateNodeHealth(ctx, "nk_land", func(h *domain.Health) error {
 		h.State = domain.HealthDown
@@ -123,6 +113,10 @@ func TestNodeAccessRestartAgedTransitUnavailable(t *testing.T) {
 	if _, err := a.NodeAccess.Reconcile(ctx); err != nil {
 		t.Fatal(err)
 	}
+	paths, err := st.ListNodeAccessPaths(ctx, land.Key)
+	if err != nil || len(paths) != 2 || paths[0].Tag != direct.Tag || paths[0].ScanRank != 2 || paths[1].Tag != transit.Tag || paths[1].ScanRank != 1 {
+		t.Fatalf("ranked paths after restart = %+v, %v", paths, err)
+	}
 	view, err := a.NodeAccess.View(ctx, "nk_land")
 	if err != nil {
 		t.Fatal(err)
@@ -133,7 +127,7 @@ func TestNodeAccessRestartAgedTransitUnavailable(t *testing.T) {
 	// Control: writing a fresh successful sample lets the same stored chain
 	// recover the down landing.
 	now := time.Now().UTC()
-	if err := st.SetNodeAccessPathHealth(ctx, "nk_land", transitTag, domain.NodeAccessPathHealth{
+	if err := st.SetNodeAccessPathHealth(ctx, "nk_land", transit.Tag, domain.NodeAccessPathHealth{
 		State: domain.HealthHealthy, SuccessCount: 3, SampleCount: 3,
 		EWMAms: 30, LatencyMS: &lat, CheckedAt: &now, UpdatedAt: now,
 	}); err != nil {
@@ -146,7 +140,7 @@ func TestNodeAccessRestartAgedTransitUnavailable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view.Current == nil || view.Current.Tag != transitTag || view.State != app.NodeAccessStateOptimized {
+	if view.Current == nil || view.Current.Tag != transit.Tag || view.State != app.NodeAccessStateOptimized {
 		t.Fatalf("fresh sample after restart current=%+v state=%s reason=%s want optimized transit", view.Current, view.State, view.ReasonCode)
 	}
 }

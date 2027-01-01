@@ -34,10 +34,16 @@ func TestNodeAccessPendingSlotSwapRequiresNewPathTag(t *testing.T) {
 	if !eng.HasTag(tagA) || eng.HasTag(tagB) {
 		t.Fatalf("initial generation tags: want %s present and %s absent", tagA, tagB)
 	}
+	m.SetPathHealth(domain.PathHealthIndex{direct.Tag: candidateHealth(100), viaA.Tag: candidateHealth(40)})
+	if d, err := m.Decide(2, "alice"); err != nil || d.Tag != tagA {
+		t.Fatalf("initial decision = %+v, %v; want %s", d, err, tagA)
+	}
 	p2 := nodeAccessPolicy(l, []domain.NodeAccessPath{direct, viaB})
+	stamp := time.Now().UTC()
+	p2.NodeAccessLandings[0].PathsUpdatedAt = &stamp
 	p2.Nodes[0].Disabled = true // transit A disabled in the new policy
 	m.SetPolicy(p2)
-	m.SetPathHealth(domain.PathHealthIndex{direct.Tag: {State: domain.HealthDown}})
+	m.SetPathHealth(domain.PathHealthIndex{direct.Tag: candidateHealth(100), viaB.Tag: candidateHealth(40)})
 	spec, err := m.BuildSpec(buildInput(p2, nodeAccessNodeConfigs()...))
 	if err != nil {
 		t.Fatal(err)
@@ -50,8 +56,8 @@ func TestNodeAccessPendingSlotSwapRequiresNewPathTag(t *testing.T) {
 		t.Fatalf("pending dial: %v", err)
 	}
 	_ = conn.Close()
-	if r.Managed || r.Tag != "n:nk_l" {
-		t.Fatalf("pending route = %+v, want plain direct fallback n:nk_l while p:B/L is not in the active generation", r)
+	if !r.Managed || r.Tag != "n:nk_l" {
+		t.Fatalf("pending route = %+v, want measured direct fallback n:nk_l while p:B/L is not in the active generation", r)
 	}
 	accessConn, aerr := m.DialNodeAccess(ctx, l, "tcp", "example.test", 443)
 	if aerr != nil {
@@ -181,17 +187,17 @@ func TestNodeAccessAgedSamplesRequireRecentSuccess(t *testing.T) {
 }
 
 // TestNodeAccessAgedDirectDoesNotWinSelection verifies the same freshness rule
-// in selection scoring: an aged direct sample is not trusted as measured
-// evidence, so a fresh slower transit wins; a fresh fast direct still wins.
+// with scan rankings: when direct is rank one, its expired sample prevents
+// selection; a fresh rank-one direct sample takes precedence.
 func TestNodeAccessAgedDirectDoesNotWinSelection(t *testing.T) {
 	l := domain.NodeKey("nk_l")
 	via := testPath(l, "nk_a", l)
 	direct := testPath(l, l)
+	direct.ScanRank, via.ScanRank = 1, 2
 	p := nodeAccessPolicy(l, []domain.NodeAccessPath{via, direct})
 	now := time.Now().UTC()
 
 	m, _, _ := setupNodeAccessRuntime(t, p, Options{})
-	m.SetNodeAccessTolerance(50)
 	old := now.Add(-24 * time.Hour)
 	aged := candidateHealth(10)
 	aged.CheckedAt = &old
@@ -207,7 +213,6 @@ func TestNodeAccessAgedDirectDoesNotWinSelection(t *testing.T) {
 	}
 
 	m2, _, _ := setupNodeAccessRuntime(t, p, Options{})
-	m2.SetNodeAccessTolerance(50)
 	m2.SetPathHealth(domain.PathHealthIndex{via.Tag: candidateHealth(120), direct.Tag: candidateHealth(10)})
 	conn, route, err = m2.DialWithRoute(context.Background(), 3, "", "tcp", "example.test", 443)
 	if err != nil {
@@ -219,13 +224,7 @@ func TestNodeAccessAgedDirectDoesNotWinSelection(t *testing.T) {
 	}
 }
 
-// TestOrdinaryEntryColdStartRecordsBoundedExplorationDemand: an ordinary
-// random/sticky entry with no candidate at all still records bounded
-// exploration demand for filter-matching landings that are excluded only by
-// a down direct probe; the refusal itself is unchanged. Disabled or
-// filter-excluded nodes and entries with a healthy candidate do not create
-// exploration demand.
-func TestOrdinaryEntryColdStartRecordsBoundedExplorationDemand(t *testing.T) {
+func TestColdStartRefusalDoesNotCreateTrafficDemand(t *testing.T) {
 	l := domain.NodeKey("nk_l")
 	p := nodeAccessPolicy("", nil)
 
@@ -245,8 +244,8 @@ func TestOrdinaryEntryColdStartRecordsBoundedExplorationDemand(t *testing.T) {
 		}
 	}
 	demand := m.LandingDemand()
-	if len(demand) != 1 || demand[0].Key != l {
-		t.Fatalf("cold exploration demand = %+v, want the only matching landing %s", demand, l)
+	if len(demand) != 0 {
+		t.Fatalf("failed cold dial counted as traffic: %+v", demand)
 	}
 
 	// A healthy matching candidate means the entry is not cold: no exploration
@@ -273,25 +272,6 @@ func TestOrdinaryEntryColdStartRecordsBoundedExplorationDemand(t *testing.T) {
 		}
 	}
 
-	// Disabled matching nodes are never explored.
-	pDisabled := domain.PolicySnapshot{
-		Nodes: []domain.NodeRoute{
-			{Key: "nk_a", Protocol: "socks", Disabled: true},
-			{Key: "nk_l", Protocol: "socks"},
-		},
-		Entries: []domain.Entry{{ID: 36, Enabled: true, Filter: domain.Filter{Tags: []string{"only"}}}},
-	}
-	pDisabled.Nodes[1].Tags = []string{"only"}
-	pDisabled.Nodes[0].Tags = []string{"only"}
-	m3, _ := setupNodeAccessManager(t, pDisabled, nodeAccessNodeConfigs(), Options{Debounce: time.Hour})
-	m3.SetHealth(domain.HealthIndex{"nk_a": {State: domain.HealthDown}, l: {State: domain.HealthDown}})
-	if _, _, err := m3.DialWithRoute(context.Background(), 36, "", "tcp", "example.test", 443); err == nil {
-		t.Fatal("disabled/only-down filter dial succeeded")
-	}
-	demand3 := m3.LandingDemand()
-	if len(demand3) != 1 || demand3[0].Key != l {
-		t.Fatalf("disabled/filter-excluded cold demand = %+v, want only enabled matching down landing %s", demand3, l)
-	}
 }
 
 func freshSampleAt(lat int64, at time.Time) domain.NodeAccessPathHealth {
@@ -302,10 +282,8 @@ func freshSampleAt(lat int64, at time.Time) domain.NodeAccessPathHealth {
 }
 
 // TestNodeAccessSampleTTLFollowsTierSchedule verifies the node-access sample
-// validity is aligned with the actual tier probe cadence, not the global
-// settings probe/auto interval: T2 stays valid across the 300s probe period
-// even when a 60s probe_interval_s is configured (global auto TTL 180s), T1
-// expires after 180s, and a managed T3 landing scheduled at T2 expires after
+// validity is aligned with the actual tier probe cadence: T1 expires after
+// 180s, and T2 plus a managed T3 landing scheduled at T2 expire after
 // 900s. The view uses the same rule and does not mutate selection state.
 func TestNodeAccessSampleTTLFollowsTierSchedule(t *testing.T) {
 	base := time.Unix(10000, 0).UTC()
@@ -320,8 +298,8 @@ func TestNodeAccessSampleTTLFollowsTierSchedule(t *testing.T) {
 		tier domain.NodeTier
 		ttl  time.Duration
 	}{
-		{"T1 explicit-equivalent", domain.NodeTierHigh, 180 * time.Second},
-		{"T2 short probe interval", domain.NodeTierNormal, 900 * time.Second},
+		{"T1", domain.NodeTierHigh, 180 * time.Second},
+		{"T2", domain.NodeTierNormal, 900 * time.Second},
 		{"managed T3 scheduled T2", domain.NodeTierBad, 900 * time.Second},
 	}
 	for _, tc := range cases {
@@ -329,9 +307,6 @@ func TestNodeAccessSampleTTLFollowsTierSchedule(t *testing.T) {
 			now := base
 			m, _, _ := setupNodeAccessRuntime(t, p, Options{Now: func() time.Time { return now }})
 			m.SetQuality(domain.QualityIndex{l: tc.tier})
-			// The global auto sample TTL may be 180s (probe_interval_s=60);
-			// node-access paths must keep their own tier-derived window.
-			m.SetCandidateSampleTTL(180 * time.Second)
 			m.SetHealth(domain.HealthIndex{l: {State: domain.HealthDown}})
 			m.SetPathHealth(domain.PathHealthIndex{via.Tag: freshSampleAt(40, base), direct.Tag: down})
 			if view := m.NodeAccessRuntimeView(l); view.CurrentTag != "p:nk_a/nk_l" {
@@ -367,6 +342,7 @@ func TestDialNodeAccessRefusesDisabledNodeInPendingWindow(t *testing.T) {
 	direct := testPath(l, l)
 	p := nodeAccessPolicy(l, []domain.NodeAccessPath{via, direct})
 	m, _, eng := setupNodeAccessRuntime(t, p, Options{})
+	m.SetPathHealth(domain.PathHealthIndex{via.Tag: candidateHealth(40), direct.Tag: candidateHealth(100)})
 	pDisabled := p
 	pDisabled.Nodes = append([]domain.NodeRoute(nil), p.Nodes...)
 	for i := range pDisabled.Nodes {
@@ -397,9 +373,8 @@ func TestDialNodeAccessRefusesDisabledNodeInPendingWindow(t *testing.T) {
 }
 
 // TestNodeAccessRuntimeViewPredictsNextSelectionWithoutMutation: the view
-// prediction uses the same dwell/cooldown/tolerance/timestamp selection as the
-// next dial, including when a better path is only held back by dwell and when
-// the current transit sample expires. Calling the view must not change
+// prediction uses the same scan order and matched port limits as the next
+// dial, including when a faster backup is not selected. Calling the view must not change
 // selection state, emit transitions, or record landing demand.
 func TestNodeAccessRuntimeViewPredictsNextSelectionWithoutMutation(t *testing.T) {
 	ctx := context.Background()
@@ -407,12 +382,13 @@ func TestNodeAccessRuntimeViewPredictsNextSelectionWithoutMutation(t *testing.T)
 	via := testPath(l, "nk_a", l)
 	direct := testPath(l, l)
 	p := nodeAccessPolicy(l, []domain.NodeAccessPath{via, direct})
+	limit := int64(75)
+	p.Entries[2].Filter.MaxLatencyMS = &limit
 	base := time.Unix(12000, 0).UTC()
 	now := base
 	m, _, _ := setupNodeAccessRuntime(t, p, Options{Now: func() time.Time { return now }})
 	m.SetQuality(domain.QualityIndex{l: domain.NodeTierNormal})
-	m.SetNodeAccessTolerance(50)
-	m.SetPathHealth(domain.PathHealthIndex{via.Tag: freshSampleAt(40, base), direct.Tag: freshSampleAt(280, base)})
+	m.SetPathHealth(domain.PathHealthIndex{via.Tag: freshSampleAt(40, base), direct.Tag: freshSampleAt(60, base)})
 
 	// First dial establishes transit as current; the view prediction before
 	// any dial already equals that choice and records no demand/state.
@@ -438,25 +414,25 @@ func TestNodeAccessRuntimeViewPredictsNextSelectionWithoutMutation(t *testing.T)
 		t.Fatalf("demand before view = %+v, want one at %v", demandBefore, base)
 	}
 
-	// Within dwell (120s), a much faster direct sample does not switch the
+	// A much faster direct sample does not switch the
 	// next connection; the view predicts the kept transit and mutates nothing.
 	now = base.Add(10 * time.Second)
 	m.SetPathHealth(domain.PathHealthIndex{via.Tag: freshSampleAt(40, now), direct.Tag: freshSampleAt(10, now)})
 	if view := m.NodeAccessRuntimeView(l); view.CurrentTag != "p:nk_a/nk_l" {
-		t.Fatalf("dwell prediction = %q, want kept %q", view.CurrentTag, "p:nk_a/nk_l")
+		t.Fatalf("faster backup prediction = %q, want kept %q", view.CurrentTag, "p:nk_a/nk_l")
 	}
 	if cur, _ := m.CurrentNodeAccessPath(l); cur != "p:nk_a/nk_l" {
-		t.Fatalf("dwell view changed selection state to %q", cur)
+		t.Fatalf("faster backup view changed selection state to %q", cur)
 	}
 
-	// After dwell and beyond tolerance, the next connection should use direct.
+	// The transit sample now exceeds the matching port limit; use direct.
 	// The view predicts direct immediately but leaves the stored selection on
 	// transit; the next dial then follows the prediction exactly.
 	now = base.Add(130 * time.Second)
 	m.SetPathHealth(domain.PathHealthIndex{via.Tag: freshSampleAt(100, now), direct.Tag: freshSampleAt(10, now)})
 	view := m.NodeAccessRuntimeView(l)
 	if view.CurrentTag != "n:nk_l" {
-		t.Fatalf("post-dwell prediction = %q, want %q", view.CurrentTag, "n:nk_l")
+		t.Fatalf("post-faster backup prediction = %q, want %q", view.CurrentTag, "n:nk_l")
 	}
 	if cur, _ := m.CurrentNodeAccessPath(l); cur != "p:nk_a/nk_l" {
 		t.Fatalf("view mutated stored selection to %q, want %q", cur, "p:nk_a/nk_l")
@@ -490,7 +466,6 @@ func TestNodeAccessRuntimeViewPredictsExpiredTransitAsDirect(t *testing.T) {
 	now := base
 	m, _, _ := setupNodeAccessRuntime(t, p, Options{Now: func() time.Time { return now }})
 	m.SetQuality(domain.QualityIndex{l: domain.NodeTierNormal})
-	m.SetNodeAccessTolerance(50)
 	m.SetPathHealth(domain.PathHealthIndex{via.Tag: freshSampleAt(40, base), direct.Tag: freshSampleAt(280, base)})
 	conn, route, err := m.DialWithRoute(ctx, 3, "", "tcp", "example.test", 443)
 	if err != nil {
@@ -523,5 +498,131 @@ func TestNodeAccessRuntimeViewPredictsExpiredTransitAsDirect(t *testing.T) {
 	_ = conn.Close()
 	if route.Tag != "n:nk_l" {
 		t.Fatalf("dialed tag %q != expected direct content tag n:nk_l (internal prediction %q)", route.Tag, view.CurrentTag)
+	}
+}
+
+func TestRuntimeNodeAccessStrictestMatchingPortAndNextScan(t *testing.T) {
+	clock := &nodeAccessClock{now: time.Unix(16000, 0).UTC()}
+	landing := domain.NodeKey("nk_l")
+	primary := testPath(landing, "nk_a", landing)
+	backup := testPath(landing, "nk_b", landing)
+	direct := testPath(landing, landing)
+	primary.ScanRank, backup.ScanRank, direct.ScanRank = 1, 2, 3
+	policy := nodeAccessPolicy(landing, []domain.NodeAccessPath{direct, backup, primary})
+	firstScan := clock.now
+	policy.NodeAccessLandings[0].PathsUpdatedAt = &firstScan
+	strict, loose, unrelated := int64(80), int64(150), int64(10)
+	policy.Entries[1].Filter.MaxLatencyMS = &loose
+	policy.Entries[2].Filter.MaxLatencyMS = &strict
+	policy.Entries = append(policy.Entries,
+		domain.Entry{ID: 5, Enabled: true, Filter: domain.Filter{Countries: []string{"US"}, MaxLatencyMS: &unrelated}},
+		domain.Entry{ID: 6, Enabled: false, Filter: domain.Filter{Countries: []string{"JP"}, MaxLatencyMS: &unrelated}},
+	)
+	m, _, _ := setupNodeAccessRuntime(t, policy, Options{Now: clock.Now})
+	setHealth := func(a, b, d int64) {
+		ha := freshSampleAt(a, clock.now)
+		ha.EWMAms, ha.P95ms = 400, 400 // Never use historical telemetry as current latency.
+		m.SetPathHealth(domain.PathHealthIndex{primary.Tag: ha, backup.Tag: freshSampleAt(b, clock.now), direct.Tag: freshSampleAt(d, clock.now)})
+	}
+	assertRoute := func(tag string, latency int64) {
+		t.Helper()
+		ep := m.EffectivePaths()[landing]
+		if ep.Tag != tag || !ep.LatencyFresh || ep.LatencyMS == nil || *ep.LatencyMS != latency {
+			t.Fatalf("effective observation = %+v, want %q at %dms", ep, tag, latency)
+		}
+		for _, tc := range []struct {
+			id   int64
+			user string
+		}{{2, "alice"}, {3, ""}, {4, "bob"}} {
+			if d, err := m.Decide(tc.id, tc.user); err != nil || d.Tag != tag {
+				t.Fatalf("port %d decision = %+v, %v; want %q", tc.id, d, err, tag)
+			}
+		}
+	}
+	setHealth(79, 40, 35)
+	assertRoute(primary.Tag, 79)
+	if tr, ok := m.EvaluateNodeAccessSelection(landing); !ok || tr.NewTag != primary.Tag {
+		t.Fatalf("initial transition = %+v/%t", tr, ok)
+	}
+	clock.Advance(time.Second)
+	setHealth(81, 80, 20)
+	assertRoute(backup.Tag, 80)
+	if tr, ok := m.EvaluateNodeAccessSelection(landing); !ok || tr.NewTag != backup.Tag || tr.Reason != nodeAccessReasonLatencyLimit {
+		t.Fatalf("limit transition = %+v/%t", tr, ok)
+	}
+	clock.Advance(time.Second)
+	setHealth(20, 80, 10)
+	assertRoute(backup.Tag, 80) // Primary recovering does not force failback.
+	clock.Advance(time.Second)
+	newScan := clock.now
+	policy.NodeAccessLandings[0].PathsUpdatedAt = &newScan
+	m.SetPolicy(policy) // The next comparison can re-elect the same primary.
+	assertRoute(primary.Tag, 20)
+	if tr, ok := m.EvaluateNodeAccessSelection(landing); !ok || tr.Reason != nodeAccessReasonScanRank {
+		t.Fatalf("new scan transition = %+v/%t", tr, ok)
+	}
+	// Capacity changes the published set, not the scan timestamp. Even a
+	// healthy temporary direct route must yield to the restored ranking.
+	policy.NodeAccessLandings[0].Paths = []domain.NodeAccessPath{direct}
+	m.SetPolicy(policy)
+	assertRoute(direct.Tag, 10)
+	policy.NodeAccessLandings[0].Paths = []domain.NodeAccessPath{direct, backup, primary}
+	m.SetPolicy(policy)
+	assertRoute(primary.Tag, 20)
+}
+
+func TestRuntimeNeverDialsUnrankedRelay(t *testing.T) {
+	l := domain.NodeKey("nk_l")
+	via, direct := testPath(l, "nk_a", l), testPath(l, l)
+	via.ScanRank, direct.ScanRank = 0, 0
+	p := nodeAccessPolicy(l, []domain.NodeAccessPath{via, direct})
+	m, _, _ := setupNodeAccessRuntime(t, p, Options{})
+	m.SetPathHealth(domain.PathHealthIndex{via.Tag: candidateHealth(10), direct.Tag: candidateHealth(300)})
+	if d, err := m.Decide(3, ""); err != nil || d.Tag != direct.Tag {
+		t.Fatalf("before comparison decision = %+v, %v; want direct", d, err)
+	}
+	m.SetPathHealth(domain.PathHealthIndex{via.Tag: candidateHealth(10), direct.Tag: {State: domain.HealthDown}})
+	if d, err := m.Decide(3, ""); err == nil {
+		t.Fatalf("unranked relay bypassed failed direct: %+v", d)
+	}
+}
+
+func TestRuntimeUsesNewScanSampleOverOlderPathHealthIndex(t *testing.T) {
+	clock := &nodeAccessClock{now: time.Unix(17000, 0).UTC()}
+	l := domain.NodeKey("nk_l")
+	via, direct := testPath(l, "nk_a", l), testPath(l, l)
+	via.Health = freshSampleAt(40, clock.now)
+	direct.Health = freshSampleAt(100, clock.now)
+	p := nodeAccessPolicy(l, []domain.NodeAccessPath{via, direct})
+	m, _, _ := setupNodeAccessRuntime(t, p, Options{Now: clock.Now})
+	old := clock.now.Add(-time.Second)
+	m.SetPathHealth(domain.PathHealthIndex{via.Tag: {State: domain.HealthDown, CheckedAt: &old}})
+	if view := m.NodeAccessRuntimeView(l); view.CurrentTag != via.Tag {
+		t.Fatalf("older retry evidence masked the newer persisted scan: %+v", view)
+	}
+	clock.Advance(time.Second)
+	m.UpdatePathHealth(domain.PathHealthIndex{via.Tag: {State: domain.HealthDegraded, CheckedAt: &clock.now}})
+	if view := m.NodeAccessRuntimeView(l); view.CurrentTag != direct.Tag {
+		t.Fatalf("latest failure did not replace persisted scan evidence: %+v", view)
+	}
+}
+
+func TestDelayedComparisonPublicationCannotUndoKeepalive(t *testing.T) {
+	clock := &nodeAccessClock{now: time.Unix(18000, 0).UTC()}
+	key := domain.NodeKey("nk_l")
+	via, direct := testPath(key, "nk_a", key), testPath(key, key)
+	m, _, _ := setupNodeAccessRuntime(t, nodeAccessPolicy(key, []domain.NodeAccessPath{via, direct}), Options{Now: clock.Now})
+	scan := domain.PathHealthIndex{via.Tag: freshSampleAt(35, clock.now), direct.Tag: freshSampleAt(200, clock.now)}
+	m.SetPathHealth(scan)
+	clock.Advance(time.Second)
+	m.UpdatePathHealth(domain.PathHealthIndex{via.Tag: freshSampleAt(120, clock.now), "retired": freshSampleAt(50, clock.now)})
+	for _, publish := range []func(domain.PathHealthIndex){m.UpdatePathHealth, m.SetPathHealth} {
+		publish(scan)
+		if got := m.PathHealth()[via.Tag]; got.LatencyMS == nil || *got.LatencyMS != 120 {
+			t.Fatalf("older batch replaced the new over-limit sample: %+v", got)
+		}
+	}
+	if _, found := m.PathHealth()["retired"]; found {
+		t.Fatal("full publication retained a removed path")
 	}
 }

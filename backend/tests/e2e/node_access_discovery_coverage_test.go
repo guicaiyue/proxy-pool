@@ -4,11 +4,9 @@ package e2e
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 
 	"sync/atomic"
 	"testing"
@@ -18,21 +16,8 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
+// Every landing is measured in the first pass even with only 64 relay slots.
 func TestNodeAccessLocal300Coverage(t *testing.T) {
-	// One fresh-health run keeps the full e2e suite inside its 120s budget;
-	// the fourth-review replay separately exercises both fresh modes.
-	nodeAccessRunLocal300Coverage(t, true)
-}
-
-// nodeAccessRunLocal300Coverage is the formal regression for the first-review
-// 300-landing coverage gap. With 300 real local SOCKS landings, no port,
-// binding or traffic demand, and 300ms direct health, five 15-minute rounds
-// must cover every landing through managed chains, measure every transit path,
-// and publish engine generations. The old optimization-only retention stopped
-// after the first 64 landings. The test lowers the managed-landing cap to 64
-// so the rotation path stays covered: the production default is what the
-// outbound budget holds (1024), which fits all 300 landings in one pass.
-func nodeAccessRunLocal300Coverage(t *testing.T, fresh bool) {
 	var echoHits, latencyHits atomic.Int64
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -76,6 +61,7 @@ func nodeAccessRunLocal300Coverage(t *testing.T, fresh bool) {
 		"probe_latency_url": target.URL + "/generate_204",
 		"probe_ip_url":      target.URL + "/ip",
 		"probe_timeout_ms":  3000,
+		"relay_pool_size":   4,
 	}, map[string]string{"If-Match": `"` + settingsRev + `"`}, http.StatusOK)
 
 	src := e.doOK(http.MethodPost, "/api/v1/sources", map[string]any{
@@ -112,7 +98,7 @@ func nodeAccessRunLocal300Coverage(t *testing.T, fresh bool) {
 	waitStable := func() {
 		for until := time.Now().Add(10 * time.Second); time.Now().Before(until); {
 			st := stack.mgr.Status()
-			if !st.Pending && st.State == "ready" && st.Outbounds > 300 {
+			if !st.Pending && st.State == "ready" {
 				return
 			}
 			time.Sleep(50 * time.Millisecond)
@@ -123,95 +109,56 @@ func nodeAccessRunLocal300Coverage(t *testing.T, fresh bool) {
 		t.Fatal(err)
 	}
 	waitStable()
-	entries, err := stack.store.ListEntries(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("enabled-or-disabled entries=%d", len(entries))
-	start := time.Now()
-	seen := map[domain.NodeKey]bool{}
-	measured := map[domain.NodeKey]bool{}
-	baseline := stack.mgr.Status().Generation
-	for i := 0; i < 5; i++ {
-		before := time.Now()
-		res, err := stack.app.NodeAccess.Reconcile(ctx)
+	stop := startE2ERelayScans(t, ctx, stack)
+	defer stop()
+	deadline := time.Now().Add(90 * time.Second)
+	for {
+		rows, err := stack.store.ListNodeAccessLandings(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		took := time.Since(before)
-		waitStable()
-		for tick := 0; tick < 20; tick++ {
-			clock.Advance(45 * time.Second)
-			if fresh {
-				at := clock.Now()
-				h := make(domain.HealthIndex)
-				for k, v := range stack.mgr.Health() {
-					v.CheckedAt = &at
-					h[k] = v
-				}
-				stack.mgr.SetHealth(h)
-			}
-			if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT2); err != nil {
-				t.Fatal(err)
-			}
-
-			if tick%15 != 2 {
-				continue
-			}
-			landings, err := stack.store.ListNodeAccessLandings(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, l := range landings {
-				seen[l.LandingNodeKey] = true
-			}
-
-			for _, l := range landings {
-				rows, err := stack.store.ListNodeAccessPaths(ctx, l.LandingNodeKey)
-				if errors.Is(err, domain.ErrNotFound) {
-					continue
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
-				for _, v := range rows {
-					if len(v.Hops) > 1 && v.Health.SuccessCount > 0 {
-						measured[l.LandingNodeKey] = true
-					}
-				}
-			}
-
-		}
-		if latencyHits.Load() == 0 {
-			t.Fatalf("no real probes, engine=%+v", stack.mgr.Status())
-		}
-		view := stack.mgr.RoutingView()
-		onehop, transit, stale := 0, 0, 0
-		for k, ep := range view.Effective {
-			if ep.Managed {
-				if ep.Transit {
-					transit++
-				} else {
-					onehop++
-				}
-				if !view.Direct[k].LatencyFresh {
-					stale++
-				}
+		scanned := 0
+		for _, row := range rows {
+			if row.PathsUpdatedAt != nil {
+				scanned++
 			}
 		}
-		t.Logf("round=%d managedSingleHop=%d managedTransit=%d directNotFresh=%d", i+1, onehop, transit, stale)
-		var mem runtime.MemStats
-		runtime.ReadMemStats(&mem)
-		t.Logf("LOAD round=%d eligible=%d active=%d created=%d removed=%d distinct_managed=%d transit_success=%d engine_delta=%d target_hits=%d heapMiB=%d reconcile_ms=%d elapsed=%s", i+1, res.Eligible, res.Managed, len(res.Created), len(res.Removed), len(seen), len(measured), stack.mgr.Status().Generation-baseline, latencyHits.Load(), mem.Alloc>>20, took.Milliseconds(), time.Since(start))
-
+		if scanned == 300 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d/300 measured at fixed clock", scanned)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
-	if len(seen) != 300 {
-		t.Errorf("no port or traffic contention: only %d/300 landings managed in five rounds", len(seen))
+	// Storage commits precede engine publication. Wait for the final policy
+	// and verify the live budget separately from the persistent measurements.
+	if err := stack.app.Catalog.Refresh(ctx); err != nil {
+		t.Fatal(err)
 	}
-	if len(measured) != 300 {
-		t.Errorf("transit exploration covered %d/300 landings", len(measured))
+	waitStable()
+	all, err := stack.store.ListAllNodeAccessPaths(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if delta := stack.mgr.Status().Generation - baseline; delta <= 0 {
-		t.Errorf("engine generation delta=%d, want at least one published rotation", delta)
+	published := 0
+	for key, paths := range all {
+		measured, live := false, false
+		view := stack.mgr.NodeAccessRuntimeView(key)
+		for _, path := range paths {
+			if path.RelayNodeKey != "" && path.ScanRank > 0 && path.Health.SuccessCount > 0 {
+				measured = true
+				live = live || view.CandidateReady[path.Tag]
+			}
+		}
+		if !measured {
+			t.Fatalf("no measured relay for %s", key)
+		}
+		if live {
+			published++
+		}
+	}
+	if len(all) != 300 || published != 64 || latencyHits.Load() == 0 {
+		t.Fatalf("measured=%d published=%d heartbeat hits=%d", len(all), published, latencyHits.Load())
 	}
 }

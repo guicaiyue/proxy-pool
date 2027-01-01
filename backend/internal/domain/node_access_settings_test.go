@@ -1,7 +1,6 @@
 package domain
 
 import (
-	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -120,30 +119,6 @@ func TestPathTagsInjective(t *testing.T) {
 	}
 }
 
-func TestSettingsNodeAccessTolerance(t *testing.T) {
-	def := DefaultSettings()
-	if def.NodeAccessToleranceMS != 50 {
-		t.Fatalf("default node_access_tolerance_ms = %d", def.NodeAccessToleranceMS)
-	}
-	if err := def.Validate(); err != nil {
-		t.Fatalf("default settings validate: %v", err)
-	}
-	bad := def
-	bad.NodeAccessToleranceMS = -1
-	if err := bad.Validate(); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("negative tolerance err = %v", err)
-	}
-	bad.NodeAccessToleranceMS = 5001
-	if err := bad.Validate(); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("too large tolerance err = %v", err)
-	}
-	ok := def
-	ok.NodeAccessToleranceMS = 5000
-	if err := ok.Validate(); err != nil {
-		t.Fatalf("max tolerance should validate: %v", err)
-	}
-}
-
 func TestNodeAccessPathSampleWindowAndP95(t *testing.T) {
 	base := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
 
@@ -202,81 +177,5 @@ func TestNodeAccessPathSampleWindowAndP95(t *testing.T) {
 	}
 	if failed != 4 {
 		t.Fatalf("window failures = %d, want 4", failed)
-	}
-}
-
-func makeRecentPathSamples(okCount, failCount int) []NodeAccessPathSample {
-	out := make([]NodeAccessPathSample, 0, okCount+failCount)
-	base := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
-	for i := 0; i < okCount; i++ {
-		out = append(out, NodeAccessPathSample{At: base.Add(time.Duration(i) * time.Second), LatencyMS: 50, OK: true})
-	}
-	for i := 0; i < failCount; i++ {
-		out = append(out, NodeAccessPathSample{At: base.Add(time.Duration(i) * time.Second), OK: false})
-	}
-	return out
-}
-
-func TestNodeAccessCandidateScoreRecentSamplesFallback(t *testing.T) {
-	// With recent samples, >= 5 successes use p95.
-	h := NodeAccessPathHealth{
-		State: HealthHealthy, EWMAms: 50, P95ms: 120, SampleCount: 5,
-		RecentSamples: makeRecentPathSamples(5, 0),
-	}
-	if score, measured := nodeAccessCandidateScore(h, true); score != 120 || !measured {
-		t.Fatalf("recent >=5 p95 score = %v measured=%v, want 120 true", score, measured)
-	}
-
-	// With recent samples, < 5 successes fall back to EWMA even when the
-	// legacy sample_count/p95 fields would have selected p95.
-	h = NodeAccessPathHealth{
-		State: HealthHealthy, EWMAms: 60, P95ms: 500, SampleCount: 10,
-		RecentSamples: makeRecentPathSamples(4, 1),
-	}
-	if score, _ := nodeAccessCandidateScore(h, true); score != 60 {
-		t.Fatalf("recent <5 fallback score = %v, want 60", score)
-	}
-
-	// Recent samples with >= 5 successes but no computed p95 fall back to EWMA.
-	h = NodeAccessPathHealth{
-		State: HealthHealthy, EWMAms: 70, P95ms: 0, SampleCount: 5,
-		RecentSamples: makeRecentPathSamples(5, 0),
-	}
-	if score, _ := nodeAccessCandidateScore(h, true); score != 70 {
-		t.Fatalf("recent p95=0 fallback score = %v, want 70", score)
-	}
-
-	// Legacy records without recent samples keep the old sample_count logic.
-	h = NodeAccessPathHealth{State: HealthHealthy, EWMAms: 50, P95ms: 200, SampleCount: 10}
-	if score, _ := nodeAccessCandidateScore(h, true); score != 200 {
-		t.Fatalf("legacy p95 score = %v, want 200", score)
-	}
-	h = NodeAccessPathHealth{State: HealthHealthy, EWMAms: 50, P95ms: 200, SampleCount: 2}
-	if score, _ := nodeAccessCandidateScore(h, true); score != 50 {
-		t.Fatalf("legacy ewma fallback score = %v, want 50", score)
-	}
-}
-
-func TestSettingsNodeAccessProbeInterval(t *testing.T) {
-	def := DefaultSettings()
-	if def.NodeAccessProbeIntervalS != 0 {
-		t.Fatalf("default node_access_probe_interval_s = %d, want 0", def.NodeAccessProbeIntervalS)
-	}
-	if err := def.Validate(); err != nil {
-		t.Fatalf("default settings validate: %v", err)
-	}
-	for _, bad := range []int{-1, 86401} {
-		v := def
-		v.NodeAccessProbeIntervalS = bad
-		if err := v.Validate(); !errors.Is(err, ErrInvalid) {
-			t.Fatalf("node_access_probe_interval_s=%d err = %v, want ErrInvalid", bad, err)
-		}
-	}
-	for _, ok := range []int{0, 60, 86400} {
-		v := def
-		v.NodeAccessProbeIntervalS = ok
-		if err := v.Validate(); err != nil {
-			t.Fatalf("node_access_probe_interval_s=%d should validate: %v", ok, err)
-		}
 	}
 }

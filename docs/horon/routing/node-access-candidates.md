@@ -1,8 +1,14 @@
 ---
 paths:
   - backend/internal/app/node_access_relays.go
-  - backend/internal/app/node_access_paths.go
+  - backend/internal/app/relay_pool.go
+  - backend/internal/app/relay_scheduler.go
+  - backend/internal/app/relay_scan.go
+  - backend/internal/app/relay_overview.go
+  - backend/internal/adapters/store/relay_scan.go
+  - backend/cmd/poold/relay_probe.go
   - backend/internal/domain/node_access_path.go
+  - backend/internal/runtime/relay_usage.go
   - backend/internal/runtime/spec.go
   - backend/internal/runtime/path_identity.go
   - backend/internal/runtime/policy_index.go
@@ -12,23 +18,15 @@ paths:
 
 ## 概要
 
-- 候选路径生成（`nodeAccessPathsFromRelays`，`app/node_access_relays.go:46-74`）：输入 `(landing, relays)` 输出路径列表，直连 `[L]` 恒第一条；中转遍历时跳过 `landing` 自身与空 key，到 `domain.NodeAccessCandidateLimit=4` 条（1 直连 + 最多 3 中转）即停。`Tag` 与 `RelayNodeKey` 只由 `Hops` 推导（直连 `relay=""`、`tag="n:<L>"`；中转 `relay=hops[0]`、`tag="p:<R>/<L>"`），`Active` 恒 true。候选数量仍受域常量与落地预算约束，没有任何运行期链/路径 filter、跳数或候选数配置。探测轮绝不重生成路径（`probeNodeAccessLandingLocked` 只读 `ListNodeAccessPaths`，`app/node_access_probe.go:660-703`）。
-- 全局中转集现算、不建表：`rankNodeChainRelays(configs, health)`（`app/node_access_relays.go:14-40`）只看节点配置有效 `nodeChainNodeValid`（仅 protocol/server/port 合法，不查 `Disabled`，`app/node_access_candidates.go:20-38`）并按先验 `nodeChainNodePrior` 升序（无健康记录、`down` 或延迟缺失/负值记 `1e9`，其余取 `LatencyMS`，`:64-73`），同分按节点 key 字典序，截断到池上限 `nodeChainNodePoolSize=16`（`:15`）；`rankNodeChainRelays` 不排除落地，各落地消费时自行跳过自身。
-- 三个刷新入口都在循环外只排一次 `rankNodeChainRelays` 并调 `replaceNodeAccessPathsWithSnapshot`（`app/node_access_paths.go:10-23`）复用同一 `relays`：
-  1. `Reconcile`：落地创建 `CreateNodeAccessLandingWithPaths` 带初始路径；已存在落地由 `ensureManagedPaths`（`app/node_access.go:580-600`）在落地行无路径或 `now - paths_updated_at >= slow`（或 `paths_updated_at` 为 nil）时刷新，循环外只排一次 relays。
-  2. 慢刷新 `refreshExpiredNodeAccessPaths`（`app/node_access_probe.go:402-456`）：遍历同调度层落地，跳过空 key、非该调度 tier（`nodeChainSchedulingTier`）、未被引用/不可探测、未过期（`nodeAccessPathsExpired`：nil 或超 `slow`）与当前 `inFlight` 的落地；循环外只排一次 relays，逐落地持 `lockNodeAccessLanding`、锁内重读 `GetNodeAccessLanding` 复核未过期后替换；有变化只调一次 `Catalog.Refresh`，慢刷新失败不影响该轮探测继续派发。
-  3. catalog `Refresh` → `refreshNodeAccessPathsForCatalog`（`app/catalog.go:1040-1078`）：持 `nodeRefreshMu`（非 per-landing 锁），按节点目录指纹 `nodeCatalogFingerprint` 跳过未变化轮次（指纹不含健康），失败落地不记指纹下轮重试。
-- `paths_updated_at` 只在成功刷新后推进，且推进是落库时间不是整批完成时间：每个落地各自在自己的 `ReplaceNodeAccessPaths` 事务内写入 `paths_updated_at`（A 写、B 慢后再写 C，时间随各自提交更新，`store/node_access_paths.go:166-209`）。只把路径集完全相同的行视为无变化（`changed` 按新旧 active tag 集合判定），活跃 tag 集合相同但仍刷新 `paths_updated_at`；失败返回 `false`+err、不推进时间。行被删时 `ReplaceNodeAccessPaths` 返回 `ErrNotFound`（或首查 `ErrNotFound`），不创建新落地。
-- 写库语义（`replaceNodeAccessPathsTx`，`store/node_access_paths.go:166-250`）：单事务内先查落地与 `checkRevision`（不符返回 `*domain.PreconditionError`），对传入 active 路径 upsert（`ON CONFLICT DO UPDATE active=1` 等），旧 active 中本次未出现的 tag 批量软删为 `active=0`（保留 `node_access_path_health`）；路径校验要求 `ValidateNodeAccessPath`（`tag` 必须与 `PathTerminalTag(Hops)` 一致，1 跳直连或 2 跳 `[R,L]`，`domain/node_access_path.go:128-175`），`normalizeNodeAccessPaths` 强制 `Active=true` 并查重 tag（`store/node_access_paths.go:670-689`）。`revision` 校验但不自增。
-- 出站 tag 与就绪：候选出站 tag 由路径内容决定（第 0 跳复用 `n:<h0>`，第 `i≥1` 跳 `p:<h0>/…/<hi>`、`detour` 指向前一跳 tag，`domain/node_access_path.go:199-225`），路径身份即 `Tag`，没有 `slot` 或 `path_key`。`BuildSpec` 遍历 `Policy.NodeAccessLandings` 的 active 且 `ValidateNodeAccessPath` 通过路径（落地按 key、路径按 tag 排序，`runtime/spec.go:106-136`），按 tag 去重、同 tag 规格冲突报 `engine_build_failed`；`CanonicalizeEngineSpec`/`EngineHash` 按 tag 排序出站（`domain/engine.go:89,101-115`），同一出站集合的排序方式变化不影响 `EngineHash`。
-- 就绪只看「路径每一跳 tag 在当前引擎代存在」（`candidateReadyWithTags`，`runtime/path_identity.go:31-54`）：`BuildSpec` 先产出节点 `n:` 再产出 active 路径 `p:`（直连无 `p:` 出站），因此旧代只有节点出站时直连路径 `[L]` 已就绪。`policyIndex` 在 `SetPolicy` 时为每个落地路径预计算各跳 `PathHopTag` 缓存（按 `cand.Tag` 存，`runtime/policy_index.go:15-19,43-57`），连接热路径用 `candidateHopTags`/`candidateTerminalTag` 命中缓存，索引与快照指针不一致（构建未完成或切换间隙）时回退现算（`:61-94`）。`nodeAccessEligibleCandidates` 也只收 `Active` 且 `Tag` 与 1/2 跳格式严格匹配的路径（`runtime/node_access_selection.go:214-242`）。
+- `cmd/poold/main.go` 通过 `RunRelayScans(ctx, factory)` 启动唯一的扫描 worker。`app.New` 始终构建调度器，`Store` 必须支持原子创建与提交。`Reconcile` 复用节点直连健康快照更新进程内 `relayPool`（`app/relay_pool.go`），不另设排行榜任务。默认容量 10、上限 16、准入要求直连延迟严格低于 400ms，健康样本须在三次巡检周期内；有空位才按延迟、key 补位。合格成员不会因排名变化被挤掉，连续两份不同时间的劣化样本淘汰；禁用、移除、down、过期即时剔除。服务重启重新建池。
+- `CreateRelayLanding` 单事务创建直连路径与 `paths_updated_at=NULL`。来源应用有新增时 `wakeAfterSourceApply` 绕过普通 10s 等待，新落地优先进入异步比选，空池保留待测状态。`relayScanDue` 从上次成功比选按落地计时，默认 14400s；看直连是否 ≥700ms、超过匹配端口最严限值或不可用，不看已优化的延迟。所有有效落地独立排队；正式出站预算不限制比选，超额时只向正式引擎发布直连。
+- `app/relay_scan.go` 临时引擎按批生成 `[L]` 及全部非自身 `[R,L]`，共享普通探测并发。`winners` 按端到端延迟、tag 选最多 3 条成功中继，再把直连插入实测顺序（同速直连优先，失败直连排末）。`scan_rank` 是 1..4 的优先序，0 仅用于未比选直连。不能从数据库返回顺序推断主备。`store/relay_scan.go:CommitRelayScan` 校验落地创建时间、revision 和上次比选时间，单事务提交路径、顺序、样本、落地健康和比选时间。基础设施错误、事务失败不推进扫描时间。
+- `domain.SelectNodeAccessCandidateLookup` 与 `runtime.computeNodeAccessSelection`：新一轮按实测顺序选已就绪的有效路径，日常保持当前健康路径；失效或超出匹配端口最严延迟且有达标备选时才转移。`app/relay_scheduler.go:pruneRelayPaths` 只剔除退池中继，不重排或打戳。新比选即使 tag 未变也要发布策略以更新顺序和时间，但出站规格不变不重建引擎。端口只认正式引擎当前可拨路径和有效样本（`runtime/effective.go`），不能用临时成绩放行。
+- `app/relay_overview.go` 只读实际成员及运行时选中的落地。`runtime/relay_usage.go` 的成功业务拨号次数、活跃数按中继跨引擎代统计，不含探测，重启清零。
 
 ## 踩坑
 
-- 直连 `tag` 是 `n:<L>` 不是 `p:...`：任何按 tag 前缀解析中转的逻辑必须特判 `n:`（或直接读 `RelayNodeKey`/`Direct`）。
-- `ValidateNodeAccessPath` 强绑 tag 与 hops：搬迁或手工构造路径时若只填 hops 不算 tag，会在 store 写入时报 `ErrInvalid`（`domain/node_access_path.go:159-175`）。
-- `refreshNodeAccessPathsForCatalog` 不持 `lockNodeAccessLanding`（只持 `nodeRefreshMu`），它靠落地行存在与 DB 层 `expectRevision` 保护，不要写成「所有刷新都持同一把落地锁」（`app/catalog.go:1055-1074`）。
+- `ListNodeConfigs` 包含账号保护下的无来源节点；`relayPoolConfigEligible` 复用 `nodeAccessExplorable` 排除它们。用健康快照读取后的时钟判断新鲜度，否则并发巡检刚写入的样本可能被误拒（`app/relay_scan_test.go:TestRelaySnapshotTimeFollowsHealthRead`）。
+- 模拟连续巡检下的四小时比选时，先在事务中更新整池的巡检时间，再推进手动时钟。否则异步发现可能在逐条写入期间正确剔除过期成员，测到的实际是停巡四小时后的冷启动（`backend/tests/e2e/relay_scan_test.go:294-312`）。
 
-## 关键变更
-
-- 步骤 3d：候选从「链 + candidates(slot/path_key)」改为「落地行 + (landing, tag) 路径」；中转池排序与 16 上限、16 池消费跳自身规则、一轮一次 relays 排序与三刷新入口保留；删除 `path_key` 哈希、`nodev1` 命名空间与槽位分配/保留逻辑；路径移除改为 `active=0` 软删并保留健康，重加同 tag 复活健康。
+- 直连 tag 是 `n:<L>`，中继是 `p:<R>/<L>`。临时探测集合不受正式四路径限制；落库仍必须保留直连，不能直接把全池写入策略。详见 `backend/tests/e2e/relay_scan_test.go`。

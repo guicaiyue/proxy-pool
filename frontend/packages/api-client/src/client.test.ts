@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createApiClient, unwrapResult } from './client';
+import type { RelayOverview } from './index';
 import { ApiError, isApiError, problemError, toProblem } from './problem';
 
 function jsonResponse(body: unknown, init: ResponseInit = {}): Response {
@@ -11,6 +12,27 @@ function jsonResponse(body: unknown, init: ResponseInit = {}): Response {
 }
 
 describe('createApiClient', () => {
+  it('fetches the relay overview with the configured bearer token', async () => {
+    const overview: RelayOverview = {
+      items: [{
+        node_key: 'relay-1',
+        name: 'Relay 1',
+        country: 'JP',
+        state: 'unknown',
+        latency_ms: null,
+        usage_count: 2,
+        active_connections: 1,
+        landing_count: 0,
+        landing_keys: [],
+      }],
+    };
+    const fetchStub = vi.fn(async (_request: Request) => jsonResponse(overview));
+    const api = createApiClient({ baseUrl: 'http://localhost', getToken: () => 'tok', fetch: fetchStub });
+    expect(api.unwrap(await api.raw.GET('/api/v1/relays'))).toEqual(overview);
+    expect(fetchStub.mock.calls[0]?.[0]?.url).toBe('http://localhost/api/v1/relays');
+    expect(fetchStub.mock.calls[0]?.[0]?.headers.get('Authorization')).toBe('Bearer tok');
+  });
+
   it('adds Authorization: Bearer from getToken on each request', async () => {
     let token: string | null = 'token-1';
     const fetchStub = vi.fn(async (_request: Request) => {

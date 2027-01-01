@@ -45,15 +45,11 @@ type Manager struct {
 	notifierMu sync.Mutex
 	notifier   func(entryID int64, username string) bool
 
-	nodeAccessTolerance atomic.Int64
-	sampleTTL           atomic.Int64
-	healthTTL           atomic.Int64
-	nodeSelMu           sync.Mutex
-	nodeSel             map[domain.NodeKey]*nodeAccessSelectionState
-	demandMu            sync.Mutex
-	demand              map[domain.NodeKey]time.Time
-	exploreMu           sync.Mutex
-	exploreNext         map[int64]uint64
+	healthTTL atomic.Int64
+	nodeSelMu sync.Mutex
+	nodeSel   map[domain.NodeKey]*nodeAccessSelectionState
+	demandMu  sync.Mutex
+	demand    map[domain.NodeKey]time.Time
 
 	closed     atomic.Bool
 	ctx        context.Context
@@ -62,10 +58,11 @@ type Manager struct {
 	workerDone chan struct{}
 
 	// routing state
-	rotateMu sync.Mutex
-	rotate   map[int64]*atomic.Uint64
-	loads    sync.Map // domain.NodeKey -> *atomic.Int64
-	rngMu    sync.Mutex
+	rotateMu   sync.Mutex
+	rotate     map[int64]*atomic.Uint64
+	loads      sync.Map // domain.NodeKey -> *atomic.Int64
+	rngMu      sync.Mutex
+	relayUsage relayUsageCounters
 
 	// engine lifecycle
 	buildMu  sync.Mutex
@@ -98,19 +95,16 @@ func NewManager(builder EngineBuilder, opts Options) *Manager {
 	opts = opts.withDefaults()
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
-		builder:     builder,
-		opts:        opts,
-		ctx:         ctx,
-		cancel:      cancel,
-		rotate:      make(map[int64]*atomic.Uint64),
-		nodeSel:     make(map[domain.NodeKey]*nodeAccessSelectionState),
-		exploreNext: make(map[int64]uint64),
-		draining:    make(map[*EngineHandle]struct{}),
-		wake:        make(chan struct{}, 1),
-		workerDone:  make(chan struct{}),
+		builder:    builder,
+		opts:       opts,
+		ctx:        ctx,
+		cancel:     cancel,
+		rotate:     make(map[int64]*atomic.Uint64),
+		nodeSel:    make(map[domain.NodeKey]*nodeAccessSelectionState),
+		draining:   make(map[*EngineHandle]struct{}),
+		wake:       make(chan struct{}, 1),
+		workerDone: make(chan struct{}),
 	}
-	m.nodeAccessTolerance.Store(50)
-	m.sampleTTL.Store(int64(opts.CandidateSampleTTL))
 	m.healthTTL.Store(int64(opts.HealthSampleTTL))
 	since := opts.Now()
 	m.status = app.EngineStatus{State: EngineStateEmpty, Since: &since}
@@ -343,11 +337,10 @@ func (m *Manager) RoutingView() app.RoutingView {
 			if reach := m.nodeAccessReachable(p, health, tags); len(reach) > 0 {
 				view.Reachable = reach
 			}
-			view.Effective, view.Direct = m.effectivePathsAndDirectFor(p, health, tags, m.opts.Now())
+			view.Effective = m.effectivePathsFor(p, health, tags, m.opts.Now())
 		} else {
 			view.Outbounds = map[domain.NodeKey]bool{}
 			view.Effective = map[domain.NodeKey]domain.EffectivePathObservation{}
-			view.Direct = map[domain.NodeKey]domain.EffectivePathObservation{}
 		}
 		after := m.obsGen.Load()
 		view.Generation = after
@@ -358,14 +351,26 @@ func (m *Manager) RoutingView() app.RoutingView {
 }
 
 // SetPathHealth atomically publishes node-access path measurements keyed by
-// path content tag. It replaces the whole index and never triggers a box
-// rebuild.
+// path content tag. A concurrent keepalive can finish after the bulk store
+// read but before publication. Do not rewind its sample on a surviving tag;
+// omitted tags must still disappear when the full index is replaced.
 func (m *Manager) SetPathHealth(index domain.PathHealthIndex) {
 	cp := clonePathHealthIndex(index)
 	m.pathMu.Lock()
+	if cur := m.pathHealth.Load(); cur != nil {
+		for tag, next := range cp {
+			if prev := (*cur)[tag]; pathMeasurementOlder(next, prev) {
+				cp[tag] = prev
+			}
+		}
+	}
 	m.pathHealth.Store(&cp)
 	m.obsGen.Add(1)
 	m.pathMu.Unlock()
+}
+
+func pathMeasurementOlder(next, prev domain.NodeAccessPathHealth) bool {
+	return next.CheckedAt != nil && prev.CheckedAt != nil && next.CheckedAt.Before(*prev.CheckedAt)
 }
 
 // UpdatePathHealth merges the supplied path measurements into the current
@@ -382,7 +387,9 @@ func (m *Manager) UpdatePathHealth(index domain.PathHealthIndex) {
 		merged = clonePathHealthIndex(*cur)
 	}
 	for k, v := range index {
-		merged[k] = cloneNodeAccessPathHealth(v)
+		if !pathMeasurementOlder(v, merged[k]) {
+			merged[k] = cloneNodeAccessPathHealth(v)
+		}
 	}
 	m.pathHealth.Store(&merged)
 	m.obsGen.Add(1)
@@ -395,27 +402,6 @@ func (m *Manager) PathHealth() domain.PathHealthIndex {
 		return domain.PathHealthIndex{}
 	}
 	return clonePathHealthIndex(*h)
-}
-
-// SetCandidateSampleTTL publishes how long a successful candidate sample stays
-// fresh. The app derives it from settings as 3 x node-access probe interval.
-func (m *Manager) SetCandidateSampleTTL(d time.Duration) {
-	if d > 0 {
-		m.sampleTTL.Store(int64(d))
-	}
-}
-
-// SetNodeAccessTolerance publishes the hysteresis used by node-access selection.
-func (m *Manager) SetNodeAccessTolerance(toleranceMS int) {
-	if toleranceMS < 0 {
-		toleranceMS = 0
-	}
-	m.nodeAccessTolerance.Store(int64(toleranceMS))
-}
-
-// NodeAccessTolerance returns the current hysteresis in milliseconds.
-func (m *Manager) NodeAccessTolerance() int {
-	return int(m.nodeAccessTolerance.Load())
 }
 
 func clonePathHealthIndex(in domain.PathHealthIndex) domain.PathHealthIndex {
@@ -1104,7 +1090,15 @@ func (m *Manager) DialWithRoute(ctx context.Context, entryID int64, username, ne
 			route.Country = nodeRoute.EffectiveCountry()
 		}
 	}
-	return h.track(conn, func() { m.addLoad(decision.Node, -1) }), route, nil
+	var relay domain.NodeKey
+	if len(decision.Hops) == 2 && !app.IsEntryProbe(ctx) {
+		relay = decision.Hops[0]
+		m.relayUsage.dialSucceeded(relay)
+	}
+	return h.track(conn, func() {
+		m.addLoad(decision.Node, -1)
+		m.relayUsage.connectionClosed(relay)
+	}), route, nil
 }
 
 // DialTag dials an explicit outbound tag on the active engine, bypassing
@@ -1246,21 +1240,11 @@ func (m *Manager) decideWithRetry(h *EngineHandle, entryID int64, username strin
 		}
 		return out
 	}
-	// When an ordinary entry has no candidate at all, record bounded
-	// exploration demand for nodes matching every non-path filter axis that
-	// were excluded only because their path is unusable. The connection itself
-	// is still refused; once a managed path produces a fresh end-to-end
-	// success the landing becomes reachable and routing picks it up.
-	exploreOnEmpty := func() {
-		m.recordExplorationDemand(entryID, p, health, quality, services, effectivePaths(), entry.Filter, tags, now)
-	}
-
 	// Anonymous traffic (no credentials, or an entry without accounts) picks
 	// by the port's strategy.
 	strategyRoute := func() (RouteDecision, error) {
 		cands := candidates()
 		if len(cands) == 0 {
-			exploreOnEmpty()
 			return RouteDecision{}, codedError(app.CodeNoAvailableNode, "no available node", ErrNoAvailableNode)
 		}
 		var (
@@ -1298,7 +1282,6 @@ func (m *Manager) decideWithRetry(h *EngineHandle, entryID int64, username strin
 	stickyRoute := func() (RouteDecision, error) {
 		cands := candidates()
 		if len(cands) == 0 {
-			exploreOnEmpty()
 			return RouteDecision{}, codedError(app.CodeNoAvailableNode, "no available node", ErrNoAvailableNode)
 		}
 		key, ok := domain.StickyPick(entryID, username, cands)

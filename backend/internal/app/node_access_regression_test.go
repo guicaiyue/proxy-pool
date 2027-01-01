@@ -122,7 +122,7 @@ func TestNodeAccessGainRequiresFreshSuccessfulSides(t *testing.T) {
 	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Failover: &domain.EntryFailover{}}}
 	store.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}}}
 	clock := &fixedClock{now: time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)}
-	_, cands := nodeAccessSeedManagedChain(t, store, "nk_l", clock.now)
+	_, cands := seedAccessLanding(t, store, "nk_l", clock.now)
 	directTag, transits := nodeAccessCandidateKeys(cands, "nk_l")
 	if directTag == "" || len(transits) == 0 {
 		t.Fatalf("candidate shape missing direct/transit: direct=%q transit=%v", directTag, transits)
@@ -227,7 +227,7 @@ func TestNodeAccessViewRejectsAgedTransitPathWhenLandingDown(t *testing.T) {
 	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Failover: &domain.EntryFailover{}}}
 	store.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}}}
 	clock := &fixedClock{now: time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)}
-	_, cands := nodeAccessSeedManagedChain(t, store, "nk_l", clock.now)
+	_, cands := seedAccessLanding(t, store, "nk_l", clock.now)
 	directTag, transits := nodeAccessCandidateKeys(cands, "nk_l")
 	if directTag == "" || len(transits) == 0 {
 		t.Fatalf("candidate shape missing direct/transit")
@@ -384,7 +384,7 @@ func TestNodeAccessViewSampleTTLFollowsLandingTier(t *testing.T) {
 	store.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}}}
 	// newNodeProbeApp uses this fixed clock; seed and sample times follow it.
 	appNow := time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)
-	_, cands := nodeAccessSeedManagedChain(t, store, "nk_l", appNow)
+	_, cands := seedAccessLanding(t, store, "nk_l", appNow)
 	directTag, transits := nodeAccessCandidateKeys(cands, "nk_l")
 	if directTag == "" || len(transits) == 0 {
 		t.Fatalf("candidate shape missing direct/transit")
@@ -440,13 +440,12 @@ func TestNodeAccessProbeRecoveryFollowsTierSchedule(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newMemStore()
 			store.settings.ProbeIntervalS = tc.probeSec
-			store.settings.NodeAccessProbeIntervalS = 0
 			store.configs = nodeTestConfigs()
 			store.health["nk_l"] = domain.Health{State: domain.HealthDown}
 			store.health["nk_a"] = domain.Health{State: domain.HealthHealthy}
 			store.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: tc.tier}
 			prober := newNodeFakeProber()
-			_, cands := nodeAccessSeedManagedChain(t, store, "nk_l", nodeChainTestRefreshAt)
+			_, cands := seedAccessLanding(t, store, "nk_l", nodeAccessTestRefreshAt)
 			var direct domain.NodeAccessPath
 			transitCount := 0
 			for _, c := range cands {
@@ -481,7 +480,7 @@ func TestNodeAccessProbeRecoveryFollowsTierSchedule(t *testing.T) {
 							prober.outcomes[domain.PathTerminalTag(c.Hops)] = ProbeOutcome{OK: true, LatencyMS: 40, At: clock.now}
 						}
 					}
-					if err := a.Probes.ProbeNodeChainsForTier(ctx, tc.sched); err != nil {
+					if err := a.Probes.ProbeNodeAccessForTier(ctx, tc.sched); err != nil {
 						t.Fatalf("round %d tick %d: %v", round, i, err)
 					}
 				}
@@ -530,11 +529,11 @@ func TestNodeAccessProbeRecoveryFollowsTierSchedule(t *testing.T) {
 	}
 }
 
-// TestNodeChainTierProbeCapPrioritizesOldestMeasured: when real referenced
-// demand in one tick exceeds nodeChainMaxDuePerTick, the oldest measured (or
+// TestNodeAccessTierProbeCapPrioritizesOldestMeasured: when real referenced
+// demand in one tick exceeds nodeAccessMaxDuePerTick, the oldest measured (or
 // never-measured) landings are processed first, so repeated ticks cannot starve
 // one landing behind fresher ones.
-func TestNodeChainTierProbeCapPrioritizesOldestMeasured(t *testing.T) {
+func TestNodeAccessTierProbeCapPrioritizesOldestMeasured(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
@@ -543,7 +542,7 @@ func TestNodeChainTierProbeCapPrioritizesOldestMeasured(t *testing.T) {
 	tier := domain.NodeTierNormal
 	interval := domain.NodeAccessTierInterval(tier)
 	tick := domain.NodeAccessTierTick(tier)
-	keys := nodeLandingKeysSameSlot(t, interval, tick, nodeChainMaxDuePerTick+5)
+	keys := nodeLandingKeysSameSlot(t, interval, tick, nodeAccessMaxDuePerTick+5)
 	for _, key := range keys {
 		createNodeProbeLanding(t, store, clock, key)
 	}
@@ -562,12 +561,12 @@ func TestNodeChainTierProbeCapPrioritizesOldestMeasured(t *testing.T) {
 		}
 		oldTimes[key] = old
 	}
-	if err := a.Probes.ProbeNodeChainsForTier(ctx, tier); err != nil {
+	if err := a.Probes.ProbeNodeAccessForTier(ctx, tier); err != nil {
 		t.Fatal(err)
 	}
 	// The 32 oldest are indices 5..36 (i=36 is 960s old, i=0 is 600s old).
-	expectedProbed := make(map[domain.NodeKey]bool, nodeChainMaxDuePerTick)
-	for i := len(keys) - nodeChainMaxDuePerTick; i < len(keys); i++ {
+	expectedProbed := make(map[domain.NodeKey]bool, nodeAccessMaxDuePerTick)
+	for i := len(keys) - nodeAccessMaxDuePerTick; i < len(keys); i++ {
 		expectedProbed[keys[i]] = true
 	}
 	probed := 0
@@ -590,20 +589,20 @@ func TestNodeChainTierProbeCapPrioritizesOldestMeasured(t *testing.T) {
 			}
 		}
 	}
-	if probed != nodeChainMaxDuePerTick {
-		t.Fatalf("probed landings = %d, want %d", probed, nodeChainMaxDuePerTick)
+	if probed != nodeAccessMaxDuePerTick {
+		t.Fatalf("probed landings = %d, want %d", probed, nodeAccessMaxDuePerTick)
 	}
-	if got := prober.callCount(); got != nodeChainMaxDuePerTick*2 {
-		t.Fatalf("prober calls = %d, want %d", got, nodeChainMaxDuePerTick*2)
+	if got := prober.callCount(); got != nodeAccessMaxDuePerTick*2 {
+		t.Fatalf("prober calls = %d, want %d", got, nodeAccessMaxDuePerTick*2)
 	}
 }
 
-// TestNodeChainTierProbeExcludesDisabledLandingBeforeCap: disabled landings
+// TestNodeAccessTierProbeExcludesDisabledLandingBeforeCap: disabled landings
 // must not occupy per-tick probe slots. Those landings are filtered (using the
 // round snapshot and the same landing gate as the in-lock check) before the
 // 32-landing cap, so a crowded slot still serves the managed landing whose
 // direct probe is down and is probeable through transit.
-func TestNodeChainTierProbeExcludesDisabledLandingBeforeCap(t *testing.T) {
+func TestNodeAccessTierProbeExcludesDisabledLandingBeforeCap(t *testing.T) {
 	for _, n := range []int{31, 32} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
 			ctx := context.Background()
@@ -652,7 +651,7 @@ func TestNodeChainTierProbeExcludesDisabledLandingBeforeCap(t *testing.T) {
 						disableProbeNodeConfig(store, key)
 					}
 				}
-				if err := a.Probes.ProbeNodeChainsForTier(ctx, tier); err != nil {
+				if err := a.Probes.ProbeNodeAccessForTier(ctx, tier); err != nil {
 					t.Fatal(err)
 				}
 				view, err := a.NodeAccess.View(ctx, target)

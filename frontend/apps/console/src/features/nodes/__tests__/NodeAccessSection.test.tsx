@@ -92,7 +92,6 @@ function healthFixture(overrides: Partial<NodeAccessHealth> = {}): NodeAccessHea
     checked_at: CHECKED,
     stale: false,
     source: 'probe',
-    cooldown_until: null,
     updated_at: CHECKED,
     recent_samples: [],
     ...overrides,
@@ -136,6 +135,7 @@ function pathFixture(overrides: Partial<NodeAccessPath> = {}): NodeAccessPath {
     hops: [TRANSIT, LANDING],
     prefix: [TRANSIT],
     direct: false,
+    scan_rank: 0,
     selected: false,
     latency_ms: 40,
     ewma_ms: 40,
@@ -175,6 +175,7 @@ function candidateFixture(
     prefix: [TRANSIT],
     active: true,
     selected: false,
+    scan_rank: 0,
     health: healthFixture(),
     ...overrides,
   };
@@ -197,6 +198,7 @@ function candidatesFixture(): NodeAccessCandidate[] {
     candidateFixture({
       tag: 'p:nk_transit/nk_landing',
       selected: true,
+      scan_rank: 1,
       health: healthFixture(),
     }),
     candidateFixture({
@@ -226,9 +228,6 @@ function viewFixture(overrides: Partial<NodeAccessView> = {}): NodeAccessView {
     stale: false,
     waiting_reason: null,
     waiting_detail: '',
-    last_attempt_at: null,
-    queued_count: 0,
-    untested_count: 0,
     transit_best_ms: null,
     transit_measured: 0,
     ...overrides,
@@ -314,7 +313,10 @@ afterEach(() => {
 
 describe('NodeAccessSection', () => {
   it('shows the optimized path, both latencies, measurement times and gain', async () => {
-    installAccess(viewFixture());
+    installAccess(viewFixture({
+      current: pathFixture({ selected: true, ewma_ms: 37 }),
+      direct: directPath({ ewma_ms: 270 }),
+    }));
     const { container } = renderSection();
 
     expect(
@@ -354,6 +356,7 @@ describe('NodeAccessSection', () => {
     const transitRow = candidateRow(container, 'p:nk_transit/nk_landing');
     expect(transitRow).toHaveAttribute('data-selected', 'true');
     expect(within(transitRow).getByText('当前选中')).toBeInTheDocument();
+    expect(within(transitRow).getByText('比选第 1 名')).toBeInTheDocument();
     expect(within(transitRow).getByText('健康')).toBeInTheDocument();
     expect(within(transitRow).getByText('EWMA 40 ms · P95 44 ms')).toBeInTheDocument();
     expect(within(transitRow).getByText('100%')).toBeInTheDocument();
@@ -367,9 +370,22 @@ describe('NodeAccessSection', () => {
 
     // An unmeasured candidate reads 未测 everywhere, never 0 ms.
     const spareRow = candidateRow(container, 'p:nk_spare/nk_landing');
+    expect(within(spareRow).queryByText(/比选第/)).not.toBeInTheDocument();
     expect(within(spareRow).getAllByText('未测')).toHaveLength(3);
     expect(within(spareRow).getByText('未知')).toBeInTheDocument();
     expect(within(spareRow).queryByText(/0 ms/)).not.toBeInTheDocument();
+  });
+
+  it('does not use historical EWMA when the latest path latency is invalid', async () => {
+    installAccess(viewFixture({
+      current: pathFixture({ selected: true, latency_ms: null, ewma_ms: 40 }),
+      direct: directPath({ latency_ms: 0, ewma_ms: 280 }),
+    }));
+    renderSection();
+
+    expect(await screen.findByTestId('node-access-current-latency')).toHaveTextContent('未测');
+    expect(screen.getByTestId('node-access-direct-latency')).toHaveTextContent('未测');
+    expect(screen.getByText('EWMA 40 ms · P95 44 ms')).toBeInTheDocument();
   });
 
   it('shows direct state without comparable data as 暂无可比数据', async () => {
@@ -491,8 +507,8 @@ describe('NodeAccessSection', () => {
     installAccess(
       viewFixture({
         state: 'optimized',
-        reason_code: 'within_tolerance_or_dwell',
-        detail: '当前经 nk_slow 的中转仍在驻留或容差内，暂不切换',
+        reason_code: 'primary_retained',
+        detail: '当前经 nk_slow 的中转仍可用，保留该路径',
         current,
         gain_ms: null,
         gain_percent: null,
@@ -544,12 +560,12 @@ describe('NodeAccessSection', () => {
     );
   });
 
-  it('shows unmeasured + not_demanded without inventing data', async () => {
+  it('shows unmeasured with no candidates without inventing data', async () => {
     installAccess(
       viewFixture({
         state: 'unmeasured',
-        reason_code: 'not_demanded',
-        detail: '该节点尚未被普通端口或指定端口使用，保持直连',
+        reason_code: 'no_candidates',
+        detail: '尚未生成可用的自动优化候选路径',
         demand: false,
         managed: false,
         paths_updated_at: null,
@@ -565,7 +581,7 @@ describe('NodeAccessSection', () => {
 
     expect(await screen.findByTestId('node-access-state')).toHaveTextContent('未测');
     expect(screen.getByTestId('node-access-reason')).toHaveTextContent(
-      '尚未被普通端口或指定端口使用，保持直连',
+      '尚未生成可用的自动优化候选路径',
     );
     expect(screen.getByTestId('node-access-current-path')).toHaveTextContent(
       '未测量（仍按直连）',
@@ -725,15 +741,15 @@ describe('NodeAccessSection', () => {
 });
 
 describe('NodeAccessSection freshness and waiting details', () => {
-  it('shows stale invalidation, waiting reason/detail, queue counts and informational transit best without an old gain', async () => {
+  it('shows stale invalidation, waiting reason/detail and informational transit best without an old gain', async () => {
     installAccess(
       viewFixture({
+        state: 'direct',
+        reason_code: 'cap_exceeded',
+        current: directPath({ selected: true }),
         stale: true,
         waiting_reason: 'capacity',
-        waiting_detail: '受管链数量达到上限，等待下一轮名额',
-        last_attempt_at: '2026-12-18T04:30:00.000Z',
-        queued_count: 3,
-        untested_count: 2,
+        waiting_detail: '已纳管并参与比选，正式路径仅发布直连',
         transit_best_ms: 35,
         transit_measured: 2,
         gain_ms: 120,
@@ -746,14 +762,11 @@ describe('NodeAccessSection freshness and waiting details', () => {
       '上次测量结果已失效',
     );
     const waiting = screen.getByTestId('node-access-waiting');
-    expect(waiting).toHaveTextContent('受管链容量不足');
+    expect(waiting).toHaveTextContent('正式中继尚未发布');
     expect(waiting).toHaveTextContent('capacity');
-    expect(waiting).toHaveTextContent('受管链数量达到上限，等待下一轮名额');
-    expect(screen.getByTestId('node-access-queued-count')).toHaveTextContent('3');
-    expect(screen.getByTestId('node-access-untested-count')).toHaveTextContent('2');
-    expect(screen.getByTestId('node-access-last-attempt')).toHaveTextContent(
-      formatTimestamp('2026-12-18T04:30:00.000Z'),
-    );
+    expect(waiting).toHaveTextContent('已纳管并参与比选，正式路径仅发布直连');
+    expect(screen.getByText('已纳入自动优化')).toBeInTheDocument();
+    expect(screen.getByTestId('node-access-current-path')).toHaveTextContent('直连落地');
     expect(screen.getByTestId('node-access-transit-best')).toHaveTextContent(
       '35 ms（已测 2 条中转候选）',
     );
@@ -800,20 +813,15 @@ describe('NodeAccessSection reason_code labels', () => {
     ['direct_faster', '直连快于中转，当前使用直连'],
     ['direct_unmeasured', '直连尚未测量'],
     ['transit_unmeasured', '中转候选尚未测量，暂用直连'],
-    ['within_tolerance_or_dwell', '收益仍在容差或驻留期内，暂不切换'],
+    ['primary_retained', '保留当前可用路径'],
     ['direct_unavailable', '直连不可用，经中转访问'],
     ['landing_unavailable', '落地节点直连不可用且无可用中转路径'],
     ['no_usable_path', '暂无可用路径'],
     ['pending_engine', '引擎构建中，候选出站尚未就绪'],
-    ['not_demanded', '尚未被普通端口或指定端口使用，保持直连'],
     ['no_candidates', '尚未生成可用的自动优化候选路径'],
-    ['cap_exceeded', '受管自动优化链数量已达上限，暂保持直连'],
-    ['budget_exhausted', '中转出站预算不足，暂保持直连'],
+    ['cap_exceeded', '正式中继发布名额已满，当前仅使用直连，路径比选不受影响'],
     ['disabled', '节点已停用，不参与自动路径优化'],
-    ['direct_within_limit', '直连已满足所有匹配端口的延迟上限，无需探索中转'],
-    ['queued', '已进入后台探索队列，等待测量名额'],
-    ['backoff', '中转探索处于无收益退避期，暂时保持当前路径'],
-    ['no_source', '节点没有可用来源或配置无效，不参与自动路径探索'],
+    ['no_source', '节点没有可用来源或配置无效，不参与自动路径比选'],
   ];
 
   it.each(reasonCases)('maps %s to a Chinese explanation', async (code, label) => {

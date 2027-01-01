@@ -157,89 +157,6 @@ func TestNodeAccessLandingPathsAndHealth(t *testing.T) {
 	}
 }
 
-func TestSettingsNodeAccessTolerancePersistence(t *testing.T) {
-	st, dir := openTestStore(t)
-	ctx := context.Background()
-	cur, err := st.GetSettings(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cur.NodeAccessToleranceMS != 50 {
-		t.Fatalf("default node_access_tolerance_ms = %d", cur.NodeAccessToleranceMS)
-	}
-	updated, err := st.UpdateSettings(ctx, cur.Revision, func(s *domain.Settings) error {
-		s.NodeAccessToleranceMS = 123
-		return s.Validate()
-	})
-	if err != nil {
-		t.Fatalf("update tolerance: %v", err)
-	}
-	if updated.NodeAccessToleranceMS != 123 {
-		t.Fatalf("updated tolerance = %d", updated.NodeAccessToleranceMS)
-	}
-	if err := st.Close(); err != nil {
-		t.Fatal(err)
-	}
-	st2, err := Open(dir)
-	if err != nil {
-		t.Fatalf("reopen: %v", err)
-	}
-	defer func() { _ = st2.Close() }()
-	got, err := st2.GetSettings(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.NodeAccessToleranceMS != 123 {
-		t.Fatalf("persisted tolerance = %d", got.NodeAccessToleranceMS)
-	}
-
-	// Simulate an old settings document without the new field; decode must
-	// fill the documented default.
-	var raw string
-	if err := st2.writeDB.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, settingsKey).Scan(&raw); err != nil {
-		t.Fatal(err)
-	}
-	var doc map[string]any
-	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := doc["node_access_tolerance_ms"]; !ok {
-		t.Fatalf("persisted settings missing node_access_tolerance_ms key: %v", doc)
-	}
-	if _, ok := doc["auto_chain_tolerance_ms"]; ok {
-		t.Fatalf("persisted settings still has legacy auto_chain_tolerance_ms key: %v", doc)
-	}
-	delete(doc, "node_access_tolerance_ms")
-	// With neither new nor legacy key, default 50 applies.
-	oldRaw, err := json.Marshal(doc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st2.writeDB.ExecContext(ctx, `UPDATE settings SET value = ? WHERE key = ?`, string(oldRaw), settingsKey); err != nil {
-		t.Fatal(err)
-	}
-	legacy, err := st2.GetSettings(ctx)
-	if err != nil {
-		t.Fatalf("read settings without tolerance key: %v", err)
-	}
-	if legacy.NodeAccessToleranceMS != 50 {
-		t.Fatalf("settings without tolerance key = %d, want 50", legacy.NodeAccessToleranceMS)
-	}
-	// Legacy auto_chain_* keys are no longer read by decodeSettings.
-	doc["auto_chain_tolerance_ms"] = 75
-	legacyRaw, err := json.Marshal(doc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st2.writeDB.ExecContext(ctx, `UPDATE settings SET value = ? WHERE key = ?`, string(legacyRaw), settingsKey); err != nil {
-		t.Fatal(err)
-	}
-	ignored, err := st2.GetSettings(ctx)
-	if err != nil || ignored.NodeAccessToleranceMS != 50 {
-		t.Fatalf("settings with ignored auto_chain_tolerance_ms = %+v, %v; want default 50", ignored.NodeAccessToleranceMS, err)
-	}
-}
-
 func TestNodeAccessPathHealthRecentSamplesPersistenceAndTruncation(t *testing.T) {
 	st, _ := openTestStore(t)
 	ctx := context.Background()
@@ -324,80 +241,56 @@ func TestNodeAccessPathHealthRecentSamplesPersistenceAndTruncation(t *testing.T)
 	}
 }
 
-func TestSettingsNodeAccessProbeIntervalPersistence(t *testing.T) {
-	st, dir := openTestStore(t)
+func TestSettingsRetiredNodeAccessKeysIgnoredAndNotPersisted(t *testing.T) {
+	st, _ := openTestStore(t)
 	ctx := context.Background()
-	cur, err := st.GetSettings(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cur.NodeAccessProbeIntervalS != 0 {
-		t.Fatalf("default node_access_probe_interval_s = %d, want 0", cur.NodeAccessProbeIntervalS)
-	}
-	updated, err := st.UpdateSettings(ctx, cur.Revision, func(s *domain.Settings) error {
-		s.NodeAccessProbeIntervalS = 600
-		return s.Validate()
-	})
-	if err != nil {
-		t.Fatalf("update node_access_probe_interval_s: %v", err)
-	}
-	if updated.NodeAccessProbeIntervalS != 600 {
-		t.Fatalf("updated node_access_probe_interval_s = %d", updated.NodeAccessProbeIntervalS)
-	}
-	if err := st.Close(); err != nil {
-		t.Fatal(err)
-	}
-	st2, err := Open(dir)
-	if err != nil {
-		t.Fatalf("reopen: %v", err)
-	}
-	defer func() { _ = st2.Close() }()
-	got, err := st2.GetSettings(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.NodeAccessProbeIntervalS != 600 {
-		t.Fatalf("persisted node_access_probe_interval_s = %d", got.NodeAccessProbeIntervalS)
-	}
-
-	// Simulate a settings document without the new key; decode fills default 0.
 	var raw string
-	if err := st2.writeDB.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, settingsKey).Scan(&raw); err != nil {
+	query := `SELECT value FROM settings WHERE key = ?`
+	if err := st.writeDB.QueryRowContext(ctx, query, settingsKey).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
 	var doc map[string]any
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := doc["node_access_probe_interval_s"]; !ok {
-		t.Fatalf("persisted settings missing node_access_probe_interval_s key")
+	keys := []string{"node_access_tolerance_ms", "node_access_probe_interval_s"}
+	for _, key := range keys {
+		if _, found := doc[key]; found {
+			t.Fatalf("initial settings contain retired key %s", key)
+		}
+		doc[key] = "intentionally invalid for the retired schema"
 	}
-	delete(doc, "node_access_probe_interval_s")
-	oldRaw, err := json.Marshal(doc)
+	retiredRaw, err := json.Marshal(doc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st2.writeDB.ExecContext(ctx, `UPDATE settings SET value = ? WHERE key = ?`, string(oldRaw), settingsKey); err != nil {
+	if _, err := st.writeDB.ExecContext(ctx, `UPDATE settings SET value = ? WHERE key = ?`, string(retiredRaw), settingsKey); err != nil {
 		t.Fatal(err)
 	}
-	legacy, err := st2.GetSettings(ctx)
+	cur, err := st.GetSettings(ctx)
 	if err != nil {
-		t.Fatalf("read settings without interval key: %v", err)
+		t.Fatalf("retired keys must be ignored when reading: %v", err)
 	}
-	if legacy.NodeAccessProbeIntervalS != 0 {
-		t.Fatalf("settings without interval key = %d, want 0", legacy.NodeAccessProbeIntervalS)
-	}
-	// Legacy auto_chain_probe_interval_s is no longer read when the new key is absent.
-	doc["auto_chain_probe_interval_s"] = 300
-	legacyRaw, err := json.Marshal(doc)
+	_, err = st.UpdateSettings(ctx, cur.Revision, func(s *domain.Settings) error {
+		s.RelayPoolSize = 8
+		return s.Validate()
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st2.writeDB.ExecContext(ctx, `UPDATE settings SET value = ? WHERE key = ?`, string(legacyRaw), settingsKey); err != nil {
+	if err := st.writeDB.QueryRowContext(ctx, query, settingsKey).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
-	ignored, err := st2.GetSettings(ctx)
-	if err != nil || ignored.NodeAccessProbeIntervalS != 0 {
-		t.Fatalf("settings with ignored auto_chain_probe_interval_s = %+v, %v; want default 0", ignored.NodeAccessProbeIntervalS, err)
+	var updated map[string]any
+	if err := json.Unmarshal([]byte(raw), &updated); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range keys {
+		if _, found := updated[key]; found {
+			t.Fatalf("updated settings contain retired key %s", key)
+		}
+	}
+	if updated["relay_pool_size"] != float64(8) {
+		t.Fatalf("relay settings not persisted: %v", updated["relay_pool_size"])
 	}
 }

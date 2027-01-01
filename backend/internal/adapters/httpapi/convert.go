@@ -478,7 +478,7 @@ func entryCandidatesToGen(c app.EntryCandidates) gen.EntryCandidates {
 		KnownExitCount:   c.KnownExitCount,
 		UnknownExitCount: c.UnknownExitCount,
 		EligibleCount:    c.EligibleCount,
-		ToExploreCount:   c.ToExploreCount,
+		UnmeasuredCount:  c.UnmeasuredCount,
 		OverLimitCount:   c.OverLimitCount,
 		FailoverPreview:  entryFailoverPreviewToGen(c.FailoverPreview),
 	}
@@ -732,7 +732,6 @@ func nodeAccessPathHealthToGen(h domain.NodeAccessPathHealth) gen.NodeAccessPath
 		CheckedAt:           h.CheckedAt,
 		Stale:               h.Stale,
 		Source:              h.Source,
-		CooldownUntil:       h.CooldownUntil,
 		UpdatedAt:           h.UpdatedAt,
 		RecentSamples:       recentSamples,
 	}
@@ -761,10 +760,11 @@ func nodeAccessTag(tag string, hops []domain.NodeKey) string {
 
 func nodeAccessPathToGen(p app.NodeAccessPath) gen.NodeAccessPath {
 	out := gen.NodeAccessPath{
-		Tag:    nodeAccessTag(p.Tag, p.Hops),
-		Hops:   nodeKeySlice(p.Hops),
-		Prefix: nodeKeySlice(p.Prefix),
-		Direct: p.Direct,
+		Tag:      nodeAccessTag(p.Tag, p.Hops),
+		Hops:     nodeKeySlice(p.Hops),
+		Prefix:   nodeKeySlice(p.Prefix),
+		Direct:   p.Direct,
+		ScanRank: p.ScanRank,
 	}
 	selected := p.Selected
 	out.Selected = &selected
@@ -804,9 +804,6 @@ func nodeAccessToGen(v app.NodeAccessView) gen.NodeAccessView {
 		GainPercent:     float32Ptr(v.GainPercent),
 		MeasuredAt:      v.MeasuredAt,
 		Stale:           v.Stale,
-		LastAttemptAt:   v.LastAttemptAt,
-		QueuedCount:     v.QueuedCount,
-		UntestedCount:   v.UntestedCount,
 		TransitBestMs:   v.TransitBestMS,
 		TransitMeasured: v.TransitMeasured,
 		Candidates:      make([]gen.NodeAccessCandidate, 0, len(v.Candidates)),
@@ -844,6 +841,7 @@ func nodeAccessToGen(v app.NodeAccessView) gen.NodeAccessView {
 			Hops:     nodeKeySlice(c.Hops),
 			Prefix:   nodeKeySlice(c.Prefix),
 			Active:   c.Active,
+			ScanRank: c.ScanRank,
 			Selected: c.Selected,
 			Health:   nodeAccessPathHealthToGen(c.Health),
 		})
@@ -991,7 +989,6 @@ func settingsToGen(s domain.Settings) gen.Settings {
 	}
 	latencyURLs := probeURLsToGen(s.ProbeLatencyURLs, s.ProbeLatencyURL, domain.DefaultSettings().ProbeLatencyURL)
 	ipURLs := probeURLsToGen(s.ProbeIPURLs, s.ProbeIPURL, domain.DefaultSettings().ProbeIPURL)
-	nodeAccessProbeIntervalS := s.NodeAccessProbeIntervalS
 	return gen.Settings{
 		Revision:                  s.Revision,
 		ProbeLatencyUrl:           latencyURLs[0],
@@ -1015,8 +1012,10 @@ func settingsToGen(s domain.Settings) gen.Settings {
 		ProbeGeoUrl:               s.ProbeGeoURL,
 		ProbeGeoFallbackUrl:       s.ProbeGeoFallbackURL,
 		ProbeGeoTtlS:              s.ProbeGeoTTLS,
-		NodeAccessToleranceMs:     s.NodeAccessToleranceMS,
-		NodeAccessProbeIntervalS:  &nodeAccessProbeIntervalS,
+		RelayPoolSize:             &s.RelayPoolSize,
+		RelayMaxLatencyMs:         &s.RelayMaxLatencyMS,
+		RelayLandingMinLatencyMs:  &s.RelayLandingMinLatencyMS,
+		RelayScanIntervalS:        &s.RelayScanIntervalS,
 		LogLevel:                  level,
 	}
 }
@@ -1364,11 +1363,17 @@ func settingsPatchToMap(in gen.SettingsPatch) map[string]any {
 	if in.ProbeGeoTtlS != nil {
 		m["probe_geo_ttl_s"] = *in.ProbeGeoTtlS
 	}
-	if in.NodeAccessToleranceMs != nil {
-		m["node_access_tolerance_ms"] = *in.NodeAccessToleranceMs
+	if in.RelayPoolSize != nil {
+		m["relay_pool_size"] = *in.RelayPoolSize
 	}
-	if in.NodeAccessProbeIntervalS != nil {
-		m["node_access_probe_interval_s"] = *in.NodeAccessProbeIntervalS
+	if in.RelayMaxLatencyMs != nil {
+		m["relay_max_latency_ms"] = *in.RelayMaxLatencyMs
+	}
+	if in.RelayLandingMinLatencyMs != nil {
+		m["relay_landing_min_latency_ms"] = *in.RelayLandingMinLatencyMs
+	}
+	if in.RelayScanIntervalS != nil {
+		m["relay_scan_interval_s"] = *in.RelayScanIntervalS
 	}
 	if in.LogLevel != nil {
 		m["log_level"] = string(*in.LogLevel)

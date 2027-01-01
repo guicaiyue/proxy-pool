@@ -186,7 +186,7 @@ func newNodeAccessLockStore() *memStore {
 
 // TestProbeAndNodeAccessShareLandingLock is the R7 lock-sharing check: the
 // probe path (ProbeService.executeNodeAccessFlight) and the NodeAccessService
-// path maintenance (ensureManagedPaths, also used by Reconcile) must take the
+// comparison publication (commitRelayMeasurement) must take the
 // SAME package-level per-landing lock, so holding it blocks both, and a
 // different landing key stays independent. It never calls
 // lockNodeAccessLanding twice on one goroutine.
@@ -194,7 +194,6 @@ func TestProbeAndNodeAccessShareLandingLock(t *testing.T) {
 	ctx := context.Background()
 	store := newNodeAccessLockStore()
 	landing := domain.NodeKey("nk_l")
-	relays := rankNodeChainRelays(store.configs, store.health)
 	// Seed a fresh landing with its 4 active paths so the probe path has
 	// candidates to measure after it acquires the lock.
 	createNodeAccessTestLanding(t, store, landing, time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC))
@@ -205,7 +204,7 @@ func TestProbeAndNodeAccessShareLandingLock(t *testing.T) {
 	unlock := lockNodeAccessLanding(landing)
 	probeDone := make(chan error, 1)
 	go func() {
-		_, err := a.Probes.ProbeNodeAccessLanding(ctx, landing)
+		_, _, err := a.Probes.ProbeNodeAccessLanding(ctx, landing)
 		probeDone <- err
 	}()
 	refreshDone := make(chan error, 1)
@@ -215,7 +214,16 @@ func TestProbeAndNodeAccessShareLandingLock(t *testing.T) {
 			refreshDone <- err
 			return
 		}
-		_, err = a.NodeAccess.ensureManagedPaths(ctx, l, relays, nodeChainSlowRefreshInterval(store.settings), a.NodeAccess.clock.Now())
+		now := a.NodeAccess.clock.Now()
+		measurement := relayMeasurement{
+			job:   relayScanJob{key: landing, created: l.CreatedAt, updated: *l.PathsUpdatedAt},
+			paths: measuredTestPaths(landing, "nk_a", "nk_b", "nk_c"),
+			results: []ProbeOutcome{
+				{OK: true, LatencyMS: 40, At: now}, {OK: true, LatencyMS: 45, At: now},
+				{OK: true, LatencyMS: 50, At: now}, {OK: true, LatencyMS: 55, At: now},
+			},
+		}
+		_, err = a.NodeAccess.commitRelayMeasurement(ctx, measurement, store.settings, nodeRoutesFromConfigs(store.configs), store.health)
 		refreshDone <- err
 	}()
 	select {
@@ -224,7 +232,7 @@ func TestProbeAndNodeAccessShareLandingLock(t *testing.T) {
 		t.Fatalf("ProbeNodeAccessLanding finished while the shared landing lock was held: %v", err)
 	case err := <-refreshDone:
 		unlock()
-		t.Fatalf("ensureManagedPaths finished while the shared landing lock was held: %v", err)
+		t.Fatalf("comparison commit finished while the shared landing lock was held: %v", err)
 	case <-time.After(150 * time.Millisecond):
 	}
 	// A different landing key is not blocked by the held one.
@@ -238,7 +246,7 @@ func TestProbeAndNodeAccessShareLandingLock(t *testing.T) {
 		t.Fatal("locking a different landing blocked while the shared lock was held")
 	}
 	unlock()
-	for name, ch := range map[string]chan error{"probe": probeDone, "ensureManagedPaths": refreshDone} {
+	for name, ch := range map[string]chan error{"probe": probeDone, "comparison": refreshDone} {
 		select {
 		case err := <-ch:
 			if err != nil {
@@ -253,7 +261,7 @@ func TestProbeAndNodeAccessShareLandingLock(t *testing.T) {
 	}
 	paths, err := store.ListNodeAccessPaths(ctx, landing)
 	if err != nil || len(paths) != 4 {
-		t.Fatalf("paths after ensureManagedPaths = %d, %v, want 4", len(paths), err)
+		t.Fatalf("paths after comparison = %d, %v, want 4", len(paths), err)
 	}
 }
 
@@ -287,9 +295,8 @@ func TestConcurrentLandingProbeAndReconcileNoDeadlock(t *testing.T) {
 	defer cancel()
 	store := newNodeAccessLockStore()
 	landing := domain.NodeKey("nk_l")
-	relays := rankNodeChainRelays(store.configs, store.health)
-	// Seed the landing with paths already expired relative to the probe app
-	// clock so reconcile keeps taking the ensureManagedPaths write path.
+	relays := []domain.NodeKey{"nk_a", "nk_b", "nk_c"}
+	// Seed measured paths so discovery can repair them during landing churn.
 	createNodeAccessTestLanding(t, store, landing, time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC))
 	prober := newNodeFakeProber()
 	a, _ := newNodeProbeApp(t, store, prober, &fakeEngine{})
@@ -317,7 +324,7 @@ func TestConcurrentLandingProbeAndReconcileNoDeadlock(t *testing.T) {
 					return
 				default:
 				}
-				if _, err := a.Probes.ProbeNodeAccessLanding(ctx, landing); !isToleratedLandingChurnError(err) {
+				if _, _, err := a.Probes.ProbeNodeAccessLanding(ctx, landing); !isToleratedLandingChurnError(err) {
 					recordErr(err)
 				}
 			}
@@ -360,7 +367,7 @@ func TestConcurrentLandingProbeAndReconcileNoDeadlock(t *testing.T) {
 					_ = store.DeleteNodeAccessLanding(ctx, landing, l.Revision)
 				}
 				_, err := store.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: landing}, a.NodeAccess.clock.Now(), func(l domain.NodeAccessLanding) []domain.NodeAccessPath {
-					return nodeAccessPathsFromRelays(l.LandingNodeKey, relays)
+					return measuredTestPaths(l.LandingNodeKey, relays...)
 				})
 				if !isToleratedLandingChurnError(err) {
 					recordErr(err)

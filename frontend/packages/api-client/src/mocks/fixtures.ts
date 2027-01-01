@@ -23,15 +23,15 @@ export const problemFixture: components['schemas']['Problem'] = {
 };
 
 /**
- * Default node-access view: the node is not demanded yet, so it stays on
- * direct access and nothing has been measured. Tests that open a node detail
+ * Default node-access view: the node is awaiting its first comparison
+ * and nothing has been measured. Tests that open a node detail
  * drawer without overriding this handler still get a valid, non-error view.
  */
 export const nodeAccessFixture: components['schemas']['NodeAccessView'] = {
   node_key: 'nk_demo_a',
   state: 'unmeasured',
-  reason_code: 'not_demanded',
-  detail: '该节点尚未被普通端口或指定端口使用，保持直连',
+  reason_code: 'no_candidates',
+  detail: '尚未生成可用的自动优化候选路径',
   demand: false,
   managed: false,
   paths_updated_at: null,
@@ -44,9 +44,6 @@ export const nodeAccessFixture: components['schemas']['NodeAccessView'] = {
   stale: false,
   waiting_reason: null,
   waiting_detail: '',
-  last_attempt_at: null,
-  queued_count: 0,
-  untested_count: 0,
   transit_best_ms: null,
   transit_measured: 0,
 };
@@ -142,7 +139,7 @@ export const entryCandidatesFixture: components['schemas']['EntryCandidates'] = 
   known_exit_count: 0,
   unknown_exit_count: 0,
   eligible_count: 0,
-  to_explore_count: 0,
+  unmeasured_count: 0,
   over_limit_count: 0,
   failover_preview: null,
 };

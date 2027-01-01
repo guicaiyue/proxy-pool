@@ -19,7 +19,6 @@ type NodeAccessSelectionTransition struct {
 	OldState       string
 	NewState       string
 	Reason         string
-	ToleranceMS    int
 }
 
 // NodeAccessSelectionEvaluator is an optional EngineRuntime capability. The
@@ -31,8 +30,7 @@ type NodeAccessSelectionEvaluator interface {
 
 // NodeAccessSelectionReader is an optional EngineRuntime capability: read the
 // runtime's current node-access selection tag without mutating state or
-// emitting events. Runtimes that do not implement it fall back to score-based
-// selection.
+// emitting events. Without a current path, selection follows the scan order.
 type NodeAccessSelectionReader interface {
 	CurrentNodeAccessPath(landing domain.NodeKey) (tag string, ok bool)
 }
@@ -99,24 +97,23 @@ func (c *CatalogService) publishNodeAccessSelectionTransition(ctx context.Contex
 func nodeAccessSwitchedEventData(tr NodeAccessSelectionTransition, oldTag, newTag string) map[string]any {
 	return map[string]any{
 		"landing_node_key": string(tr.LandingNodeKey),
-		"old_hops":         nodeChainHopsForEvent(tr.OldHops),
-		"new_hops":         nodeChainHopsForEvent(tr.NewHops),
-		"old_prefix":       nodeChainPrefixForEvent(tr.OldHops),
-		"new_prefix":       nodeChainPrefixForEvent(tr.NewHops),
+		"old_hops":         nodeAccessHopsForEvent(tr.OldHops),
+		"new_hops":         nodeAccessHopsForEvent(tr.NewHops),
+		"old_prefix":       nodeAccessPrefixForEvent(tr.OldHops),
+		"new_prefix":       nodeAccessPrefixForEvent(tr.NewHops),
 		"old_tag":          oldTag,
 		"new_tag":          newTag,
 		"old_state":        tr.OldState,
 		"new_state":        tr.NewState,
 		"reason":           tr.Reason,
-		"tolerance_ms":     tr.ToleranceMS,
 	}
 }
 
-// nodeChainPrefixForEvent returns the transit prefix (full path minus the fixed
+// nodeAccessPrefixForEvent returns the transit prefix (full path minus the fixed
 // landing hop) for event payloads.
-func nodeChainPrefixForEvent(hops []domain.NodeKey) []string {
+func nodeAccessPrefixForEvent(hops []domain.NodeKey) []string {
 	if len(hops) <= 1 {
 		return []string{}
 	}
-	return nodeChainHopsForEvent(hops[:len(hops)-1])
+	return nodeAccessHopsForEvent(hops[:len(hops)-1])
 }

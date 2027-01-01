@@ -16,15 +16,9 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
-// TestNodeAccessMeasureExistingAtCap exercises the landing cap for real: the
-// stack is wired with Deps.NodeAccessMaxLandings = 64, the fixture imports 65
-// eligible nodes, and one of them is pinned by a node-bound account so its
-// landing is protected demand. Reconcile must materialize exactly 64 landings
-// and report the 65th as capped, the protected landing must survive, and a
-// manual measure of an existing landing at the cap must succeed without
-// creating a 65th landing or evicting any existing one.
+// Every landing exists at capacity, even before the first comparison.
 func TestNodeAccessMeasureExistingAtCap(t *testing.T) {
-	const capLandings = 64
+	const capLandings = 1
 	var echoHits, latencyHits atomic.Int64
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -96,7 +90,11 @@ func TestNodeAccessMeasureExistingAtCap(t *testing.T) {
 		key := mustString(t, raw.(map[string]any)["key"], "key")
 		name := mustString(t, raw.(map[string]any)["name"], "name")
 		keys[name] = key
-		seedFailoverNode(t, stack.store, key, "203.0.113.1", "jp", 300)
+		country := "jp"
+		if name == "local-000" {
+			country = "kr"
+		}
+		seedFailoverNode(t, stack.store, key, "203.0.113.1", country, 300)
 		if err := stack.store.SetNodeQualityState(ctx, domain.NodeQualityState{NodeKey: domain.NodeKey(key), Tier: domain.NodeTierNormal, QualityScore: 90, UpdatedAt: clock.Now()}); err != nil {
 			t.Fatal(err)
 		}
@@ -104,23 +102,23 @@ func TestNodeAccessMeasureExistingAtCap(t *testing.T) {
 	if err := stack.app.Catalog.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// Pin one landing with a node-bound account: its demand protects the
-	// landing row from the cap's delete/evict path.
 	keyPinned := keys["local-000"]
 	if keyPinned == "" {
 		t.Fatalf("fixture node local-000 missing from %v", keys)
 	}
 	pinnedPort := freePort(t)
 	pinnedEntry := e.doOK(http.MethodPost, "/api/v1/entries", map[string]any{
-		"name": "e2e-at-cap-pinned",
-		"port": pinnedPort,
+		"name":   "e2e-at-cap-pinned",
+		"port":   pinnedPort,
+		"filter": map[string]any{"countries": []string{"kr"}},
 	}, nil, http.StatusCreated)
 	pinnedEntryID := int64(mustNumber(t, pinnedEntry["id"], "entry.id"))
+	nodeAccessWaitEntryRunning(t, e, pinnedEntryID)
+	e.waitEngineReady("")
 	e.doOK(http.MethodPost, fmt.Sprintf("/api/v1/entries/%d/accounts", pinnedEntryID), map[string]any{
 		"username": "pinned",
 		"target":   map[string]any{"node_key": keyPinned},
 	}, nil, http.StatusCreated)
-	nodeAccessWaitEntryRunning(t, e, pinnedEntryID)
 
 	waitStable := func() {
 		for until := time.Now().Add(10 * time.Second); time.Now().Before(until); {
@@ -140,21 +138,16 @@ func TestNodeAccessMeasureExistingAtCap(t *testing.T) {
 	if sync.Eligible != capLandings+1 {
 		t.Fatalf("Reconcile eligible = %d, want %d eligible landings", sync.Eligible, capLandings+1)
 	}
-	if len(sync.Capped) != 1 {
-		t.Fatalf("Reconcile capped = %v, want exactly one landing over the %d cap", sync.Capped, capLandings)
-	}
-	for _, capped := range sync.Capped {
-		if capped == domain.NodeKey(keyPinned) {
-			t.Fatalf("Reconcile capped the protected pinned landing %s: %v", keyPinned, sync.Capped)
-		}
+	if sync.Managed != capLandings+1 {
+		t.Fatalf("capacity limited discovery: %+v", sync)
 	}
 
 	before, err := stack.store.ListNodeAccessLandings(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(before) != capLandings {
-		t.Fatalf("landings after Reconcile = %d, want cap %d", len(before), capLandings)
+	if len(before) != capLandings+1 {
+		t.Fatalf("landings before measure = %d, want all", len(before))
 	}
 	beforeKeys := map[domain.NodeKey]bool{}
 	for _, l := range before {
@@ -171,8 +164,8 @@ func TestNodeAccessMeasureExistingAtCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(beforePaths) != domain.NodeAccessCandidateLimit {
-		t.Fatalf("protected landing paths = %d, want %d", len(beforePaths), domain.NodeAccessCandidateLimit)
+	if len(beforePaths) != 1 || beforePaths[0].Tag != domain.NodeOutboundTag(domain.NodeKey(keyPinned)) {
+		t.Fatalf("protected landing paths before scan = %v, want only direct", beforePaths)
 	}
 
 	resp, body := e.do(http.MethodPost, fmt.Sprintf("/api/v1/nodes/%s/access/measure", keyPinned), nil, nil)
@@ -196,8 +189,8 @@ func TestNodeAccessMeasureExistingAtCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(after) != capLandings {
-		t.Fatalf("landings after measure at cap = %d, want cap %d", len(after), capLandings)
+	if len(after) != len(before) {
+		t.Fatalf("measure changed landing count: %d -> %d", len(before), len(after))
 	}
 	afterKeys := map[domain.NodeKey]bool{}
 	for _, l := range after {
@@ -225,5 +218,63 @@ func TestNodeAccessMeasureExistingAtCap(t *testing.T) {
 	if len(afterPaths) != len(beforePaths) {
 		t.Fatalf("manual measure at cap changed protected landing paths: %d -> %d", len(beforePaths), len(afterPaths))
 	}
-	t.Logf("before=%d after=%d requested=%s capped=%v response=%d", len(before), len(after), keyPinned, sync.Capped, resp.StatusCode)
+	// Publish the pinned relay, then add a third, initially unknown landing.
+	// Simulated samples make the winner deterministic; the engine, storage,
+	// HTTP import and port decisions are real. The clock never advances.
+	factory := func(context.Context, app.EngineInput) (app.Prober, func(), error) {
+		return relayScanTestProber(func(_ context.Context, target app.ProbeTarget, _ app.ProbeOptions) (app.ProbeOutcome, error) {
+			ms := int64(700)
+			if target.Tag != domain.NodeOutboundTag(target.NodeKey) {
+				ms = 35
+			}
+			return app.ProbeOutcome{Target: target, At: clock.Now(), OK: true, LatencyMS: ms}, nil
+		}), func() {}, nil
+	}
+	stop := startE2ERelayScans(t, ctx, stack, factory)
+	defer stop()
+	waitE2ERelayScan(t, ctx, stack, keyPinned)
+	extra := newRewriteSOCKSServer(t, nil, 0)
+	more := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("proxies:\n" + proxyYAML("additional", extra.addr)))
+	}))
+	defer more.Close()
+	add := e.doOK(http.MethodPost, "/api/v1/sources", map[string]any{"name": "additional", "url": more.URL, "enabled": true, "schedule": map[string]any{"interval_seconds": 3600}}, nil, http.StatusCreated)
+	refresh, _ := e.do(http.MethodPost, fmt.Sprintf("/api/v1/sources/%d/refresh", int64(mustNumber(t, add["id"], "source.id"))), nil, map[string]string{"Idempotency-Key": "cap-add"})
+	e.waitOperation(refresh.Header.Get("Location"))
+	var added domain.NodeKey
+	configs, err := stack.store.ListNodeConfigs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cfg := range configs {
+		if cfg.Name == "additional" {
+			added = cfg.Key
+		}
+	}
+	if added == "" {
+		t.Fatal("new landing missing")
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		v, err := stack.app.NodeAccess.View(ctx, added)
+		if err == nil && v.ReasonCode == app.NodeAccessReasonCapExceeded && v.PathsUpdatedAt != nil && v.Current != nil && v.Current.Direct && v.TransitBestMS != nil && *v.TransitBestMS == 35 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("new landing not measured at capacity: %+v err=%v", v, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	e.patchNode(string(added), map[string]any{"tags": []string{"extra"}})
+	filtered := e.doOK(http.MethodPost, "/api/v1/entries", map[string]any{"name": "extra-gate", "port": freePort(t), "filter": map[string]any{"tags": []string{"extra"}, "max_latency_ms": 100}}, nil, http.StatusCreated)
+	id := int64(mustNumber(t, filtered["id"], "entry.id"))
+	nodeAccessWaitEntryRunning(t, e, id)
+	waitStable()
+	if d, err := stack.mgr.Decide(id, ""); err == nil {
+		t.Fatalf("unpublished relay admitted: %+v", d)
+	}
+	eff := stack.mgr.RoutingView().Effective
+	if !eff[domain.NodeKey(keyPinned)].Transit || eff[added].Transit || eff[added].LatencyMS == nil || *eff[added].LatencyMS != 700 {
+		t.Fatalf("unexpected effective paths: %+v", eff)
+	}
 }

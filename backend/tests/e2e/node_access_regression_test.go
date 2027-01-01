@@ -43,11 +43,15 @@ func TestNodeAccessPendingPathSwapRealEngine(t *testing.T) {
 		return domain.NodeAccessPath{LandingNodeKey: "nk_l", RelayNodeKey: relay, Active: true, Hops: hops, Tag: domain.PathTerminalTag(hops)}
 	}
 	direct := cand("nk_l")
+	direct.ScanRank = 2
 	input := func(transit domain.NodeKey) app.EngineInput {
+		via := cand(transit, "nk_l")
+		via.ScanRank = 1
+		at := time.Now().UTC()
 		p := domain.PolicySnapshot{
 			Entries:            []domain.Entry{{ID: 2, Enabled: true, Strategy: domain.StrategyRotate}},
 			Accounts:           []domain.Account{{ID: 1, EntryID: 2, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}}},
-			NodeAccessLandings: []domain.NodeAccessLanding{{LandingNodeKey: "nk_l", Paths: []domain.NodeAccessPath{direct, cand(transit, "nk_l")}}},
+			NodeAccessLandings: []domain.NodeAccessLanding{{LandingNodeKey: "nk_l", PathsUpdatedAt: &at, Paths: []domain.NodeAccessPath{direct, via}}},
 		}
 		var configs []domain.NodeConfig
 		for i, s := range []*rewriteSOCKSServer{a, b, l} {
@@ -71,19 +75,23 @@ func TestNodeAccessPendingPathSwapRealEngine(t *testing.T) {
 	}
 	m.SetPolicy(first.Policy)
 	m.SetPolicy(second.Policy)
-	m.SetPathHealth(domain.PathHealthIndex{direct.Tag: {State: domain.HealthDown}})
+	ms, now := int64(30), time.Now().UTC()
+	m.SetPathHealth(domain.PathHealthIndex{
+		direct.Tag:    {State: domain.HealthHealthy, SuccessCount: 1, LatencyMS: &ms, CheckedAt: &now},
+		"p:nk_b/nk_l": {State: domain.HealthHealthy, SuccessCount: 1, LatencyMS: &ms, CheckedAt: &now},
+	})
 	next := build(second)
 	m.RequestReconcile(next)
 	targetPort := uint16(target.Listener.Addr().(*net.TCPAddr).Port)
 
-	// Pending: the old generation still has viaA at slot 1, so the new viaB
-	// path is not ready. The dial must not reach disabled A.
+	// Pending: the new primary via B is not ready in the serving generation.
+	// Direct remains dialable; the old generation must not reach disabled A.
 	conn, pendingRoute, err := m.DialWithRoute(ctx, 2, "alice", "tcp", "127.0.0.1", targetPort)
 	if err != nil {
 		t.Fatalf("pending dial: %v", err)
 	}
 	_ = conn.Close()
-	if pendingRoute.Managed || pendingRoute.Tag != domain.PathTerminalTag(direct.Hops) {
+	if pendingRoute.Tag != domain.PathTerminalTag(direct.Hops) {
 		t.Fatalf("pending route = %+v, want direct fallback rather than old-generation transit", pendingRoute)
 	}
 	if a.connects.Load() != 0 {
@@ -115,18 +123,13 @@ func TestNodeAccessPendingPathSwapRealEngine(t *testing.T) {
 	}
 }
 
-// TestNodeAccessColdStartExplorationTransitSuccess is the project e2e
-// regression for an ordinary entry whose only filter-matching landing fails
-// direct probing and has no node-bound account (no demand source besides
-// traffic). The first dial is refused, exploration demand is recorded,
-// Reconcile creates the managed chain, automatic T2 probing finds the transit
-// path, and a subsequent real connection succeeds through A -> landing.
+// A refused cold connection creates no demand. Independent scanning recovers the landing.
 //
 // The two subtests cover the two anonymous routing paths of the new model:
 // "anonymous" has no accounts and routes by strategy; "hashed" has an account
 // without a target node and routes by the (entry, username) hash. Both are
 // ordinary entries whose landing still comes from the filter.
-func TestNodeAccessColdStartExplorationTransitSuccess(t *testing.T) {
+func TestNodeAccessColdStartTransitSuccess(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		withAccount bool
@@ -207,7 +210,9 @@ func TestNodeAccessColdStartExplorationTransitSuccess(t *testing.T) {
 				if err != nil {
 					t.Fatalf("cold reconcile round %d: %v", i, err)
 				}
-				t.Logf("cold round=%d dial=%v demanded=%d created=%v managed=%d", i, dialErr, sync.Demanded, sync.Created, sync.Managed)
+				if len(stack.mgr.LandingDemand()) != 0 {
+					t.Fatal("refused connection generated traffic demand")
+				}
 				if sync.Managed > 0 {
 					managed = true
 					if len(sync.Created) != 0 && !sameNodeKeySet(sync.Created, keyLanding, keyTransit) {
@@ -225,27 +230,17 @@ func TestNodeAccessColdStartExplorationTransitSuccess(t *testing.T) {
 			}
 			e.waitEngineReady("")
 
-			// Automatic T2 probing recovers the down landing through A→landing.
-			t2Tick := domain.NodeAccessTierTick(domain.NodeTierT2)
-			ticksPerRound := int(domain.NodeAccessTierInterval(domain.NodeTierT2) / t2Tick)
-			if ticksPerRound < 1 {
-				ticksPerRound = 1
+			// An isolated full comparison recovers the down landing through A.
+			e.probeNode(keyTransit, "cold-project-seed-transit")
+			if _, err := stack.app.NodeAccess.Reconcile(ctx); err != nil {
+				t.Fatal(err)
 			}
-			var access map[string]any
-			converged := false
-			maxRounds := 8
-			for round := 0; round < maxRounds && !converged; round++ {
-				for tick := 0; tick < ticksPerRound; tick++ {
-					clock.Advance(t2Tick)
-					if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT2); err != nil {
-						t.Fatalf("cold probe round %d: %v", round, err)
-					}
-				}
-				access = nodeAccessGet(t, e, keyLanding)
-				converged = nodeAccessPathIs(access, keyTransit, keyLanding, "direct_unavailable")
-			}
-			if !converged {
-				t.Fatalf("cold managed path did not converge after %d probe rounds: %v", maxRounds, access)
+			stop := startE2ERelayScans(t, ctx, stack)
+			waitE2ERelayScan(t, ctx, stack, keyLanding)
+			stop()
+			access := nodeAccessGet(t, e, keyLanding)
+			if !nodeAccessPathIs(access, keyTransit, keyLanding) {
+				t.Fatalf("cold managed path did not recover after scan: %v", access)
 			}
 			if access["gain_ms"] != nil || access["gain_percent"] != nil {
 				t.Fatalf("cold view gain = %v/%v, want null (direct probe failed)", access["gain_ms"], access["gain_percent"])

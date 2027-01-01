@@ -345,38 +345,6 @@ func TestEvaluateNodeTierPreservesBandwidthAndCleansDisabled(t *testing.T) {
 	}
 }
 
-func TestNodeTierForFallback(t *testing.T) {
-	start := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
-	clock := newManualClock(start)
-	store := newTierTestStore()
-	store.addNode("nk_none", false)
-	store.addNode("nk_t1", false)
-	store.addNode("nk_bad", false)
-	store.setQuality(domain.NodeQualityState{NodeKey: "nk_t1", Tier: domain.NodeTierT1, UpdatedAt: start})
-	store.setQuality(domain.NodeQualityState{NodeKey: "nk_bad", Tier: domain.NodeTierT3, UpdatedAt: start})
-	a := newTierTestApp(t, clock, store, newScriptedNodeProber())
-	ctx := context.Background()
-
-	if got := a.Probes.nodeTierFor(ctx, "nk_none"); got != domain.NodeTierT2 {
-		t.Fatalf("missing state tier = %v, want T2", got)
-	}
-	if got := a.Probes.nodeTierFor(ctx, "nk_missing"); got != domain.NodeTierT2 {
-		t.Fatalf("missing node tier = %v, want T2", got)
-	}
-	if got := a.Probes.nodeTierFor(ctx, "nk_t1"); got != domain.NodeTierT1 {
-		t.Fatalf("nk_t1 tier = %v, want T1", got)
-	}
-	if got := a.Probes.nodeTierFor(ctx, "nk_bad"); got != domain.NodeTierT3 {
-		t.Fatalf("nk_bad tier = %v, want T3", got)
-	}
-	if got := nodeTierFromState(domain.NodeQualityState{Tier: domain.NodeTier(9)}, true); got != domain.NodeTierT2 {
-		t.Fatalf("invalid state tier = %v, want T2", got)
-	}
-	if got := nodeTierFromState(domain.NodeQualityState{Tier: domain.NodeTierT1}, false); got != domain.NodeTierT2 {
-		t.Fatalf("absent state tier = %v, want T2", got)
-	}
-}
-
 // TestNextNodeTierPureMatrix exercises the transition function directly for
 // edge cases not reached through ProbeService (stale/unknown health, invalid
 // persisted tier, hysteresis boundaries).

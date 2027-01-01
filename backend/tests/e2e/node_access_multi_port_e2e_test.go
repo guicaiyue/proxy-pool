@@ -138,28 +138,11 @@ func TestNodeAccessEnginePublishKeepsLooserPortDialable(t *testing.T) {
 		t.Fatalf("NodeAccess.Reconcile: %v", err)
 	}
 	e.waitEngineReady("")
-	// Run the real T2 tier probes until the managed A→L path is measured and
-	// published as the landing's current path.
-	t2Tick := domain.NodeAccessTierTick(domain.NodeTierT2)
-	ticksPerRound := int(domain.NodeAccessTierInterval(domain.NodeTierT2) / t2Tick)
-	if ticksPerRound < 1 {
-		ticksPerRound = 1
-	}
-	var access map[string]any
-	converged := false
-	for round := 0; round < 12 && !converged; round++ {
-		for tick := 0; tick < ticksPerRound; tick++ {
-			clock.Advance(t2Tick)
-			if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT2); err != nil {
-				t.Fatalf("ProbeNodeChainsForTier(T2): %v", err)
-			}
-		}
-		access = nodeAccessGet(t, e, keyL)
-		cur, _ := access["current"].(map[string]any)
-		hops, _ := cur["hops"].([]any)
-		converged = len(hops) == 2 && hops[0] == keyA && hops[1] == keyL
-	}
-	if !converged {
+	stop := startE2ERelayScans(t, ctx, stack)
+	waitE2ERelayScan(t, ctx, stack, keyL)
+	stop()
+	access := nodeAccessGet(t, e, keyL)
+	if !nodeAccessPathIs(access, keyA, keyL) {
 		t.Fatalf("managed path A→L did not become current: %v", access)
 	}
 	if err := stack.app.Failover.Reconcile(ctx); err != nil {

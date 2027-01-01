@@ -10,6 +10,16 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
+// GetRelays implements GET /api/v1/relays.
+func (s *Server) GetRelays(w http.ResponseWriter, r *http.Request) {
+	overview, err := s.app.Relays(r.Context())
+	if err != nil {
+		s.writeProblem(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, overview)
+}
+
 // GetSettings implements GET /api/v1/settings.
 func (s *Server) GetSettings(w http.ResponseWriter, r *http.Request) {
 	st, err := s.app.Settings.Get(r.Context())
@@ -59,7 +69,14 @@ func (s *Server) PatchSettings(w http.ResponseWriter, r *http.Request, params ge
 			return
 		}
 	}
-	updated, err := s.app.Settings.Patch(r.Context(), parseIfMatch(string(params.IfMatch)), settingsPatchToMap(body))
+	patch := settingsPatchToMap(body)
+	for _, key := range []string{"relay_pool_size", "relay_max_latency_ms", "relay_landing_min_latency_ms", "relay_scan_interval_s"} {
+		if _, present := rawKeys[key]; present && patch[key] == nil {
+			s.writeProblem(w, r, app.ValidationErrorf(key, "must be an integer"))
+			return
+		}
+	}
+	updated, err := s.app.Settings.Patch(r.Context(), parseIfMatch(string(params.IfMatch)), patch)
 	if err != nil {
 		s.writeProblem(w, r, err)
 		return

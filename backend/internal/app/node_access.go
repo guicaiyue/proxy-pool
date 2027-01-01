@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -12,21 +12,11 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
-// NodeAccessMaxLandings is the default bound on materialized node access
-// landings. It is exactly the number of landings the outbound budget can hold:
-// NodeAccessOutboundBudget / (NodeAccessCandidateLimit x (NodeAccessMaxHops - 1))
-// = 4096 / 4 = 1024. Below it every explorable landing keeps its own landing row,
-// so nothing is reclaimed and no landing waits for an exploration slot;
-// rotation only starts once the pool is larger than this.
+// NodeAccessMaxLandings bounds dedicated relay outbounds in the live policy.
+// Direct access reuses the node outbound. Isolated scans have their own budget.
 const NodeAccessMaxLandings = NodeAccessOutboundBudget / (domain.NodeAccessCandidateLimit * (domain.NodeAccessMaxHops - 1))
 
-// NodeAccessDemandTTL is how long a managed chain of a landing that this
-// process once observed as demanded survives after the demand disappeared.
-// It matches the runtime's landing-demand TTL so the two bounds agree.
-const NodeAccessDemandTTL = 15 * time.Minute
-
-// nodeAccessReconcileInterval throttles MaybeReconcile: three tier ticks per
-// probe tick must not each run a full reconcile.
+// Coalesce periodic and event-driven reconciliation requests.
 const nodeAccessReconcileInterval = 10 * time.Second
 
 // NodeAccessView states (must match the openapi NodeAccessView.state enum).
@@ -41,24 +31,19 @@ const (
 // NodeAccessView reason codes (must match the openapi
 // NodeAccessView.reason_code enum).
 const (
-	NodeAccessReasonTransitFaster          = "transit_faster"
-	NodeAccessReasonDirectFaster           = "direct_faster"
-	NodeAccessReasonDirectUnmeasured       = "direct_unmeasured"
-	NodeAccessReasonTransitUnmeasured      = "transit_unmeasured"
-	NodeAccessReasonWithinToleranceOrDwell = "within_tolerance_or_dwell"
-	NodeAccessReasonDirectUnavailable      = "direct_unavailable"
-	NodeAccessReasonLandingUnavailable     = "landing_unavailable"
-	NodeAccessReasonNoUsablePath           = "no_usable_path"
-	NodeAccessReasonPendingEngine          = "pending_engine"
-	NodeAccessReasonNotDemanded            = "not_demanded"
-	NodeAccessReasonNoCandidates           = "no_candidates"
-	NodeAccessReasonCapExceeded            = "cap_exceeded"
-	NodeAccessReasonBudgetExhausted        = "budget_exhausted"
-	NodeAccessReasonDisabled               = "disabled"
-	NodeAccessReasonDirectWithinLimit      = "direct_within_limit"
-	NodeAccessReasonQueued                 = "queued"
-	NodeAccessReasonBackoff                = "backoff"
-	NodeAccessReasonNoSource               = "no_source"
+	NodeAccessReasonTransitFaster      = "transit_faster"
+	NodeAccessReasonDirectFaster       = "direct_faster"
+	NodeAccessReasonDirectUnmeasured   = "direct_unmeasured"
+	NodeAccessReasonTransitUnmeasured  = "transit_unmeasured"
+	NodeAccessReasonPrimaryRetained    = "primary_retained"
+	NodeAccessReasonDirectUnavailable  = "direct_unavailable"
+	NodeAccessReasonLandingUnavailable = "landing_unavailable"
+	NodeAccessReasonNoUsablePath       = "no_usable_path"
+	NodeAccessReasonPendingEngine      = "pending_engine"
+	NodeAccessReasonNoCandidates       = "no_candidates"
+	NodeAccessReasonCapExceeded        = "cap_exceeded"
+	NodeAccessReasonDisabled           = "disabled"
+	NodeAccessReasonNoSource           = "no_source"
 )
 
 // NodeAccessView waiting reasons (must match the openapi
@@ -66,13 +51,9 @@ const (
 // for anything: its current path is a settled result.
 const (
 	NodeAccessWaitCapacity      = "capacity"
-	NodeAccessWaitBudget        = "budget"
-	NodeAccessWaitBackoff       = "backoff"
 	NodeAccessWaitMeasurement   = "measurement"
-	NodeAccessWaitDwell         = "dwell"
 	NodeAccessWaitPendingEngine = "pending_engine"
 	NodeAccessWaitNoSource      = "no_source"
-	NodeAccessWaitQueued        = "queued"
 )
 
 // NodeAccessView is the node-detail view of transparent path optimization for
@@ -94,9 +75,6 @@ type NodeAccessView struct {
 	Stale           bool                  `json:"stale"`
 	WaitingReason   string                `json:"waiting_reason,omitempty"`
 	WaitingDetail   string                `json:"waiting_detail,omitempty"`
-	LastAttemptAt   *time.Time            `json:"last_attempt_at,omitempty"`
-	QueuedCount     int                   `json:"queued_count"`
-	UntestedCount   int                   `json:"untested_count"`
 	TransitBestMS   *int64                `json:"transit_best_ms,omitempty"`
 	TransitMeasured int                   `json:"transit_measured"`
 }
@@ -104,6 +82,7 @@ type NodeAccessView struct {
 // NodeAccessPath is one end-to-end path of a landing node: a candidate path,
 // either the direct landing or a transit prefix ending at the landing.
 type NodeAccessPath struct {
+	ScanRank     int              `json:"scan_rank"`
 	Tag          string           `json:"tag"`
 	Hops         []domain.NodeKey `json:"hops"`
 	Prefix       []domain.NodeKey `json:"prefix"`
@@ -121,9 +100,10 @@ type NodeAccessPath struct {
 	Source       string           `json:"source"`
 }
 
-// NodeAccessCandidate is one active candidate path of a managed chain with
+// NodeAccessCandidate is one active path of a managed landing with
 // its rolling health snapshot.
 type NodeAccessCandidate struct {
+	ScanRank int                         `json:"scan_rank"`
 	Tag      string                      `json:"tag"`
 	Hops     []domain.NodeKey            `json:"hops"`
 	Prefix   []domain.NodeKey            `json:"prefix"`
@@ -132,37 +112,26 @@ type NodeAccessCandidate struct {
 	Health   domain.NodeAccessPathHealth `json:"health"`
 }
 
-// NodeAccessSyncResult is the outcome of one Reconcile pass. Created,
-// Removed, Capped, OverBudget and Failed list landing nodes; Capped and
-// OverBudget are the demanded landings that stay on direct access because the
-// managed-chain cap or the shared outbound budget was exhausted.
+// NodeAccessSyncResult describes storage changes, not engine capacity.
 type NodeAccessSyncResult struct {
-	Created    []domain.NodeKey `json:"created"`
-	Removed    []domain.NodeKey `json:"removed"`
-	Capped     []domain.NodeKey `json:"capped"`
-	OverBudget []domain.NodeKey `json:"over_budget"`
-	Failed     []domain.NodeKey `json:"failed"`
-	Pinned     int              `json:"pinned"`
-	Demanded   int              `json:"demanded"`
-	Eligible   int              `json:"eligible"`
-	Queued     int              `json:"queued"`
-	Managed    int              `json:"managed"`
-	Refreshed  bool             `json:"refreshed"`
-	At         time.Time        `json:"at"`
+	Created   []domain.NodeKey `json:"created"`
+	Removed   []domain.NodeKey `json:"removed"`
+	Failed    []domain.NodeKey `json:"failed"`
+	Eligible  int              `json:"eligible"`
+	Managed   int              `json:"managed"`
+	Refreshed bool             `json:"refreshed"`
+	At        time.Time        `json:"at"`
 }
 
-// NodeAccessService maintains the managed node-access chains of landing nodes
-// demanded by ordinary entries and computes the node-detail access view.
+// NodeAccessService reconciles all eligible landings and schedules full scans.
 type NodeAccessService struct {
 	clock       Clock
 	store       Store
 	bus         EventBus
 	catalog     *CatalogService
 	engine      EngineRuntime
-	nodeFlights *nodeChainProbeCoordinator
-	budget      *nodeAccessBudgetGate
-	// maxLandings bounds the managed chains this service keeps. Zero means
-	// NodeAccessMaxLandings; read it through landingCap.
+	probes      *ProbeService
+	scans       *relayScanner
 	maxLandings int
 
 	reconcileMu sync.Mutex
@@ -170,70 +139,22 @@ type NodeAccessService struct {
 	maybeMu   sync.Mutex
 	lastMaybe time.Time
 
-	// mu guards observed demand times and the last sync result shared with
-	// the read-only View.
-	mu             sync.Mutex
-	observed       map[domain.NodeKey]time.Time
-	explore        map[domain.NodeKey]nodeAccessExploreRecord
-	rotationSeen   map[domain.NodeKey]bool
-	managedSince   map[domain.NodeKey]time.Time
-	boost          map[domain.NodeKey]time.Time
-	pairSeen       map[nodeAccessPair]bool
-	pairAttempt    map[nodeAccessPair]time.Time
-	portSig        map[int64]string
-	pending        map[nodeAccessPair]nodeAccessPendingRecord
-	inflight       map[domain.NodeKey]int
-	portCursor     int64
-	lastSync       NodeAccessSyncResult
-	haveSync       bool
-	publishPending bool
+	publishPending bool // protected by reconcileMu, also held during scan commits
 
 	wakeMu      sync.Mutex
 	wakeRunning bool
 	wakePending bool
-	// wakeDisabled is a test-only hook: unit tests that drive manual clocks and
-	// mutate a nil/unsynchronized fixture store directly must not have a
-	// background discovery pass racing their assertions.
-	wakeDisabled bool
-
-	probeMu sync.Mutex
-	prober  func(ctx context.Context, landing domain.NodeKey) (nodeAccessProbeOutcome, error)
 }
 
-func newNodeAccessService(clock Clock, store Store, bus EventBus, catalog *CatalogService, engine EngineRuntime, flights *nodeChainProbeCoordinator, budget *nodeAccessBudgetGate, maxLandings int) *NodeAccessService {
-	return &NodeAccessService{
-		clock:        clock,
-		store:        store,
-		bus:          bus,
-		catalog:      catalog,
-		engine:       engine,
-		nodeFlights:  flights,
-		budget:       budget,
-		maxLandings:  maxLandings,
-		observed:     map[domain.NodeKey]time.Time{},
-		explore:      map[domain.NodeKey]nodeAccessExploreRecord{},
-		rotationSeen: map[domain.NodeKey]bool{},
-		managedSince: map[domain.NodeKey]time.Time{},
-		boost:        map[domain.NodeKey]time.Time{},
-		pairSeen:     map[nodeAccessPair]bool{},
-		pairAttempt:  map[nodeAccessPair]time.Time{},
-		portSig:      map[int64]string{},
-		pending:      map[nodeAccessPair]nodeAccessPendingRecord{},
-		inflight:     map[domain.NodeKey]int{},
-	}
-}
-
-// landingCap is the effective bound on managed chains for this service.
+// A smaller deployment can reserve fewer relay slots, never more than the budget.
 func (s *NodeAccessService) landingCap() int {
 	if s == nil || s.maxLandings <= 0 {
 		return NodeAccessMaxLandings
 	}
-	return s.maxLandings
+	return min(s.maxLandings, NodeAccessMaxLandings)
 }
 
 // MaybeReconcile runs Reconcile at most once per nodeAccessReconcileInterval.
-// Probe scheduler entry points call this so three tier ticks do not each run
-// a full reconcile.
 func (s *NodeAccessService) MaybeReconcile(ctx context.Context) error {
 	if s == nil {
 		return nil
@@ -254,16 +175,12 @@ func (s *NodeAccessService) MaybeReconcile(ctx context.Context) error {
 // from event paths (catalog refresh, source apply, port/account change, probe
 // completion, engine ready): a burst of wakes collapses into at most one
 // queued pass, and MaybeReconcile's interval throttle keeps the periodic
-// rotation the floor. It never blocks the caller or takes the reconcile lock.
+// work bounded. It never blocks the caller or takes the reconcile lock.
 func (s *NodeAccessService) Wake() {
 	if s == nil {
 		return
 	}
 	s.wakeMu.Lock()
-	if s.wakeDisabled {
-		s.wakeMu.Unlock()
-		return
-	}
 	if s.wakeRunning {
 		s.wakePending = true
 		s.wakeMu.Unlock()
@@ -290,41 +207,8 @@ func (s *NodeAccessService) Wake() {
 	}()
 }
 
-// nodeAccessProbeOutcome distinguishes a new sample from a valid reused
-// result. MeasureNow must not show a measurement wait when the coordinator
-// reused fresh samples, but must keep the wait when no sample exists.
-type nodeAccessProbeOutcome struct {
-	Probed bool
-	Reused bool
-}
-
-// SetLandingProber wires the single-landing probe used by the manual
-// "measure now" operation. It is kept as the simple bool adapter for callers
-// that only need "a new sample was written".
-func (s *NodeAccessService) SetLandingProber(fn func(ctx context.Context, landing domain.NodeKey) (bool, error)) {
-	if s == nil {
-		return
-	}
-	s.SetLandingProbeOutcome(func(ctx context.Context, landing domain.NodeKey) (nodeAccessProbeOutcome, error) {
-		probed, err := fn(ctx, landing)
-		return nodeAccessProbeOutcome{Probed: probed}, err
-	})
-}
-
-// SetLandingProbeOutcome wires the outcome-aware single-landing probe. App
-// wiring uses it to forward the probe coordinator's reused/sampled result.
-func (s *NodeAccessService) SetLandingProbeOutcome(fn func(ctx context.Context, landing domain.NodeKey) (nodeAccessProbeOutcome, error)) {
-	if s == nil {
-		return
-	}
-	s.probeMu.Lock()
-	s.prober = fn
-	s.probeMu.Unlock()
-}
-
 // NodeAccessMeasureResult is the outcome of an explicit "measure now"
-// request. It reports whether the landing already had a managed chain, was
-// created by this pass, and whether the single-chain probe ran.
+// request, including whether it created or probed the landing.
 type NodeAccessMeasureResult struct {
 	NodeKey       domain.NodeKey `json:"node_key"`
 	Created       bool           `json:"created"`
@@ -334,11 +218,8 @@ type NodeAccessMeasureResult struct {
 	View          NodeAccessView `json:"view"`
 }
 
-// MeasureNow is the explicit manual "measure this landing's path" action. It
-// raises the landing's priority in the same discovery queue, clears a
-// no-benefit backoff, runs one reconcile pass and, when a managed chain is now
-// available, runs the existing single-chain probe once. It changes no account,
-// port or chain configuration and never runs from a dial request.
+// MeasureNow verifies the published paths. It does not allocate relay slots
+// or change the full-scan order.
 func (s *NodeAccessService) MeasureNow(ctx context.Context, key domain.NodeKey) (NodeAccessMeasureResult, error) {
 	out := NodeAccessMeasureResult{NodeKey: key}
 	cfg, err := s.store.GetNodeConfig(ctx, key)
@@ -354,21 +235,6 @@ func (s *NodeAccessService) MeasureNow(ctx context.Context, key domain.NodeKey) 
 		out.WaitingReason = view.WaitingReason
 		return out, nil
 	}
-	now := s.clock.Now()
-	releaseInflight := s.nodeAccessInflightBegin(key)
-	defer releaseInflight()
-	s.mu.Lock()
-	if s.boost == nil {
-		s.boost = map[domain.NodeKey]time.Time{}
-	}
-	if s.explore == nil {
-		s.explore = map[domain.NodeKey]nodeAccessExploreRecord{}
-	}
-	s.boost[key] = now
-	rec := s.explore[key]
-	rec.BackoffUntil = time.Time{}
-	s.explore[key] = rec
-	s.mu.Unlock()
 	// A manual request must not wait behind MaybeReconcile's interval throttle.
 	s.maybeMu.Lock()
 	s.lastMaybe = time.Time{}
@@ -377,24 +243,17 @@ func (s *NodeAccessService) MeasureNow(ctx context.Context, key domain.NodeKey) 
 	if rerr != nil {
 		return out, rerr
 	}
-	out.Created = keySetHas(sync.Created, key)
-	probeReused := false
-	landingRow, lerr := s.store.GetNodeAccessLanding(ctx, key)
-	if lerr == nil && landingRow.LandingNodeKey != "" {
-		out.Managed = true
-		s.probeMu.Lock()
-		prober := s.prober
-		s.probeMu.Unlock()
-		if prober != nil {
-			outcome, perr := prober(ctx, key)
-			if perr != nil {
-				s.logNodeAccess(ctx, "warn", "node access manual probe failed", map[string]any{
-					"landing_node_key": string(key), "error": perr.Error(),
-				})
-			} else {
-				out.Probed = outcome.Probed
-				probeReused = outcome.Reused
-			}
+	out.Created = slices.Contains(sync.Created, key)
+	sampled := false
+	if nodeAccessEligible(cfg) {
+		_, outcome, perr := s.probes.ProbeNodeAccessLanding(ctx, key)
+		if perr != nil {
+			s.logNodeAccess(ctx, "warn", "node access manual probe failed", map[string]any{
+				"landing_node_key": string(key), "error": perr.Error(),
+			})
+		} else {
+			sampled = outcome.Sampled
+			out.Probed = sampled && !outcome.Reused
 		}
 	}
 	view, verr := s.View(ctx, key)
@@ -402,8 +261,9 @@ func (s *NodeAccessService) MeasureNow(ctx context.Context, key domain.NodeKey) 
 		return out, verr
 	}
 	out.View = view
+	out.Managed = view.Managed
 	out.WaitingReason = view.WaitingReason
-	if !out.Probed && !probeReused && out.WaitingReason == "" {
+	if !sampled && out.WaitingReason == "" {
 		// A nil probe error only means the round finished; it does not prove a
 		// sample was written. Never present that as a successful measurement.
 		out.WaitingReason = NodeAccessWaitMeasurement
@@ -411,60 +271,14 @@ func (s *NodeAccessService) MeasureNow(ctx context.Context, key domain.NodeKey) 
 	return out, nil
 }
 
-// landingSampleCount counts stored path samples for one landing. It is the
-// only evidence that a manual probe actually measured something; a not-ready
-// engine can finish without an error but writes no sample.
-func (s *NodeAccessService) landingSampleCount(ctx context.Context, landing domain.NodeKey) int {
-	health, err := s.store.GetNodeAccessPathHealth(ctx, landing)
-	if err != nil {
-		return 0
-	}
-	total := 0
-	for _, h := range health {
-		total += h.SampleCount
-	}
-	return total
-}
-
-// nodeAccessDemandEntry is one landing node demanded by ordinary traffic.
-type nodeAccessDemandEntry struct {
-	Key      domain.NodeKey
-	Pinned   bool
-	LastUsed time.Time
-}
-
-// nodeAccessDemandSet is the ordered demand set: pinned (account node targets)
-// first, then runtime-recorded landings by most recent use.
-type nodeAccessDemandSet struct {
-	entries []nodeAccessDemandEntry
-	byKey   map[domain.NodeKey]nodeAccessDemandEntry
-}
-
-func (d nodeAccessDemandSet) contains(key domain.NodeKey) bool {
-	_, ok := d.byKey[key]
-	return ok
-}
-
-// demandSet computes the landing demand from its two sources:
-//   - pinned: enabled entries' enabled accounts with a node target, ignoring
-//     node health (only the node must exist and not be disabled), so a landing
-//     whose direct probe is down is still explored through transit;
-//   - runtime: LandingDemand() of the engine (recently used landings), bounded
-//     by the runtime and filtered to existing, enabled nodes.
-//
-// The result is ordered pinned first, then landings whose direct health is
-// abnormal (down/degraded/stale/unknown) or slower than the median latency,
-// then by most recent use. That order drives cap/budget truncation so the
-// limited managed chains go to the landings that most need optimization.
-func (s *NodeAccessService) demandSet(ctx context.Context, configByKey map[domain.NodeKey]domain.NodeConfig, health domain.HealthIndex) (nodeAccessDemandSet, error) {
-	set := nodeAccessDemandSet{byKey: map[domain.NodeKey]nodeAccessDemandEntry{}}
-	nodeUsable := func(key domain.NodeKey) bool {
-		cfg, ok := configByKey[key]
-		return ok && !cfg.Disabled
-	}
-	entries, err := s.store.ListEntries(ctx)
-	if err != nil {
-		return set, mapStoreErr(err)
+// demand is informational. It does not start work or allocate relay slots.
+func (s *NodeAccessService) demand(ctx context.Context, key domain.NodeKey, entries []domain.Entry) (bool, error) {
+	if src, ok := s.engine.(LandingDemandSource); ok {
+		for _, d := range src.LandingDemand() {
+			if d.Key == key {
+				return true, nil
+			}
+		}
 	}
 	for _, e := range entries {
 		if !e.Enabled {
@@ -472,163 +286,15 @@ func (s *NodeAccessService) demandSet(ctx context.Context, configByKey map[domai
 		}
 		accounts, err := s.store.ListAccounts(ctx, e.ID)
 		if err != nil {
-			return set, mapStoreErr(err)
+			return false, mapStoreErr(err)
 		}
 		for _, a := range accounts {
-			if !a.Enabled || a.Target == nil {
-				continue
-			}
-			key := a.Target.NodeKey
-			if !nodeUsable(key) {
-				continue
-			}
-			if cur, ok := set.byKey[key]; ok {
-				cur.Pinned = true
-				set.byKey[key] = cur
-				continue
-			}
-			set.byKey[key] = nodeAccessDemandEntry{Key: key, Pinned: true}
-		}
-	}
-	if s.engine != nil {
-		if src, ok := s.engine.(LandingDemandSource); ok {
-			for _, d := range src.LandingDemand() {
-				if !nodeUsable(d.Key) {
-					continue
-				}
-				cur, ok := set.byKey[d.Key]
-				if !ok {
-					set.byKey[d.Key] = nodeAccessDemandEntry{Key: d.Key, LastUsed: d.LastUsed}
-					continue
-				}
-				if d.LastUsed.After(cur.LastUsed) {
-					cur.LastUsed = d.LastUsed
-				}
-				set.byKey[d.Key] = cur
+			if a.Enabled && a.Target != nil && a.Target.NodeKey == key {
+				return true, nil
 			}
 		}
 	}
-	set.entries = make([]nodeAccessDemandEntry, 0, len(set.byKey))
-	for _, e := range set.byKey {
-		set.entries = append(set.entries, e)
-	}
-	median := nodeAccessMedianLatency(health)
-	abnormal := func(key domain.NodeKey) bool {
-		h, ok := health[key]
-		if !ok || h.State != domain.HealthHealthy || h.Stale {
-			return true
-		}
-		return median > 0 && h.LatencyMS != nil && *h.LatencyMS > median
-	}
-	sort.Slice(set.entries, func(i, j int) bool {
-		a, b := set.entries[i], set.entries[j]
-		if a.Pinned != b.Pinned {
-			return a.Pinned
-		}
-		aa, ab := abnormal(a.Key), abnormal(b.Key)
-		if aa != ab {
-			return aa
-		}
-		if !a.LastUsed.Equal(b.LastUsed) {
-			return a.LastUsed.After(b.LastUsed)
-		}
-		return a.Key < b.Key
-	})
-	return set, nil
-}
-
-// nodeAccessMedianLatency returns the median measured direct latency of the
-// health index (zero when no node has a latency). It is the threshold above
-// which a landing's direct baseline counts as slow for demand priority.
-func nodeAccessMedianLatency(health domain.HealthIndex) int64 {
-	latencies := make([]int64, 0, len(health))
-	for _, h := range health {
-		if h.LatencyMS != nil && *h.LatencyMS > 0 {
-			latencies = append(latencies, *h.LatencyMS)
-		}
-	}
-	if len(latencies) == 0 {
-		return 0
-	}
-	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
-	return latencies[len(latencies)/2]
-}
-
-// Reconcile is the single-flight maintenance pass for managed node-access
-// chains. It:
-//   - creates a managed chain (and its candidates) for every demanded landing
-//     that lacks one, pinned first then most recently used, up to
-//     NodeAccessMaxLandings and within the shared node-chain outbound budget;
-//   - removes managed chains whose landing node is missing/disabled, whose
-//     demand disappeared for longer than NodeAccessDemandTTL after this
-//     process observed it, or that no longer fit the cap/budget (oldest
-//     retained first);
-//   - regenerates candidates of demanded managed chains when the candidate
-//     set is empty, never refreshed or older than the slow refresh interval;
-//   - publishes the new catalog exactly once when anything changed.
-//
-// A managed chain that already exists on startup is kept until this process
-// observes its demand disappear for the TTL, or until cap/budget eviction.
-// ensureManagedCandidates regenerates a managed chain's candidates when the
-// chain has none, was never refreshed, or its last refresh is older than the
-// slow refresh interval. It takes the per-chain lock so it cannot interleave
-// with a probe of the same chain.
-// ensureManagedPaths regenerates a landing's active paths when it has none,
-// was never refreshed, or its last refresh is older than the slow refresh
-// interval. It takes the single package-level landing lock itself; callers
-// must NOT already hold lockNodeAccessLanding for the same landing.
-func (s *NodeAccessService) ensureManagedPaths(ctx context.Context, l domain.NodeAccessLanding, relays []domain.NodeKey, slow time.Duration, now time.Time) (bool, error) {
-	landing := l.LandingNodeKey
-	unlock := lockNodeAccessLanding(landing)
-	defer unlock()
-	fresh, err := s.store.GetNodeAccessLanding(ctx, landing)
-	if err != nil {
-		if errors.Is(err, domain.ErrNotFound) {
-			s.nodeFlights.forget(landing)
-			return false, nil
-		}
-		return false, mapStoreErr(err)
-	}
-	cands, err := s.store.ListNodeAccessPaths(ctx, landing)
-	if err != nil {
-		return false, mapStoreErr(err)
-	}
-	if len(cands) > 0 && fresh.PathsUpdatedAt != nil && !nodeAccessPathsExpired(fresh, now, slow) {
-		return false, nil
-	}
-	return replaceNodeAccessPathsWithSnapshot(ctx, s.store, fresh, relays, now)
-}
-
-// logReconcile publishes one operator-facing log entry when the reconcile
-// pass changed anything or its capped/over-budget set changed.
-func (s *NodeAccessService) logReconcile(ctx context.Context, result NodeAccessSyncResult, prevCapped, prevOverBudget map[domain.NodeKey]bool) {
-	if s.bus == nil {
-		return
-	}
-	cappedChanged := !sameKeySet(prevCapped, result.Capped)
-	overBudgetChanged := !sameKeySet(prevOverBudget, result.OverBudget)
-	if len(result.Created) == 0 && len(result.Removed) == 0 && len(result.Failed) == 0 && !cappedChanged && !overBudgetChanged {
-		return
-	}
-	level := "info"
-	if len(result.Failed) > 0 || len(result.Capped) > 0 || len(result.OverBudget) > 0 {
-		level = "warn"
-	}
-	attrs := map[string]any{
-		"created":         nodeKeysToStrings(result.Created),
-		"removed":         nodeKeysToStrings(result.Removed),
-		"capped":          nodeKeysToStrings(result.Capped),
-		"over_budget":     nodeKeysToStrings(result.OverBudget),
-		"failed":          nodeKeysToStrings(result.Failed),
-		"pinned":          result.Pinned,
-		"demanded":        result.Demanded,
-		"eligible":        result.Eligible,
-		"queued":          result.Queued,
-		"managed":         result.Managed,
-		"max_landings":    s.landingCap(),
-		"outbound_budget": NodeAccessOutboundBudget,
-	}
-	s.logNodeAccess(ctx, level, "node access managed chains reconciled", attrs)
+	return false, nil
 }
 
 func (s *NodeAccessService) logNodeAccess(ctx context.Context, level, message string, attrs map[string]any) {
@@ -643,17 +309,11 @@ func (s *NodeAccessService) logNodeAccess(ctx context.Context, level, message st
 	})
 }
 
-func (s *NodeAccessService) lastSyncSnapshot() NodeAccessSyncResult {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.lastSync
-}
-
 // View computes the complete node-access view of one landing node. It is
-// read-only: it never creates or mutates managed chains or selection state.
+// read-only: it never creates or mutates landings or selection state.
 //
 // The current path comes from the runtime's live selection when the engine
-// implements NodeAccessRuntimeSource and has evaluated this chain; otherwise
+// implements NodeAccessRuntimeSource and has evaluated this landing; otherwise
 // it falls back to the same pure selection function
 // (domain.SelectNodeAccessCandidate) without mutating runtime state, so the
 // view never re-derives a different answer than routing.
@@ -662,23 +322,15 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 	if err != nil {
 		return NodeAccessView{}, mapStoreErr(err)
 	}
-	configs, err := s.store.ListNodeConfigs(ctx)
-	if err != nil {
-		return NodeAccessView{}, mapStoreErr(err)
-	}
-	configByKey := make(map[domain.NodeKey]domain.NodeConfig, len(configs))
-	for _, c := range configs {
-		configByKey[c.Key] = c
-	}
 	health, err := s.store.GetHealthIndex(ctx)
 	if err != nil {
 		return NodeAccessView{}, mapStoreErr(err)
 	}
-	settings, err := s.store.GetSettings(ctx)
+	entries, err := s.store.ListEntries(ctx)
 	if err != nil {
 		return NodeAccessView{}, mapStoreErr(err)
 	}
-	demand, err := s.demandSet(ctx, configByKey, health)
+	demand, err := s.demand(ctx, key, entries)
 	if err != nil {
 		return NodeAccessView{}, err
 	}
@@ -691,43 +343,16 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 	} else {
 		landingRow = &lr
 	}
-	landings, err := s.store.ListNodeAccessLandings(ctx)
-	if err != nil {
-		return NodeAccessView{}, mapStoreErr(err)
-	}
-	landingByKey := make(map[domain.NodeKey]domain.NodeAccessLanding, len(landings))
-	for _, l := range landings {
-		if l.LandingNodeKey != "" {
-			landingByKey[l.LandingNodeKey] = l
-		}
-	}
-	if landingRow != nil {
-		landingByKey[key] = *landingRow
-	}
 	now := s.clock.Now()
 	out := NodeAccessView{
 		NodeKey:    key,
-		Demand:     demand.contains(key),
+		Demand:     demand,
 		Candidates: []NodeAccessCandidate{},
 	}
 	if landingRow != nil {
 		out.Managed = true
 		out.PathsUpdatedAt = landingRow.PathsUpdatedAt
 	}
-	queueInfo, queuedCount, untestedCount, qerr := s.nodeAccessQueueInfo(ctx, key, cfg, configs, health, demand, landings, landingByKey)
-	if qerr != nil {
-		return NodeAccessView{}, qerr
-	}
-	out.QueuedCount = queuedCount
-	out.UntestedCount = untestedCount
-	if queueInfo != nil && !queueInfo.LastAttempt.IsZero() {
-		at := queueInfo.LastAttempt
-		out.LastAttemptAt = &at
-	} else if landingRow != nil && landingRow.PathsUpdatedAt != nil {
-		at := *landingRow.PathsUpdatedAt
-		out.LastAttemptAt = &at
-	}
-
 	nodeHealth := health[key]
 	if cfg.Disabled {
 		out.State = NodeAccessStateDisabled
@@ -738,41 +363,11 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 	}
 	if landingRow == nil {
 		out.State = nodeAccessStateFromNodeHealth(nodeHealth)
-		eligible := queueInfo != nil
-		backoff := queueInfo != nil && queueInfo.backoffActive(now)
-		// "Direct already meets the port condition" only applies when a port
-		// actually matches this landing and its fresh direct sample satisfies
-		// every latency limit. Without a matching port the landing is still a
-		// background exploration target, so queue/backoff/capacity waits stay
-		// visible instead of being masked by a fresh direct sample.
-		directWithin := queueInfo != nil && queueInfo.PortMatched && !queueInfo.Need && queueInfo.DirectFresh
-		switch {
-		case !eligible:
+		out.ReasonCode = NodeAccessReasonNoCandidates
+		out.WaitingReason = NodeAccessWaitMeasurement
+		if !nodeAccessEligible(cfg) {
 			out.ReasonCode = NodeAccessReasonNoSource
 			out.WaitingReason = NodeAccessWaitNoSource
-			out.WaitingDetail = "节点缺少有效来源或配置无效，暂不参与自动路径探索"
-		case directWithin:
-			out.ReasonCode = NodeAccessReasonDirectWithinLimit
-		case backoff:
-			out.ReasonCode = NodeAccessReasonBackoff
-			out.WaitingReason = NodeAccessWaitBackoff
-			out.WaitingDetail = fmt.Sprintf("上一轮探索未发现更优路径，等待退避至 %s 后重新排队", queueInfo.BackoffUntil.Local().Format("15:04:05"))
-		default:
-			snap := s.lastSyncSnapshot()
-			switch {
-			case keySetHas(snap.Capped, key):
-				out.ReasonCode = NodeAccessReasonCapExceeded
-				out.WaitingReason = NodeAccessWaitCapacity
-				out.WaitingDetail = fmt.Sprintf("受管落地上限 %d 已满，另有 %d 个落地排队等待探索名额", s.landingCap(), out.QueuedCount)
-			case keySetHas(snap.OverBudget, key):
-				out.ReasonCode = NodeAccessReasonBudgetExhausted
-				out.WaitingReason = NodeAccessWaitBudget
-				out.WaitingDetail = fmt.Sprintf("共享出站预算已被占用，另有 %d 个落地排队等待探索名额", out.QueuedCount)
-			default:
-				out.ReasonCode = NodeAccessReasonQueued
-				out.WaitingReason = NodeAccessWaitQueued
-				out.WaitingDetail = fmt.Sprintf("排队等待自动路径探索调度，当前排队 %d 个落地", out.QueuedCount)
-			}
 		}
 		out.Detail = nodeAccessDetail(out.ReasonCode, out.State, nil)
 		return out, nil
@@ -782,31 +377,33 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 	if err != nil {
 		return NodeAccessView{}, mapStoreErr(err)
 	}
+	configs, err := s.store.ListNodeConfigs(ctx)
+	if err != nil {
+		return NodeAccessView{}, mapStoreErr(err)
+	}
 	routes := nodeRoutesFromConfigs(configs)
-	tolerance := settings.NodeAccessToleranceMS
 	var tier domain.NodeTier
-	if states, qerr := s.store.ListNodeQualityStates(ctx); qerr == nil {
-		for _, q := range states {
-			if q.NodeKey == key {
-				tier = q.Tier
-				break
-			}
-		}
+	if q, ok, err := s.store.GetNodeQualityState(ctx, key); err == nil && ok && q.Tier.Valid() {
+		tier = q.Tier
 	}
-	staleAfter := nodeAccessSampleTTL(tier)
-	// The view shares the runtime's sample validity window: an aged sample is
-	// shown as stale and cannot prove a down landing reachable or produce a
-	// gain comparison.
-	for i := range candidates {
-		candidates[i].Health = markNodeCandidateStale(candidates[i].Health, now, staleAfter)
-	}
-
+	staleAfter := domain.NodeAccessCandidateSampleTTL(tier)
+	// Keep the current path's validity separate from dormant backup samples.
 	var directCand *domain.NodeAccessPath
+	var anyTransitData bool
 	for i := range candidates {
-		if len(candidates[i].Hops) == 1 && candidates[i].Hops[0] == key {
-			c := candidates[i]
-			directCand = &c
-			break
+		c := &candidates[i]
+		c.Health = markNodeCandidateStale(c.Health, now, staleAfter)
+		if len(c.Hops) == 1 && c.Hops[0] == key {
+			directCand = c
+			continue
+		}
+		anyTransitData = anyTransitData || nodeAccessSampleHasData(c.Health)
+		if latency, ok := domain.CandidateSampleLatency(c.Health, now, staleAfter); ok {
+			ms := int64(latency)
+			if out.TransitBestMS == nil || ms < *out.TransitBestMS {
+				out.TransitBestMS = &ms
+			}
+			out.TransitMeasured++
 		}
 	}
 	if directCand != nil {
@@ -814,12 +411,8 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 		out.Direct = &p
 	}
 	out.Stale = nodeAccessCandidatesStale(candidates, now, staleAfter)
-	anyTransitData, anyTransitValid, minTransit := nodeAccessTransitStats(candidates, "", now, staleAfter)
-	if best, count := nodeAccessHasFreshTransit(candidates, now, staleAfter); count > 0 {
-		b := best
-		out.TransitBestMS = &b
-		out.TransitMeasured = count
-	}
+	limitMS := nodeAccessKeepaliveLimit(key, tier, routes, entries)
+	capped := s.catalog != nil && s.catalog.relayCapped(key)
 
 	var rv NodeAccessRuntimeView
 	haveRV := false
@@ -830,6 +423,9 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 		}
 	}
 	isReady := func(tag string) bool {
+		if capped && tag != directPath(key).Tag {
+			return false
+		}
 		if !haveRV {
 			return true
 		}
@@ -840,7 +436,7 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 	if haveRV && rv.Evaluated {
 		// The runtime computed the next connection's selection with the same
 		// read-only function routing uses (current engine generation, sample
-		// clock, dwell/cooldown, tolerance and tier TTL). Trust that single
+		// clock, scan order, failover state and tier TTL). Trust that single
 		// prediction instead of re-deriving a second answer from the view.
 		if rv.CurrentTag != "" {
 			if c, ok := findUsableNodeAccessPath(candidates, rv.CurrentTag); ok && c.Active && isReady(c.Tag) {
@@ -849,26 +445,15 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 			}
 		}
 	} else {
-		// Engines without the runtime prediction capability: fall back to the
-		// stateless selector with the cached current path when one is present.
-		if haveRV && rv.CurrentTag != "" {
-			if c, ok := findUsableNodeAccessPath(candidates, rv.CurrentTag); ok && isReady(c.Tag) &&
-				domain.NodeAccessCandidateUsable(c.Hops, key, c.Health, true, routes, health, now, staleAfter) {
-				cc := c
-				chosen = &cc
+		ready := make([]domain.NodeAccessPath, 0, len(candidates))
+		for _, c := range candidates {
+			if c.Active && isReady(c.Tag) {
+				ready = append(ready, c)
 			}
 		}
-		if chosen == nil {
-			ready := make([]domain.NodeAccessPath, 0, len(candidates))
-			for _, c := range candidates {
-				if c.Active && isReady(c.Tag) {
-					ready = append(ready, c)
-				}
-			}
-			if c, ok := domain.SelectNodeAccessCandidate(ready, pathHealthFromCandidates(ready), routes, health, key, domain.NodeAccessSelection{}, now, tolerance, staleAfter); ok {
-				cc := c
-				chosen = &cc
-			}
+		current := domain.NodeAccessSelection{Tag: rv.CurrentTag}
+		if c, ok := domain.SelectNodeAccessCandidate(ready, nil, routes, health, key, current, now, limitMS, staleAfter); ok {
+			chosen = &c
 		}
 	}
 
@@ -876,7 +461,7 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 	// in the active engine generation (or the engine is still building).
 	pendingEngine := false
 	if haveRV && chosen == nil && len(candidates) > 0 {
-		if c, ok := domain.SelectNodeAccessCandidate(candidates, pathHealthFromCandidates(candidates), routes, health, key, domain.NodeAccessSelection{}, now, tolerance, staleAfter); ok {
+		if c, ok := domain.SelectNodeAccessCandidate(candidates, nil, routes, health, key, domain.NodeAccessSelection{}, now, limitMS, staleAfter); ok {
 			if !isReady(c.Tag) {
 				pendingEngine = true
 			}
@@ -893,6 +478,7 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 			prefix = append(prefix, c.Hops[:len(c.Hops)-1]...)
 		}
 		out.Candidates = append(out.Candidates, NodeAccessCandidate{
+			ScanRank: c.ScanRank,
 			Tag:      c.Tag,
 			Hops:     append([]domain.NodeKey(nil), c.Hops...),
 			Prefix:   prefix,
@@ -902,6 +488,18 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 		})
 	}
 
+	if capped {
+		out.State = NodeAccessStateUnavailable
+		if chosen != nil {
+			out.State = NodeAccessStateDirect
+			current := nodeAccessPathFromCandidate(*chosen, chosen.Health, true)
+			out.Current, out.MeasuredAt = &current, chosen.Health.CheckedAt
+		}
+		out.ReasonCode = NodeAccessReasonCapExceeded
+		out.Detail = nodeAccessDetail(out.ReasonCode, out.State, nil)
+		out.WaitingReason, out.WaitingDetail = NodeAccessWaitCapacity, out.Detail
+		return out, nil
+	}
 	if chosen == nil {
 		if pendingEngine {
 			out.State = nodeAccessStateFromNodeHealth(nodeHealth)
@@ -942,8 +540,9 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 	// Gain compares the direct baseline (hops=[L]) with the current path only
 	// when both carry a recent, successful end-to-end sample under the same
 	// validity rule; otherwise it stays null. Historical EWMA/P95 remain on the
-	// path entries for rolling statistics and scoring.
-	directLatency, directValid := domain.CandidateSampleLatency(domain.NodeAccessPathHealth{}, now, staleAfter)
+	// path entries for display only.
+	var directLatency float64
+	var directValid bool
 	if directCand != nil {
 		directLatency, directValid = domain.CandidateSampleLatency(directCand.Health, now, staleAfter)
 	}
@@ -957,7 +556,7 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 		}
 	}
 
-	outcome := nodeAccessOutcome(chosen, candidates, directCand, directLatency, directValid, now, staleAfter)
+	outcome := nodeAccessOutcome(chosen, directCand, directLatency, directValid, anyTransitData, out.TransitBestMS, now, staleAfter)
 	out.State = outcome.state
 	out.ReasonCode = outcome.reason
 	if outcome.detail != "" {
@@ -965,7 +564,7 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 	} else {
 		out.Detail = nodeAccessDetail(outcome.reason, outcome.state, chosen)
 	}
-	out.WaitingReason, out.WaitingDetail = nodeAccessWaitForOutcome(outcome.reason, chosen, directLatency, directValid, anyTransitData, anyTransitValid, minTransit, now, staleAfter)
+	out.WaitingReason, out.WaitingDetail = nodeAccessWaitForOutcome(outcome.reason, chosen, anyTransitData, out.TransitBestMS != nil, now, staleAfter)
 	return out, nil
 }
 
@@ -1000,7 +599,7 @@ func transitPrefixDetail(chosen *domain.NodeAccessPath, format string) string {
 	return fmt.Sprintf("当前经 %s 的中转测量已过期，收益不可比", prefix)
 }
 
-func nodeAccessOutcome(chosen *domain.NodeAccessPath, candidates []domain.NodeAccessPath, directCand *domain.NodeAccessPath, directLatency float64, directValid bool, now time.Time, staleAfter time.Duration) nodeAccessOutcomeResult {
+func nodeAccessOutcome(chosen, directCand *domain.NodeAccessPath, directLatency float64, directValid, anyTransitData bool, bestTransit *int64, now time.Time, staleAfter time.Duration) nodeAccessOutcomeResult {
 	if len(chosen.Hops) > 1 {
 		// Current path goes through a transit prefix.
 		if directCand == nil || directCand.Health.State == domain.HealthDown {
@@ -1022,9 +621,9 @@ func nodeAccessOutcome(chosen *domain.NodeAccessPath, candidates []domain.NodeAc
 			return nodeAccessOutcomeResult{state: NodeAccessStateOptimized, reason: NodeAccessReasonTransitFaster}
 		}
 		if !domain.CandidateSampleFresh(chosen.Health, now, staleAfter) {
-			return nodeAccessOutcomeResult{state: NodeAccessStateOptimized, reason: NodeAccessReasonWithinToleranceOrDwell, detail: transitPrefixDetail(chosen, "stale_current")}
+			return nodeAccessOutcomeResult{state: NodeAccessStateOptimized, reason: NodeAccessReasonPrimaryRetained, detail: transitPrefixDetail(chosen, "stale_current")}
 		}
-		return nodeAccessOutcomeResult{state: NodeAccessStateOptimized, reason: NodeAccessReasonWithinToleranceOrDwell}
+		return nodeAccessOutcomeResult{state: NodeAccessStateOptimized, reason: NodeAccessReasonPrimaryRetained}
 	}
 	// Current path is the direct landing.
 	if !directValid {
@@ -1033,38 +632,14 @@ func nodeAccessOutcome(chosen *domain.NodeAccessPath, candidates []domain.NodeAc
 		}
 		return nodeAccessOutcomeResult{state: NodeAccessStateDirect, reason: NodeAccessReasonDirectUnmeasured}
 	}
-	anyData, anyValid, minTransit := nodeAccessTransitStats(candidates, chosen.Tag, now, staleAfter)
 	switch {
-	case !anyData:
+	case !anyTransitData:
 		return nodeAccessOutcomeResult{state: NodeAccessStateDirect, reason: NodeAccessReasonTransitUnmeasured}
-	case !anyValid || minTransit >= directLatency:
+	case bestTransit == nil || float64(*bestTransit) >= directLatency:
 		return nodeAccessOutcomeResult{state: NodeAccessStateDirect, reason: NodeAccessReasonDirectFaster}
 	default:
-		return nodeAccessOutcomeResult{state: NodeAccessStateDirect, reason: NodeAccessReasonWithinToleranceOrDwell}
+		return nodeAccessOutcomeResult{state: NodeAccessStateDirect, reason: NodeAccessReasonPrimaryRetained}
 	}
-}
-
-// nodeAccessTransitStats inspects the transit candidates of one landing to
-// explain why the direct path is current: no measurement at all, all transit
-// paths failed/slower, or a faster transit path kept out by dwell/tolerance.
-func nodeAccessTransitStats(candidates []domain.NodeAccessPath, directTag string, now time.Time, staleAfter time.Duration) (anyData, anyValid bool, minLatency float64) {
-	for _, c := range candidates {
-		if c.Tag == directTag || len(c.Hops) <= 1 {
-			continue
-		}
-		h := c.Health
-		if h.SampleCount > 0 || h.CheckedAt != nil ||
-			h.State == domain.HealthHealthy || h.State == domain.HealthDegraded || h.State == domain.HealthDown {
-			anyData = true
-		}
-		if lat, ok := domain.CandidateSampleLatency(h, now, staleAfter); ok {
-			if !anyValid || lat < minLatency {
-				minLatency = lat
-			}
-			anyValid = true
-		}
-	}
-	return anyData, anyValid, minLatency
 }
 
 func nodeAccessPathFromCandidate(c domain.NodeAccessPath, h domain.NodeAccessPathHealth, selected bool) NodeAccessPath {
@@ -1078,6 +653,7 @@ func nodeAccessPathFromCandidate(c domain.NodeAccessPath, h domain.NodeAccessPat
 		state = string(domain.HealthUnknown)
 	}
 	out := NodeAccessPath{
+		ScanRank:     c.ScanRank,
 		Tag:          domain.PathTerminalTag(c.Hops),
 		Hops:         hops,
 		Prefix:       prefix,
@@ -1129,26 +705,13 @@ func nodeAccessDetail(reason, state string, chosen *domain.NodeAccessPath) strin
 	case NodeAccessReasonDisabled:
 		return "节点已禁用，不参与自动路径优化"
 	case NodeAccessReasonNoSource:
-		return "节点缺少有效来源，不参与自动路径探索"
-	case NodeAccessReasonDirectWithinLimit:
-		return "直连延迟已满足端口条件，无需等待路径探索"
-	case NodeAccessReasonQueued:
-		return "已进入自动路径探索队列，等待调度名额"
-	case NodeAccessReasonBackoff:
-		return "上一轮探索未发现更优路径，等待退避结束后重新排队"
-	case NodeAccessReasonNotDemanded:
-		if state == NodeAccessStateUnavailable {
-			return "该节点直连不可用，且尚未被普通端口或指定端口使用"
-		}
-		return "该节点尚未被普通端口或指定端口使用，保持直连"
+		return "节点缺少有效来源或配置无效，不参与路径比选"
 	case NodeAccessReasonCapExceeded:
-		return "受管自动优化链数量已达上限，该落地暂保持直连"
-	case NodeAccessReasonBudgetExhausted:
-		return "中转出站预算不足，该落地暂保持直连"
+		return "正式引擎中继名额已满，已保留比选结果，当前仅允许直连"
 	case NodeAccessReasonNoCandidates:
 		return "尚未生成可用的自动优化候选路径"
 	case NodeAccessReasonPendingEngine:
-		return "引擎构建中，候选出站尚未就绪，暂按直连处理"
+		return "引擎构建中，候选出站尚未就绪"
 	case NodeAccessReasonNoUsablePath:
 		return "没有可用的自动优化路径"
 	case NodeAccessReasonLandingUnavailable:
@@ -1172,11 +735,11 @@ func nodeAccessDetail(reason, state string, chosen *domain.NodeAccessPath) strin
 		return "直连快于中转，当前使用直连"
 	case NodeAccessReasonTransitUnmeasured:
 		return "中转路径尚未测量，暂用直连"
-	case NodeAccessReasonWithinToleranceOrDwell:
+	case NodeAccessReasonPrimaryRetained:
 		if prefix != "" {
-			return fmt.Sprintf("当前经 %s 的中转仍在驻留或容差内，暂不切换", prefix)
+			return fmt.Sprintf("当前经 %s 中转，保活测量不改变主备顺序", prefix)
 		}
-		return "中转仍在容差或驻留期内，暂用直连"
+		return "当前保持直连，保活测量不改变主备顺序"
 	}
 	if state == NodeAccessStateDisabled {
 		return "节点已禁用，不参与自动路径优化"
@@ -1192,48 +755,64 @@ func keySet(keys []domain.NodeKey) map[domain.NodeKey]bool {
 	return out
 }
 
-func sameKeySet(a map[domain.NodeKey]bool, keys []domain.NodeKey) bool {
-	b := keySet(keys)
-	if len(a) != len(b) {
-		return false
-	}
-	for k := range a {
-		if !b[k] {
-			return false
-		}
-	}
-	return true
+func nodeAccessSampleHasData(h domain.NodeAccessPathHealth) bool {
+	return h.SampleCount > 0 || h.CheckedAt != nil || (h.State != "" && h.State != domain.HealthUnknown)
 }
 
-func keySetHas(keys []domain.NodeKey, key domain.NodeKey) bool {
-	for _, k := range keys {
-		if k == key {
+// nodeAccessCandidateStale reports whether a candidate carries an aged or
+// already-flagged sample. A fresh failed sample is not stale: it is a current
+// result (unavailable health), not an invalidated one.
+func nodeAccessCandidateStale(h domain.NodeAccessPathHealth, now time.Time, staleAfter time.Duration) bool {
+	if h.CheckedAt == nil {
+		return false
+	}
+	if h.Stale {
+		return true
+	}
+	return staleAfter > 0 && now.Sub(*h.CheckedAt) > staleAfter
+}
+
+func nodeAccessCandidatesStale(candidates []domain.NodeAccessPath, now time.Time, staleAfter time.Duration) bool {
+	for _, c := range candidates {
+		if nodeAccessCandidateStale(c.Health, now, staleAfter) {
 			return true
 		}
 	}
 	return false
 }
 
-func uniqueNodeKeys(keys []domain.NodeKey) []domain.NodeKey {
-	if len(keys) == 0 {
-		return []domain.NodeKey{}
-	}
-	seen := make(map[domain.NodeKey]bool, len(keys))
-	out := make([]domain.NodeKey, 0, len(keys))
-	for _, k := range keys {
-		if seen[k] {
-			continue
+// nodeAccessWaitForOutcome derives the waiting reason shown in the detail
+// panel from the path-selection outcome. An empty reason means the current
+// result is settled (direct better, or a fresh transit path already current).
+func nodeAccessWaitForOutcome(reason string, chosen *domain.NodeAccessPath, anyTransitData, anyTransitValid bool, now time.Time, staleAfter time.Duration) (string, string) {
+	switch reason {
+	case NodeAccessReasonPendingEngine:
+		return NodeAccessWaitPendingEngine, "引擎尚未加载该路径的出站标签，等待引擎就绪后重新评估"
+	case NodeAccessReasonNoCandidates:
+		return NodeAccessWaitMeasurement, "等待候选路径生成后开始测量"
+	case NodeAccessReasonNoUsablePath, NodeAccessReasonLandingUnavailable:
+		return NodeAccessWaitMeasurement, "暂无可用路径样本，等待下一轮路径探测"
+	case NodeAccessReasonTransitUnmeasured:
+		return NodeAccessWaitMeasurement, "等待中转候选完成实测"
+	case NodeAccessReasonDirectUnmeasured:
+		if chosen != nil && len(chosen.Hops) == 1 {
+			return NodeAccessWaitMeasurement, "等待直连基准样本刷新"
 		}
-		seen[k] = true
-		out = append(out, k)
+		return "", ""
+	case NodeAccessReasonDirectFaster:
+		if anyTransitData && !anyTransitValid {
+			return NodeAccessWaitMeasurement, "中转样本已过期，等待下一轮探测刷新"
+		}
+		return "", ""
+	case NodeAccessReasonPrimaryRetained:
+		if chosen != nil && len(chosen.Hops) > 1 {
+			if !domain.CandidateSampleFresh(chosen.Health, now, staleAfter) {
+				return NodeAccessWaitMeasurement, "当前中转样本已过期，等待下一轮探测刷新"
+			}
+			return "", ""
+		}
+		return "", ""
+	default:
+		return "", ""
 	}
-	return out
-}
-
-func nodeKeysToStrings(keys []domain.NodeKey) []string {
-	out := make([]string, 0, len(keys))
-	for _, k := range keys {
-		out = append(out, string(k))
-	}
-	return out
 }

@@ -57,7 +57,7 @@ function makeCandidates(
     known_exit_count: 0,
     unknown_exit_count: 0,
     eligible_count: items.length,
-    to_explore_count: items.filter((item) => item.latency_ms == null).length,
+    unmeasured_count: items.filter((item) => item.latency_ms == null).length,
     over_limit_count: 0,
     failover_preview: null,
     ...overrides,
@@ -558,14 +558,14 @@ describe('EntryCandidatesDrawer', () => {
     ).toBeInTheDocument();
   });
 
-  it('shows eligible/to-explore/over-limit counts and per-candidate path type', async () => {
+  it('shows eligible/unmeasured/over-limit counts and per-candidate path type', async () => {
     serveCandidates(
       makeCandidates({
         candidate_count: 2,
         known_exit_count: 1,
         unknown_exit_count: 1,
         eligible_count: 5,
-        to_explore_count: 2,
+        unmeasured_count: 2,
         over_limit_count: 1,
         items: [
           {
@@ -603,8 +603,8 @@ describe('EntryCandidatesDrawer', () => {
       '合格基础 5 个',
     );
     expect(
-      screen.getByTestId('candidates-to-explore-count'),
-    ).toHaveTextContent('待探索 2 个');
+      screen.getByTestId('candidates-unmeasured-count'),
+    ).toHaveTextContent('待测量 2 个');
     expect(
       screen.getByTestId('candidates-over-limit-count'),
     ).toHaveTextContent('超限待优化 1 个');

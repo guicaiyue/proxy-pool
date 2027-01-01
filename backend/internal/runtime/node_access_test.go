@@ -73,7 +73,6 @@ func TestNodeAccessOrdinaryModesUseManagedPath(t *testing.T) {
 		managedDirect.Tag: candidateHealth(280),
 	}
 	m, b, _ := setupNodeAccessRuntime(t, p, Options{})
-	m.SetNodeAccessTolerance(50)
 	m.SetPathHealth(pathHealth)
 	if !b.lastEngine().HasTag("p:nk_a/nk_l") {
 		t.Fatalf("managed candidate outbound not built without an explicit reference")
@@ -154,7 +153,6 @@ func TestNodeAccessTransitRecoveryWhenDirectProbeFails(t *testing.T) {
 	p := nodeAccessPolicy(l, []domain.NodeAccessPath{via, direct})
 
 	m, b, _ := setupNodeAccessRuntime(t, p, Options{})
-	m.SetNodeAccessTolerance(50)
 	down := domain.HealthIndex{l: {State: domain.HealthDown}}
 	m.SetHealth(down)
 	m.SetPathHealth(domain.PathHealthIndex{via.Tag: candidateHealth(40), direct.Tag: {State: domain.HealthDown, FailureCount: 3, ConsecutiveFailures: 3}})
@@ -196,71 +194,6 @@ func TestNodeAccessTransitRecoveryWhenDirectProbeFails(t *testing.T) {
 		t.Fatalf("random survived with no usable path")
 	} else if codeOf(err) != app.CodeNoAvailableNode {
 		t.Fatalf("random error code = %q (%v), want no_available_node", codeOf(err), err)
-	}
-}
-
-// TestNodeAccessDwellAndTolerance: the current path is kept during dwell and
-// while the challenger stays within tolerance, and is switched only after both
-// dwell elapsed and tolerance exceeded.
-func TestNodeAccessDwellAndTolerance(t *testing.T) {
-	l := domain.NodeKey("nk_l")
-	via := testPath(l, "nk_a", l)
-	direct := testPath(l, l)
-	p := nodeAccessPolicy(l, []domain.NodeAccessPath{via, direct})
-
-	now := time.Unix(1000, 0).UTC()
-	m, b, _ := setupNodeAccessRuntime(t, p, Options{Now: func() time.Time { return now }})
-	m.SetNodeAccessTolerance(50)
-
-	// Direct measured faster: direct becomes the current path at t0.
-	m.SetPathHealth(domain.PathHealthIndex{via.Tag: candidateHealth(180), direct.Tag: candidateHealth(100)})
-	conn, route, err := m.DialWithRoute(context.Background(), 3, "", "tcp", "example.test", 443)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = conn.Close()
-	if route.Tag != "n:nk_l" {
-		t.Fatalf("initial path = %s, want direct literal n:nk_l", route.Tag)
-	}
-
-	// 10s later transit is much faster, but dwell (120s) keeps direct.
-	now = now.Add(10 * time.Second)
-	m.SetPathHealth(domain.PathHealthIndex{via.Tag: candidateHealth(40), direct.Tag: candidateHealth(100)})
-	conn, route, err = m.DialWithRoute(context.Background(), 3, "", "tcp", "example.test", 443)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = conn.Close()
-	if route.Tag != "n:nk_l" {
-		t.Fatalf("path switched during dwell: %s", route.Tag)
-	}
-
-	// Past dwell, challenger 80ms vs current 100ms is within tolerance 50.
-	now = now.Add(130 * time.Second)
-	m.SetPathHealth(domain.PathHealthIndex{via.Tag: candidateHealth(80), direct.Tag: candidateHealth(100)})
-	conn, route, err = m.DialWithRoute(context.Background(), 3, "", "tcp", "example.test", 443)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = conn.Close()
-	if route.Tag != "n:nk_l" {
-		t.Fatalf("path switched within tolerance: %s", route.Tag)
-	}
-
-	// 40ms beats 100ms by more than tolerance 50 (40+50 < 100): switch.
-	now = now.Add(130 * time.Second)
-	m.SetPathHealth(domain.PathHealthIndex{via.Tag: candidateHealth(40), direct.Tag: candidateHealth(100)})
-	conn, route, err = m.DialWithRoute(context.Background(), 3, "", "tcp", "example.test", 443)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = conn.Close()
-	if route.Tag != "p:nk_a/nk_l" {
-		t.Fatalf("path = %s after dwell+tolerance, want transit p:nk_a/nk_l", route.Tag)
-	}
-	calls := b.lastEngine().callsCopy()
-	if got := calls[len(calls)-1].Tag; got != "p:nk_a/nk_l" {
-		t.Fatalf("dialed %s, want transit terminal p:nk_a/nk_l", got)
 	}
 }
 
@@ -393,8 +326,7 @@ func TestNodeAccessLandingDemandAndRuntimeView(t *testing.T) {
 
 	now := time.Unix(5000, 0).UTC()
 	m, _, _ := setupNodeAccessRuntime(t, p, Options{Now: func() time.Time { return now }})
-	m.SetNodeAccessTolerance(50)
-	m.SetPathHealth(domain.PathHealthIndex{via.Tag: candidateHealth(40), direct.Tag: candidateHealth(280)})
+	m.SetPathHealth(domain.PathHealthIndex{via.Tag: freshSampleAt(40, now), direct.Tag: freshSampleAt(280, now)})
 
 	// A random decision records the landing and selects the managed path.
 	conn, route, err := m.DialWithRoute(context.Background(), 3, "", "tcp", "example.test", 443)
@@ -437,7 +369,6 @@ func TestNodeAccessDialNodeAccessUsesEffectivePath(t *testing.T) {
 	p := nodeAccessPolicy(l, []domain.NodeAccessPath{via, direct})
 
 	m, b, _ := setupNodeAccessRuntime(t, p, Options{})
-	m.SetNodeAccessTolerance(50)
 	m.SetPathHealth(domain.PathHealthIndex{via.Tag: candidateHealth(40), direct.Tag: candidateHealth(280)})
 	conn, err := m.DialNodeAccess(context.Background(), l, "tcp", "example.test", 443)
 	if err != nil {
@@ -475,7 +406,6 @@ func TestNodeAccessTransitRemovedFallsBackToDirect(t *testing.T) {
 	withBoth := nodeAccessPolicy(l, []domain.NodeAccessPath{via, direct})
 
 	m, _, eng := setupNodeAccessRuntime(t, withBoth, Options{})
-	m.SetNodeAccessTolerance(50)
 	m.SetPathHealth(domain.PathHealthIndex{via.Tag: candidateHealth(40), direct.Tag: candidateHealth(280)})
 	conn, route, err := m.DialWithRoute(context.Background(), 3, "", "tcp", "example.test", 443)
 	if err != nil {
@@ -529,6 +459,7 @@ func TestNodeAccessTagHealthIndexDrivesSelectionAndDialTag(t *testing.T) {
 	via1 := testPath(l, "nk_r1", l)
 	via2 := testPath(l, "nk_r2", l)
 	via3 := testPath(l, "nk_r3", l)
+	via2.ScanRank, via1.ScanRank, via3.ScanRank, direct.ScanRank = 1, 2, 3, 4
 	wantTag := "p:nk_r2/nk_l"
 	if via2.Tag != wantTag {
 		t.Fatalf("fixture tag = %q, want %q", via2.Tag, wantTag)
@@ -560,7 +491,6 @@ func TestNodeAccessTagHealthIndexDrivesSelectionAndDialTag(t *testing.T) {
 		testNode(l, "socks", "127.0.0.4", 1083),
 	}
 	m, b := setupNodeAccessManager(t, p, nodes, Options{})
-	m.SetNodeAccessTolerance(50)
 	// Health is keyed by content tag. via2 is the fastest fresh healthy path;
 	// direct and via1 are slower and via3 is unknown/unmeasured.
 	m.SetPathHealth(domain.PathHealthIndex{

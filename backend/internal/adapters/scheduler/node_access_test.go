@@ -51,7 +51,15 @@ func TestNodeAccessReconcileJobWiring(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	defer func() { _ = s.Stop(context.Background()) }()
-	if !s.hasJob("node_access.reconcile") {
+	hasReconcileJob := func(s *Scheduler) bool {
+		for _, job := range s.sched.Jobs() {
+			if job.Name() == "node_access.reconcile" {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasReconcileJob(s) {
 		t.Fatal("node_access.reconcile job not registered after binding")
 	}
 	want := NodeAccessReconcileInterval
@@ -75,7 +83,7 @@ func TestNodeAccessReconcileJobWiring(t *testing.T) {
 		t.Fatalf("Start unbound: %v", err)
 	}
 	defer func() { _ = s2.Stop(context.Background()) }()
-	if s2.hasJob("node_access.reconcile") {
+	if hasReconcileJob(s2) {
 		t.Fatal("node_access.reconcile registered without a reconciler")
 	}
 	s2.triggerNodeAccessReconcile()

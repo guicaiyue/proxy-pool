@@ -300,8 +300,7 @@ func TestProbeOptionsCarryOrderedGroups(t *testing.T) {
 	settings.ProbeLatencyURL = "https://hb1.example/204"
 	settings.ProbeIPURLs = []string{"https://ip1.example/json", "https://ip2.example/json"}
 	settings.ProbeIPURL = "https://ip1.example/json"
-	s := &ProbeService{}
-	opts := s.probeOptions(settings)
+	opts := probeOptions(settings)
 	if !reflect.DeepEqual(opts.LatencyURLs, settings.ProbeLatencyURLs) {
 		t.Fatalf("latency targets = %#v, want ordered list %#v", opts.LatencyURLs, settings.ProbeLatencyURLs)
 	}
@@ -316,7 +315,7 @@ func TestProbeOptionsCarryOrderedGroups(t *testing.T) {
 	legacy.ProbeLatencyURL = "https://custom.example/204"
 	legacy.ProbeIPURLs = nil
 	legacy.ProbeIPURL = "https://custom-ip.example/json"
-	opts = s.probeOptions(legacy)
+	opts = probeOptions(legacy)
 	if !reflect.DeepEqual(opts.LatencyURLs, []string{"https://custom.example/204"}) ||
 		!reflect.DeepEqual(opts.IPURLs, []string{"https://custom-ip.example/json"}) {
 		t.Fatalf("legacy opts = %+v", opts)
@@ -338,11 +337,9 @@ func TestNodeAccessPathProbeOptionsUseFirstHeartbeatTarget(t *testing.T) {
 	settings.ProbeLatencyURL = "https://global1.example/204"
 	settings.ProbeIPURLs = []string{"https://ip1.example/json", "https://ip2.example/json"}
 	settings.ProbeIPURL = "https://ip1.example/json"
-	s := &ProbeService{}
-
 	// Only the first global target is used, never the whole global fallback
 	// list, so every candidate in a round shares one target.
-	first := s.chainCandidateProbeOptions(settings)
+	first := pathProbeOptions(settings)
 	if !reflect.DeepEqual(first.LatencyURLs, []string{"https://global1.example/204"}) {
 		t.Fatalf("global first opts = %+v", first)
 	}
@@ -352,7 +349,7 @@ func TestNodeAccessPathProbeOptionsUseFirstHeartbeatTarget(t *testing.T) {
 	}
 	// The override is an independent one-element list: writing to it must not
 	// overwrite the shared settings slice or another round's options.
-	opts := s.chainCandidateProbeOptions(settings)
+	opts := pathProbeOptions(settings)
 	opts.LatencyURLs[0] = "https://mutated.example/204"
 	if !reflect.DeepEqual(settings.ProbeLatencyURLs, []string{"https://global1.example/204", "https://global2.example/204"}) {
 		t.Fatalf("candidate probe options mutated the settings slice: %#v", settings.ProbeLatencyURLs)
@@ -364,23 +361,19 @@ func TestNodeAccessPathProbeOptionsUseFirstHeartbeatTarget(t *testing.T) {
 	empty := domain.DefaultSettings()
 	empty.ProbeLatencyURLs = nil
 	empty.ProbeLatencyURL = ""
-	none := s.chainCandidateProbeOptions(empty)
+	none := pathProbeOptions(empty)
 	if none.LatencyURLs != nil {
 		t.Fatalf("no-target opts LatencyURLs = %#v, want nil", none.LatencyURLs)
 	}
 }
 
-// singleTargetOptions pins the "fixed chain and entry keep the existing
-// single-target probe" rule: one-element heartbeat and profile lists holding the
-// highest-priority target only.
 func TestSingleTargetOptionsKeepOnlyFirstTargets(t *testing.T) {
 	settings := domain.DefaultSettings()
 	settings.ProbeLatencyURLs = []string{"https://hb1.example/204", "https://hb2.example/204"}
 	settings.ProbeLatencyURL = "https://hb1.example/204"
 	settings.ProbeIPURLs = []string{"https://ip1.example/json", "https://ip2.example/json"}
 	settings.ProbeIPURL = "https://ip1.example/json"
-	s := &ProbeService{}
-	full := s.probeOptions(settings)
+	full := probeOptions(settings)
 	opts := singleTargetOptions(full)
 	if !reflect.DeepEqual(opts.LatencyURLs, []string{"https://hb1.example/204"}) {
 		t.Fatalf("latency targets = %#v, want only the first candidate", opts.LatencyURLs)

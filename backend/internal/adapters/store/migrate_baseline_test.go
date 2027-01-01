@@ -368,7 +368,7 @@ func buildV10LegacyDB(t *testing.T, dir string) string {
 		`INSERT INTO settings (key, value, updated_at) VALUES ('migration.node_access_tables', '{"landings":1}', '` + now + `')`,
 		`INSERT INTO settings (key, value, updated_at) VALUES ('other_kv', 'keep-me', '` + now + `')`,
 		`INSERT INTO settings (key, value, updated_at) VALUES ('control',
-		 '{"pepper":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","node_access_tolerance_ms":88,"node_access_probe_interval_s":17,"auto_chain_tolerance_ms":12,"auto_chain_probe_interval_s":33,"revision":"set_keep","custom_keep":"yes"}', '` + now + `')`,
+		 '{"pepper":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","relay_pool_size":8,"relay_max_latency_ms":350,"node_access_tolerance_ms":88,"node_access_probe_interval_s":17,"auto_chain_tolerance_ms":12,"auto_chain_probe_interval_s":33,"revision":"set_keep","custom_keep":"yes"}', '` + now + `')`,
 	}
 	for _, stmt := range dataStmts {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
@@ -510,7 +510,7 @@ func TestUpgradeLegacySchemaConvergesV10Database(t *testing.T) {
 		t.Fatalf("target_health rows after upgrade = %v %v", thKinds, thVals)
 	}
 
-	// Marker gone; unrelated KV and control keys/revision preserved, auto_chain_* removed.
+	// Marker and retired keys gone; unrelated KV and current control settings preserved.
 	var markerCount int
 	if err := st.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM settings WHERE key = 'migration.node_access_tables'`).Scan(&markerCount); err != nil || markerCount != 0 {
 		t.Fatalf("marker row still present: %d, %v", markerCount, err)
@@ -527,18 +527,17 @@ func TestUpgradeLegacySchemaConvergesV10Database(t *testing.T) {
 	if err := json.Unmarshal([]byte(controlRaw), &ctrl); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := ctrl["auto_chain_tolerance_ms"]; ok {
-		t.Fatalf("auto_chain_tolerance_ms still in control: %v", ctrl)
+	for _, key := range []string{"auto_chain_tolerance_ms", "auto_chain_probe_interval_s", "node_access_tolerance_ms", "node_access_probe_interval_s"} {
+		if _, ok := ctrl[key]; ok {
+			t.Fatalf("%s still in control: %v", key, ctrl)
+		}
 	}
-	if _, ok := ctrl["auto_chain_probe_interval_s"]; ok {
-		t.Fatalf("auto_chain_probe_interval_s still in control: %v", ctrl)
-	}
-	if ctrl["node_access_tolerance_ms"] != float64(88) || ctrl["node_access_probe_interval_s"] != float64(17) ||
+	if ctrl["relay_pool_size"] != float64(8) || ctrl["relay_max_latency_ms"] != float64(350) ||
 		ctrl["custom_keep"] != "yes" || ctrl["revision"] != "set_keep" {
 		t.Fatalf("other control settings not preserved: %v", ctrl)
 	}
 	s, err := st.GetSettings(ctx)
-	if err != nil || s.NodeAccessToleranceMS != 88 || s.NodeAccessProbeIntervalS != 17 {
+	if err != nil || s.RelayPoolSize != 8 || s.RelayMaxLatencyMS != 350 || s.RelayLandingMinLatencyMS != 700 || s.RelayScanIntervalS != 14400 {
 		t.Fatalf("GetSettings after cleanup = %+v, %v", s, err)
 	}
 

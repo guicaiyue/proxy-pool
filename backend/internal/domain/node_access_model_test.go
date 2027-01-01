@@ -61,9 +61,9 @@ func TestValidateNodeAccessHopsAndPath(t *testing.T) {
 	}
 }
 
-func TestNodeAccessLandingAndOutboundCost(t *testing.T) {
-	if NodeAccessCandidateLimit != 4 || NodeAccessMaxHops != 2 || NodeAccessOutboundCost() != 4 {
-		t.Fatalf("landing constants/cost = %d/%d/%d, want 4/2/4", NodeAccessCandidateLimit, NodeAccessMaxHops, NodeAccessOutboundCost())
+func TestNodeAccessLandingModel(t *testing.T) {
+	if NodeAccessCandidateLimit != 4 || NodeAccessMaxHops != 2 {
+		t.Fatalf("landing limits = %d/%d, want 4/2", NodeAccessCandidateLimit, NodeAccessMaxHops)
 	}
 	l := NodeAccessLanding{LandingNodeKey: "  nk_a  "}.Normalize()
 	if l.LandingNodeKey != "nk_a" || l.Hops == nil || l.Paths == nil || len(l.Hops) != 0 || len(l.Paths) != 0 {
@@ -84,14 +84,13 @@ func TestNodeAccessLandingAndOutboundCost(t *testing.T) {
 		t.Fatalf("empty landing key err = %v, want ErrInvalid", err)
 	}
 
-	now := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
-	sel := NodeAccessSelection{Tag: "p:R1/nk_a", Since: now}
-	if sel.Tag != "p:R1/nk_a" || !sel.Since.Equal(now) || NodeAccessDwell != 120*time.Second || NodeAccessSwitchCooldown != 60*time.Second {
+	sel := NodeAccessSelection{Tag: "p:R1/nk_a"}
+	if sel.Tag != "p:R1/nk_a" {
 		t.Fatalf("selection/timing constants mismatch: %+v", sel)
 	}
 }
 
-func TestNodeAccessSamplesAndScore(t *testing.T) {
+func TestNodeAccessSamples(t *testing.T) {
 	base := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
 	samples := make([]NodeAccessPathSample, 0, 25)
 	for i := 0; i < 25; i++ {
@@ -106,26 +105,12 @@ func TestNodeAccessSamplesAndScore(t *testing.T) {
 		t.Fatalf("AppendNodeAccessPathSample len/last = %d / %+v", len(appended), appended[len(appended)-1])
 	}
 
-	lat := int64(150)
-	h := NodeAccessPathHealth{
-		State: HealthHealthy, LatencyMS: &lat, EWMAms: 150, P95ms: 180,
-		SuccessCount: 5, SampleCount: 5, RecentSamples: trimmed,
-	}
-	score, measured := NodeAccessCandidateScore(h, true)
-	if !measured || score != 180 {
-		t.Fatalf("score with >=5 samples = %v/%v, want 180/true", score, measured)
-	}
-	// Unmeasured path scores above measured path.
-	uScore, uMeasured := NodeAccessCandidateScore(NodeAccessPathHealth{}, false)
-	if uMeasured || uScore <= score {
-		t.Fatalf("unmeasured score = %v/%v, want > %v and false", uScore, uMeasured, score)
-	}
 }
 
 func TestNodeAccessScheduleFunctions(t *testing.T) {
 	if NodeAccessTierInterval(NodeTierT1) != 60*time.Second ||
 		NodeAccessTierInterval(NodeTierT2) != 300*time.Second ||
-		NodeAccessTierInterval(NodeTierT3) != 900*time.Second ||
+		NodeAccessTierInterval(NodeTierT3) != 300*time.Second ||
 		NodeAccessTierInterval(NodeTier(99)) != 300*time.Second {
 		t.Fatal("NodeAccessTierInterval values mismatch")
 	}
@@ -140,7 +125,7 @@ func TestNodeAccessScheduleFunctions(t *testing.T) {
 		NodeAccessCandidateSampleTTL(NodeTierT3) != 900*time.Second {
 		t.Fatal("NodeAccessCandidateSampleTTL values mismatch")
 	}
-	if NodeAccessTierTick(NodeTierT1) != 10*time.Second || NodeAccessTierTick(NodeTierT3) != 900*time.Second {
+	if NodeAccessTierTick(NodeTierT1) != 10*time.Second || NodeAccessTierTick(NodeTierT3) != 10*time.Second {
 		t.Fatal("NodeAccessTierTick values mismatch")
 	}
 
@@ -172,11 +157,4 @@ func TestNodeAccessScheduleFunctions(t *testing.T) {
 		t.Fatal("probed landing should be due at next slot cycle after interval/2")
 	}
 
-	if NodeAccessCandidateCooldown(interval, 0, time.Minute) != 0 ||
-		NodeAccessCandidateCooldown(interval, 1, 0) != 2*interval ||
-		NodeAccessCandidateCooldown(interval, 10, 0) != 8*interval ||
-		NodeAccessCandidateCooldown(10*time.Minute, 10, 0) != NodeAccessCandidateCooldownMax ||
-		NodeAccessCandidateCooldown(interval, 10, 4*time.Minute) != 2*time.Minute {
-		t.Fatal("NodeAccessCandidateCooldown values mismatch")
-	}
 }

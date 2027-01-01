@@ -12,6 +12,7 @@ type NavIconName =
   | 'overview'
   | 'sources'
   | 'nodes'
+  | 'relays'
   | 'ports'
   | 'logs'
   | 'events'
@@ -24,6 +25,7 @@ interface NavItem {
     | '/'
     | '/sources'
     | '/nodes'
+    | '/relays'
     | '/ports'
     | '/logs'
     | '/events'
@@ -39,6 +41,7 @@ const NAV_ITEMS: NavItem[] = [
   { to: '/', label: '概览', icon: 'overview' },
   { to: '/sources', label: '来源', icon: 'sources' },
   { to: '/nodes', label: '节点', icon: 'nodes' },
+  { to: '/relays', label: '中继节点', icon: 'relays' },
   { to: '/ports', label: '端口', icon: 'ports' },
   { to: '/logs', label: '日志', icon: 'logs' },
   { to: '/events', label: '事件', icon: 'events' },
@@ -144,6 +147,15 @@ function NavGlyph({ name }: { name: NavIconName }) {
           <circle cx="6" cy="18" r="2.5" />
           <circle cx="18" cy="18" r="2.5" />
           <path d="M8.5 6h7M6 8.5v7M18 8.5v7M8.5 18h7" />
+        </StrokeIcon>
+      );
+    case 'relays':
+      return (
+        <StrokeIcon>
+          <circle cx="4.5" cy="12" r="2" />
+          <rect x="9.5" y="9.5" width="5" height="5" rx="1" />
+          <circle cx="19.5" cy="12" r="2" />
+          <path d="M6.5 12h3m5 0h3M12 3.5v2m0 13v2" />
         </StrokeIcon>
       );
     case 'ports':
@@ -258,8 +270,8 @@ export function AuthLayout() {
   const version = versionQuery.data;
 
   return (
-    <div className="flex min-h-screen bg-bg text-text">
-      <aside className="flex w-56 shrink-0 flex-col gap-1 border-r border-border bg-bg p-3">
+    <div className="flex min-h-screen flex-col bg-bg text-text md:flex-row">
+      <aside className="flex min-w-0 shrink-0 flex-col gap-1 border-b border-border bg-bg p-3 md:w-56 md:border-b-0 md:border-r">
         <div className="mb-2 flex h-9 items-center gap-2 px-2">
           <BrandMark />
           <div className="min-w-0">
@@ -267,7 +279,7 @@ export function AuthLayout() {
             <div className="truncate text-[11px] leading-tight text-text-muted">control console</div>
           </div>
         </div>
-        <nav className="flex flex-1 flex-col gap-1 py-1" aria-label="主导航">
+        <nav className="flex flex-1 flex-wrap gap-1 py-1 md:flex-col" aria-label="主导航">
           {NAV_ITEMS.map((item) => (
             <Link
               key={item.to}
@@ -284,7 +296,7 @@ export function AuthLayout() {
             </Link>
           ))}
         </nav>
-        <div className="border-t border-border px-1 pt-3">
+        <div className="hidden border-t border-border px-1 pt-3 md:block">
           <div
             className="flex items-center gap-2 text-xs text-text-muted"
             data-testid="stream-status"

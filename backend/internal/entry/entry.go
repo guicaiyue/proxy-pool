@@ -527,7 +527,7 @@ func (m *Manager) handleConn(ctx context.Context, entryID int64, conn net.Conn) 
 		return
 	}
 	if first[0] == socks5Version {
-		m.serveSOCKS5(ctx, entryID, conn, br)
+		m.serveSOCKS5(app.EntryProbeContext(ctx, conn), entryID, conn, br)
 		return
 	}
 	if first[0] == socks4Version {

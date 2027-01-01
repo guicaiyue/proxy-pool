@@ -19,6 +19,7 @@ func TestEffectivePathSingleHopReusesDirectEvidence(t *testing.T) {
 
 	t.Run("one-hop without sample", func(t *testing.T) {
 		direct := testPath(l, l)
+		direct.ScanRank = 0
 		p := nodeAccessPolicy(l, []domain.NodeAccessPath{direct})
 		p.Entries[1].Filter.MaxLatencyMS = &limit
 		p.Entries[1].SystemSlot = domain.SystemSlotJapan
@@ -70,11 +71,8 @@ func TestEffectivePathSingleHopReusesDirectEvidence(t *testing.T) {
 		})
 
 		ep := m.EffectivePaths()[l]
-		if !ep.Managed || ep.LatencyFresh || ep.LatencyMS != nil {
-			t.Fatalf("multi-hop effective path = %+v, want managed but latency unknown (no direct reuse)", ep)
-		}
-		if ep.Tag != "p:nk_a/nk_l" {
-			t.Fatalf("multi-hop effective tag = %q, want p:nk_a/nk_l", ep.Tag)
+		if !ep.Known || ep.Usable || ep.LatencyFresh || ep.LatencyMS != nil || ep.Tag != "" {
+			t.Fatalf("multi-hop effective path = %+v, want unusable (no direct reuse)", ep)
 		}
 		if d, err := m.Decide(3, ""); err == nil || d.Node != "" {
 			t.Fatalf("system JP decision = %+v, %v; want no candidate while the transit path is unmeasured", d, err)

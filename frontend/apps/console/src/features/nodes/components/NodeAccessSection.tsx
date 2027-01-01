@@ -55,20 +55,15 @@ export const NODE_ACCESS_REASON_LABELS: Record<string, string> = {
   direct_faster: '直连快于中转，当前使用直连',
   direct_unmeasured: '直连尚未测量',
   transit_unmeasured: '中转候选尚未测量，暂用直连',
-  within_tolerance_or_dwell: '收益仍在容差或驻留期内，暂不切换',
+  primary_retained: '保留当前可用路径',
   direct_unavailable: '直连不可用，经中转访问',
   landing_unavailable: '落地节点直连不可用且无可用中转路径',
   no_usable_path: '暂无可用路径',
   pending_engine: '引擎构建中，候选出站尚未就绪',
-  not_demanded: '尚未被普通端口或指定端口使用，保持直连',
   no_candidates: '尚未生成可用的自动优化候选路径',
-  cap_exceeded: '受管自动优化链数量已达上限，暂保持直连',
-  budget_exhausted: '中转出站预算不足，暂保持直连',
+  cap_exceeded: '正式中继发布名额已满，当前仅使用直连，路径比选不受影响',
   disabled: '节点已停用，不参与自动路径优化',
-  direct_within_limit: '直连已满足所有匹配端口的延迟上限，无需探索中转',
-  queued: '已进入后台探索队列，等待测量名额',
-  backoff: '中转探索处于无收益退避期，暂时保持当前路径',
-  no_source: '节点没有可用来源或配置无效，不参与自动路径探索',
+  no_source: '节点没有可用来源或配置无效，不参与自动路径比选',
 };
 
 /**
@@ -77,14 +72,10 @@ export const NODE_ACCESS_REASON_LABELS: Record<string, string> = {
  * unknown values fall back to the raw code.
  */
 export const NODE_ACCESS_WAITING_LABELS: Record<string, string> = {
-  capacity: '受管链容量不足',
-  budget: '出站预算不足',
-  backoff: '无收益退避中',
+  capacity: '正式中继尚未发布',
   measurement: '等待测量',
-  dwell: '驻留期保持当前路径',
   pending_engine: '引擎构建中',
   no_source: '无可用来源',
-  queued: '排队等待探索名额',
 };
 
 function stateLabel(state: string): string {
@@ -108,8 +99,8 @@ function fullPathText(hops: readonly string[]): string {
 }
 
 /**
- * End-to-end latency for comparison: EWMA when positive, otherwise the last
- * measured latency. A missing/zero sample is "not measured", never 0 ms.
+ * Latest measured end-to-end latency. Historical statistics are shown
+ * separately and never replace a missing or invalid latest sample.
  */
 export function accessPathLatencyMs(
   path: NodeAccessPath | null | undefined,
@@ -117,8 +108,6 @@ export function accessPathLatencyMs(
   if (!path) return null;
   if ((path.sample_count ?? 0) <= 0) return null;
   if (path.state === 'down') return null;
-  const ewma = path.ewma_ms;
-  if (typeof ewma === 'number' && Number.isFinite(ewma) && ewma > 0) return ewma;
   const latency = path.latency_ms;
   if (typeof latency === 'number' && Number.isFinite(latency) && latency > 0) {
     return latency;
@@ -293,6 +282,7 @@ function CandidateRow({ candidate }: { candidate: NodeAccessCandidate }) {
           </Badge>
         ) : null}
         <StatusBadge status={health.state} />
+        {candidate.scan_rank > 0 ? <Badge tone="neutral">比选第 {candidate.scan_rank} 名</Badge> : null}
         {candidate.active === false ? <Badge tone="neutral">未启用</Badge> : null}
         {health.stale ? <Badge tone="warning">数据过期</Badge> : null}
       </div>
@@ -445,27 +435,6 @@ function AccessView({ view }: { view: NodeAccessView }) {
           </span>,
         )}
         {detailRow(
-          '上次尝试测量',
-          <span data-testid="node-access-last-attempt">
-            {view.last_attempt_at
-              ? formatTimestamp(view.last_attempt_at)
-              : '尚未进入探索批次'}
-          </span>,
-        )}
-        {detailRow(
-          '排队 / 未测候选',
-          <span>
-            <span data-testid="node-access-queued-count">
-              {view.queued_count ?? 0}
-            </span>{' '}
-            个落地节点在探索队列 ·{' '}
-            <span data-testid="node-access-untested-count">
-              {view.untested_count ?? 0}
-            </span>{' '}
-            条当前链候选尚未测
-          </span>,
-        )}
-        {detailRow(
           '中转候选最佳（仅供参考）',
           <>
             <span
@@ -501,7 +470,7 @@ function AccessView({ view }: { view: NodeAccessView }) {
           </ul>
         )}
         <p className="mt-1 text-[11px] text-text-muted">
-          当前路径取自服务端选路状态（含驻留/容差），不按候选最小值推算；候选延迟为端到端探测结果。
+          当前路径由服务端按比选顺序和可用性决定，不按当前延迟重新排名；候选延迟为端到端探测结果。
         </p>
       </div>
     </div>
@@ -667,7 +636,7 @@ export function NodeAccessSection({ node }: { node: NodeRow }) {
           title={
             node.disabled
               ? '节点已停用，不参与自动路径优化'
-              : '提高该节点在后台探索队列中的优先级并立即测一次路径'
+              : '立即测量该节点的路径，不抢占正式中继发布名额'
           }
           className="shrink-0 whitespace-nowrap rounded-md border border-border bg-surface px-2.5 py-1 text-xs font-medium text-text hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-50"
         >

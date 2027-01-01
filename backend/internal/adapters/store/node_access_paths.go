@@ -95,47 +95,13 @@ func (s *Store) CreateNodeAccessLanding(ctx context.Context, landing domain.Node
 	return s.GetNodeAccessLanding(ctx, landing.LandingNodeKey)
 }
 
-// CreateNodeAccessLandingWithPaths creates a landing and writes its initial
-// active paths plus paths_updated_at in one transaction. Any failure rolls
-// back the landing row as well, so no half-created landing remains.
-func (s *Store) CreateNodeAccessLandingWithPaths(ctx context.Context, landing domain.NodeAccessLanding, now time.Time, build func(domain.NodeAccessLanding) []domain.NodeAccessPath) (domain.NodeAccessLanding, error) {
-	if now.IsZero() {
-		return domain.NodeAccessLanding{}, fmt.Errorf("%w: paths refresh time must not be zero", domain.ErrInvalid)
-	}
-	var created domain.NodeAccessLanding
-	err := s.inTxOrSelf(ctx, func(tx *Store) error {
-		c, err := tx.CreateNodeAccessLanding(ctx, landing)
-		if err != nil {
-			return err
-		}
-		paths := []domain.NodeAccessPath{}
-		if build != nil {
-			paths = build(c)
-		}
-		rt := now
-		if _, err := tx.replaceNodeAccessPathsTx(ctx, c.LandingNodeKey, paths, &rt); err != nil {
-			return err
-		}
-		loaded, err := tx.GetNodeAccessLanding(ctx, c.LandingNodeKey)
-		if err != nil {
-			return err
-		}
-		created = loaded
-		return nil
-	})
-	if err != nil {
-		return domain.NodeAccessLanding{}, err
-	}
-	return created, nil
-}
-
 // ReplaceNodeAccessPaths atomically reconciles the active path set of a
 // landing if its revision matches expectRevision. Incoming paths are upserted
 // with active=1; previously active tags absent from paths are soft-disabled
 // (active=0) with their health rows retained for a later re-add. revision is
 // never bumped. When refreshedAt is non-nil, paths_updated_at (and updated_at)
-// is written in the same transaction. Returns whether the active tag set
-// changed.
+// is written in the same transaction. Returns whether the active tags or
+// their scan ranks changed.
 func (s *Store) ReplaceNodeAccessPaths(ctx context.Context, landing domain.NodeKey, expectRevision string, paths []domain.NodeAccessPath, refreshedAt *time.Time) (bool, error) {
 	if _, err := normalizeNodeAccessPaths(landing, paths); err != nil {
 		return false, err
@@ -172,18 +138,21 @@ func (s *Store) replaceNodeAccessPathsTx(ctx context.Context, landing domain.Nod
 		return false, fmt.Errorf("%w: paths refresh time must not be zero", domain.ErrInvalid)
 	}
 
-	rows, err := s.r.QueryContext(ctx, `SELECT tag FROM node_access_paths WHERE landing_node_key = ? AND active = 1`, string(landing))
+	rows, err := s.r.QueryContext(ctx, `SELECT tag, scan_rank FROM node_access_paths WHERE landing_node_key = ? AND active = 1`, string(landing))
 	if err != nil {
 		return false, mapDBErr(err)
 	}
 	oldTags := make([]string, 0)
+	oldRanks := make(map[string]int)
 	for rows.Next() {
 		var tag string
-		if err := rows.Scan(&tag); err != nil {
+		var rank int
+		if err := rows.Scan(&tag, &rank); err != nil {
 			_ = rows.Close()
 			return false, mapDBErr(err)
 		}
 		oldTags = append(oldTags, tag)
+		oldRanks[tag] = rank
 	}
 	if err := mapDBErr(rows.Err()); err != nil {
 		_ = rows.Close()
@@ -192,16 +161,11 @@ func (s *Store) replaceNodeAccessPathsTx(ctx context.Context, landing domain.Nod
 	_ = rows.Close()
 
 	newTags := make(map[string]bool, len(normalized))
+	changed := len(oldTags) != len(normalized)
 	for _, p := range normalized {
 		newTags[p.Tag] = true
-	}
-	changed := len(oldTags) != len(newTags)
-	if !changed {
-		for _, t := range oldTags {
-			if !newTags[t] {
-				changed = true
-				break
-			}
+		if rank, exists := oldRanks[p.Tag]; !exists || rank != p.ScanRank {
+			changed = true
 		}
 	}
 
@@ -212,14 +176,15 @@ func (s *Store) replaceNodeAccessPathsTx(ctx context.Context, landing domain.Nod
 			return false, fmt.Errorf("%w: encode path hops: %v", domain.ErrInvalid, err)
 		}
 		if _, err := s.w.ExecContext(ctx, `INSERT INTO node_access_paths
-			(landing_node_key, relay_node_key, hops, tag, active, created_at, updated_at)
-			VALUES (?, ?, ?, ?, 1, ?, ?)
+			(landing_node_key, relay_node_key, hops, tag, active, created_at, updated_at, scan_rank)
+			VALUES (?, ?, ?, ?, 1, ?, ?, ?)
 			ON CONFLICT(landing_node_key, tag) DO UPDATE SET
 				relay_node_key = excluded.relay_node_key,
 				hops = excluded.hops,
 				active = 1,
+				scan_rank = excluded.scan_rank,
 				updated_at = excluded.updated_at`,
-			string(landing), string(p.RelayNodeKey), string(hopsRaw), p.Tag, now, now); err != nil {
+			string(landing), string(p.RelayNodeKey), string(hopsRaw), p.Tag, now, now, p.ScanRank); err != nil {
 			return false, mapDBErr(err)
 		}
 	}
@@ -301,7 +266,7 @@ func (s *Store) listNodeAccessPaths(ctx context.Context, landing domain.NodeKey)
 	if exists == 0 {
 		return nil, domain.ErrNotFound
 	}
-	rows, err := s.r.QueryContext(ctx, `SELECT p.landing_node_key, p.relay_node_key, p.hops, p.tag, p.active, p.created_at, p.updated_at,
+	rows, err := s.r.QueryContext(ctx, `SELECT p.landing_node_key, p.relay_node_key, p.hops, p.tag, p.active, p.created_at, p.updated_at, p.scan_rank,
 			COALESCE(h.state, 'unknown'), h.latency_ms, COALESCE(h.ewma_ms, 0), COALESCE(h.p95_ms, 0), COALESCE(h.jitter_ms, 0),
 			COALESCE(h.success_count, 0), COALESCE(h.failure_count, 0), COALESCE(h.consecutive_failures, 0), COALESCE(h.sample_count, 0),
 			COALESCE(h.last_error, ''), h.checked_at, COALESCE(h.stale, 0), COALESCE(h.source, ''), h.cooldown_until,
@@ -329,7 +294,7 @@ func (s *Store) listNodeAccessPaths(ctx context.Context, landing domain.NodeKey)
 // their health attached, using a fixed 2 SQL queries. Landings with no active
 // paths are omitted from the map.
 func (s *Store) ListAllNodeAccessPaths(ctx context.Context) (map[domain.NodeKey][]domain.NodeAccessPath, error) {
-	rows, err := s.r.QueryContext(ctx, `SELECT landing_node_key, relay_node_key, hops, tag, active, created_at, updated_at
+	rows, err := s.r.QueryContext(ctx, `SELECT landing_node_key, relay_node_key, hops, tag, active, created_at, updated_at, scan_rank
 		FROM node_access_paths WHERE active = 1 ORDER BY landing_node_key, tag`)
 	if err != nil {
 		return nil, mapDBErr(err)
@@ -547,7 +512,7 @@ func scanNodeAccessPathRow(sc interface{ Scan(...any) error }) (domain.NodeAcces
 	var p domain.NodeAccessPath
 	var landingKey, relayKey, hopsRaw, createdAt, updatedAt string
 	var active int
-	if err := sc.Scan(&landingKey, &relayKey, &hopsRaw, &p.Tag, &active, &createdAt, &updatedAt); err != nil {
+	if err := sc.Scan(&landingKey, &relayKey, &hopsRaw, &p.Tag, &active, &createdAt, &updatedAt, &p.ScanRank); err != nil {
 		return domain.NodeAccessPath{}, mapDBErr(err)
 	}
 	p.LandingNodeKey = domain.NodeKey(landingKey)
@@ -577,7 +542,7 @@ func scanNodeAccessPathJoinedRow(rows *sql.Rows) (domain.NodeAccessPath, error) 
 	var ewma, p95, jitter float64
 	var succ, fail, cfail, samples, stale int
 	var checked, cooldown sql.NullString
-	if err := rows.Scan(&landingKey, &relayKey, &hopsRaw, &p.Tag, &active, &createdAt, &updatedAt,
+	if err := rows.Scan(&landingKey, &relayKey, &hopsRaw, &p.Tag, &active, &createdAt, &updatedAt, &p.ScanRank,
 		&hState, &latency, &ewma, &p95, &jitter, &succ, &fail, &cfail, &samples,
 		&lastErr, &checked, &stale, &src, &cooldown, &hUpdated, &recentRaw); err != nil {
 		return domain.NodeAccessPath{}, mapDBErr(err)
@@ -674,6 +639,9 @@ func normalizeNodeAccessPaths(landing domain.NodeKey, paths []domain.NodeAccessP
 		}
 		if err := domain.ValidateNodeAccessPath(landing, p.RelayNodeKey, p.Tag, p.Hops); err != nil {
 			return nil, err
+		}
+		if p.ScanRank < 0 || p.ScanRank > domain.NodeAccessCandidateLimit {
+			return nil, fmt.Errorf("%w: invalid relay scan rank %d for %q", domain.ErrInvalid, p.ScanRank, p.Tag)
 		}
 		if _, dup := seenTag[p.Tag]; dup {
 			return nil, fmt.Errorf("%w: duplicate path tag %q", domain.ErrInvalid, p.Tag)

@@ -54,10 +54,10 @@ func TestPolicyIndexMatchesLinear(t *testing.T) {
 	}
 	lookup := m.nodeRouteLookup(p)
 	for _, key := range keys {
-		gotLanding, gotOK := m.managedChainForLanding(p, key)
-		wantLanding, wantOK := managedChainForLanding(p.NodeAccessLandings, key)
+		gotLanding, gotOK := m.findAccessLanding(p, key)
+		wantLanding, wantOK := findAccessLanding(p.NodeAccessLandings, key)
 		if gotOK != wantOK || (gotOK && !reflect.DeepEqual(gotLanding, wantLanding)) {
-			t.Errorf("managedChainForLanding(%q) = (%+v, %v), want (%+v, %v)", key, gotLanding, gotOK, wantLanding, wantOK)
+			t.Errorf("findAccessLanding(%q) = (%+v, %v), want (%+v, %v)", key, gotLanding, gotOK, wantLanding, wantOK)
 		}
 		gotRoute, gotRO := m.findNodeRoute(p, key)
 		wantRoute, wantRO := findNodeRoute(p.Nodes, key)
@@ -77,13 +77,13 @@ func TestPolicyIndexMatchesLinear(t *testing.T) {
 	}
 
 	// Explicit spot checks on tricky cases.
-	if c, ok := m.managedChainForLanding(p, "land_a"); !ok || c.Revision != "first" {
+	if c, ok := m.findAccessLanding(p, "land_a"); !ok || c.Revision != "first" {
 		t.Fatalf("land_a landing = (%+v, ok %v), want first landing row", c, ok)
 	}
-	if c, ok := m.managedChainForLanding(p, "land_b"); !ok || c.Revision != "first" {
+	if c, ok := m.findAccessLanding(p, "land_b"); !ok || c.Revision != "first" {
 		t.Fatalf("land_b landing = (%+v, ok %v), want first landing row", c, ok)
 	}
-	if _, ok := m.managedChainForLanding(p, ""); ok {
+	if _, ok := m.findAccessLanding(p, ""); ok {
 		t.Fatal("empty landing key must not match an empty-landing row")
 	}
 	if r, ok := m.findNodeRoute(p, "nk_dup"); !ok || r.Protocol != "socks" || r.Country != "US" {
@@ -114,10 +114,10 @@ func TestPolicyIndexFallbackOnPointerMismatch(t *testing.T) {
 			t.Fatalf("%s: policyIndexFor must reject mismatched index", mode)
 		}
 		for _, key := range []domain.NodeKey{"land_a", "land_b", "", "nk_dup", "missing", "nk_a"} {
-			gotL, gotOK := m.managedChainForLanding(p, key)
-			wantL, wantOK := managedChainForLanding(p.NodeAccessLandings, key)
+			gotL, gotOK := m.findAccessLanding(p, key)
+			wantL, wantOK := findAccessLanding(p.NodeAccessLandings, key)
 			if gotOK != wantOK || (gotOK && gotL.Revision != wantL.Revision) {
-				t.Errorf("%s: fallback managedChainForLanding(%q) = (%+v, %v), want (%+v, %v)", mode, key, gotL, gotOK, wantL, wantOK)
+				t.Errorf("%s: fallback findAccessLanding(%q) = (%+v, %v), want (%+v, %v)", mode, key, gotL, gotOK, wantL, wantOK)
 			}
 			gotR, gotRO := m.findNodeRoute(p, key)
 			wantR, wantRO := findNodeRoute(p.Nodes, key)

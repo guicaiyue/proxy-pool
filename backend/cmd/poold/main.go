@@ -249,13 +249,12 @@ func run(args []string) int {
 	}
 	appRef.Store(a)
 	sch.Bind(a.Sources, a.Probes)
-	sch.BindNodeChainTierProber(a.Probes)
+	sch.BindNodeAccessTierProber(a.Probes)
 	sch.BindNodeAccessReconciler(a.NodeAccess)
 	sch.BindFailoverReconciler(a.Failover)
 	mgr.SetAccountUnavailableNotifier(a.Failover.NotifyAccountUnavailable)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	// Seed the system category's permanent ports (low latency plus the region
 	// buckets) before the first policy publish so they are part of the initial
@@ -272,6 +271,15 @@ func run(args []string) int {
 	if err := a.Catalog.Refresh(ctx); err != nil {
 		logger.Warn("initial engine reconcile failed", "error", err)
 	}
+	relayScansDone := make(chan struct{})
+	go func() {
+		defer close(relayScansDone)
+		a.NodeAccess.RunRelayScans(ctx, newRelayProbeFactory(singbox.NewBuilder(), logger))
+	}()
+	defer func() {
+		stop()
+		<-relayScansDone
+	}() // also join on startup failures before the store defer
 	// Start background node-access discovery for the persisted landing pool.
 	// Wake is coalesced and the periodic scheduler job remains the fallback.
 	a.NodeAccess.Wake()
@@ -357,8 +365,10 @@ func run(args []string) int {
 		}
 	}
 
-	// Graceful shutdown order: stop accepting/drain HTTP (cancel SSE via
-	// rootCtx) -> scheduler -> listeners -> drain/close engine -> store.
+	// Graceful shutdown order: signal background work to stop, drain HTTP
+	// (cancel SSE via rootCtx), then join relay scans before closing the app
+	// and store they depend on.
+	stop()
 	rootCancel()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -366,6 +376,7 @@ func run(args []string) int {
 		logger.Warn("http shutdown", "error", err)
 		_ = srv.Close()
 	}
+	<-relayScansDone
 	closeCtx, cancelClose := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancelClose()
 	if err := a.Close(closeCtx); err != nil {

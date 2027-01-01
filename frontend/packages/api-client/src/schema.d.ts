@@ -531,8 +531,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Raise one landing's automatic path discovery priority and measure now
-         * @description Explicit manual "measure now" action. Raises this landing's priority in the same background discovery queue (clearing a no-benefit backoff), runs one reconcile pass and, when a managed chain is available, runs the existing single-chain probe once. It changes no account, port or chain configuration and never runs inside a dial request. Returns 202 with an operation; the operation result carries node_key, created, managed, probed, waiting_reason and the refreshed NodeAccessView. If no capacity is available the landing keeps its boosted queue position and waiting_reason explains the capacity/budget wait.
+         * Measure one landing's automatic access paths now
+         * @description Explicit manual "measure now" action for a single landing. It does not reserve or preempt production relay capacity, changes no account or port configuration, and never runs inside a dial request. Returns 202 with an operation; the operation result carries node_key, created, managed, probed, waiting_reason and the refreshed NodeAccessView.
          */
         post: operations["measureNodeAccess"];
         delete?: never;
@@ -830,6 +830,23 @@ export interface paths {
         head?: never;
         /** Set the zone of one country */
         patch: operations["patchZone"];
+        trace?: never;
+    };
+    "/api/v1/relays": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get the relay pool overview */
+        get: operations["getRelays"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/settings": {
@@ -1256,10 +1273,10 @@ export interface components {
             known_exit_count: number;
             /** @description Number of candidates whose exit IP is still unknown. */
             unknown_exit_count: number;
-            /** @description Nodes that satisfy the durable filter axes (protocol, country, IP family, sources, tags, quality tiers), have a present source, a known usable effective path and (when checked) an active outbound. Excludes the latency gate and required-service evidence, so eligible_count = admitted + to_explore_count + over_limit_count + service-pending nodes with a fresh in-limit path. */
+            /** @description Nodes that satisfy the durable filter axes (protocol, country, IP family, sources, tags, quality tiers), have a present source, a known usable effective path and (when checked) an active outbound. Excludes the latency gate and required-service evidence, so eligible_count = admitted + unmeasured_count + over_limit_count + service-pending nodes with a fresh in-limit path. */
             eligible_count: number;
-            /** @description Subset of eligible_count whose effective path has no fresh latency sample yet (including paths waiting for background discovery). */
-            to_explore_count: number;
+            /** @description Subset of eligible_count whose effective path has no fresh latency sample yet. */
+            unmeasured_count: number;
             /** @description Subset of eligible_count with a fresh effective latency above max_latency_ms (still waiting for a faster measured path). */
             over_limit_count: number;
             /** @description Account impact preview when failover is enabled; null when failover is disabled. */
@@ -1427,15 +1444,15 @@ export interface components {
         NodeAccessView: {
             node_key: string;
             /**
-             * @description optimized: the current new-connection path uses a transit prefix. direct: the current path is the direct landing. unmeasured: no usable path measurement yet (for example not demanded and never probed). unavailable: no usable path and the direct landing is down. disabled: the node is disabled.
+             * @description optimized: the current new-connection path uses a transit prefix. direct: the current path is the direct landing. unmeasured: no usable path measurement yet. unavailable: no usable path and the direct landing is down. disabled: the node is disabled.
              * @enum {string}
              */
             state: "optimized" | "direct" | "unmeasured" | "unavailable" | "disabled";
             /**
-             * @description Why the view is in its state: transit_faster / direct_unavailable (optimized through transit), direct_faster / direct_unmeasured / transit_unmeasured / within_tolerance_or_dwell (direct or transit kept), pending_engine (engine build or candidate outbound tags not ready), direct_within_limit (fresh direct baseline already meets every matching port's latency limit, so no exploration wait is needed), queued (eligible and queued for a discovery slot), backoff (no-benefit exploration backoff), no_source (no present source or invalid config, excluded from discovery), not_demanded (legacy reason, no longer emitted for eligible nodes), no_candidates, cap_exceeded / budget_exhausted (managed-chain cap or shared outbound budget), landing_unavailable / no_usable_path (unavailable), disabled.
+             * @description Why the view is in its state: transit_faster / direct_unavailable (optimized through transit), direct_faster / direct_unmeasured / transit_unmeasured / primary_retained (direct or transit kept), pending_engine (engine build or candidate outbound tags not ready), no_source (no present source or invalid config), no_candidates, cap_exceeded (the landing is managed and can be compared, but production relay paths are not published because of the capacity limit; production uses only direct access), landing_unavailable / no_usable_path (unavailable), disabled.
              * @enum {string}
              */
-            reason_code: "transit_faster" | "direct_faster" | "direct_unmeasured" | "transit_unmeasured" | "within_tolerance_or_dwell" | "direct_unavailable" | "landing_unavailable" | "no_usable_path" | "pending_engine" | "not_demanded" | "no_candidates" | "cap_exceeded" | "budget_exhausted" | "disabled" | "direct_within_limit" | "queued" | "backoff" | "no_source";
+            reason_code: "transit_faster" | "direct_faster" | "direct_unmeasured" | "transit_unmeasured" | "primary_retained" | "direct_unavailable" | "landing_unavailable" | "no_usable_path" | "pending_engine" | "no_candidates" | "cap_exceeded" | "disabled" | "no_source";
             /** @description Human-readable Chinese explanation of the state and reason. */
             detail?: string;
             /** @description True when the landing is demanded by an enabled account node target or recently used by entry traffic. */
@@ -1451,7 +1468,7 @@ export interface components {
             current?: components["schemas"]["NodeAccessPath"] | null;
             /** @description Measurement of the direct candidate path (hops=[landing]). */
             direct?: components["schemas"]["NodeAccessPath"] | null;
-            /** @description direct baseline latency minus current path latency, computed only when both carry a valid end-to-end sample with the same measure (EWMA when positive, otherwise latency_ms); null otherwise. */
+            /** @description direct baseline latency minus current path latency, computed only when both carry a valid end-to-end sample with the same measure (latest successful latency_ms); null otherwise. */
             gain_ms?: number | null;
             gain_percent?: number | null;
             candidates: components["schemas"]["NodeAccessCandidate"][];
@@ -1463,21 +1480,12 @@ export interface components {
             /** @description True when at least one current/direct/transit candidate sample is aged past the chain validity window (or already marked stale), so the last displayed result is no longer valid evidence. */
             stale: boolean;
             /**
-             * @description Why the landing is waiting instead of settled: capacity / budget (the managed-chain cap or shared outbound budget has no rotatable slot), backoff (no-benefit dwell finished), measurement (waiting for candidate probes or a stale/direct sample refresh), dwell (faster transit exists but selection keeps the current path), pending_engine (engine build/tags not ready), no_source (excluded from discovery), queued (queued for the next rotation). Null/omitted when the current result is settled.
+             * @description Why the landing is waiting instead of settled: capacity (production relay paths are not published because of the capacity limit; comparison is not blocked), measurement (waiting for candidate probes or a stale/direct sample refresh), pending_engine (engine build/tags not ready), no_source (no present source or invalid config). Null/omitted when the current result is settled.
              * @enum {string|null}
              */
-            waiting_reason?: "capacity" | "budget" | "backoff" | "measurement" | "dwell" | "pending_engine" | "no_source" | "queued" | null;
+            waiting_reason?: "capacity" | "measurement" | "pending_engine" | "no_source" | null;
             /** @description Human-readable Chinese explanation of waiting_reason. */
             waiting_detail?: string;
-            /**
-             * Format: date-time
-             * @description When this landing last entered a managed discovery batch (or the chain candidates were last refreshed when no attempt is recorded).
-             */
-            last_attempt_at?: string | null;
-            /** @description Eligible landings currently without a kept managed chain and not in backoff (the global rotation queue size, including this landing when waiting). */
-            queued_count: number;
-            /** @description Active candidates of this landing's managed chain that have no sample yet (or 0 when no chain exists). */
-            untested_count: number;
             /**
              * Format: int64
              * @description Fastest fresh transit candidate sample in milliseconds, shown for information only. It never grants admission or gain without a fresh effective-path selection.
@@ -1493,6 +1501,8 @@ export interface components {
             /** @description Transit prefix; an empty array means the direct landing. */
             prefix: string[];
             direct: boolean;
+            /** @description Rank in the relay scan (1..4, including the direct path); 0 if unranked. */
+            scan_rank: number;
             selected?: boolean;
             /** Format: int64 */
             latency_ms?: number | null;
@@ -1513,6 +1523,8 @@ export interface components {
             hops: string[];
             prefix: string[];
             active: boolean;
+            /** @description Rank in the relay scan (1..4, including the direct path); 0 if unranked. */
+            scan_rank: number;
             selected: boolean;
             health: components["schemas"]["NodeAccessPathHealth"];
         };
@@ -1539,8 +1551,6 @@ export interface components {
             checked_at: string | null;
             stale: boolean;
             source: string;
-            /** Format: date-time */
-            cooldown_until: string | null;
             /** Format: date-time */
             updated_at: string;
             /** @description Recent successful and failed probe samples in chronological order. */
@@ -1695,6 +1705,25 @@ export interface components {
         ZonePatch: {
             zone: string;
         };
+        RelayOverview: {
+            items: components["schemas"]["RelayItem"][];
+        };
+        RelayItem: {
+            node_key: string;
+            name: string;
+            country: string;
+            state: string;
+            latency_ms: number | null;
+            /**
+             * Format: int64
+             * @description Successful business dials via this relay in the current process.
+             */
+            usage_count: number;
+            active_connections: number;
+            /** @description Number of landings currently selecting this relay. */
+            landing_count: number;
+            landing_keys: string[];
+        };
         Settings: {
             revision: string;
             probe_latency_url: string;
@@ -1722,13 +1751,14 @@ export interface components {
             probe_geo_url: string;
             probe_geo_fallback_url: string;
             probe_geo_ttl_s: number;
-            /**
-             * @description Hysteresis in milliseconds (0..5000, default 50) before switching a node-access path to a faster candidate.
-             * @default 50
-             */
-            node_access_tolerance_ms: number;
-            /** @description Slow path candidate refresh base interval in seconds (0..86400, default 0 reuses probe_interval_s). Controls only the slow candidate refresh interval max(10*d, 600s) and the legacy global sample TTL, not the T1/T2/T3 tier periods. */
-            node_access_probe_interval_s?: number;
+            /** @description Maximum number of relays in the pool, default 10. */
+            relay_pool_size?: number;
+            /** @description Relay admission requires direct latency strictly below this threshold in milliseconds, default 400. */
+            relay_max_latency_ms?: number;
+            /** @description Direct landing latency in milliseconds at or above which all relay candidates are compared, default 700. */
+            relay_landing_min_latency_ms?: number;
+            /** @description Relay scan interval in seconds, default 14400. */
+            relay_scan_interval_s?: number;
             /** @enum {string} */
             log_level: "debug" | "info" | "warn" | "error";
         };
@@ -1758,10 +1788,14 @@ export interface components {
             probe_geo_url?: string;
             probe_geo_fallback_url?: string;
             probe_geo_ttl_s?: number;
-            /** @description Hysteresis in milliseconds (0..5000, default 50) before switching a node-access path to a faster candidate. */
-            node_access_tolerance_ms?: number;
-            /** @description Slow path candidate refresh base interval in seconds (0..86400, default 0 reuses probe_interval_s). Controls only max(10*d, 600s) slow refresh and legacy global sample TTL, not T1/T2/T3 tier periods. */
-            node_access_probe_interval_s?: number;
+            /** @description Maximum number of relays in the pool, default 10. */
+            relay_pool_size?: number;
+            /** @description Relay admission requires direct latency strictly below this threshold in milliseconds, default 400. */
+            relay_max_latency_ms?: number;
+            /** @description Direct landing latency in milliseconds at or above which all relay candidates are compared, default 700. */
+            relay_landing_min_latency_ms?: number;
+            /** @description Relay scan interval in seconds, default 14400. */
+            relay_scan_interval_s?: number;
             /** @enum {string} */
             log_level?: "debug" | "info" | "warn" | "error";
         };
@@ -3690,6 +3724,28 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    getRelays: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Relay pool overview */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RelayOverview"];
+                };
+            };
             401: components["responses"]["Unauthorized"];
             500: components["responses"]["InternalError"];
         };

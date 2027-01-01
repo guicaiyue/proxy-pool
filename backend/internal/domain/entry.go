@@ -344,17 +344,6 @@ func (f Filter) MatchesWithReachability(r NodeRoute, h Health, tier NodeTier, re
 	return f.matchesAxes(r, h, tier)
 }
 
-// MatchesIgnoringHealth applies every filter axis except the node-health gate
-// (disabled nodes are still excluded). It is used to find nodes that match an
-// entry's filter and were excluded only because their direct probe failed, so
-// bounded exploration demand can be recorded without loosening routing.
-func (f Filter) MatchesIgnoringHealth(r NodeRoute, h Health, tier NodeTier) bool {
-	if r.Disabled {
-		return false
-	}
-	return f.matchesAxes(r, h, tier)
-}
-
 func (f Filter) matchesAxes(r NodeRoute, h Health, tier NodeTier) bool {
 	if f.MaxLatencyMS != nil {
 		if h.LatencyMS == nil || *h.LatencyMS > *f.MaxLatencyMS {

@@ -77,7 +77,6 @@ type FailoverService struct {
 	entries      *EntryService
 	accounts     *AccountService
 	reachability *ReachabilityService
-	nodeAccess   *NodeAccessService
 	probeNode    func(ctx context.Context, key domain.NodeKey) (domain.Health, error)
 
 	mu     sync.Mutex
@@ -109,12 +108,11 @@ func newFailoverService(clock Clock, store Store, bus EventBus, catalog *Catalog
 	}
 }
 
-// SetEntries / SetAccounts / SetReachability / SetNodeAccess / SetNodeProber
+// SetEntries / SetAccounts / SetReachability / SetNodeProber
 // complete wiring after all services exist (App.New).
 func (s *FailoverService) SetEntries(v *EntryService)             { s.entries = v }
 func (s *FailoverService) SetAccounts(v *AccountService)          { s.accounts = v }
 func (s *FailoverService) SetReachability(v *ReachabilityService) { s.reachability = v }
-func (s *FailoverService) SetNodeAccess(v *NodeAccessService)     { s.nodeAccess = v }
 func (s *FailoverService) SetNodeProber(fn func(ctx context.Context, key domain.NodeKey) (domain.Health, error)) {
 	s.probeNode = fn
 }
@@ -472,7 +470,7 @@ func (s *FailoverService) previewEntry(ctx context.Context, entry domain.Entry, 
 	}
 	out.CandidateCount = len(out.Items)
 	out.KnownExitCount = len(known)
-	out.EligibleCount, out.ToExploreCount, out.OverLimitCount = entryCandidateCountsFromObservations(snap.observations, entry.Filter)
+	out.EligibleCount, out.UnmeasuredCount, out.OverLimitCount = entryCandidateCountsFromObservations(snap.observations, entry.Filter)
 	out.FailoverPreview = s.previewAccounts(snap)
 	return out, nil
 }
@@ -1064,13 +1062,6 @@ func (s *FailoverService) reconcileEntry(ctx context.Context, entryID int64, try
 			gates[domain.AccountGateKey{EntryID: entry.ID, Username: sw.acc.Username}] = domain.AccountGate{Status: domain.AccountGateAllow}
 		}
 		s.setEntryGates(entry.ID, gates)
-		if s.nodeAccess != nil {
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				_ = s.nodeAccess.MaybeReconcile(ctx)
-			}()
-		}
 		return true, nil
 	}
 	return false, &Error{Code: CodeConflict, Detail: "port pool changed while allocating; retry on the next pass"}
@@ -1280,14 +1271,6 @@ func (s *FailoverService) RetestOnce(ctx context.Context) error {
 		}
 	}
 	now := s.clock.Now()
-	// Automatic retests never take a discovery slot ahead of the measured
-	// rotation: they only report that some landing needs path exploration and
-	// wake the existing discovery pass once at the end. The pass reuses the
-	// same port-demand scan, dwell, backoff and capacity rules as every other
-	// reconciliation; only a manual MeasureNow or a pinned binding may
-	// pre-empt ordinary measurement slots.
-	exploreNeeded := false
-	markExplore := func() { exploreNeeded = true }
 	// pathOverLimit reports a fresh effective sample still above the entry's
 	// latency gate. A managed chain with no usable/fresh sample is also not
 	// ready for service retest: path discovery must run first.
@@ -1340,21 +1323,10 @@ func (s *FailoverService) RetestOnce(ctx context.Context) error {
 			}
 			if needLatency {
 				missing := !obs.Path.Known || !obs.Path.LatencyFresh || obs.Path.LatencyMS == nil
-				if pathOverLimit(obs, entry) || managedPathPending(obs) {
-					// The bound landing's current effective path cannot pass the
-					// gate: raise its exploration priority instead of re-testing
-					// the direct route. A direct probe is still queued for a
-					// chain-less landing with no usable sample, so cold start
-					// keeps collecting the direct baseline.
-					markExplore()
-					if !obs.Path.Managed && missing {
-						add(obs.Key, false, true, 0)
-					}
-				} else if missing {
-					markExplore()
-					if !obs.Path.Managed {
-						add(obs.Key, false, true, 0)
-					}
+				// Published paths have their own keepalive. Only untracked
+				// nodes need an extra direct sample from the failover loop.
+				if missing && !obs.Path.Managed {
+					add(obs.Key, false, true, 0)
 				}
 			}
 		}
@@ -1375,7 +1347,6 @@ func (s *FailoverService) RetestOnce(ctx context.Context) error {
 					// service over a rejected direct route would only leave
 					// stale evidence for the path that is eventually chosen.
 					if pathOverLimit(obs, entry) || managedPathPending(obs) {
-						markExplore()
 						continue
 					}
 					add(obs.Key, true, false, 2)
@@ -1393,17 +1364,11 @@ func (s *FailoverService) RetestOnce(ctx context.Context) error {
 			ranked := domain.RankRetestCandidates(snap.observations, nil, opts)
 			count := 0
 			for _, c := range ranked {
-				if pathOverLimit(c.Obs, entry) || managedPathPending(c.Obs) {
-					markExplore()
-					count++
-					if count >= 5 {
-						break
-					}
-				} else if c.LatencyMS == nil || !c.Obs.Path.LatencyFresh {
-					markExplore()
-					if !c.Obs.Path.Managed {
-						add(c.Obs.Key, false, true, 3)
-					}
+				if c.Obs.Path.Managed || pathOverLimit(c.Obs, entry) {
+					continue
+				}
+				if c.LatencyMS == nil || !c.Obs.Path.LatencyFresh {
+					add(c.Obs.Key, false, true, 3)
 					count++
 					if count >= 5 {
 						break
@@ -1451,9 +1416,6 @@ func (s *FailoverService) RetestOnce(ctx context.Context) error {
 	}
 	wg.Wait()
 	s.RefreshServices(ctx)
-	if exploreNeeded && s.nodeAccess != nil {
-		s.nodeAccess.Wake()
-	}
 	return nil
 }
 
@@ -1470,7 +1432,7 @@ func serviceEvidenceNeedsRetest(index domain.ServiceIndex, key domain.NodeKey, r
 	if !has || idx.CheckedAt.IsZero() || idx.CheckedAt.Before(refreshLine) {
 		return true
 	}
-	return nodeAccessServiceEvidenceFor(index, key, route, required, now) != nodeAccessServicePass
+	return !index.RequiredPassAt(key, route, required, now, reachabilityResultTTL)
 }
 
 func (s *FailoverService) claimRetest(key domain.NodeKey) bool {

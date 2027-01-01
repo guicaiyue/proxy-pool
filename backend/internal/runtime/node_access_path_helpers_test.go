@@ -28,8 +28,10 @@ func candidateHealth(ewma float64) domain.NodeAccessPathHealth {
 // a two-hop [R, L] path.
 func testPath(landing domain.NodeKey, hops ...domain.NodeKey) domain.NodeAccessPath {
 	relay := domain.NodeKey("")
+	rank := 2
 	if len(hops) == 2 {
 		relay = hops[0]
+		rank = 1
 	}
 	return domain.NodeAccessPath{
 		LandingNodeKey: landing,
@@ -37,6 +39,7 @@ func testPath(landing domain.NodeKey, hops ...domain.NodeKey) domain.NodeAccessP
 		Hops:           append([]domain.NodeKey(nil), hops...),
 		Tag:            domain.PathTerminalTag(hops),
 		Active:         true,
+		ScanRank:       rank,
 	}
 }
 

@@ -33,16 +33,14 @@ func newBatchCandidateFixture(t *testing.T) (*batchCandidateCountStore, *App, do
 	base.settings.ProbeConcurrency = 1
 	base.configs = nodeTestConfigs()
 	base.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
-	relays := rankNodeChainRelays(base.configs, base.health)
-	// One landing with no materialized paths and four with the product path
-	// shape: a managed landing with no paths must still get a non-nil slice.
-	emptyLanding, err := base.CreateNodeAccessLanding(ctx, domain.NodeAccessLanding{LandingNodeKey: "nk_l"})
+	// One unmeasured landing with only a direct path and four already compared.
+	unmeasured, err := base.CreateRelayLanding(ctx, "nk_l", testPath("nk_l", "nk_l"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, key := range []domain.NodeKey{"nk_a", "nk_b", "nk_c", "nk_d"} {
 		if _, err := base.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: key}, clock.now, func(l domain.NodeAccessLanding) []domain.NodeAccessPath {
-			return nodeAccessPathsFromRelays(l.LandingNodeKey, relays)
+			return measuredTestPaths(l.LandingNodeKey, "nk_l", "nk_a", "nk_b", "nk_c")
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -56,7 +54,7 @@ func newBatchCandidateFixture(t *testing.T) (*batchCandidateCountStore, *App, do
 	}
 	pauseNodeAccessWake(a)
 	pauseFailoverWake(a)
-	return store, a, emptyLanding
+	return store, a, unmeasured
 }
 
 // TestEngineReconcileReadsCandidatesInOneBatch verifies a Reconcile that builds
@@ -79,9 +77,9 @@ func TestEngineReconcileReadsCandidatesInOneBatch(t *testing.T) {
 	}
 }
 
-func TestManagedCandidatesBatchReadKeepsEmptySlices(t *testing.T) {
+func TestManagedCandidatesBatchReadKeepsDirectOnlyLandings(t *testing.T) {
 	ctx := context.Background()
-	store, a, emptyLanding := newBatchCandidateFixture(t)
+	store, a, unmeasured := newBatchCandidateFixture(t)
 	landings, err := store.ListNodeAccessLandings(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -89,50 +87,34 @@ func TestManagedCandidatesBatchReadKeepsEmptySlices(t *testing.T) {
 
 	store.listOne.Store(0)
 	store.listAll.Store(0)
-	got, err := a.NodeAccess.loadNodeAccessPaths(ctx, landings)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if store.listAll.Load() != 1 || store.listOne.Load() != 0 {
-		t.Fatalf("loadNodeAccessPaths calls: all=%d one=%d, want 1 and 0", store.listAll.Load(), store.listOne.Load())
-	}
-	if len(got) != len(landings) {
-		t.Fatalf("loadNodeAccessPaths map size = %d, want %d landings", len(got), len(landings))
-	}
-
-	for _, l := range landings {
-		if cands, ok := got[l.LandingNodeKey]; !ok || cands == nil {
-			t.Fatalf("landing %s missing or nil slice in loadNodeAccessPaths: %#v", l.LandingNodeKey, cands)
-		}
-	}
-	if cands, ok := got[emptyLanding.LandingNodeKey]; !ok || cands == nil || len(cands) != 0 {
-		t.Fatalf("empty landing %s paths = %#v (ok=%v), want non-nil empty slice", emptyLanding.LandingNodeKey, cands, ok)
-	}
-
 	policy, err := a.Catalog.BuildPolicy(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	foundEmptyLanding := false
+	if store.listAll.Load() != 1 || store.listOne.Load() != 0 {
+		t.Fatalf("BuildPolicy calls: all=%d one=%d, want 1 and 0", store.listAll.Load(), store.listOne.Load())
+	}
+	if len(policy.NodeAccessLandings) != len(landings) {
+		t.Fatalf("published %d of %d landings", len(policy.NodeAccessLandings), len(landings))
+	}
+	foundUnmeasured := false
 	for _, l := range policy.NodeAccessLandings {
 		if l.Paths == nil {
 			t.Fatalf("policy landing %s has nil Paths", l.LandingNodeKey)
 		}
-		if l.LandingNodeKey == emptyLanding.LandingNodeKey {
-			foundEmptyLanding = true
-			if len(l.Paths) != 0 {
-				t.Fatalf("policy landing %s Paths = %#v, want non-nil empty slice", l.LandingNodeKey, l.Paths)
+		if l.LandingNodeKey == unmeasured.LandingNodeKey {
+			foundUnmeasured = true
+			if len(l.Paths) != 1 || l.Paths[0].Tag != "n:nk_l" || l.Paths[0].ScanRank != 0 {
+				t.Fatalf("unmeasured policy landing paths = %+v, want only unranked direct", l.Paths)
 			}
 		}
 	}
-	if !foundEmptyLanding {
-		t.Fatalf("policy snapshot missing empty landing %s", emptyLanding.LandingNodeKey)
+	if !foundUnmeasured {
+		t.Fatalf("policy snapshot missing unmeasured landing %s", unmeasured.LandingNodeKey)
 	}
 }
 
-// TestNoChainsSkipsBatchCandidateReads verifies Refresh, Reconcile and
-// loadNodeAccessPaths do not read paths when there are no landings, so partial
-// store doubles never see a new unconditional read.
+// Empty catalogs do not require any path reads.
 func TestNoChainsSkipsBatchCandidateReads(t *testing.T) {
 	ctx := context.Background()
 	base := newMemStore()
@@ -158,11 +140,4 @@ func TestNoChainsSkipsBatchCandidateReads(t *testing.T) {
 		t.Fatalf("ListAllNodeAccessPaths calls without landings = %d, want 0", got)
 	}
 
-	got, err := a.NodeAccess.loadNodeAccessPaths(ctx, nil)
-	if err != nil || got == nil || len(got) != 0 {
-		t.Fatalf("loadNodeAccessPaths(nil) = %#v, %v, want non-nil empty map", got, err)
-	}
-	if got := store.listAll.Load(); got != 0 {
-		t.Fatalf("ListAllNodeAccessPaths calls after nil-input loadNodeAccessPaths = %d, want 0", got)
-	}
 }

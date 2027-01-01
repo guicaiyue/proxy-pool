@@ -210,30 +210,12 @@ func TestPortPoolNodeAccessPathMeasurementKeepsBindingAndRoute(t *testing.T) {
 		t.Fatalf("pre-measurement echo hits = %d, want %d", echoHits.Load(), echoBefore+1)
 	}
 
-	// Real T2 probe scheduling with the manual clock: the first managed probe
-	// measures the candidates, then the transit A→L path becomes current.
-	t2Tick := domain.NodeAccessTierTick(domain.NodeTierT2)
-	ticksPerRound := int(domain.NodeAccessTierInterval(domain.NodeTierT2) / t2Tick)
-	if ticksPerRound < 1 {
-		ticksPerRound = 1
-	}
-	const maxRounds = 12
-	var access map[string]any
-	converged := false
-	for round := 0; round < maxRounds && !converged; round++ {
-		for tick := 0; tick < ticksPerRound; tick++ {
-			clock.Advance(t2Tick)
-			if err := stack.app.Probes.ProbeNodeChainsForTier(ctx, domain.NodeTierT2); err != nil {
-				t.Fatalf("ProbeNodeChainsForTier(T2) round %d tick %d: %v", round, tick, err)
-			}
-		}
-		access = nodeAccessGet(t, e, keyL)
-		cur, _ := access["current"].(map[string]any)
-		hops, _ := cur["hops"].([]any)
-		converged = len(hops) == 2 && hops[0] == keyA && hops[1] == keyL
-	}
-	if !converged {
-		t.Fatalf("managed path A→L did not become current after %d rounds: %v", maxRounds, access)
+	stop := startE2ERelayScans(t, ctx, stack)
+	waitE2ERelayScan(t, ctx, stack, keyL)
+	stop()
+	access := nodeAccessGet(t, e, keyL)
+	if !nodeAccessPathIs(access, keyA, keyL) {
+		t.Fatalf("managed path A→L did not become current after scan: %v", access)
 	}
 	if latencyHits.Load() == 0 {
 		t.Fatal("managed candidate probes never reached the local target")

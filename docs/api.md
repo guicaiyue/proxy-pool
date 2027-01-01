@@ -64,21 +64,22 @@
 - **节点自动访问（节点详情入口）**：`GET /nodes/{key}/access` → 200
   `NodeAccessView`。字段：`node_key`、`state`（`optimized|direct|unmeasured|unavailable|disabled`）、
   `reason_code`（`transit_faster|direct_faster|direct_unmeasured|transit_unmeasured|
-  within_tolerance_or_dwell|direct_unavailable|landing_unavailable|no_usable_path|
-  pending_engine|not_demanded|no_candidates|cap_exceeded|budget_exhausted|disabled|
-  direct_within_limit|queued|backoff|no_source`；`not_demanded` 为保留枚举、符合探索条件的节点不再发出）、
+  primary_retained|direct_unavailable|landing_unavailable|no_usable_path|
+  pending_engine|no_candidates|cap_exceeded|budget_exhausted|disabled|
+  direct_within_limit|queued|backoff|no_source`）、
   `detail`（人类可读中文说明）、`demand`（任意端口上启用账号指定且未禁用的节点，或最近使用过的落地）、`managed`（该落地是否存在 `node_access_landings` 自动路径配置行，不是恒真标记）、
-  `paths_updated_at`（可空，最近一次路径集合成功刷新时间）、`current`（`NodeAccessPath`，服务端按实际选路状态给出
+  `paths_updated_at`（可空，最近一次成功全池比选时间）、`current`（`NodeAccessPath`，服务端按实际选路状态给出
   当前新连接使用的路径）、`direct`（直连路径 `[L]` 的测量）、`gain_ms`/`gain_percent`
   （直连基线延迟 - 当前路径延迟；仅直连与当前**两侧都满足近期成功样本**——`state=healthy`、
-  `success_count>0`、正延迟、非 stale、`checked_at` 在调度层有效期 `NodeAccessCandidateSampleTTL` 内（T1 180s、T2 900s、落地 T3 按 T2 900s）、同目标同口径——
+  最新实测延迟大于零、非 stale、`checked_at` 在调度层有效期 `NodeAccessCandidateSampleTTL` 内（T1 180s、T2 900s、落地 T3 按 T2 900s）、同目标同口径——
   时计算，否则双 `null`；失败/degraded、显式 stale、过期样本会让 `reason_code` 退为
   `direct_unavailable`/`direct_unmeasured` 且 `detail` 说明不可比/过期原因）、`candidates[]`
-  （`NodeAccessCandidate`：`tag/hops/prefix/active/selected/health`，`tag` 为内容路径 tag
+  （`NodeAccessCandidate`：`tag/hops/prefix/scan_rank/active/selected/health`，`tag` 为内容路径 tag
   （直连 `n:<landing>`、中转 `p:<relay>/<landing>`），`health` 复用 `NodeAccessPathHealth`；
   过期样本按有效期展示 `stale=true`）、`measured_at`（当前
-  路径最近测量时间）。`NodeAccessPath` 字段：`tag/hops/prefix/direct/selected/latency_ms/
+  路径最近测量时间）。`NodeAccessPath` 字段：`tag/hops/prefix/direct/scan_rank/selected/latency_ms/
   ewma_ms/p95_ms/state/sample_count/success_count/failure_count/stale/checked_at/source`。
+  `scan_rank` 为最近一次全池比选的名次（1..4，含直连），0 只表示尚未比选的直连；保活不更新名次。
   `current` 来自 runtime 下一次连接预测（`NodeAccessRuntimeView` 与真实路由共用同一只读选择函数；读取不写选择状态、不发事件、不登记需求），
   无状态时回退同一纯选择函数；前端不自行重算最佳路径，也不用所有候选最小值冒充当前
   路径延迟；未探测、不可用、未切换原因必须区分，不显示 0 或“最快”。节点不存在返回
@@ -153,6 +154,7 @@
   `exit_ip`/`exit_country`、质量层级、逐服务证据（`services`）与 `source_missing`；候选行按
   有效路径延迟升序，未测节点排后。开启 `failover` 时 `failover_preview` 给出逐账号预计结果与
   `switch/keep/degraded/waiting_data/unavailable` 计数，预览不消费名额、不落盘。
+  `unmeasured_count` 表示符合基础条件但没有新鲜有效路径延迟的节点数，`over_limit_count` 表示延迟有效但超出端口上限的节点数。两者都是当前快照的统计，不是任务队列长度。
   `items` 的健康门禁与实际选路共用同一个 `reachable` 覆盖：落地有自动路径配置且其候选路径
   有独立有效端到端样本时，落地直连 `down` 仍可入选；延迟、质量层级、IP 版本等其它过滤轴
   照常生效，不替换落地；候选视图因此与实际拨号一致。
@@ -186,15 +188,16 @@
 
 - 链路没有管理 API：`/chains*` 已删除。`GET /snapshot` 的 `node_access_landings` 返回系统维护的
   自动访问落地轻量列表（无 `id`/`name`/`mode`/`enabled`/`managed`/`candidates` 字段），不可创建/修改/删除；
-  节点访问详情用 `GET /nodes/{key}/access`，路径切换事件为 `node.access_path_switched`
+  节点访问详情用 `GET /nodes/{key}/access`。`managed=true` 代表已纳管；`cap_exceeded` / `capacity` 表示已保存比选结果但正式引擎仅发布直连，不表示等待比选。路径切换事件为 `node.access_path_switched`
   （payload 含 `landing_node_key`、`old_tag`/`new_tag`、`old_hops`/`new_hops`、`old_prefix`/`new_prefix`、
-  `old_state`/`new_state`、`reason`、`tolerance_ms`，不含 `chain_id`/`managed`/`*_path_key`/`slot`；历史库里的旧 `chain.node_switched` 行不改写；`node.access_measured` 的 data 仅含
-  `node_key` 与 `measured_at`）。落地路径探测语义周期为落地节点调度 tier 的
-  60s/300s/900s（落地 T3 按 T2 中频调度、新建首轮（无落地聚合 `CheckedAt`）不受槽位/到期限制），
-  调度 job tick 为 T1/T2 10s、T3 900s（job 名 `node_chain_tier1/2/3` 保留）；每轮每落地最多探测 2 条路径（分层轮跳过样本够新的直连路径），失败路径按 cooldown 退避。
+  `old_state`/`new_state`、`reason`）；`node.access_measured` 的 data 仅含
+  `node_key` 与 `measured_at`）。保活任务每 10s 检查到期落地，T1 周期 60s，T2 和 T3 周期 300s。新建首轮不等槽位。
+  分层探测优先给当前路径保活，其余按比选顺序检查，复用足够新鲜的样本，失败路径按 cooldown 退避。
 - `GET /zones`、`PATCH /zones/{country}`（`{zone}`）、`POST /zones/sync`（202）。
+- `GET /relays`：当前中继池 `items[]`，包含节点标识、名称、国家、状态、直连延迟、使用次数 `usage_count`（进程内成功业务拨号，排除探测）、`active_connections`、当前选用它的 `landing_count` 与 `landing_keys`。不返回代理配置或凭据。
 - `GET/PATCH /settings`：白名单键 + `If-Match` revision；响应不含任何密钥
-  （pepper 永不下发）。`node_access_tolerance_ms`（默认 50，范围 0..5000）控制节点自动路径切换滞回：当前候选仍可用且新最优分数没有超过容差时保持当前候选。`node_access_probe_interval_s`（默认 0，范围 0..86400，0 回退 `probe_interval_s`）只控制慢候选刷新间隔 `max(10 × d, 600s)` 与 legacy 全局样本 TTL（3 × d），**不是 T1/T2/T3 分层调度周期**；分层样本有效期按落地 tier 推导（`NodeAccessCandidateSampleTTL`）。PATCH 只接受 `node_access_*` 新键，旧 `auto_chain_*` 键返回 400 未知键错误；数据库 JSON 读取层也不再回退旧键（`decodeSettings` 只读新键），旧库启动收敛时清除 `auto_chain_*`。
+  （pepper 永不下发）。
+  - 中继容量 `relay_pool_size`（1..16，默认 10），准入延迟 `relay_max_latency_ms`（1..60000，默认 400，直连必须严格低于该值），落地高延迟门槛 `relay_landing_min_latency_ms`（1..60000，默认 700，含等于），比选周期 `relay_scan_interval_s`（600..86400，默认 14400）。新纳管落地立即排队，后续直连达到门槛、超过匹配端口中最严的延迟上限或不可用时按周期重新比选。每次测直连及池内全部非自身中继，保留直连与最多 3 条最快的成功中继。
   - 探测地址：`probe_latency_urls`（心跳）与 `probe_ip_urls`（出口画像）各为 1–8 个有序
     http(s) 地址（去空白、按原顺序去重，必须含主机名）。**列表权威**，
     `probe_latency_url` / `probe_ip_url` 是各自列表首项的镜像；GET 总是返回非空列表与首项

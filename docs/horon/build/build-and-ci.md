@@ -19,7 +19,6 @@ paths:
 - `make e2e` 是 **Go** e2e（`Makefile:66-67`）；Playwright 的叫 `pnpm e2e`，CI 里没有任何 Playwright 步骤。
 - `make image` 依赖 git 的 `COMMIT`/`DATE`，缺了直接失败（`Makefile:105-110`）；`PUSH=1` 与 `LOAD=1` 互斥。
 - 改 tags 只改 `backend/deploy/singbox-tags.txt`；Dockerfile 全局 ARG 不重声明会丢 tags（`docs/deploy.md:102`）。
-- `make e2e` 里的 `TestNodeAccessManualMeasureReusesFreshSample` 偶发失败，报 `reused a valid sample but reported waiting_reason=dwell`（`backend/tests/e2e/node_access_manual_measure_test.go:18`）：时序敏感，机器高负载时出现，未改动的 `master` 上同样会出现；单独重跑该测试即可，不要改它。
 
 ## 关键变更
 

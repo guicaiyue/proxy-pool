@@ -98,7 +98,7 @@ func TestSetNodeAccessPathHealthBatchWritesAllInOneTransaction(t *testing.T) {
 	for _, p := range list {
 		switch p.Tag {
 		case relayTag:
-			if p.Health.EWMAms != 77.5 {
+			if p.Health.EWMAms != 77.5 || p.Health.CooldownUntil == nil || !p.Health.CooldownUntil.Equal(checked) {
 				t.Fatalf("relay path health = %+v", p.Health)
 			}
 		case directTag:
@@ -121,7 +121,7 @@ func TestSetNodeAccessPathHealthBatchWritesAllInOneTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetNodeAccessPathHealth second: %v", err)
 	}
-	if idx[relayTag].State != domain.HealthDegraded || idx[relayTag].EWMAms != 200 {
+	if idx[relayTag].State != domain.HealthDegraded || idx[relayTag].EWMAms != 200 || idx[relayTag].CooldownUntil != nil {
 		t.Fatalf("health A second = %+v", idx[relayTag])
 	}
 	if idx[directTag].EWMAms != 120 {

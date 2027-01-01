@@ -70,7 +70,8 @@ const legacyTargetHealthFinalDDL = `CREATE TABLE target_health_new (
 )`
 
 // upgradeLegacySchema converges a deployed v10 database (or any database still
-// carrying legacy chain schema remnants) to the single baseline shape once.
+// carrying legacy chain schema remnants or unranked access paths) to the
+// single baseline shape once.
 // It is a no-op on databases already in the baseline shape and runs its schema
 // changes inside one transaction on a pinned connection with foreign_keys
 // temporarily disabled, followed by foreign_key_check and VACUUM.
@@ -127,6 +128,9 @@ func upgradeLegacySchema(ctx context.Context, db *sql.DB) error {
 	// Refuse databases older than v10 before mutating anything, so rollback
 	// leaves the original file untouched rather than half-converted.
 	if err := checkBaselineRequiredTables(ctx, tx); err != nil {
+		return rollback(err)
+	}
+	if err := resetUnrankedAccessPaths(ctx, tx); err != nil {
 		return rollback(err)
 	}
 
@@ -192,7 +196,7 @@ func upgradeLegacySchema(ctx context.Context, db *sql.DB) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM settings WHERE key = ?`, legacyNodeAccessMigrationMarkerKey); err != nil {
 		return rollback(fmt.Errorf("store: delete node access migration marker: %w", err))
 	}
-	if err := stripLegacyAutoChainSettingsKeys(ctx, tx); err != nil {
+	if err := stripRetiredAccessSettingsKeys(ctx, tx); err != nil {
 		return rollback(err)
 	}
 
@@ -275,7 +279,33 @@ func needsLegacyBaselineUpgrade(ctx context.Context, db *sql.DB) (bool, error) {
 		`SELECT COUNT(*) FROM schema_migrations WHERE version <> 1`).Scan(&extraVersions); err != nil {
 		return false, fmt.Errorf("store: check non-baseline schema_migrations: %w", err)
 	}
-	return extraVersions > 0, nil
+	if extraVersions > 0 {
+		return true, nil
+	}
+	hasScanRank, err := tableHasColumn(ctx, db, "node_access_paths", "scan_rank")
+	return !hasScanRank, err
+}
+
+// The old paths and samples were derived by a different selection algorithm.
+// Discard them rather than giving them a synthetic scan ranking. The schema
+// change is the marker, committed together with the cache reset.
+func resetUnrankedAccessPaths(ctx context.Context, tx *sql.Tx) error {
+	hasScanRank, err := tableHasColumn(ctx, tx, "node_access_paths", "scan_rank")
+	if err != nil || hasScanRank {
+		return err
+	}
+	for _, stmt := range []string{
+		`ALTER TABLE node_access_paths ADD COLUMN scan_rank INTEGER NOT NULL DEFAULT 0 CHECK (scan_rank BETWEEN 0 AND 4)`,
+		`DELETE FROM node_access_paths`,
+		`DELETE FROM node_access_path_health`,
+		`DELETE FROM target_health WHERE target_kind = 'landing'`,
+		`UPDATE node_access_landings SET paths_updated_at = NULL WHERE paths_updated_at IS NOT NULL`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("store: reset unranked node access paths: %w", err)
+		}
+	}
+	return nil
 }
 
 func tableHasAnyColumn(ctx context.Context, db dbtx, table string, cols ...string) (bool, error) {
@@ -323,7 +353,7 @@ func checkBaselineRequiredTables(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-func stripLegacyAutoChainSettingsKeys(ctx context.Context, tx *sql.Tx) error {
+func stripRetiredAccessSettingsKeys(ctx context.Context, tx *sql.Tx) error {
 	var raw string
 	err := tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = 'control'`).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -336,13 +366,19 @@ func stripLegacyAutoChainSettingsKeys(ctx context.Context, tx *sql.Tx) error {
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
 		return fmt.Errorf("store: decode control settings for cleanup: %w", err)
 	}
-	_, tolOK := doc["auto_chain_tolerance_ms"]
-	_, intOK := doc["auto_chain_probe_interval_s"]
-	if !tolOK && !intOK {
+	changed := false
+	for _, key := range []string{
+		"auto_chain_tolerance_ms", "auto_chain_probe_interval_s",
+		"node_access_tolerance_ms", "node_access_probe_interval_s",
+	} {
+		if _, ok := doc[key]; ok {
+			delete(doc, key)
+			changed = true
+		}
+	}
+	if !changed {
 		return nil
 	}
-	delete(doc, "auto_chain_tolerance_ms")
-	delete(doc, "auto_chain_probe_interval_s")
 	out, err := json.Marshal(doc)
 	if err != nil {
 		return fmt.Errorf("store: encode cleaned control settings: %w", err)

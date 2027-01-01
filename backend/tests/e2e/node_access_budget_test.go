@@ -88,9 +88,9 @@ func TestNodeAccessBudgetReservesShortHopsActualOutbounds(t *testing.T) {
 	ctx := context.Background()
 	start := time.Now()
 	// Reserved per landing: NodeAccessCandidateLimit x (NodeAccessMaxHops - 1) = 4.
-	perLanding := domain.NodeAccessOutboundCost()
+	const perLanding = domain.NodeAccessCandidateLimit * (domain.NodeAccessMaxHops - 1)
 	if perLanding != 4 {
-		t.Fatalf("NodeAccessOutboundCost() = %d, want 4", perLanding)
+		t.Fatalf("per-landing reservation = %d, want 4", perLanding)
 	}
 	maxLandings := app.NodeAccessMaxLandings // 1024
 	if maxLandings*perLanding != app.NodeAccessOutboundBudget {
@@ -110,33 +110,34 @@ func TestNodeAccessBudgetReservesShortHopsActualOutbounds(t *testing.T) {
 	a, st := recheckBudgetApp(t, keys...)
 
 	// Each landing gets at most 4 paths: 1 direct [landing] (1 hop) and 3
-	// transit [relay, landing] (2 hops each). CreateNodeAccessLandingWithPaths
-	// writes the landing and its paths atomically, modeling the densest managed
-	// path set.
+	// transit [relay, landing] (2 hops each), modeling the densest managed path set.
 	for i := 0; i < maxLandings; i++ {
 		landing := domain.NodeKey(fmt.Sprintf("nk_land%d", i))
 		hopSets := [][]domain.NodeKey{{landing}}
 		for _, relay := range relays {
 			hopSets = append(hopSets, []domain.NodeKey{relay, landing})
 		}
-		_, err := st.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: landing}, time.Now().UTC(), func(created domain.NodeAccessLanding) []domain.NodeAccessPath {
-			out := make([]domain.NodeAccessPath, 0, len(hopSets))
-			for _, hops := range hopSets {
-				relay := domain.NodeKey("")
-				if len(hops) > 1 {
-					relay = hops[0]
-				}
-				out = append(out, domain.NodeAccessPath{
-					LandingNodeKey: created.LandingNodeKey,
-					RelayNodeKey:   relay,
-					Hops:           hops,
-					Tag:            domain.PathTerminalTag(hops),
-					Active:         true,
-				})
-			}
-			return out
-		})
+		created, err := st.CreateNodeAccessLanding(ctx, domain.NodeAccessLanding{LandingNodeKey: landing})
 		if err != nil {
+			t.Fatal(err)
+		}
+		paths := make([]domain.NodeAccessPath, 0, len(hopSets))
+		for i, hops := range hopSets {
+			relay := domain.NodeKey("")
+			if len(hops) > 1 {
+				relay = hops[0]
+			}
+			paths = append(paths, domain.NodeAccessPath{
+				LandingNodeKey: created.LandingNodeKey,
+				RelayNodeKey:   relay,
+				Hops:           hops,
+				Tag:            domain.PathTerminalTag(hops),
+				Active:         true,
+				ScanRank:       i + 1,
+			})
+		}
+		at := time.Now().UTC()
+		if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, paths, &at); err != nil {
 			t.Fatalf("seed node access landing %d: %v", i, err)
 		}
 	}
@@ -170,17 +171,7 @@ func TestNodeAccessBudgetReservesShortHopsActualOutbounds(t *testing.T) {
 		}
 	}
 
-	totalReservation := 0
-	for _, l := range beforeLandings {
-		cost := domain.NodeAccessOutboundCost()
-		if cost != perLanding {
-			t.Fatalf("landing %s NodeAccessOutboundCost() = %d, want %d", l.LandingNodeKey, cost, perLanding)
-		}
-		totalReservation += cost
-	}
-	if totalReservation != maxLandings*perLanding || totalReservation != app.NodeAccessOutboundBudget {
-		t.Fatalf("total reservation = %d, want maxLandings x perLanding = budget = %d", totalReservation, app.NodeAccessOutboundBudget)
-	}
+	totalReservation := len(beforeLandings) * perLanding
 
 	// Dedicated outbounds per landing are computed from the fixed paths
 	// [landing] (0) and [relay, landing] (1 each -> 3 total).
@@ -209,8 +200,8 @@ func TestNodeAccessBudgetReservesShortHopsActualOutbounds(t *testing.T) {
 		if perLandingDedicated != expectedDedicatedPerLanding {
 			t.Fatalf("landing %s dedicated outbounds = %d, want %d", landing, perLandingDedicated, expectedDedicatedPerLanding)
 		}
-		if limit := domain.NodeAccessOutboundCost(); perLandingDedicated > limit {
-			t.Fatalf("landing %s dedicated outbounds = %d > NodeAccessOutboundCost %d", landing, perLandingDedicated, limit)
+		if perLandingDedicated > perLanding {
+			t.Fatalf("landing %s dedicated outbounds = %d > reservation %d", landing, perLandingDedicated, perLanding)
 		}
 		totalReservedBySpec += perLandingDedicated
 	}

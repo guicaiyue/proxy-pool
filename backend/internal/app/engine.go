@@ -73,7 +73,8 @@ func (s *EngineService) reconcile(ctx context.Context, pushState bool) (EngineSt
 	// is built from: the reconcile re-reads the catalog (a refresh may have run
 	// in between), and that same build hands over the configs it just used
 	// instead of reading the node table a second time.
-	snap, configs, err := s.catalog.buildPolicyRound(ctx)
+	var limits relayLimits
+	snap, configs, err := s.catalog.buildPolicyRound(ctx, &limits)
 	if err != nil {
 		return s.engine.Status(), err
 	}
@@ -82,6 +83,7 @@ func (s *EngineService) reconcile(ctx context.Context, pushState bool) (EngineSt
 		return s.engine.Status(), mapStoreErr(err)
 	}
 	s.engine.SetPolicy(snap)
+	s.catalog.limited.Store(&limits)
 	s.catalog.recordExitSnapshot(snap)
 	if pushState {
 		// Both concerns run even when the other one fails; their failures are

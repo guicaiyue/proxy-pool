@@ -21,10 +21,7 @@ func TestReplaceNodeAccessPathsRejectsStaleRevision(t *testing.T) {
 	st, _ := openTestStore(t)
 	landing := domain.NodeKey("nk_land")
 	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
-	created, err := st.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: landing}, now,
-		func(l domain.NodeAccessLanding) []domain.NodeAccessPath {
-			return []domain.NodeAccessPath{naTestPath(l.LandingNodeKey)}
-		})
+	created, err := seedPathRows(ctx, st, landing, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,21 +142,17 @@ func (e *staleCatalogEngine) Status() app.EngineStatus {
 func (e *staleCatalogEngine) Close() error { return nil }
 
 // TestNodeAccessLandingCreateFailureRollsBackAndRetrySucceeds: a landing create
-// commits the landing row, initial paths and the refresh time in one
+// commits the landing row and the unranked direct path in one
 // transaction. A failed path insert leaves no landing row behind, so a retry
 // for the same landing key succeeds.
 func TestNodeAccessLandingCreateFailureRollsBackAndRetrySucceeds(t *testing.T) {
 	ctx := context.Background()
 	st, _ := openTestStore(t)
-	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
 	landing := domain.NodeKey("nk_land")
-	build := func(l domain.NodeAccessLanding) []domain.NodeAccessPath {
-		return []domain.NodeAccessPath{naTestPath(l.LandingNodeKey)}
-	}
 	if _, err := st.writeDB.ExecContext(ctx, "CREATE TRIGGER fail_insert BEFORE INSERT ON node_access_paths BEGIN SELECT RAISE(ABORT,'forced insert failure'); END"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: landing}, now, build); err == nil {
+	if _, err := st.CreateRelayLanding(ctx, landing, naTestPath(landing)); err == nil {
 		t.Fatal("fault did not fire")
 	}
 	rows, err := st.ListNodeAccessLandings(ctx)
@@ -174,18 +167,18 @@ func TestNodeAccessLandingCreateFailureRollsBackAndRetrySucceeds(t *testing.T) {
 	if _, err := st.writeDB.ExecContext(ctx, "DROP TRIGGER fail_insert"); err != nil {
 		t.Fatal(err)
 	}
-	created, err := st.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: landing}, now, build)
+	created, err := st.CreateRelayLanding(ctx, landing, naTestPath(landing))
 	if err != nil {
 		t.Fatalf("same-landing retry after failed create: %v", err)
 	}
-	if created.Revision != "1" || created.PathsUpdatedAt == nil || !created.PathsUpdatedAt.Equal(now) {
-		t.Fatalf("retried landing = %+v, want revision 1 and paths_updated_at %v", created, now)
+	if created.Revision != "1" || created.PathsUpdatedAt != nil {
+		t.Fatalf("retried landing = %+v, want revision 1 without a scan time", created)
 	}
 	paths, err := st.ListNodeAccessPaths(ctx, landing)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(paths) == 0 {
-		t.Fatalf("retried landing has %d paths, want initial paths", len(paths))
+	if len(paths) != 1 || paths[0].ScanRank != 0 || paths[0].RelayNodeKey != "" {
+		t.Fatalf("retried landing paths = %+v, want unranked direct only", paths)
 	}
 }

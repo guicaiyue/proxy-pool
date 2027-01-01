@@ -16,6 +16,7 @@ func nodeAccessTestRoutes() []NodeRoute {
 func nodeAccessTestCandidates() (via, direct NodeAccessPath) {
 	via = testPath("nk_l", "nk_a", "nk_l")
 	direct = testPath("nk_l", "nk_l")
+	via.ScanRank, direct.ScanRank = 2, 1
 	return via, direct
 }
 
@@ -58,7 +59,7 @@ func TestNodeAccessCandidateUsable(t *testing.T) {
 		health HealthIndex
 		want   bool
 	}{
-		{"transit direct-healthy unmeasured", via, NodeAccessPathHealth{}, false, routes, healthy, true},
+		{"transit direct-healthy unmeasured", via, NodeAccessPathHealth{}, false, routes, healthy, false},
 		{"direct direct-healthy unmeasured", direct, NodeAccessPathHealth{}, false, routes, healthy, true},
 		{"transit direct-down unmeasured", via, NodeAccessPathHealth{}, false, routes, down, false},
 		{"transit direct-down fresh sample", via, fresh, true, routes, down, true},
@@ -72,7 +73,7 @@ func TestNodeAccessCandidateUsable(t *testing.T) {
 		{"direct down path while node healthy", direct, downPath, true, routes, healthy, false},
 	}
 	for _, tc := range cases {
-		got := NodeAccessCandidateUsable(tc.cand.Hops, "nk_l", tc.h, tc.has, tc.routes, tc.health, now, 0)
+		got := NodeAccessCandidateUsableLookup(tc.cand.Hops, "nk_l", tc.h, tc.has, linearNodeRouteLookup(tc.routes), tc.health, now, 0)
 		if got != tc.want {
 			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
 		}
@@ -88,49 +89,14 @@ func TestSelectNodeAccessCandidateRecoversLandingWithSample(t *testing.T) {
 		via.Tag:    healthySample(40, now),
 		direct.Tag: {State: HealthDown, ConsecutiveFailures: 3, FailureCount: 3},
 	}
-	chosen, ok := SelectNodeAccessCandidate([]NodeAccessPath{via, direct}, health, routes, down, "nk_l", NodeAccessSelection{}, now, 50, 0)
+	chosen, ok := SelectNodeAccessCandidate([]NodeAccessPath{via, direct}, health, routes, down, "nk_l", NodeAccessSelection{}, now, 0, 0)
 	if !ok || chosen.Tag != via.Tag {
 		t.Fatalf("chosen=%s ok=%v, want transit recovery %s", chosen.Tag, ok, via.Tag)
 	}
 
 	// No fresh sample at all: nothing selectable.
-	if _, ok := SelectNodeAccessCandidate([]NodeAccessPath{via, direct}, PathHealthIndex{}, routes, down, "nk_l", NodeAccessSelection{}, now, 50, 0); ok {
+	if _, ok := SelectNodeAccessCandidate([]NodeAccessPath{via, direct}, PathHealthIndex{}, routes, down, "nk_l", NodeAccessSelection{}, now, 0, 0); ok {
 		t.Fatalf("landing down with no sample must not be selectable")
-	}
-}
-
-func TestSelectNodeAccessCandidateDwellAndTolerance(t *testing.T) {
-	now := time.Unix(3000, 0).UTC()
-	via, direct := nodeAccessTestCandidates()
-	routes := nodeAccessTestRoutes()
-	healthy := HealthIndex{"nk_l": {State: HealthHealthy}}
-
-	// Direct measured faster wins initially.
-	health := PathHealthIndex{via.Tag: healthySample(180, now), direct.Tag: healthySample(100, now)}
-	chosen, ok := SelectNodeAccessCandidate([]NodeAccessPath{via, direct}, health, routes, healthy, "nk_l", NodeAccessSelection{}, now, 50, 0)
-	if !ok || chosen.Tag != direct.Tag {
-		t.Fatalf("initial chosen=%s ok=%v, want direct %s", chosen.Tag, ok, direct.Tag)
-	}
-
-	// During dwell the faster transit challenger does not replace direct.
-	health = PathHealthIndex{via.Tag: healthySample(40, now), direct.Tag: healthySample(100, now)}
-	chosen, _ = SelectNodeAccessCandidate([]NodeAccessPath{via, direct}, health, routes, healthy, "nk_l", NodeAccessSelection{Tag: direct.Tag, Since: now}, now.Add(10*time.Second), 50, 0)
-	if chosen.Tag != direct.Tag {
-		t.Fatalf("switched during dwell to %s", chosen.Tag)
-	}
-
-	// After dwell, a challenger within tolerance keeps the current path.
-	health = PathHealthIndex{via.Tag: healthySample(80, now), direct.Tag: healthySample(100, now)}
-	chosen, _ = SelectNodeAccessCandidate([]NodeAccessPath{via, direct}, health, routes, healthy, "nk_l", NodeAccessSelection{Tag: direct.Tag, Since: now}, now.Add(200*time.Second), 50, 0)
-	if chosen.Tag != direct.Tag {
-		t.Fatalf("switched within tolerance to %s", chosen.Tag)
-	}
-
-	// Beyond dwell and tolerance the challenger wins.
-	health = PathHealthIndex{via.Tag: healthySample(40, now), direct.Tag: healthySample(100, now)}
-	chosen, _ = SelectNodeAccessCandidate([]NodeAccessPath{via, direct}, health, routes, healthy, "nk_l", NodeAccessSelection{Tag: direct.Tag, Since: now}, now.Add(200*time.Second), 50, 0)
-	if chosen.Tag != via.Tag {
-		t.Fatalf("chosen=%s after dwell+tolerance, want transit %s", chosen.Tag, via.Tag)
 	}
 }
 
@@ -172,6 +138,8 @@ func TestCandidateSampleFreshnessSharedRule(t *testing.T) {
 	now := time.Unix(3000, 0).UTC()
 	const maxAge = 15 * time.Minute
 	fresh := healthySample(40, now.Add(-5*time.Minute))
+	fresh.EWMAms = 500
+	fresh.P95ms = 600
 	aged := healthySample(20, now.Add(-2*time.Hour))
 	flagged := fresh
 	flagged.Stale = true
@@ -183,6 +151,9 @@ func TestCandidateSampleFreshnessSharedRule(t *testing.T) {
 	failed.LatencyMS = &lat
 	failed.EWMAms = 280
 	failed.UpdatedAt = now
+	zeroLatency := healthySample(0, now)
+	noSuccess := healthySample(40, now)
+	noSuccess.SuccessCount = 0
 
 	cases := []struct {
 		name string
@@ -194,6 +165,8 @@ func TestCandidateSampleFreshnessSharedRule(t *testing.T) {
 		{"flagged stale", flagged, false},
 		{"failed after old EWMA", failed, false},
 		{"nil checked", healthySample(40, now), false}, // overwritten below
+		{"zero latency is not a successful measurement", zeroLatency, false},
+		{"no successes", noSuccess, false},
 	}
 	cases[4].h.CheckedAt = nil
 	for _, tc := range cases {
@@ -213,33 +186,6 @@ func TestCandidateSampleFreshnessSharedRule(t *testing.T) {
 	}
 }
 
-// TestSelectNodeAccessCandidateIgnoresAgedDirectMeasurement: with a healthy
-// landing, selection still prefers a fresh measured transit over an aged
-// direct sample even if the aged EWMA is much faster. A fresh fast direct
-// keeps winning.
-func TestSelectNodeAccessCandidateIgnoresAgedDirectMeasurement(t *testing.T) {
-	now := time.Unix(4000, 0).UTC()
-	via, direct := nodeAccessTestCandidates()
-	routes := nodeAccessTestRoutes()
-	healthy := HealthIndex{"nk_l": {State: HealthHealthy}}
-	const maxAge = 15 * time.Minute
-	old := now.Add(-24 * time.Hour)
-	agedDirect := healthySample(10, old)
-	health := PathHealthIndex{
-		via.Tag:    healthySample(120, now),
-		direct.Tag: agedDirect,
-	}
-	chosen, ok := SelectNodeAccessCandidate([]NodeAccessPath{via, direct}, health, routes, healthy, "nk_l", NodeAccessSelection{}, now, 50, maxAge)
-	if !ok || chosen.Tag != via.Tag {
-		t.Fatalf("aged direct chosen: %s ok=%v, want fresh transit %s", chosen.Tag, ok, via.Tag)
-	}
-	health[direct.Tag] = healthySample(10, now)
-	chosen, ok = SelectNodeAccessCandidate([]NodeAccessPath{via, direct}, health, routes, healthy, "nk_l", NodeAccessSelection{}, now, 50, maxAge)
-	if !ok || chosen.Tag != direct.Tag {
-		t.Fatalf("fresh fast direct not chosen: %s ok=%v", chosen.Tag, ok)
-	}
-}
-
 // TestNodeAccessCandidateUsableRequiresFreshSampleForDownLanding is the aged
 // counterpart of the recovery table: a 7-day-old healthy sample cannot prove a
 // down landing reachable, and an explicitly stale one is rejected as well.
@@ -247,18 +193,55 @@ func TestNodeAccessCandidateUsableRequiresFreshSampleForDownLanding(t *testing.T
 	now := time.Unix(5000, 0).UTC()
 	const maxAge = 15 * time.Minute
 	via, _ := nodeAccessTestCandidates()
-	routes := nodeAccessTestRoutes()
+	lookup := linearNodeRouteLookup(nodeAccessTestRoutes())
 	down := HealthIndex{"nk_l": {State: HealthDown}}
 	aged := healthySample(40, now.Add(-7*24*time.Hour))
 	flagged := healthySample(40, now)
 	flagged.Stale = true
-	if NodeAccessCandidateUsable(via.Hops, "nk_l", aged, true, routes, down, now, maxAge) {
+	if NodeAccessCandidateUsableLookup(via.Hops, "nk_l", aged, true, lookup, down, now, maxAge) {
 		t.Error("aged healthy sample recovered a down landing")
 	}
-	if NodeAccessCandidateUsable(via.Hops, "nk_l", flagged, true, routes, down, now, maxAge) {
+	if NodeAccessCandidateUsableLookup(via.Hops, "nk_l", flagged, true, lookup, down, now, maxAge) {
 		t.Error("explicitly stale sample recovered a down landing")
 	}
-	if !NodeAccessCandidateUsable(via.Hops, "nk_l", healthySample(40, now), true, routes, down, now, maxAge) {
+	if !NodeAccessCandidateUsableLookup(via.Hops, "nk_l", healthySample(40, now), true, lookup, down, now, maxAge) {
 		t.Error("fresh successful sample rejected for down landing")
+	}
+}
+
+func TestSelectNodeAccessCandidateScanOrderAndQualifiedFailover(t *testing.T) {
+	now := time.Unix(6000, 0)
+	via, direct := nodeAccessTestCandidates()
+	unranked := testPath("nk_l", "nk_b", "nk_l")
+	cands := []NodeAccessPath{unranked, via, direct}
+	head := NodeAccessSelection{Tag: direct.Tag}
+	backup := NodeAccessSelection{Tag: via.Tag}
+	tests := []struct {
+		name          string
+		current       NodeAccessSelection
+		limit         int64
+		direct, relay NodeAccessPathHealth
+		want          string
+	}{
+		{"rank beats latest fastest", NodeAccessSelection{}, 0, healthySample(100, now), healthySample(10, now), direct.Tag},
+		{"faster backup does not switch", head, 200, healthySample(100, now), healthySample(10, now), direct.Tag},
+		{"at limit remains current", head, 100, healthySample(100, now), healthySample(10, now), direct.Tag},
+		{"over limit switches", head, 50, healthySample(100, now), healthySample(50, now), via.Tag},
+		{"neither meets limit keeps usable path", head, 50, healthySample(100, now), healthySample(75, now), direct.Tag},
+		{"current fails with qualified fallback", head, 50, NodeAccessPathHealth{State: HealthDown}, healthySample(50, now), via.Tag},
+		{"current fails; usable backup still serves looser ports", head, 50, NodeAccessPathHealth{State: HealthDown}, healthySample(75, now), via.Tag},
+		{"degraded current switches", head, 0, NodeAccessPathHealth{State: HealthDegraded}, healthySample(75, now), via.Tag},
+		{"expired relay never qualifies", head, 50, healthySample(100, now), healthySample(25, now.Add(-2*time.Minute)), direct.Tag},
+		{"no healthy path, even if unranked relay is fast", head, 50, NodeAccessPathHealth{State: HealthDown}, NodeAccessPathHealth{}, ""},
+		{"recovered primary does not displace usable backup", backup, 50, healthySample(20, now), healthySample(40, now), via.Tag},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			health := PathHealthIndex{direct.Tag: tc.direct, via.Tag: tc.relay, unranked.Tag: healthySample(1, now)}
+			got, ok := SelectNodeAccessCandidate(cands, health, nodeAccessTestRoutes(), nil, "nk_l", tc.current, now, tc.limit, time.Minute)
+			if ok != (tc.want != "") || got.Tag != tc.want {
+				t.Fatalf("selected %q/%t, want %q", got.Tag, ok, tc.want)
+			}
+		})
 	}
 }

@@ -15,18 +15,18 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
-type nodeChainTestProber struct{}
+type nodeAccessTestProber struct{}
 
-func (nodeChainTestProber) Probe(_ context.Context, target app.ProbeTarget, _ app.ProbeOptions) (app.ProbeOutcome, error) {
+func (nodeAccessTestProber) Probe(_ context.Context, target app.ProbeTarget, _ app.ProbeOptions) (app.ProbeOutcome, error) {
 	return app.ProbeOutcome{Target: target, OK: true, LatencyMS: 42, At: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}, nil
 }
 
-func newNodeChainEnv(t *testing.T) *testEnv {
+func newNodeAccessEnv(t *testing.T) *testEnv {
 	t.Helper()
 	clock := &testClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
 	st := newFakeStore()
 	hub := app.NewHub(clock, st)
-	a, err := app.New(app.Deps{Clock: clock, Store: st, Bus: hub, Prober: nodeChainTestProber{}})
+	a, err := app.New(app.Deps{Clock: clock, Store: st, Bus: hub, Prober: nodeAccessTestProber{}})
 	if err != nil {
 		t.Fatalf("app.New: %v", err)
 	}
@@ -58,7 +58,7 @@ func seedHealthyNode(store *fakeStore, key, country string) {
 	})
 }
 
-func pollNodeChainOperation(t *testing.T, env *testEnv, loc string) map[string]any {
+func pollNodeAccessOperation(t *testing.T, env *testEnv, loc string) map[string]any {
 	t.Helper()
 	if !strings.HasPrefix(loc, "/api/v1/operations/") {
 		t.Fatalf("unexpected Location %q", loc)
@@ -82,7 +82,7 @@ func pollNodeChainOperation(t *testing.T, env *testEnv, loc string) map[string]a
 }
 
 func TestNodeQualityFieldsInHTTPResponse(t *testing.T) {
-	env := newNodeChainEnv(t)
+	env := newNodeAccessEnv(t)
 	tier := domain.NodeTierHigh
 	score := 0.75
 	updated := time.Date(2026, 1, 2, 1, 2, 3, 0, time.UTC)

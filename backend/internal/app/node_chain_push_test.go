@@ -113,26 +113,25 @@ func (b *captureBus) snapshot() []domain.Event {
 	return append([]domain.Event(nil), b.events...)
 }
 
-// pushTestNodeChain creates one landing row with the given active paths and
-// returns the created landing plus the materialized paths in the caller's
-// order. The landing is identified by its node key now, so the legacy `name`
-// positional argument is retained only to keep the call shape stable and is
-// ignored.
-func pushTestNodeChain(t *testing.T, store *memStore, _ string, landing domain.NodeKey, paths ...[]domain.NodeKey) (domain.NodeAccessLanding, []domain.NodeAccessPath) {
+// pushTestNodeAccess creates one landing row with the given active paths and
+// returns the paths in the caller's order.
+func pushTestNodeAccess(t *testing.T, store *memStore, landing domain.NodeKey, paths ...[]domain.NodeKey) []domain.NodeAccessPath {
 	t.Helper()
 	ctx := context.Background()
 	cands := make([]domain.NodeAccessPath, 0, len(paths))
-	for _, hops := range paths {
-		cands = append(cands, testPath(landing, hops...))
+	for i, hops := range paths {
+		path := testPath(landing, hops...)
+		path.ScanRank = i + 1
+		cands = append(cands, path)
 	}
-	created, err := store.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: landing},
+	_, err := store.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: landing},
 		time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC), func(domain.NodeAccessLanding) []domain.NodeAccessPath {
 			return cands
 		})
 	if err != nil {
 		t.Fatalf("CreateNodeAccessLandingWithPaths %s: %v", landing, err)
 	}
-	return created, cands
+	return cands
 }
 
 func TestPushNodeAccessPathHealthIncrementalSingleLanding(t *testing.T) {
@@ -140,11 +139,11 @@ func TestPushNodeAccessPathHealthIncrementalSingleLanding(t *testing.T) {
 	store := newMemStore()
 	landing := domain.NodeKey("nk_l")
 	otherLanding := domain.NodeKey("nk_b")
-	_, candsA := pushTestNodeChain(t, store, "node-a", landing,
+	candsA := pushTestNodeAccess(t, store, landing,
 		[]domain.NodeKey{"nk_a", landing},
 		[]domain.NodeKey{landing},
 	)
-	_, candsB := pushTestNodeChain(t, store, "node-b", otherLanding,
+	candsB := pushTestNodeAccess(t, store, otherLanding,
 		[]domain.NodeKey{"nk_c", otherLanding},
 	)
 	healthA := map[string]domain.NodeAccessPathHealth{
@@ -163,7 +162,7 @@ func TestPushNodeAccessPathHealthIncrementalSingleLanding(t *testing.T) {
 	trA := NodeAccessSelectionTransition{
 		LandingNodeKey: landing,
 		NewTag:         candsA[0].Tag, NewHops: candsA[0].Hops,
-		NewState: string(domain.HealthHealthy), Reason: "initial", ToleranceMS: 50,
+		NewState: string(domain.HealthHealthy), Reason: "initial",
 	}
 	engine := &updatingPushEngine{basePushEngine: &basePushEngine{
 		transitions: map[domain.NodeKey]NodeAccessSelectionTransition{
@@ -254,7 +253,7 @@ func TestPushNodeAccessPathHealthNoTransitionNoEvent(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	landing := domain.NodeKey("nk_l")
-	_, cands := pushTestNodeChain(t, store, "node", landing, []domain.NodeKey{"nk_a", landing})
+	cands := pushTestNodeAccess(t, store, landing, []domain.NodeKey{"nk_a", landing})
 	if err := store.SetNodeAccessPathHealthBatch(ctx, landing, map[string]domain.NodeAccessPathHealth{
 		cands[0].Tag: {State: domain.HealthHealthy, EWMAms: 90, Source: "probe"},
 	}); err != nil {
@@ -290,7 +289,7 @@ func TestPushNodeAccessPathHealthPublishFailureIgnored(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	landing := domain.NodeKey("nk_l")
-	_, cands := pushTestNodeChain(t, store, "node", landing, []domain.NodeKey{"nk_a", landing})
+	cands := pushTestNodeAccess(t, store, landing, []domain.NodeKey{"nk_a", landing})
 	if err := store.SetNodeAccessPathHealthBatch(ctx, landing, map[string]domain.NodeAccessPathHealth{
 		cands[0].Tag: {State: domain.HealthHealthy, EWMAms: 90},
 	}); err != nil {
@@ -325,8 +324,8 @@ func TestPushNodeAccessPathHealthFallbackWithoutUpdater(t *testing.T) {
 	store := newMemStore()
 	landing := domain.NodeKey("nk_l")
 	otherLanding := domain.NodeKey("nk_b")
-	_, candsA := pushTestNodeChain(t, store, "node-a", landing, []domain.NodeKey{"nk_a", landing})
-	_, candsB := pushTestNodeChain(t, store, "node-b", otherLanding, []domain.NodeKey{"nk_c", otherLanding})
+	candsA := pushTestNodeAccess(t, store, landing, []domain.NodeKey{"nk_a", landing})
+	candsB := pushTestNodeAccess(t, store, otherLanding, []domain.NodeKey{"nk_c", otherLanding})
 	if err := store.SetNodeAccessPathHealthBatch(ctx, landing, map[string]domain.NodeAccessPathHealth{
 		candsA[0].Tag: {State: domain.HealthHealthy, EWMAms: 80},
 	}); err != nil {
@@ -407,8 +406,8 @@ func TestPushPathHealthFullRegression(t *testing.T) {
 	store := newMemStore()
 	landingA := domain.NodeKey("nk_a")
 	landingB := domain.NodeKey("nk_b")
-	_, candsA := pushTestNodeChain(t, store, "node-a", landingA, []domain.NodeKey{"nk_l", landingA})
-	_, candsB := pushTestNodeChain(t, store, "node-b", landingB, []domain.NodeKey{"nk_l", landingB})
+	candsA := pushTestNodeAccess(t, store, landingA, []domain.NodeKey{"nk_l", landingA})
+	candsB := pushTestNodeAccess(t, store, landingB, []domain.NodeKey{"nk_l", landingB})
 	if err := store.SetNodeAccessPathHealthBatch(ctx, landingA, map[string]domain.NodeAccessPathHealth{
 		candsA[0].Tag: {State: domain.HealthHealthy, EWMAms: 80},
 	}); err != nil {

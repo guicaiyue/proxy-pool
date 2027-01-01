@@ -238,6 +238,7 @@ CREATE TABLE node_access_paths (
     active           INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
     created_at       TEXT NOT NULL,
     updated_at       TEXT NOT NULL,
+    scan_rank        INTEGER NOT NULL DEFAULT 0 CHECK (scan_rank BETWEEN 0 AND 4),
     PRIMARY KEY (landing_node_key, tag)
 );
 CREATE INDEX idx_node_access_paths_landing_active

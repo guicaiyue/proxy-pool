@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-co-op/gocron/v2"
+
 	"github.com/guicaiyue/proxy-pool/backend/internal/app"
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
@@ -159,7 +161,7 @@ func newFakeTierProber() *fakeTierProber {
 	}
 }
 
-func (f *fakeTierProber) ProbeNodeChainsForTier(ctx context.Context, tier domain.NodeTier) error {
+func (f *fakeTierProber) ProbeNodeAccessForTier(ctx context.Context, tier domain.NodeTier) error {
 	f.mu.Lock()
 	f.calls[tier]++
 	block := f.block
@@ -182,16 +184,6 @@ func (f *fakeTierProber) count(tier domain.NodeTier) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.calls[tier]
-}
-
-func (f *fakeTierProber) total() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	n := 0
-	for _, c := range f.calls {
-		n += c
-	}
-	return n
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -378,256 +370,100 @@ func TestTriggerProbeSingleFlight(t *testing.T) {
 	}
 }
 
-func TestDefaultNodeChainTierIntervals(t *testing.T) {
-	if got := DefaultNodeChainTierInterval(domain.NodeTierT1); got != 60*time.Second {
-		t.Fatalf("T1 interval = %v, want 60s", got)
+type failRegistration struct {
+	gocron.Scheduler
+	remaining int
+}
+
+func (f *failRegistration) NewJob(def gocron.JobDefinition, task gocron.Task, opts ...gocron.JobOption) (gocron.Job, error) {
+	f.remaining--
+	if f.remaining == 0 {
+		return nil, errors.New("injected registration failure")
 	}
-	if got := DefaultNodeChainTierInterval(domain.NodeTierT2); got != 300*time.Second {
-		t.Fatalf("T2 interval = %v, want 300s", got)
+	return f.Scheduler.NewJob(def, task, opts...)
+}
+
+func TestStartRollsBackJobsOnTierRegistrationFailure(t *testing.T) {
+	s := newTestScheduler(t, &fakeStore{}, &fakeClock{}, time.Hour)
+	// Fail registering T2, after the source scan and T1 were registered.
+	s.sched = &failRegistration{Scheduler: s.sched, remaining: 3}
+	defer func() { _ = s.Stop(context.Background()) }()
+	if err := s.Start(context.Background()); err == nil || !strings.Contains(err.Error(), "node_access_tier2") {
+		t.Fatalf("Start error = %v, want T2 registration failure", err)
 	}
-	if got := DefaultNodeChainTierInterval(domain.NodeTierT3); got != 900*time.Second {
-		t.Fatalf("T3 interval = %v, want 900s", got)
+	if s.IsRunning() || len(s.sched.Jobs()) != 0 {
+		t.Fatal("failed Start left scheduler running or retained startup jobs")
 	}
-	if got := DefaultNodeChainTierInterval(domain.NodeTier(0)); got != 300*time.Second {
-		t.Fatalf("invalid tier interval = %v, want T2 fallback", got)
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatalf("retry Start: %v", err)
+	}
+	if got := len(s.sched.Jobs()); got != 3 {
+		t.Fatalf("retry registered %d jobs, want source scan and both tier jobs", got)
 	}
 }
 
-func TestDefaultNodeChainTierTicks(t *testing.T) {
-	if got := DefaultNodeChainTierTick(domain.NodeTierT1); got != 10*time.Second {
-		t.Fatalf("T1 tick = %v, want 10s", got)
-	}
-	if got := DefaultNodeChainTierTick(domain.NodeTierT2); got != 10*time.Second {
-		t.Fatalf("T2 tick = %v, want 10s", got)
-	}
-	if got := DefaultNodeChainTierTick(domain.NodeTierT3); got != 900*time.Second {
-		t.Fatalf("T3 tick = %v, want 900s", got)
-	}
-	if got := DefaultNodeChainTierTick(domain.NodeTier(0)); got != 10*time.Second {
-		t.Fatalf("invalid tier tick = %v, want T2 fallback 10s", got)
-	}
-}
-
-func TestStartRegistersNodeChainTierJobs(t *testing.T) {
+func TestNodeAccessTierJobs(t *testing.T) {
 	clock := &fakeClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
-	store := &fakeStore{}
-	s := newTestScheduler(t, store, clock, time.Hour)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := s.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	for _, name := range []string{"node_chain_tier1", "node_chain_tier2", "node_chain_tier3"} {
-		if got := s.countJob(name); got != 1 {
-			t.Fatalf("job %s registered %d times, want 1", name, got)
-		}
-	}
-	// Jobs use the domain ticks (T1/T2 10s, T3 900s) while the semantic
-	// periods stay 60s/300s/900s.
-	s.mu.Lock()
-	gotTicks := map[domain.NodeTier]time.Duration{}
-	for tier, d := range s.tierInterval {
-		gotTicks[tier] = d
-	}
-	s.mu.Unlock()
-	if gotTicks[domain.NodeTierT1] != 10*time.Second || gotTicks[domain.NodeTierT2] != 10*time.Second || gotTicks[domain.NodeTierT3] != 900*time.Second {
-		t.Fatalf("registered tier ticks = %v, want T1/T2 10s T3 900s", gotTicks)
-	}
-	// Start is idempotent and must not duplicate the tier jobs.
-	if err := s.Start(ctx); err != nil {
-		t.Fatalf("second Start: %v", err)
-	}
-	for _, name := range []string{"node_chain_tier1", "node_chain_tier2", "node_chain_tier3"} {
-		if got := s.countJob(name); got != 1 {
-			t.Fatalf("after second Start job %s registered %d times, want 1", name, got)
-		}
-	}
-	if err := s.Stop(context.Background()); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-	for _, name := range []string{"node_chain_tier1", "node_chain_tier2", "node_chain_tier3"} {
-		if s.hasJob(name) {
-			t.Fatalf("job %s still registered after Stop", name)
-		}
-	}
-	if err := s.EnsureNodeChainTierProbe(domain.NodeTierT1, time.Second); err == nil {
-		t.Fatal("EnsureNodeChainTierProbe after Stop must fail")
-	}
-}
-
-func TestEnsureNodeChainTierProbeIdempotentAndRemovable(t *testing.T) {
-	clock := &fakeClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
-	store := &fakeStore{}
-	s := newTestScheduler(t, store, clock, time.Hour)
-	prober := newFakeTierProber()
-	s.BindNodeChainTierProber(prober)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := s.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	// Replacing T1's seeded cadence with a short one must leave exactly one
-	// T1 job; repeating the same Ensure must still leave exactly one.
-	if err := s.EnsureNodeChainTierProbe(domain.NodeTierT1, 10*time.Millisecond); err != nil {
-		t.Fatalf("EnsureNodeChainTierProbe: %v", err)
-	}
-	if err := s.EnsureNodeChainTierProbe(domain.NodeTierT1, 10*time.Millisecond); err != nil {
-		t.Fatalf("second EnsureNodeChainTierProbe: %v", err)
-	}
-	if got := s.countJob("node_chain_tier1"); got != 1 {
-		t.Fatalf("T1 job count = %d, want 1", got)
-	}
-	waitFor(t, "tier1 probe", func() bool { return prober.count(domain.NodeTierT1) >= 2 })
-	// The other tiers keep their default (long) cadence and do not fire.
-	if got := prober.count(domain.NodeTierT2); got != 0 {
-		t.Fatalf("T2 fired on default cadence: %d", got)
-	}
-	if got := prober.count(domain.NodeTierT3); got != 0 {
-		t.Fatalf("T3 fired on default cadence: %d", got)
-	}
-	if err := s.EnsureNodeChainTierProbe(domain.NodeTierT1, 0); err != nil {
-		t.Fatalf("EnsureNodeChainTierProbe(0): %v", err)
-	}
-	if s.hasJob("node_chain_tier1") {
-		t.Fatal("T1 job still registered after EnsureNodeChainTierProbe(0)")
-	}
-	if !s.hasJob("node_chain_tier2") || !s.hasJob("node_chain_tier3") {
-		t.Fatal("removing T1 removed another tier job")
-	}
-	time.Sleep(30 * time.Millisecond)
-	after := prober.count(domain.NodeTierT1)
-	time.Sleep(40 * time.Millisecond)
-	if got := prober.count(domain.NodeTierT1); got != after {
-		t.Fatalf("T1 schedule still firing after removal: %d -> %d", after, got)
-	}
-	if err := s.EnsureNodeChainTierProbe(domain.NodeTier(9), time.Second); err == nil {
-		t.Fatal("invalid tier must be rejected")
-	}
-	if err := s.Stop(context.Background()); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-}
-
-func TestNodeChainTierJobsDispatchEachTier(t *testing.T) {
-	clock := &fakeClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
-	store := &fakeStore{}
-	s := newTestScheduler(t, store, clock, time.Hour)
-	prober := newFakeTierProber()
-	s.BindNodeChainTierProber(prober)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := s.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	for _, tier := range []domain.NodeTier{domain.NodeTierT1, domain.NodeTierT2, domain.NodeTierT3} {
-		if err := s.EnsureNodeChainTierProbe(tier, 15*time.Millisecond); err != nil {
-			t.Fatalf("Ensure tier %d: %v", tier, err)
-		}
-	}
-	waitFor(t, "all tier jobs to fire", func() bool {
-		return prober.count(domain.NodeTierT1) >= 1 &&
-			prober.count(domain.NodeTierT2) >= 1 &&
-			prober.count(domain.NodeTierT3) >= 1
-	})
-	if err := s.Stop(context.Background()); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-}
-
-func TestNodeChainTierProbeSingleFlightPerTier(t *testing.T) {
-	clock := &fakeClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
-	store := &fakeStore{}
-	s := newTestScheduler(t, store, clock, time.Hour)
-	prober := newFakeTierProber()
-	prober.block = make(chan struct{})
-	s.BindNodeChainTierProber(prober)
-	if !s.TriggerNodeChainTierProbe(domain.NodeTierT1) {
-		t.Fatal("first T1 trigger should start")
-	}
-	select {
-	case tier := <-prober.started:
-		if tier != domain.NodeTierT1 {
-			t.Fatalf("started tier = %d, want T1", tier)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("T1 probe did not start")
-	}
-	if s.TriggerNodeChainTierProbe(domain.NodeTierT1) {
-		t.Fatal("overlapping T1 probe must be rejected")
-	}
-	// A different tier has its own single-flight key and must run concurrently.
-	if !s.TriggerNodeChainTierProbe(domain.NodeTierT2) {
-		t.Fatal("T2 probe should run while T1 is in flight")
-	}
-	select {
-	case tier := <-prober.started:
-		if tier != domain.NodeTierT2 {
-			t.Fatalf("started tier = %d, want T2", tier)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("T2 probe did not start")
-	}
-	if s.TriggerNodeChainTierProbe(domain.NodeTierT2) {
-		t.Fatal("overlapping T2 probe must be rejected")
-	}
-	if s.TriggerNodeChainTierProbe(domain.NodeTier(0)) {
-		t.Fatal("invalid tier must be rejected")
-	}
-	if !s.Trigger("node_chain_tier3", 0) {
-		t.Fatal("Trigger(node_chain_tier3) should start")
-	}
-	select {
-	case tier := <-prober.started:
-		if tier != domain.NodeTierT3 {
-			t.Fatalf("started tier = %d, want T3", tier)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("T3 probe did not start")
-	}
-	if got := prober.total(); got != 3 {
-		t.Fatalf("in-flight probes = %d, want 3", got)
-	}
-	close(prober.block)
-	waitFor(t, "tier probes to finish", func() bool {
-		return !s.singleBusy("node_chain_tier:1") && !s.singleBusy("node_chain_tier:2") && !s.singleBusy("node_chain_tier:3")
-	})
-	if !s.TriggerNodeChainTierProbe(domain.NodeTierT1) {
-		t.Fatal("T1 should be triggerable again after completion")
-	}
-	waitFor(t, "second T1 probe", func() bool { return prober.count(domain.NodeTierT1) == 2 })
-	if err := s.Stop(context.Background()); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-}
-
-func TestTriggerNodeChainTierProbeWithoutProberIsRejected(t *testing.T) {
-	clock := &fakeClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
-	store := &fakeStore{}
-	s := newTestScheduler(t, store, clock, time.Hour)
-	if s.TriggerNodeChainTierProbe(domain.NodeTierT1) {
+	s := newTestScheduler(t, &fakeStore{}, clock, time.Hour)
+	if s.Trigger("node_access_tier1", 0) {
 		t.Fatal("tier probe without a bound prober must return false")
 	}
-	if err := s.Stop(context.Background()); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-}
-
-func TestNodeChainTierProbeErrorIsLoggedNotFatal(t *testing.T) {
-	clock := &fakeClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
-	store := &fakeStore{}
-	s := newTestScheduler(t, store, clock, time.Hour)
 	prober := newFakeTierProber()
-	prober.err = errors.New("probe chain failed")
-	s.BindNodeChainTierProber(prober)
-	if !s.TriggerNodeChainTierProbe(domain.NodeTierT2) {
-		t.Fatal("trigger failed")
+	prober.block = make(chan struct{})
+	s.BindNodeAccessTierProber(prober)
+	for range 2 {
+		if err := s.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
 	}
-	waitFor(t, "failed tier probe to complete", func() bool { return !s.singleBusy("node_chain_tier:2") })
-	if got := prober.count(domain.NodeTierT2); got != 1 {
-		t.Fatalf("T2 calls = %d, want 1", got)
+	defer func() { _ = s.Stop(context.Background()) }()
+
+	want := map[string]domain.NodeTier{
+		"node_access_tier1": domain.NodeTierT1,
+		"node_access_tier2": domain.NodeTierT2,
 	}
-	if err := s.Stop(context.Background()); err != nil {
+	for _, job := range s.sched.Jobs() {
+		if job.Name() == "sources.scan" {
+			continue
+		}
+		tier, ok := want[job.Name()]
+		if !ok {
+			t.Fatalf("unexpected or duplicate job %s", job.Name())
+		}
+		delete(want, job.Name())
+		if err := job.RunNow(); err != nil {
+			t.Fatalf("run registered job %s: %v", job.Name(), err)
+		}
+		select {
+		case got := <-prober.started:
+			if got != tier {
+				t.Fatalf("job %s dispatched tier %d, want %d", job.Name(), got, tier)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("job %s did not start", job.Name())
+		}
+		if s.Trigger(job.Name(), 0) {
+			t.Fatalf("overlapping probe for %s must be rejected", job.Name())
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing job registrations: %v", want)
+	}
+	if s.Trigger("node_access_tier3", 0) {
+		t.Fatal("there is no T3 scheduler job")
+	}
+
+	// Both tiers are blocked until shutdown cancels their shared context.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := s.Stop(ctx); err != nil {
 		t.Fatalf("Stop: %v", err)
+	}
+	if s.singleBusy("node_access_tier1") || s.singleBusy("node_access_tier2") {
+		t.Fatal("Stop returned before the tier probes finished")
+	}
+	if s.Trigger("node_access_tier1", 0) || s.Trigger("node_access_tier2", 0) {
+		t.Fatal("tier probes must not start after Stop")
 	}
 }
 
@@ -657,7 +493,7 @@ func (b *captureLogBus) snapshot() []domain.LogEntry {
 	return append([]domain.LogEntry(nil), b.logs...)
 }
 
-func TestNodeChainTierProbeSuccessDoesNotPublishBusLog(t *testing.T) {
+func TestNodeAccessTierProbeSuccessDoesNotPublishBusLog(t *testing.T) {
 	clock := &fakeClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
 	store := &fakeStore{}
 	bus := &captureLogBus{}
@@ -668,11 +504,11 @@ func TestNodeChainTierProbeSuccessDoesNotPublishBusLog(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	prober := newFakeTierProber()
-	s.BindNodeChainTierProber(prober)
-	if !s.TriggerNodeChainTierProbe(domain.NodeTierT1) {
+	s.BindNodeAccessTierProber(prober)
+	if !s.Trigger("node_access_tier1", 0) {
 		t.Fatal("trigger failed")
 	}
-	waitFor(t, "tier probe to complete", func() bool { return !s.singleBusy("node_chain_tier:1") })
+	waitFor(t, "tier probe to complete", func() bool { return !s.singleBusy("node_access_tier1") })
 	if got := prober.count(domain.NodeTierT1); got != 1 {
 		t.Fatalf("T1 calls = %d, want 1", got)
 	}
@@ -685,10 +521,10 @@ func TestNodeChainTierProbeSuccessDoesNotPublishBusLog(t *testing.T) {
 
 	// Errors keep the warn bus log.
 	prober.err = errors.New("probe chain failed")
-	if !s.TriggerNodeChainTierProbe(domain.NodeTierT2) {
+	if !s.Trigger("node_access_tier2", 0) {
 		t.Fatal("trigger failed")
 	}
-	waitFor(t, "failed tier probe to complete", func() bool { return !s.singleBusy("node_chain_tier:2") })
+	waitFor(t, "failed tier probe to complete", func() bool { return !s.singleBusy("node_access_tier2") })
 	logs := bus.snapshot()
 	if len(logs) != 1 {
 		t.Fatalf("failed tier probe bus logs = %d, want 1", len(logs))
@@ -701,58 +537,6 @@ func TestNodeChainTierProbeSuccessDoesNotPublishBusLog(t *testing.T) {
 	}
 	if err := s.Stop(context.Background()); err != nil {
 		t.Fatalf("Stop: %v", err)
-	}
-}
-
-func TestPreRegisteredTierScheduleSurvivesStart(t *testing.T) {
-	clock := &fakeClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
-	store := &fakeStore{}
-	s := newTestScheduler(t, store, clock, time.Hour)
-	prober := newFakeTierProber()
-	s.BindNodeChainTierProber(prober)
-	// Register a short T1 cadence before Start; Start must not replace it
-	// with the long default or add a second T1 job.
-	if err := s.EnsureNodeChainTierProbe(domain.NodeTierT1, 10*time.Millisecond); err != nil {
-		t.Fatalf("Ensure before Start: %v", err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := s.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	if got := s.countJob("node_chain_tier1"); got != 1 {
-		t.Fatalf("T1 job count after Start = %d, want 1", got)
-	}
-	waitFor(t, "pre-registered T1 schedule to fire", func() bool {
-		return prober.count(domain.NodeTierT1) >= 1
-	})
-	if err := s.Stop(context.Background()); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-}
-
-func TestStopBeforeStartCleansTierJobs(t *testing.T) {
-	clock := &fakeClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
-	store := &fakeStore{}
-	s := newTestScheduler(t, store, clock, time.Hour)
-	if err := s.EnsureNodeChainTierProbe(domain.NodeTierT1, time.Second); err != nil {
-		t.Fatalf("EnsureNodeChainTierProbe: %v", err)
-	}
-	if !s.hasJob("node_chain_tier1") {
-		t.Fatal("pre-start tier job not registered")
-	}
-	done := make(chan error, 1)
-	go func() { done <- s.Stop(context.Background()) }()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("Stop: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Stop hung before Start")
-	}
-	if s.hasJob("node_chain_tier1") {
-		t.Fatal("tier job still visible after Stop")
 	}
 }
 
@@ -847,20 +631,4 @@ func (s *Scheduler) singleBusy(key string) bool {
 	defer s.mu.Unlock()
 	_, busy := s.inflight[key]
 	return busy
-}
-
-// hasJob reports whether a gocron job with the given name is registered.
-func (s *Scheduler) hasJob(name string) bool {
-	return s.countJob(name) > 0
-}
-
-// countJob counts registered gocron jobs with the given name (test helper).
-func (s *Scheduler) countJob(name string) int {
-	n := 0
-	for _, job := range s.sched.Jobs() {
-		if job.Name() == name {
-			n++
-		}
-	}
-	return n
 }

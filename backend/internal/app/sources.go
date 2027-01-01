@@ -539,9 +539,7 @@ func (s *SourceService) refreshOnce(ctx context.Context, sourceID int64, trigger
 	})
 	if s.catalog != nil {
 		_ = s.catalog.Refresh(ctx)
-	}
-	if s.catalog != nil {
-		s.catalog.wakeNodeAccess()
+		s.catalog.wakeAfterSourceApply(applyRes)
 	}
 	return run, nil
 }
@@ -597,9 +595,7 @@ func (s *SourceService) Approve(ctx context.Context, sourceID, runID int64) (dom
 	})
 	if s.catalog != nil {
 		_ = s.catalog.Refresh(ctx)
-	}
-	if s.catalog != nil {
-		s.catalog.wakeNodeAccess()
+		s.catalog.wakeAfterSourceApply(applyRes)
 	}
 	return updated, nil
 }

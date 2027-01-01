@@ -132,63 +132,6 @@ func TestNodeTier(t *testing.T) {
 	}
 }
 
-func TestSelectNodeAccessCandidateFixedLanding(t *testing.T) {
-	routes := []NodeRoute{
-		{Key: "nk_land"},
-		{Key: "nk_a"},
-		{Key: "nk_b"},
-		{Key: "nk_off", Disabled: true},
-	}
-	health := HealthIndex{
-		"nk_land": {State: HealthHealthy},
-		"nk_a":    {State: HealthHealthy},
-		"nk_b":    {State: HealthHealthy},
-		"nk_off":  {State: HealthHealthy},
-	}
-	latA := int64(100)
-	latB := int64(200)
-	viaA := testPath("nk_land", "nk_a", "nk_land")
-	viaB := testPath("nk_land", "nk_b", "nk_land")
-	off := testPath("nk_land", "nk_off", "nk_land")
-	bad := testPath("nk_land", "nk_a", "nk_other")
-	cands := []NodeAccessPath{viaA, viaB, off, bad}
-	ph := PathHealthIndex{
-		viaA.Tag: {State: HealthHealthy, EWMAms: 100, SampleCount: 5, LatencyMS: &latA},
-		viaB.Tag: {State: HealthHealthy, EWMAms: 200, SampleCount: 5, LatencyMS: &latB},
-		off.Tag:  {State: HealthHealthy, EWMAms: 10},
-		bad.Tag:  {State: HealthHealthy, EWMAms: 1},
-	}
-	now := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
-	chosen, ok := SelectNodeAccessCandidate(cands, ph, routes, health, "nk_land", NodeAccessSelection{}, now, 50, 0)
-	if !ok || chosen.Tag != "p:nk_a/nk_land" {
-		t.Fatalf("chosen = %+v ok=%v, want p:nk_a/nk_land", chosen, ok)
-	}
-
-	// Current viaA within dwell is kept even though viaB is faster.
-	ph[viaB.Tag] = NodeAccessPathHealth{State: HealthHealthy, EWMAms: 10, SampleCount: 5, LatencyMS: &latB}
-	chosen, ok = SelectNodeAccessCandidate(cands, ph, routes, health, "nk_land", NodeAccessSelection{Tag: viaA.Tag, Since: now.Add(-30 * time.Second)}, now, 50, 0)
-	if !ok || chosen.Tag != viaA.Tag {
-		t.Fatalf("dwell chosen = %+v ok=%v, want %s", chosen, ok, viaA.Tag)
-	}
-	// After dwell, with tolerance 50 and best 10 vs current 100, viaB wins.
-	chosen, ok = SelectNodeAccessCandidate(cands, ph, routes, health, "nk_land", NodeAccessSelection{Tag: viaA.Tag, Since: now.Add(-5 * time.Minute)}, now, 50, 0)
-	if !ok || chosen.Tag != viaB.Tag {
-		t.Fatalf("post-dwell chosen = %+v ok=%v, want %s", chosen, ok, viaB.Tag)
-	}
-	// Landing down without a fresh end-to-end sample makes the landing
-	// unavailable even with healthy candidates.
-	health["nk_land"] = Health{State: HealthDown}
-	if _, ok := SelectNodeAccessCandidate(cands, ph, routes, health, "nk_land", NodeAccessSelection{}, now, 50, 0); ok {
-		t.Fatal("landing down without fresh sample should have no selection")
-	}
-	// Landing disabled makes the landing unavailable.
-	health["nk_land"] = Health{State: HealthHealthy}
-	routes[0].Disabled = true
-	if _, ok := SelectNodeAccessCandidate(cands, ph, routes, health, "nk_land", NodeAccessSelection{}, now, 50, 0); ok {
-		t.Fatal("landing disabled should have no selection")
-	}
-}
-
 func TestNodeAccessCandidateLookupMatchesSlice(t *testing.T) {
 	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
 	freshAt := now.Add(-10 * time.Second)
@@ -220,15 +163,16 @@ func TestNodeAccessCandidateLookupMatchesSlice(t *testing.T) {
 		nodeHealth HealthIndex
 		candHealth NodeAccessPathHealth
 		hasCand    bool
+		wantUsable bool
 		cands      []NodeAccessPath
 		pathHealth PathHealthIndex
 		current    NodeAccessSelection
-		tolerance  int
+		limitMS    int64
 		staleAfter time.Duration
 	}{
 		{
 			name: "healthy direct", landing: "nk_land", hops: []NodeKey{"nk_land"}, routes: baseRoutes,
-			candHealth: fresh, hasCand: true, cands: cands,
+			candHealth: fresh, hasCand: true, wantUsable: true, cands: cands,
 			pathHealth: PathHealthIndex{directTag: fresh, via1Tag: fresh}, staleAfter: time.Minute,
 		},
 		{
@@ -258,7 +202,7 @@ func TestNodeAccessCandidateLookupMatchesSlice(t *testing.T) {
 		},
 		{
 			name: "transit HealthUnknown usable with down landing and fresh sample", landing: "nk_land", hops: []NodeKey{"nk_r1", "nk_land"}, routes: baseRoutes,
-			nodeHealth: HealthIndex{"nk_land": {State: HealthDown}, "nk_r1": {State: HealthUnknown}}, candHealth: fresh, hasCand: true,
+			nodeHealth: HealthIndex{"nk_land": {State: HealthDown}, "nk_r1": {State: HealthUnknown}}, candHealth: fresh, hasCand: true, wantUsable: true,
 			cands: cands, pathHealth: PathHealthIndex{via1Tag: fresh}, staleAfter: time.Minute,
 		},
 		{
@@ -277,10 +221,10 @@ func TestNodeAccessCandidateLookupMatchesSlice(t *testing.T) {
 			cands: cands, pathHealth: PathHealthIndex{via1Tag: down}, staleAfter: time.Minute,
 		},
 		{
-			name: "dwell keeps current candidate", landing: "nk_land", hops: []NodeKey{"nk_r2", "nk_land"}, routes: baseRoutes,
-			candHealth: fresh, hasCand: true, cands: cands,
+			name: "same comparison keeps current candidate", landing: "nk_land", hops: []NodeKey{"nk_r2", "nk_land"}, routes: baseRoutes,
+			candHealth: fresh, hasCand: true, wantUsable: true, cands: cands,
 			pathHealth: PathHealthIndex{directTag: fresh, via1Tag: {State: HealthHealthy, EWMAms: 10, SuccessCount: 2, CheckedAt: &freshAt}, via2Tag: {State: HealthHealthy, EWMAms: 40, SuccessCount: 2, CheckedAt: &freshAt}},
-			current:    NodeAccessSelection{Tag: directTag, Since: now.Add(-time.Second)}, tolerance: 50, staleAfter: time.Minute,
+			current:    NodeAccessSelection{Tag: directTag}, limitMS: 50, staleAfter: time.Minute,
 		},
 		{
 			name: "duplicate route key first disabled wins", landing: "nk_land", hops: []NodeKey{"nk_land"},
@@ -302,18 +246,12 @@ func TestNodeAccessCandidateLookupMatchesSlice(t *testing.T) {
 				r, ok := m[key]
 				return r, ok
 			}
-			wantU := NodeAccessCandidateUsable(tc.hops, tc.landing, tc.candHealth, tc.hasCand, tc.routes, tc.nodeHealth, now, tc.staleAfter)
 			gotU := NodeAccessCandidateUsableLookup(tc.hops, tc.landing, tc.candHealth, tc.hasCand, lookup, tc.nodeHealth, now, tc.staleAfter)
-			if gotU != wantU {
-				t.Errorf("NodeAccessCandidateUsableLookup = %v, slice version = %v", gotU, wantU)
+			if gotU != tc.wantUsable {
+				t.Errorf("NodeAccessCandidateUsableLookup = %v, want %v", gotU, tc.wantUsable)
 			}
-			for i := 0; i < len(tc.hops)-1 && len(tc.hops) > 0; i++ {
-				if gotHop := nodeAccessHopUsableLookup(tc.hops[i], lookup, tc.nodeHealth); gotHop != nodeAccessHopUsable(tc.hops[i], tc.routes, tc.nodeHealth) {
-					t.Errorf("hop %d usable = %v, want %v", i, gotHop, nodeAccessHopUsable(tc.hops[i], tc.routes, tc.nodeHealth))
-				}
-			}
-			wantSel, wantOK := SelectNodeAccessCandidate(tc.cands, tc.pathHealth, tc.routes, tc.nodeHealth, tc.landing, tc.current, now, tc.tolerance, tc.staleAfter)
-			gotSel, gotOK := SelectNodeAccessCandidateLookup(tc.cands, tc.pathHealth, lookup, tc.nodeHealth, tc.landing, tc.current, now, tc.tolerance, tc.staleAfter)
+			wantSel, wantOK := SelectNodeAccessCandidate(tc.cands, tc.pathHealth, tc.routes, tc.nodeHealth, tc.landing, tc.current, now, tc.limitMS, tc.staleAfter)
+			gotSel, gotOK := SelectNodeAccessCandidateLookup(tc.cands, tc.pathHealth, lookup, tc.nodeHealth, tc.landing, tc.current, now, tc.limitMS, tc.staleAfter)
 			if gotOK != wantOK || !reflect.DeepEqual(gotSel, wantSel) {
 				t.Errorf("SelectNodeAccessCandidateLookup = (%+v, %v), slice version = (%+v, %v)", gotSel, gotOK, wantSel, wantOK)
 			}
@@ -322,7 +260,7 @@ func TestNodeAccessCandidateLookupMatchesSlice(t *testing.T) {
 }
 
 // TestSelectNodeAccessCandidateTieBreakByTagIndependentOfOrder pins the
-// deterministic tie-break: on equal scores and equal measured status the
+// deterministic tie-break: on equal scan ranks the
 // lexicographically smallest content tag wins, regardless of candidate order.
 func TestSelectNodeAccessCandidateTieBreakByTagIndependentOfOrder(t *testing.T) {
 	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
@@ -332,10 +270,11 @@ func TestSelectNodeAccessCandidateTieBreakByTagIndependentOfOrder(t *testing.T) 
 		"nk_a":    {State: HealthHealthy},
 		"nk_b":    {State: HealthHealthy},
 	}
-	equal := NodeAccessPathHealth{State: HealthHealthy, EWMAms: 100, P95ms: 100, SampleCount: 5, SuccessCount: 5, CheckedAt: &now}
+	equal := healthySample(100, now)
 	viaA := testPath("nk_land", "nk_a", "nk_land")
 	viaB := testPath("nk_land", "nk_b", "nk_land")
 	direct := testPath("nk_land", "nk_land")
+	viaA.ScanRank, viaB.ScanRank, direct.ScanRank = 1, 1, 1
 	healthIndex := PathHealthIndex{viaA.Tag: equal, viaB.Tag: equal, direct.Tag: equal}
 
 	// The direct tag "n:..." sorts before every "p:..." relay tag.
@@ -347,7 +286,7 @@ func TestSelectNodeAccessCandidateTieBreakByTagIndependentOfOrder(t *testing.T) 
 		{viaA, direct, viaB},
 	}
 	for i, order := range orders {
-		chosen, ok := SelectNodeAccessCandidate(order, healthIndex, routes, health, "nk_land", NodeAccessSelection{}, now, 50, 0)
+		chosen, ok := SelectNodeAccessCandidate(order, healthIndex, routes, health, "nk_land", NodeAccessSelection{}, now, 0, 0)
 		if !ok {
 			t.Fatalf("order %d: no selection", i)
 		}
@@ -360,7 +299,7 @@ func TestSelectNodeAccessCandidateTieBreakByTagIndependentOfOrder(t *testing.T) 
 	// whatever the input order is.
 	const wantRelay = "p:nk_a/nk_land"
 	for i, order := range [][]NodeAccessPath{{viaB, viaA}, {viaA, viaB}} {
-		chosen, ok := SelectNodeAccessCandidate(order, healthIndex, routes, health, "nk_land", NodeAccessSelection{}, now, 50, 0)
+		chosen, ok := SelectNodeAccessCandidate(order, healthIndex, routes, health, "nk_land", NodeAccessSelection{}, now, 0, 0)
 		if !ok {
 			t.Fatalf("relay order %d: no selection", i)
 		}

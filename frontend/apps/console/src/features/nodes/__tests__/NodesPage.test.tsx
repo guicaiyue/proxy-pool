@@ -301,17 +301,14 @@ function installBaseHandlers(overrides?: {
       return response(200).json({
         node_key: params.key,
         state: 'unmeasured',
-        reason_code: 'not_demanded',
-        detail: '该节点尚未被普通端口或指定端口使用，保持直连',
+        reason_code: 'no_candidates',
+        detail: '尚未生成可用的自动优化候选路径',
         demand: false,
         managed: false,
         candidates: [],
         stale: false,
         waiting_reason: null,
         waiting_detail: '',
-        last_attempt_at: null,
-        queued_count: 0,
-        untested_count: 0,
         transit_best_ms: null,
         transit_measured: 0,
       });
@@ -878,7 +875,7 @@ describe('NodesPage', () => {
       await within(dialog).findByRole('heading', { name: '自动路径优化' }),
     ).toBeInTheDocument();
     expect(
-      within(dialog).getByText('尚未被普通端口或指定端口使用，保持直连'),
+      within(dialog).getByText('尚未生成可用的自动优化候选路径'),
     ).toBeInTheDocument();
     expect(within(dialog).getByText('暂无可比数据')).toBeInTheDocument();
 

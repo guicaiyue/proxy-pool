@@ -34,8 +34,10 @@ var settingsKeys = map[string]bool{
 	"probe_geo_url":                true,
 	"probe_geo_fallback_url":       true,
 	"probe_geo_ttl_s":              true,
-	"node_access_tolerance_ms":     true,
-	"node_access_probe_interval_s": true,
+	"relay_pool_size":              true,
+	"relay_max_latency_ms":         true,
+	"relay_landing_min_latency_ms": true,
+	"relay_scan_interval_s":        true,
 	"log_level":                    true,
 }
 
@@ -111,6 +113,11 @@ func (s *SettingsService) Patch(ctx context.Context, expectRevision string, patc
 	}
 	if s.catalog != nil {
 		_ = s.catalog.Refresh(ctx)
+		if s.catalog.nodeAccess != nil &&
+			(cur.RelayPoolSize != updated.RelayPoolSize || cur.RelayMaxLatencyMS != updated.RelayMaxLatencyMS ||
+				cur.RelayLandingMinLatencyMS != updated.RelayLandingMinLatencyMS || cur.RelayScanIntervalS != updated.RelayScanIntervalS) {
+			s.catalog.nodeAccess.wakeRelayDiscovery()
+		}
 	}
 	publish(ctx, s.bus, s.clock, domain.EventSettingsChanged, map[string]any{"keys": keys})
 	return updated, nil
@@ -285,18 +292,21 @@ func applySetting(st *domain.Settings, key string, raw any) error {
 			return ValidationErrorf(key, "must be an integer")
 		}
 		st.ProbeGeoTTLS = v
-	case "node_access_tolerance_ms":
+	case "relay_pool_size", "relay_max_latency_ms", "relay_landing_min_latency_ms", "relay_scan_interval_s":
 		v, ok := asInt(raw)
 		if !ok {
 			return ValidationErrorf(key, "must be an integer")
 		}
-		st.NodeAccessToleranceMS = v
-	case "node_access_probe_interval_s":
-		v, ok := asInt(raw)
-		if !ok {
-			return ValidationErrorf(key, "must be an integer")
+		switch key {
+		case "relay_pool_size":
+			st.RelayPoolSize = v
+		case "relay_max_latency_ms":
+			st.RelayMaxLatencyMS = v
+		case "relay_landing_min_latency_ms":
+			st.RelayLandingMinLatencyMS = v
+		case "relay_scan_interval_s":
+			st.RelayScanIntervalS = v
 		}
-		st.NodeAccessProbeIntervalS = v
 	case "log_level":
 		v, ok := asString(raw)
 		if !ok {

@@ -19,7 +19,7 @@ type policyIndex struct {
 }
 
 // newPolicyIndex builds an index for p. First-match semantics match
-// managedChainForLanding and findNodeRoute: a later duplicate never replaces
+// findAccessLanding and findNodeRoute: a later duplicate never replaces
 // an earlier entry, and empty landing keys are never indexed.
 func newPolicyIndex(p *domain.PolicySnapshot) *policyIndex {
 	idx := &policyIndex{
@@ -70,15 +70,6 @@ func (m *Manager) candidateHopTags(p *domain.PolicySnapshot, cand domain.NodeAcc
 	return nil
 }
 
-// candidateTerminalTag returns the precomputed terminal outbound tag for cand
-// or computes it from cand.Hops when the policy index is unavailable.
-func (m *Manager) candidateTerminalTag(p *domain.PolicySnapshot, cand domain.NodeAccessPath) string {
-	if tags := m.candidateHopTags(p, cand); len(tags) > 0 {
-		return tags[len(tags)-1]
-	}
-	return domain.PathTerminalTag(cand.Hops)
-}
-
 // policyIndexFor returns the manager's published index only when it was built
 // for p. During SetPolicy the index is stored just before the policy pointer,
 // so a concurrent reader can observe a transient mismatch and fall back.
@@ -93,13 +84,13 @@ func (m *Manager) policyIndexFor(p *domain.PolicySnapshot) *policyIndex {
 	return idx
 }
 
-func (m *Manager) managedChainForLanding(p *domain.PolicySnapshot, landing domain.NodeKey) (domain.NodeAccessLanding, bool) {
+func (m *Manager) findAccessLanding(p *domain.PolicySnapshot, landing domain.NodeKey) (domain.NodeAccessLanding, bool) {
 	idx := m.policyIndexFor(p)
 	if idx == nil {
 		if p == nil {
 			return domain.NodeAccessLanding{}, false
 		}
-		return managedChainForLanding(p.NodeAccessLandings, landing)
+		return findAccessLanding(p.NodeAccessLandings, landing)
 	}
 	if landing == "" {
 		return domain.NodeAccessLanding{}, false

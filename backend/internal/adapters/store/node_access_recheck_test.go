@@ -24,32 +24,16 @@ func recheckApp(t *testing.T, keys ...string) (*app.App, *Store) {
 	return newRestartReviewApp(t, st), st
 }
 
-func recheckLandingCostTotal(t *testing.T, st *Store) int {
-	t.Helper()
-	landings, err := st.ListNodeAccessLandings(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return len(landings) * domain.NodeAccessOutboundCost()
-}
-
 // TestNodeAccessReconcileDeleteFailureConverges covers the delete-failure
 // contract: a landing whose delete fails keeps its row instead of being
 // silently dropped, and the next pass after the fault disappears removes it
-// and converges. Entries and accounts no longer reference explicit chains
-// after the entry-mode removal, so only landings consume the shared
-// node-access budget; the old budget-pressure setup (64 referenced chains
-// leaving room for exactly one managed chain) is replaced by disabling the
-// landing, which makes its landing a structural delete.
+// and converges without affecting another valid landing.
 func TestNodeAccessReconcileDeleteFailureConverges(t *testing.T) {
 	ctx := context.Background()
 	a, st := recheckApp(t, "land", "a")
 	first, err := a.NodeAccess.Reconcile(ctx)
 	if err != nil || first.Managed != 2 || len(first.Created) != 2 {
 		t.Fatalf("first reconcile = %+v err=%v, want managed=2", first, err)
-	}
-	if got := recheckLandingCostTotal(t, st); got > app.NodeAccessOutboundBudget {
-		t.Fatalf("seed total cost = %d > budget %d", got, app.NodeAccessOutboundBudget)
 	}
 
 	// Disable the landing so its landing row becomes a structural delete
@@ -66,9 +50,6 @@ func TestNodeAccessReconcileDeleteFailureConverges(t *testing.T) {
 	}
 	if len(sync.Created) != 0 || sync.Managed != 2 || len(sync.Removed) != 0 {
 		t.Fatalf("failed-delete reconcile = %+v, want no create/remove and actual managed=2", sync)
-	}
-	if got := recheckLandingCostTotal(t, st); got > app.NodeAccessOutboundBudget {
-		t.Fatalf("reserved cost after failed delete = %d > budget %d", got, app.NodeAccessOutboundBudget)
 	}
 
 	// Remove the fault: the next pass deletes the stale landing and
@@ -95,8 +76,5 @@ func TestNodeAccessReconcileDeleteFailureConverges(t *testing.T) {
 	}
 	if managedCount != 1 || managedLanding != "nk_a" {
 		t.Fatalf("landings after recovery count=%d landing=%q, want 1/nk_a", managedCount, managedLanding)
-	}
-	if got := recheckLandingCostTotal(t, st); got > app.NodeAccessOutboundBudget {
-		t.Fatalf("reserved cost after recovery = %d > budget %d", got, app.NodeAccessOutboundBudget)
 	}
 }

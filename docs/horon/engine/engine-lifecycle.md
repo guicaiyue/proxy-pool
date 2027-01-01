@@ -16,13 +16,13 @@ paths:
 
 - `ValidateOutbound`（`singbox/builder.go:232-265`）单 outbound 建临时 Box（不 Start）解析校验：剥离 `domain_resolver` 避免缺 DNS 定义提前失败；带 `Detour` 时用 stub `direct` outbound 占位（校验完即关闭），跳过自引用 `detour`。
 - `Build`（`builder.go:312` 起）与 `Manager.Apply`/`RequestReconcile`（`runtime/manager.go:617,647`）：新代构建失败保留旧代并返回错误/发 `engine.build_failed`；`RequestReconcile` 300ms 防抖合并（`DefaultDebounce`，`runtime/manager.go:28`）成功后原 spec 不被后续改动污染（`cloneEngineSpec`）。
-- 连接与拨号：`Apply` 返回 `app.EngineStatus`（`Hash` 为 spec hash）；新代在 `Acquire` 时原子替换旧代引用，旧代进 drain 保留到连接自然结束或空闲超时。`DialTag` 只按 tag 直拨当前活动引擎出站（绕过路由决策与 `candidateReady`），因此候选探测必须自己先判就绪并处理 `outbound not available`（`singbox/engine.go` 的 `DialContext` 与 `runtime/manager.go:1112`）。
+- 连接与拨号：`Apply` 返回 `app.EngineStatus`（`Hash` 为 spec hash）；新代在 `Acquire` 时原子替换旧代引用，旧代进 drain 保留到连接自然结束或空闲超时。`DialTag` 只按 tag 直拨当前活动引擎出站（绕过路由决策与 `candidateReadyWithTags`），因此候选探测必须自己先判就绪并处理 `outbound not available`（`singbox/engine.go` 的 `DialContext` 与 `runtime/manager.go:1112`）。
 - 监听层独立：`entry` 包在 `entry/entry.go:176` 实现 `Sync` 按 `listen_host/port/enabled` 等 diff 重启最小集合（内容不重启 listener），监听失败退避不拖垮其它条目，`DetailOf`（`:259`）提供 `port_in_use`/`listener_failed`；listener 改密码/过滤不重建 Box。
-- 探测与路径：`ProbeNodeChainsForTier`（job `node_chain_tier1|2|3`）只做分层到期落地探测与慢刷新（`app/node_access_probe.go:243-399`），路径集合不在探测轮生成；手动 `ProbeNodeAccessLanding`（`:460-477`）走 `ProbeTargetNodeAccessPath` 用内容 `tag` 调 `DialTag`（`probe/dialers.go:84-98`）。
+- 探测与路径：`poold` 绑定 `ProbeNodeAccessForTier` 做分层保活，手动测量仍用内容 `tag` 调 `DialTag`。全池比选独立使用 `cmd/poold/relay_probe.go` 的临时 outbound-only 引擎，复用 `BuildSpec` 和 DNS，不修改正式代；探测完成或取消关闭临时引擎。只发布直连和实测赢家，详见 routing/node-access-candidates。
 
 ## 踩坑
 
-- `p:` tag 只在当前代存在才就绪；引擎重建窗口里 `candidateReady` 会把新中转路径判未就绪并回退直连 `n:<L>`（前提直连本身可用），不要绕过它去 `DialTag` 旧代不存在的 tag。
+- `p:` tag 只在当前代存在才就绪；引擎重建窗口里 `candidateReadyWithTags` 会把新中转路径判未就绪并回退直连 `n:<L>`（前提直连本身可用），不要绕过它去 `DialTag` 旧代不存在的 tag。
 - `CanonicalizeEngineSpec` 会拷贝并排序 `Outbounds`（按 tag），但 `Options` map 在浅拷贝语义下不可在调用后原地改；深拷贝由 runtime 快照层负责（`cloneEngineSpec`）。
 - `ValidateOutbound` 通过不代表运行期可达：它只做单出站配置解析和 stub detour 校验，不拨号、不验证服务器真实证书/服务。
 

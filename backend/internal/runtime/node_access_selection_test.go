@@ -182,62 +182,6 @@ func TestBuildSpecNodeAccessPathOutbounds(t *testing.T) {
 	}
 }
 
-func TestRuntimeNodeAccessSharedSelectionToleranceAndDwell(t *testing.T) {
-	clock := &nodeAccessClock{now: time.Unix(1_700_000_000, 0).UTC()}
-	landing := domain.NodeKey("nk_l")
-	c0 := testPath(landing, "nk_a", landing)
-	c1 := testPath(landing, "nk_b", landing)
-	policy := nodeAccessLandingPolicy(landing, []domain.NodeAccessPath{c0, c1})
-	m, _ := setupNodeAccessManager(t, policy, nodeAccessNodeConfigs(), Options{Now: clock.Now})
-	m.SetNodeAccessTolerance(50)
-	pk0, pk1 := c0.Tag, c1.Tag
-
-	m.SetPathHealth(domain.PathHealthIndex{pk0: candidateHealth(100), pk1: candidateHealth(40)})
-	for i := 0; i < 2; i++ {
-		d, err := resolveNodeAccessForTest(m, landing)
-		if err != nil {
-			t.Fatalf("resolveNodeAccess call %d: %v", i, err)
-		}
-		if d.Node != landing || d.Tag != pk1 || !d.Managed {
-			t.Fatalf("caller %d decision = %+v", i, d)
-		}
-	}
-	// All callers share one landing-level selection state key (the landing
-	// node key).
-	m.nodeSelMu.Lock()
-	if len(m.nodeSel) != 1 {
-		t.Fatalf("node selection keys = %v", m.nodeSel)
-	}
-	if _, ok := m.nodeSel[landing]; !ok {
-		t.Fatalf("missing shared landing key %s: %v", landing, m.nodeSel)
-	}
-	m.nodeSelMu.Unlock()
-
-	// A better candidate within tolerance is ignored even after dwell expires.
-	clock.Advance(121 * time.Second)
-	m.SetPathHealth(domain.PathHealthIndex{pk0: candidateHealth(20), pk1: candidateHealth(40)})
-	if d, err := resolveNodeAccessForTest(m, landing); err != nil || d.Tag != pk1 {
-		t.Fatalf("within tolerance decision = %+v, err=%v", d, err)
-	}
-
-	// Beyond tolerance switches only after dwell; a fresh switch starts a new
-	// dwell window.
-	m.SetPathHealth(domain.PathHealthIndex{pk0: candidateHealth(10), pk1: candidateHealth(100)})
-	d, err := resolveNodeAccessForTest(m, landing)
-	if err != nil || d.Tag != pk0 || d.Node != landing {
-		t.Fatalf("switch decision = %+v, err=%v", d, err)
-	}
-	m.SetPathHealth(domain.PathHealthIndex{pk0: candidateHealth(100), pk1: candidateHealth(10)})
-	clock.Advance(119 * time.Second)
-	if d, err := resolveNodeAccessForTest(m, landing); err != nil || d.Tag != pk0 {
-		t.Fatalf("dwell-active decision = %+v, err=%v", d, err)
-	}
-	clock.Advance(2 * time.Second)
-	if d, err := resolveNodeAccessForTest(m, landing); err != nil || d.Tag != pk1 || d.Node != landing {
-		t.Fatalf("dwell-expired decision = %+v, err=%v", d, err)
-	}
-}
-
 func TestRuntimeNodeAccessLandingDownIsTargetUnavailableNoFallback(t *testing.T) {
 	landing := domain.NodeKey("nk_l")
 	c0 := testPath(landing, "nk_a", landing)
@@ -289,7 +233,7 @@ func TestRuntimeNodeAccessLandingDownIsTargetUnavailableNoFallback(t *testing.T)
 // TestRuntimeNodeAccessFallbackAndCandidateFiltering keeps the candidate
 // filtering assertions for node-access landings: unusable/invalid paths are
 // skipped, a down path loses to a healthy one, and when no path is usable the
-// ordinary landing falls back to its direct outbound.
+// managed landing is unavailable.
 func TestRuntimeNodeAccessFallbackAndCandidateFiltering(t *testing.T) {
 	landing := domain.NodeKey("nk_l")
 	c0 := testPath(landing, "nk_a", landing)
@@ -297,20 +241,20 @@ func TestRuntimeNodeAccessFallbackAndCandidateFiltering(t *testing.T) {
 	policy := nodeAccessLandingPolicy(landing, []domain.NodeAccessPath{c0, c1})
 	m, _ := setupNodeAccessManager(t, policy, nodeAccessNodeConfigs(), Options{})
 
-	assertDirectFallback := func(t *testing.T, name string) {
+	assertUnavailable := func(t *testing.T, name string) {
 		t.Helper()
 		d, err := resolveNodeAccessForTest(m, landing)
-		if err != nil || d.Node != landing || d.Tag != NodeTag(landing) || d.Managed {
-			t.Fatalf("%s: decision = %+v, err=%v; want plain direct fallback", name, d, err)
+		if codeOf(err) != app.CodeTargetUnavailable {
+			t.Fatalf("%s: decision = %+v, err=%v; want unavailable", name, d, err)
 		}
 	}
 
-	// All transit hops down: no path is usable, direct landing fallback.
+	// All transit hops down: no path is usable.
 	m.SetHealth(domain.HealthIndex{
 		"nk_a": {State: domain.HealthDown},
 		"nk_b": {State: domain.HealthDown},
 	})
-	assertDirectFallback(t, "all prefix hops down")
+	assertUnavailable(t, "all prefix hops down")
 	m.SetHealth(domain.HealthIndex{})
 
 	// No paths at all.
@@ -318,7 +262,7 @@ func TestRuntimeNodeAccessFallbackAndCandidateFiltering(t *testing.T) {
 	empty.NodeAccessLandings = append([]domain.NodeAccessLanding(nil), policy.NodeAccessLandings...)
 	empty.NodeAccessLandings[0].Paths = nil
 	m.SetPolicy(empty)
-	assertDirectFallback(t, "no paths")
+	assertUnavailable(t, "no paths")
 
 	// Invalid paths (wrong landing / duplicate landing hop) are ignored.
 	invalid := policy
@@ -328,7 +272,7 @@ func TestRuntimeNodeAccessFallbackAndCandidateFiltering(t *testing.T) {
 		testPath(landing, landing, landing),
 	}
 	m.SetPolicy(invalid)
-	assertDirectFallback(t, "invalid paths")
+	assertUnavailable(t, "invalid paths")
 
 	// Active path whose dedicated outbound tags were never built. Tags derive
 	// from path content, so this uses a hop sequence whose dedicated p: tags
@@ -337,7 +281,7 @@ func TestRuntimeNodeAccessFallbackAndCandidateFiltering(t *testing.T) {
 	unbuilt.NodeAccessLandings = append([]domain.NodeAccessLanding(nil), policy.NodeAccessLandings...)
 	unbuilt.NodeAccessLandings[0].Paths = []domain.NodeAccessPath{testPath(landing, "nk_c", landing)}
 	m.SetPolicy(unbuilt)
-	assertDirectFallback(t, "unbuilt path")
+	assertUnavailable(t, "unbuilt path")
 
 	// Removing the landing row: no managed path, direct fallback. (The old
 	// Enabled=false exclusion no longer exists; a landing row is always an
@@ -345,7 +289,9 @@ func TestRuntimeNodeAccessFallbackAndCandidateFiltering(t *testing.T) {
 	removed := policy
 	removed.NodeAccessLandings = nil
 	m.SetPolicy(removed)
-	assertDirectFallback(t, "landing row removed")
+	if d, err := resolveNodeAccessForTest(m, landing); err != nil || d.Tag != NodeTag(landing) || d.Managed {
+		t.Fatalf("removed landing: decision %+v, error %v; want unmanaged direct", d, err)
+	}
 
 	// Path health down is skipped in favor of another path.
 	m.SetPolicy(policy)
@@ -357,12 +303,12 @@ func TestRuntimeNodeAccessFallbackAndCandidateFiltering(t *testing.T) {
 	if err != nil || d.Tag != c1.Tag || d.Node != landing || !d.Managed {
 		t.Fatalf("down-path fallback decision = %+v, err=%v", d, err)
 	}
-	// All paths down -> direct fallback.
+	// All managed paths down -> unavailable.
 	m.SetPathHealth(domain.PathHealthIndex{
 		c0.Tag: {State: domain.HealthDown},
 		c1.Tag: {State: domain.HealthDown},
 	})
-	assertDirectFallback(t, "all paths down")
+	assertUnavailable(t, "all paths down")
 }
 
 func TestRuntimeNodeAccessEvaluateTransitions(t *testing.T) {
@@ -370,11 +316,12 @@ func TestRuntimeNodeAccessEvaluateTransitions(t *testing.T) {
 	landing := domain.NodeKey("nk_l")
 	c0 := testPath(landing, "nk_a", landing)
 	c1 := testPath(landing, "nk_b", landing)
+	c0.ScanRank, c1.ScanRank = 2, 1
 	policy := nodeAccessLandingPolicy(landing, []domain.NodeAccessPath{c0, c1})
+	policy.NodeAccessLandings[0].PathsUpdatedAt = &clock.now
 	m, _ := setupNodeAccessManager(t, policy, nodeAccessNodeConfigs(), Options{Now: clock.Now})
-	m.SetNodeAccessTolerance(50)
 	pk0, pk1 := c0.Tag, c1.Tag
-	m.SetPathHealth(domain.PathHealthIndex{pk0: candidateHealth(100), pk1: candidateHealth(40)})
+	m.SetPathHealth(domain.PathHealthIndex{pk0: freshSampleAt(100, clock.now), pk1: freshSampleAt(40, clock.now)})
 
 	// Initial selection.
 	tr, ok := m.EvaluateNodeAccessSelection(landing)
@@ -383,24 +330,28 @@ func TestRuntimeNodeAccessEvaluateTransitions(t *testing.T) {
 	}
 	if tr.LandingNodeKey != landing || tr.OldTag != "" ||
 		tr.NewTag != pk1 || len(tr.NewHops) != 2 || tr.NewHops[0] != "nk_b" || tr.NewHops[1] != landing || tr.OldState != nodeAccessStateUnavailable ||
-		tr.NewState != string(domain.HealthHealthy) || tr.Reason != NodeChainReasonInitial || tr.ToleranceMS != 50 {
+		tr.NewState != string(domain.HealthHealthy) || tr.Reason != nodeAccessReasonInitial {
 		t.Fatalf("initial transition = %+v", tr)
 	}
 	if _, ok := m.EvaluateNodeAccessSelection(landing); ok {
 		t.Fatal("unchanged selection returned a transition")
 	}
 
-	// Faster path is only adopted after the dwell expires.
+	// A later full-pool comparison publishes a different primary.
 	clock.Advance(121 * time.Second)
-	m.SetPathHealth(domain.PathHealthIndex{pk0: candidateHealth(10), pk1: candidateHealth(100)})
+	m.SetPathHealth(domain.PathHealthIndex{pk0: freshSampleAt(10, clock.now), pk1: freshSampleAt(100, clock.now)})
+	c0.ScanRank, c1.ScanRank = 1, 2
+	updated := nodeAccessLandingPolicy(landing, []domain.NodeAccessPath{c0, c1})
+	updated.NodeAccessLandings[0].PathsUpdatedAt = &clock.now
+	m.SetPolicy(updated)
 	tr, ok = m.EvaluateNodeAccessSelection(landing)
 	if !ok {
-		t.Fatal("faster switch returned no transition")
+		t.Fatal("new scan switch returned no transition")
 	}
 	if tr.OldTag != pk1 || tr.NewTag != pk0 ||
 		len(tr.OldHops) != 2 || tr.OldHops[0] != "nk_b" || len(tr.NewHops) != 2 || tr.NewHops[0] != "nk_a" ||
-		tr.Reason != NodeChainReasonFaster {
-		t.Fatalf("faster transition = %+v", tr)
+		tr.Reason != nodeAccessReasonScanRank {
+		t.Fatalf("new scan transition = %+v", tr)
 	}
 	if _, ok := m.EvaluateNodeAccessSelection(landing); ok {
 		t.Fatal("unchanged selection after switch returned a transition")
@@ -415,7 +366,7 @@ func TestRuntimeNodeAccessEvaluateTransitions(t *testing.T) {
 		t.Fatal("unavailable transition missing")
 	}
 	if tr.OldTag != pk0 || tr.NewTag != "" || len(tr.NewHops) != 0 ||
-		tr.NewState != nodeAccessStateUnavailable || tr.Reason != NodeChainReasonCurrentUnavailable {
+		tr.NewState != nodeAccessStateUnavailable || tr.Reason != nodeAccessReasonCurrentUnavailable {
 		t.Fatalf("unavailable transition = %+v", tr)
 	}
 	if _, ok := m.EvaluateNodeAccessSelection(landing); ok {
@@ -428,13 +379,13 @@ func TestRuntimeNodeAccessEvaluateTransitions(t *testing.T) {
 
 	// Landing recovers: transition back with reason recovered.
 	m.SetHealth(domain.HealthIndex{})
-	m.SetPathHealth(domain.PathHealthIndex{pk0: candidateHealth(10), pk1: candidateHealth(100)})
+	m.SetPathHealth(domain.PathHealthIndex{pk0: freshSampleAt(10, clock.now), pk1: freshSampleAt(100, clock.now)})
 	tr, ok = m.EvaluateNodeAccessSelection(landing)
 	if !ok {
 		t.Fatal("recovery transition missing")
 	}
 	if tr.OldTag != "" || tr.NewTag != pk0 || tr.NewState == nodeAccessStateUnavailable ||
-		tr.OldState != nodeAccessStateUnavailable || tr.Reason != NodeChainReasonRecovered {
+		tr.OldState != nodeAccessStateUnavailable || tr.Reason != nodeAccessReasonRecovered {
 		t.Fatalf("recovery transition = %+v", tr)
 	}
 
@@ -497,6 +448,7 @@ func TestRuntimeNodeAccessAccountTargetsUseManagedPath(t *testing.T) {
 	landing := domain.NodeKey("nk_l")
 	c0 := testPath(landing, "nk_a", landing)
 	c1 := testPath(landing, "nk_b", landing)
+	c0.ScanRank, c1.ScanRank = 2, 1
 	policy := domain.PolicySnapshot{
 		Entries: []domain.Entry{{ID: 7, Enabled: true}},
 		Accounts: []domain.Account{
@@ -546,6 +498,7 @@ func TestRuntimeNodeAccessEvaluateSkipsDuringEngineBuildAndRecomputesAfterSwap(t
 	newPolicy.Nodes = append(newPolicy.Nodes, domain.NodeRoute{Key: "nk_c", Protocol: "socks"})
 	newNodes := append(nodeAccessNodeConfigs(), testNode("nk_c", "socks", "127.0.0.4", 1083))
 	m.SetPolicy(newPolicy)
+	m.UpdatePathHealth(domain.PathHealthIndex{c2.Tag: candidateHealth(30)})
 	spec, err := m.BuildSpec(buildInput(newPolicy, newNodes...))
 	if err != nil {
 		t.Fatal(err)
@@ -569,7 +522,7 @@ func TestRuntimeNodeAccessEvaluateSkipsDuringEngineBuildAndRecomputesAfterSwap(t
 		t.Fatal("post-swap evaluation returned no transition")
 	}
 	if tr.OldTag != c0.Tag || tr.NewTag != c2.Tag ||
-		tr.Reason != NodeChainReasonCurrentUnavailable || tr.NewHops[len(tr.NewHops)-1] != landing {
+		tr.Reason != nodeAccessReasonCurrentUnavailable || tr.NewHops[len(tr.NewHops)-1] != landing {
 		t.Fatalf("post-swap transition = %+v", tr)
 	}
 }
@@ -578,6 +531,7 @@ func TestRuntimeCurrentNodeAccessPathReadOnly(t *testing.T) {
 	landing := domain.NodeKey("nk_l")
 	c0 := testPath(landing, "nk_a", landing)
 	c1 := testPath(landing, "nk_b", landing)
+	c0.ScanRank, c1.ScanRank = 2, 1
 	policy := nodeAccessLandingPolicy(landing, []domain.NodeAccessPath{c0, c1})
 	m, _ := setupNodeAccessManager(t, policy, nodeAccessNodeConfigs(), Options{})
 	if _, ok := m.CurrentNodeAccessPath(landing); ok {
@@ -614,7 +568,7 @@ func TestRuntimeCurrentNodeAccessPathReadOnly(t *testing.T) {
 	after := *m.nodeSel[landing]
 	m.nodeSelMu.Unlock()
 	if after.tag != before.tag || after.available != before.available ||
-		!after.since.Equal(before.since) || !after.lastSwitch.Equal(before.lastSwitch) ||
+		!after.scanAt.Equal(before.scanAt) || after.stickyTag != before.stickyTag ||
 		after.state != before.state || after.reported.tag != before.reported.tag ||
 		after.reported.state != before.reported.state || after.reported.hadSelection != before.reported.hadSelection {
 		t.Fatalf("reader mutated selection state: before=%+v after=%+v", before, after)

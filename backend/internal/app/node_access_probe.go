@@ -12,117 +12,53 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
-// nodeChainMaxDuePerTick is the defensive cap on how many due chains one tier
-// tick processes. Deterministic slots normally spread chains far below this.
-const nodeChainMaxDuePerTick = 32
+// nodeAccessMaxDuePerTick caps due landings processed in one tier tick.
+const nodeAccessMaxDuePerTick = 32
 
-// errNodeChainProbeSkipped marks a tier round where the chain was skipped
-// (in-flight, not due, or changed while waiting for the per-chain lock) and is
-// not an error worth logging as a failed probe.
-var errNodeChainProbeSkipped = errors.New("node chain probe skipped")
+// errNodeAccessProbeSkipped marks a tier probe that did not need to run.
+var errNodeAccessProbeSkipped = errors.New("node access probe skipped")
 
-// nodeChainProbeInterval returns the effective node-chain probe interval:
-// node_access_probe_interval_s when configured, otherwise probe_interval_s.
-// This drives stale marking and slow candidate refresh; tier semantic periods
-// live in domain (NodeAccessTierInterval).
-func nodeChainProbeInterval(settings domain.Settings) time.Duration {
-	sec := settings.NodeAccessProbeIntervalS
-	if sec <= 0 {
-		sec = settings.ProbeIntervalS
-	}
-	if sec <= 0 {
-		sec = 300
-	}
-	return time.Duration(sec) * time.Second
-}
-
-// nodeChainSlowRefreshInterval is the low-frequency candidate refresh period:
-// max(10 x probe interval, 600s).
-func nodeChainSlowRefreshInterval(settings domain.Settings) time.Duration {
-	d := 10 * nodeChainProbeInterval(settings)
-	if d < 600*time.Second {
-		d = 600 * time.Second
-	}
-	return d
-}
-
-func nodeAccessPathsExpired(landing domain.NodeAccessLanding, now time.Time, slow time.Duration) bool {
-	if landing.PathsUpdatedAt == nil {
-		return true
-	}
-	return now.Sub(*landing.PathsUpdatedAt) >= slow
-}
-
-// nodeChainProbeLight is the cheap per-round input used to decide which chains
-// are due before loading the full probe snapshot (settings/configs/health/
-// references). Empty rounds read only chains and landing tiers.
-type nodeChainProbeLight struct {
+// nodeAccessProbeLight contains just enough state to identify due landings.
+type nodeAccessProbeLight struct {
 	landings []domain.NodeAccessLanding
-	tiers    map[domain.NodeKey]domain.NodeTier
+	quality  domain.QualityIndex
 }
 
-func (light *nodeChainProbeLight) tierOf(landing domain.NodeKey) domain.NodeTier {
-	if t, ok := light.tiers[landing]; ok && t.Valid() {
-		return t
-	}
-	return domain.NodeTierNormal
-}
-
-// nodeChainProbeSnapshot is the per-round, read-once state shared by every
-// node chain probed in a round (settings, node configs/routes, node health,
-// chains, references and the landing tier map). It is never mutated after
-// loading; per-chain leaders make a shallow local copy before applying a
-// re-read landing state.
-type nodeChainProbeSnapshot struct {
+// nodeAccessProbeSnapshot is shared across a round. Leaders copy it before
+// updating state re-read under the landing lock.
+type nodeAccessProbeSnapshot struct {
 	settings    domain.Settings
-	configs     []domain.NodeConfig
 	configByKey map[domain.NodeKey]domain.NodeConfig
 	routes      []domain.NodeRoute
 	health      domain.HealthIndex
-	landings    []domain.NodeAccessLanding
-	refs        map[domain.NodeKey]bool
-	tiers       map[domain.NodeKey]domain.NodeTier
+	quality     domain.QualityIndex
+	entries     []domain.Entry
 }
 
-func (snap *nodeChainProbeSnapshot) tierOf(landing domain.NodeKey) domain.NodeTier {
-	if t, ok := snap.tiers[landing]; ok && t.Valid() {
-		return t
-	}
-	return domain.NodeTierNormal
-}
-
-// nodeChainSchedulingTier delegates to the one domain scheduling rule: a
-// managed node-access chain whose landing is T3 runs at T2 so transit paths to
-// that landing keep being explored; explicit chains keep their landing tier.
-func nodeChainSchedulingTier(landingTier domain.NodeTier) domain.NodeTier {
-	return domain.NodeAccessSchedulingTier(landingTier)
-}
-
-// loadNodeChainProbeLight loads only chains and landing tiers, the minimum
-// needed to filter by tier and due state without touching refs/settings/
-// configs/health.
-func (s *ProbeService) loadNodeChainProbeLight(ctx context.Context) (*nodeChainProbeLight, error) {
+// loadNodeAccessProbeLight loads only landings and tiers, the minimum
+// needed to filter by tier and due state without reading settings, configs or health.
+func (s *ProbeService) loadNodeAccessProbeLight(ctx context.Context) (*nodeAccessProbeLight, error) {
 	landings, err := s.store.ListNodeAccessLandings(ctx)
 	if err != nil {
 		return nil, mapStoreErr(err)
 	}
+	quality, err := s.loadNodeAccessProbeQuality(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &nodeAccessProbeLight{landings: landings, quality: quality}, nil
+}
+
+func (s *ProbeService) loadNodeAccessProbeQuality(ctx context.Context) (domain.QualityIndex, error) {
 	states, err := s.store.ListNodeQualityStates(ctx)
 	if err != nil {
 		return nil, mapStoreErr(err)
 	}
-	tiers := make(map[domain.NodeKey]domain.NodeTier, len(states))
-	for _, st := range states {
-		if st.Tier.Valid() {
-			tiers[st.NodeKey] = st.Tier
-		}
-	}
-	return &nodeChainProbeLight{landings: landings, tiers: tiers}, nil
+	return domain.NewQualityIndex(states), nil
 }
 
-// loadNodeChainProbeSnapshotFrom completes a light round input with settings,
-// node configs, node health and entry/account references. Chains and tiers are
-// reused from the light snapshot.
-func (s *ProbeService) loadNodeChainProbeSnapshotFrom(ctx context.Context, light *nodeChainProbeLight) (*nodeChainProbeSnapshot, error) {
+// loadNodeAccessProbeSnapshotFrom adds settings, node configs and health.
+func (s *ProbeService) loadNodeAccessProbeSnapshotFrom(ctx context.Context, quality domain.QualityIndex) (*nodeAccessProbeSnapshot, error) {
 	settings, err := s.store.GetSettings(ctx)
 	if err != nil {
 		return nil, mapStoreErr(err)
@@ -135,60 +71,43 @@ func (s *ProbeService) loadNodeChainProbeSnapshotFrom(ctx context.Context, light
 	if err != nil {
 		return nil, mapStoreErr(err)
 	}
-	refs, err := s.nodeAccessReferences(ctx, light.landings)
-	if err != nil {
-		return nil, err
-	}
 	configByKey := make(map[domain.NodeKey]domain.NodeConfig, len(configs))
 	for _, cfg := range configs {
 		configByKey[cfg.Key] = cfg
 	}
-	return &nodeChainProbeSnapshot{
+	return &nodeAccessProbeSnapshot{
 		settings:    settings,
-		configs:     configs,
 		configByKey: configByKey,
 		routes:      nodeRoutesFromConfigs(configs),
 		health:      health,
-		landings:    light.landings,
-		refs:        refs,
-		tiers:       light.tiers,
+		quality:     quality,
 	}, nil
 }
 
-// loadNodeChainProbeSnapshot loads all global inputs used by a manual probe
-// once: light (chains/tiers) plus settings, node configs, node health and
-// entry/account references. Per-chain candidate reads still happen inside the
-// chain critical section.
-func (s *ProbeService) loadNodeChainProbeSnapshot(ctx context.Context) (*nodeChainProbeSnapshot, error) {
-	light, err := s.loadNodeChainProbeLight(ctx)
+// loadNodeAccessProbeSnapshot loads the shared inputs for a manual probe.
+func (s *ProbeService) loadNodeAccessProbeSnapshot(ctx context.Context) (*nodeAccessProbeSnapshot, error) {
+	quality, err := s.loadNodeAccessProbeQuality(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return s.loadNodeChainProbeSnapshotFrom(ctx, light)
+	return s.loadNodeAccessProbeSnapshotFrom(ctx, quality)
 }
 
-// nodeChainProbeRoundStats counts chain/candidate outcomes for one tier round
-// so the round summary log reports probed versus skipped chains/candidates.
-type nodeChainProbeRoundStats struct {
-	chainsProbed            atomic.Int64
-	chainsSkippedLanding    atomic.Int64
-	chainsSkippedCandidates atomic.Int64
-	chainsSkippedInflight   atomic.Int64
-	chainsSkippedNotDue     atomic.Int64
-	chainsRefreshed         atomic.Int64
-	candidatesProbed        atomic.Int64
-	candidatesSkipped       atomic.Int64
-	candidatesCooldown      atomic.Int64
-	candidatesBudget        atomic.Int64
-	candidatesReusedSweep   atomic.Int64
+// nodeAccessProbeRoundStats counts landing and path outcomes for a tier round.
+type nodeAccessProbeRoundStats struct {
+	landingsProbed            atomic.Int64
+	landingsSkippedLanding    atomic.Int64
+	landingsSkippedCandidates atomic.Int64
+	landingsSkippedInflight   atomic.Int64
+	landingsSkippedNotDue     atomic.Int64
+	candidatesProbed          atomic.Int64
 }
 
-// nodeChainProbeRoundOutcome reports whether a probe round advanced the
-// per-chain schedule and whether it was a zero-probe all-cooldown round.
-type nodeChainProbeRoundOutcome struct {
-	advanced          bool
-	zeroProbeCooldown bool
-	earliestCooldown  time.Time
+// nodeAccessProbeRoundOutcome reports whether a probe round advanced the
+// landing schedule, with an earlier retry when a failed path is cooling down.
+type nodeAccessProbeRoundOutcome struct {
+	advanced bool
+	retryAt  time.Time
 	// samples counts candidate measurements actually sent this round. A round
 	// that only met infrastructure errors must not be cached as a measured
 	// result: manual "measure now" would otherwise reuse the empty result and
@@ -196,29 +115,22 @@ type nodeChainProbeRoundOutcome struct {
 	samples int
 }
 
-// nodeChainLandingProbeable is the pre-dial landing gate shared by the tier
+// nodeAccessLandingProbeable is the pre-dial landing gate shared by the tier
 // pre-cap filter and the in-lock probe check. A missing, blank or disabled
-// landing is not probeable. A node-access chain keeps exploring transit when
-// the landing direct probe is down, so landing health is deliberately not
+// landing is not probeable. Transit can work even when the landing
+// direct probe is down, so landing health is deliberately not
 // consulted (the landing must still exist and be enabled). The tier filter
 // applies this from the round's read-once snapshot so clearly unprobeable
-// chains do not consume a per-tick slot; the leader still re-reads landing
-// config/health under the chain lock and applies the same gate again.
-func nodeChainLandingProbeable(landing domain.NodeKey, configByKey map[domain.NodeKey]domain.NodeConfig, health domain.HealthIndex) bool {
-	if strings.TrimSpace(string(landing)) == "" {
-		return false
-	}
+// landings do not consume a per-tick slot; the leader still re-reads the
+// landing config under lock and applies the same gate again.
+func nodeAccessLandingProbeable(landing domain.NodeKey, configByKey map[domain.NodeKey]domain.NodeConfig) bool {
 	cfg, ok := configByKey[landing]
-	if !ok || cfg.Disabled {
-		return false
-	}
-	return true
+	return ok && !cfg.Disabled && strings.TrimSpace(string(landing)) != ""
 }
 
-// nodeChainProbeOldestFirst orders due chains by their last persisted probe
-// time (missing/zero first; ties deterministic by ID) so the per-tick cap
-// serves the longest-unmeasured chains first.
-func nodeChainProbeOldestFirst(a, b domain.NodeAccessLanding) bool {
+// nodeAccessProbeOldestFirst orders landings by persisted probe time, with
+// unmeasured landings first and ties broken by node key.
+func nodeAccessProbeOldestFirst(a, b domain.NodeAccessLanding) bool {
 	at := time.Time{}
 	if a.Health.CheckedAt != nil {
 		at = *a.Health.CheckedAt
@@ -233,24 +145,22 @@ func nodeChainProbeOldestFirst(a, b domain.NodeAccessLanding) bool {
 	return a.LandingNodeKey < b.LandingNodeKey
 }
 
-// ProbeNodeChainsForTier probes enabled, referenced node chains whose landing
-// node belongs to tier and whose deterministic slot is due. T3 chains are
-// skipped entirely (node probes own recovery). Empty rounds read only chains
-// and landing tiers; the full snapshot is loaded only when a due chain exists.
-// Individual chain failures are logged and never fail the job.
-func (s *ProbeService) ProbeNodeChainsForTier(ctx context.Context, tier domain.NodeTier) error {
+// ProbeNodeAccessForTier verifies paths for enabled landings whose
+// scheduling tier and deterministic slot are due. Empty rounds read only landings
+// and landing tiers. Individual landing failures are logged without failing the job.
+func (s *ProbeService) ProbeNodeAccessForTier(ctx context.Context, tier domain.NodeTier) error {
 	if !tier.Valid() || tier == domain.NodeTierBad {
 		return nil
 	}
 	started := s.clock.Now()
-	light, err := s.loadNodeChainProbeLight(ctx)
+	light, err := s.loadNodeAccessProbeLight(ctx)
 	if err != nil {
 		return err
 	}
 	now := s.clock.Now()
 	interval := domain.NodeAccessTierInterval(tier)
 	tick := domain.NodeAccessTierTick(tier)
-	stats := &nodeChainProbeRoundStats{}
+	stats := &nodeAccessProbeRoundStats{}
 
 	matching := 0
 	dueCandidates := make([]domain.NodeAccessLanding, 0)
@@ -258,19 +168,18 @@ func (s *ProbeService) ProbeNodeChainsForTier(ctx context.Context, tier domain.N
 		if l.LandingNodeKey == "" {
 			continue
 		}
-		landingTier := light.tierOf(l.LandingNodeKey)
-		schedulingTier := nodeChainSchedulingTier(landingTier)
-		if schedulingTier == domain.NodeTierBad || schedulingTier != tier {
+		landingTier := light.quality.Tier(l.LandingNodeKey)
+		if domain.NodeAccessSchedulingTier(landingTier) != tier {
 			continue
 		}
 		matching++
 		if s.nodeFlights.inFlight(l.LandingNodeKey) {
-			stats.chainsSkippedInflight.Add(1)
+			stats.landingsSkippedInflight.Add(1)
 			continue
 		}
 		firstProbe := l.Health.CheckedAt == nil
 		if !firstProbe && !s.nodeFlights.due(l.LandingNodeKey, l.Health.CheckedAt, interval, tick, now) {
-			stats.chainsSkippedNotDue.Add(1)
+			stats.landingsSkippedNotDue.Add(1)
 			continue
 		}
 		dueCandidates = append(dueCandidates, l)
@@ -281,26 +190,21 @@ func (s *ProbeService) ProbeNodeChainsForTier(ctx context.Context, tier domain.N
 			"tier":                         int(tier),
 			"landings":                     matching,
 			"due_landings":                 workCount,
-			"probed_landings":              stats.chainsProbed.Load(),
-			"skipped_inflight_landings":    stats.chainsSkippedInflight.Load(),
-			"skipped_not_due_landings":     stats.chainsSkippedNotDue.Load(),
-			"skipped_unprobeable_landings": stats.chainsSkippedLanding.Load(),
-			"skipped_no_path_landings":     stats.chainsSkippedCandidates.Load(),
+			"probed_landings":              stats.landingsProbed.Load(),
+			"skipped_inflight_landings":    stats.landingsSkippedInflight.Load(),
+			"skipped_not_due_landings":     stats.landingsSkippedNotDue.Load(),
+			"skipped_unprobeable_landings": stats.landingsSkippedLanding.Load(),
+			"skipped_no_path_landings":     stats.landingsSkippedCandidates.Load(),
 			"probed_candidates":            stats.candidatesProbed.Load(),
-			"skipped_candidates":           stats.candidatesSkipped.Load(),
-			"skipped_cooldown_candidates":  stats.candidatesCooldown.Load(),
-			"skipped_budget_candidates":    stats.candidatesBudget.Load(),
-			"reused_sweep_candidates":      stats.candidatesReusedSweep.Load(),
-			"refreshed_landings":           stats.chainsRefreshed.Load(),
 			"duration_ms":                  s.clock.Now().Sub(started).Milliseconds(),
 		}
 		if workCount == 0 {
 			// Empty/no-work rounds go to the process debug logger only; they
 			// must not write a logs-table row or fan out over SSE.
-			s.logDebug("node chain tier probe round finished", attrs)
+			s.logDebug("node access tier probe round finished", attrs)
 			return
 		}
-		s.logNodeChainProbe(ctx, "info", "node chain tier probe round finished", attrs)
+		s.logNodeAccessProbe(ctx, "info", "node access tier probe round finished", attrs)
 	}
 
 	if len(dueCandidates) == 0 {
@@ -308,48 +212,35 @@ func (s *ProbeService) ProbeNodeChainsForTier(ctx context.Context, tier domain.N
 		return nil
 	}
 
-	snap, err := s.loadNodeChainProbeSnapshotFrom(ctx, light)
+	snap, err := s.loadNodeAccessProbeSnapshotFrom(ctx, light.quality)
 	if err != nil {
 		return err
 	}
+	snap.entries, err = s.store.ListEntries(ctx)
+	if err != nil {
+		return mapStoreErr(err)
+	}
 	s.applyProbeConcurrency(snap.settings)
 
-	// Apply the per-tick cap only after the reference and landing filters:
-	// unreferenced explicit chains and chains whose landing is clearly
-	// unprobeable this round never consume slots, and never sit ahead of real
-	// work. The in-lock check below re-verifies the landing state.
-	referenced := make([]domain.NodeAccessLanding, 0, len(dueCandidates))
+	// Disabled or missing landings must not consume the per-tick work cap.
+	work := dueCandidates[:0]
 	for _, l := range dueCandidates {
-		if !snap.refs[l.LandingNodeKey] {
-			continue
-		}
-		referenced = append(referenced, l)
-	}
-	if len(referenced) == 0 {
-		logRound(0)
-		return nil
-	}
-	work := make([]domain.NodeAccessLanding, 0, len(referenced))
-	for _, l := range referenced {
-		if !nodeChainLandingProbeable(l.LandingNodeKey, snap.configByKey, snap.health) {
-			stats.chainsSkippedLanding.Add(1)
+		if !nodeAccessLandingProbeable(l.LandingNodeKey, snap.configByKey) {
+			stats.landingsSkippedLanding.Add(1)
 			continue
 		}
 		work = append(work, l)
 	}
 	if len(work) == 0 {
-		// Keep a summary row for a referenced due round whose only chains
-		// were skipped for landing reasons (matching the in-lock skip count);
-		// a truly empty round still logs at debug level only.
-		logRound(len(referenced))
+		// Report due landings that were skipped; a truly empty round only logs at debug level.
+		logRound(len(dueCandidates))
 		return nil
 	}
-	s.refreshExpiredNodeAccessPaths(ctx, light, snap, tier, stats)
-	if len(work) > nodeChainMaxDuePerTick {
+	if len(work) > nodeAccessMaxDuePerTick {
 		sort.SliceStable(work, func(i, j int) bool {
-			return nodeChainProbeOldestFirst(work[i], work[j])
+			return nodeAccessProbeOldestFirst(work[i], work[j])
 		})
-		work = work[:nodeChainMaxDuePerTick]
+		work = work[:nodeAccessMaxDuePerTick]
 	}
 
 	concurrency := snap.settings.ProbeConcurrency
@@ -373,11 +264,11 @@ func (s *ProbeService) ProbeNodeChainsForTier(ctx context.Context, tier domain.N
 		go func() {
 			defer wg.Done()
 			for l := range jobs {
-				if _, _, perr := s.probeNodeAccessLandingShared(ctx, l, nodeChainProbeTier, snap, priority, stats); perr != nil {
-					if errors.Is(perr, errNodeChainProbeSkipped) {
+				if _, _, perr := s.probeNodeAccessLandingShared(ctx, l, nodeAccessProbeTier, snap, priority, stats); perr != nil {
+					if errors.Is(perr, errNodeAccessProbeSkipped) {
 						continue
 					}
-					s.logNodeChainProbe(ctx, "warn", "node access path probe failed", map[string]any{
+					s.logNodeAccessProbe(ctx, "warn", "node access path probe failed", map[string]any{
 						"landing_node_key": string(l.LandingNodeKey),
 						"error":            perr.Error(),
 					})
@@ -394,172 +285,106 @@ func (s *ProbeService) ProbeNodeChainsForTier(ctx context.Context, tier domain.N
 	return nil
 }
 
-// refreshExpiredNodeAccessPaths refreshes every expired node access landing of
-// this scheduling tier in one batch before probe workers start, and publishes
-// the catalog at most once when any active path tag set changed. Unlike the
-// per-tick probe cap, the slow refresh is not limited to landings due in this
-// tick.
-func (s *ProbeService) refreshExpiredNodeAccessPaths(ctx context.Context, light *nodeChainProbeLight, snap *nodeChainProbeSnapshot, tier domain.NodeTier, stats *nodeChainProbeRoundStats) {
-	slow := nodeChainSlowRefreshInterval(snap.settings)
-	relays := rankNodeChainRelays(snap.configs, snap.health)
-	refreshed := 0
-	for _, l := range light.landings {
-		if l.LandingNodeKey == "" {
-			continue
-		}
-		if nodeChainSchedulingTier(light.tierOf(l.LandingNodeKey)) != tier {
-			continue
-		}
-		if !snap.refs[l.LandingNodeKey] || !nodeChainLandingProbeable(l.LandingNodeKey, snap.configByKey, snap.health) {
-			continue
-		}
-		if !nodeAccessPathsExpired(l, s.clock.Now(), slow) || s.nodeFlights.inFlight(l.LandingNodeKey) {
-			continue
-		}
-
-		unlock := lockNodeAccessLanding(l.LandingNodeKey)
-		fresh, gerr := s.store.GetNodeAccessLanding(ctx, l.LandingNodeKey)
-		if gerr != nil {
-			if errors.Is(gerr, domain.ErrNotFound) {
-				s.nodeFlights.forget(l.LandingNodeKey)
-			}
-			unlock()
-			s.logNodeChainProbe(ctx, "warn", "node access path refresh failed", map[string]any{
-				"landing_node_key": string(l.LandingNodeKey),
-				"error":            gerr.Error(),
-			})
-			continue
-		}
-		if !nodeAccessPathsExpired(fresh, s.clock.Now(), slow) {
-			unlock()
-			continue
-		}
-		changed, rerr := replaceNodeAccessPathsWithSnapshot(ctx, s.store, fresh, relays, s.clock.Now())
-		unlock()
-		if rerr != nil {
-			s.logNodeChainProbe(ctx, "warn", "node access path refresh failed", map[string]any{
-				"landing_node_key": string(l.LandingNodeKey),
-				"error":            rerr.Error(),
-			})
-			continue
-		}
-		if changed {
-			refreshed++
-			if stats != nil {
-				stats.chainsRefreshed.Add(1)
-			}
-		}
-	}
-	if refreshed > 0 && s.catalog != nil {
-		_ = s.catalog.Refresh(ctx)
-	}
-}
-
-// ProbeNodeAccessLanding is the public entry point for probing one landing's
-// active paths.
-func (s *ProbeService) ProbeNodeAccessLanding(ctx context.Context, landing domain.NodeKey) (domain.Health, error) {
-	health, _, err := s.probeNodeAccessLandingWithOutcome(ctx, landing)
-	return health, err
-}
-
-// probeNodeAccessLandingWithOutcome is ProbeNodeAccessLanding plus the
-// coordinator outcome: whether the call ran a fresh leader probe that wrote
-// samples, or reused a valid result from the reuse window / an in-flight leader.
-func (s *ProbeService) probeNodeAccessLandingWithOutcome(ctx context.Context, landing domain.NodeKey) (domain.Health, nodeChainProbeOutcome, error) {
+// ProbeNodeAccessLanding verifies published paths and reports whether the
+// result includes measurements and whether this caller reused another probe.
+func (s *ProbeService) ProbeNodeAccessLanding(ctx context.Context, landing domain.NodeKey) (domain.Health, NodeAccessProbeOutcome, error) {
 	l, err := s.store.GetNodeAccessLanding(ctx, landing)
 	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
 			s.nodeFlights.forget(landing)
 		}
-		return domain.Health{}, nodeChainProbeOutcome{}, mapStoreErr(err)
+		return domain.Health{}, NodeAccessProbeOutcome{}, mapStoreErr(err)
 	}
-	return s.probeNodeAccessLandingShared(ctx, l, nodeChainProbeManual, nil, probePriorityHigh, nil)
+	return s.probeNodeAccessLandingShared(ctx, l, nodeAccessProbeManual, nil, probePriorityHigh, nil)
 }
 
-func isNodeChainContextError(err error) bool {
+func isNodeAccessContextError(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
-func nodeChainHealthState(h domain.Health) string {
+func nodeAccessHealthState(h domain.Health) string {
 	if h.State == "" {
 		return "unknown"
 	}
 	return string(h.State)
 }
 
-// probeNodeChainShared implements the single-flight entry for manual and tier
-// probes. Waiters never hold the per-chain lock or a limiter slot. The leader
-// loads the snapshot (manual only; tier passes the round snapshot), takes the
-// per-chain lock, re-reads the chain/landing and then probes.
-func (s *ProbeService) probeNodeAccessLandingShared(ctx context.Context, l domain.NodeAccessLanding, mode nodeChainProbeMode, snap *nodeChainProbeSnapshot, priority probePriority, stats *nodeChainProbeRoundStats) (domain.Health, nodeChainProbeOutcome, error) {
+// probeNodeAccessLandingShared implements single-flight for manual and tier
+// probes. Waiters never hold the landing lock or a limiter slot.
+func (s *ProbeService) probeNodeAccessLandingShared(ctx context.Context, l domain.NodeAccessLanding, mode nodeAccessProbeMode, snap *nodeAccessProbeSnapshot, priority probePriority, stats *nodeAccessProbeRoundStats) (domain.Health, NodeAccessProbeOutcome, error) {
 	if s.prober == nil {
-		return domain.Health{}, nodeChainProbeOutcome{}, InternalError("prober is not configured", nil)
+		return domain.Health{}, NodeAccessProbeOutcome{}, InternalError("prober is not configured", nil)
 	}
 	attempt := 0
 	for {
-		now := s.clock.Now()
-		interval := domain.NodeAccessTierInterval(domain.NodeTierNormal)
-		tick := domain.NodeAccessTierTick(domain.NodeTierNormal)
-		if mode == nodeChainProbeTier && snap != nil {
-			tier := nodeChainSchedulingTier(snap.tierOf(l.LandingNodeKey))
-			interval = domain.NodeAccessTierInterval(tier)
-			tick = domain.NodeAccessTierTick(tier)
+		if err := ctx.Err(); err != nil {
+			return domain.Health{}, NodeAccessProbeOutcome{}, err
 		}
-		forceDue := mode == nodeChainProbeTier && l.Health.CheckedAt == nil
+		now := s.clock.Now()
+		var tier domain.NodeTier
+		if snap != nil {
+			tier = snap.quality.Tier(l.LandingNodeKey)
+		}
+		interval, tick := domain.NodeAccessTierInterval(tier), domain.NodeAccessTierTick(tier)
+		forceDue := mode == nodeAccessProbeTier && l.Health.CheckedAt == nil
 		st := s.nodeFlights.start(l.LandingNodeKey, mode, now, interval, tick, l.Health.CheckedAt, forceDue)
 		switch {
 		case st.skip == "inflight":
 			if stats != nil {
-				stats.chainsSkippedInflight.Add(1)
+				stats.landingsSkippedInflight.Add(1)
 			}
-			return domain.Health{}, nodeChainProbeOutcome{}, errNodeChainProbeSkipped
+			return domain.Health{}, NodeAccessProbeOutcome{}, errNodeAccessProbeSkipped
 		case st.skip == "not_due":
 			if stats != nil {
-				stats.chainsSkippedNotDue.Add(1)
+				stats.landingsSkippedNotDue.Add(1)
 			}
-			return domain.Health{}, nodeChainProbeOutcome{}, errNodeChainProbeSkipped
+			return domain.Health{}, NodeAccessProbeOutcome{}, errNodeAccessProbeSkipped
 		case st.reuse != nil:
-			s.logNodeChainProbe(ctx, "info", "node access path probe reused", map[string]any{
+			s.logNodeAccessProbe(ctx, "info", "node access path probe reused", map[string]any{
 				"landing_node_key": string(l.LandingNodeKey),
 				"reused":           true,
 				"source":           "window",
 				"age_ms":           now.Sub(st.reuse.completedAt).Milliseconds(),
-				"window_ms":        nodeChainProbeReuseWindow.Milliseconds(),
-				"health_state":     nodeChainHealthState(st.reuse.health),
+				"window_ms":        nodeAccessProbeReuseWindow.Milliseconds(),
+				"health_state":     nodeAccessHealthState(st.reuse.health),
 			})
-			return st.reuse.health, nodeChainProbeOutcome{Reused: true, Sampled: st.reuse.sampled}, st.reuse.err
+			return st.reuse.health, NodeAccessProbeOutcome{Reused: true, Sampled: true}, nil
 		case !st.leader:
 			select {
 			case <-ctx.Done():
-				return domain.Health{}, nodeChainProbeOutcome{}, ctx.Err()
+				return domain.Health{}, NodeAccessProbeOutcome{}, ctx.Err()
 			case <-st.call.done:
-				if ctx.Err() == nil && isNodeChainContextError(st.call.err) && attempt == 0 {
+				if st.call.mode == nodeAccessProbeTier {
+					// Keepalive verifies only a subset. Wait for it to release
+					// the landing, then obtain a full manual result.
+					continue
+				}
+				if ctx.Err() == nil && isNodeAccessContextError(st.call.err) && attempt == 0 {
 					attempt++
 					continue
 				}
-				s.logNodeChainProbe(ctx, "info", "node access path probe reused", map[string]any{
+				s.logNodeAccessProbe(ctx, "info", "node access path probe reused", map[string]any{
 					"landing_node_key": string(l.LandingNodeKey),
 					"reused":           true,
 					"source":           "inflight",
 					"age_ms":           s.clock.Now().Sub(now).Milliseconds(),
-					"health_state":     nodeChainHealthState(st.call.health),
+					"health_state":     nodeAccessHealthState(st.call.health),
 				})
-				return st.call.health, nodeChainProbeOutcome{Reused: true, Sampled: st.call.sampled}, st.call.err
+				return st.call.health, NodeAccessProbeOutcome{Reused: true, Sampled: st.call.sampled}, st.call.err
 			}
 		default:
 			preloaded := snap
-			if mode == nodeChainProbeManual || preloaded == nil {
-				loaded, err := s.loadNodeChainProbeSnapshot(ctx)
+			if mode == nodeAccessProbeManual || preloaded == nil {
+				loaded, err := s.loadNodeAccessProbeSnapshot(ctx)
 				if err != nil {
-					cache := !isNodeChainContextError(err) && ctx.Err() == nil
-					s.nodeFlights.complete(l.LandingNodeKey, st.call, domain.Health{}, err, s.clock.Now(), cache, false, nil)
-					return domain.Health{}, nodeChainProbeOutcome{}, err
+					s.nodeFlights.complete(l.LandingNodeKey, st.call, domain.Health{}, err, s.clock.Now(), false, false, nil)
+					return domain.Health{}, NodeAccessProbeOutcome{}, err
 				}
 				s.applyProbeConcurrency(loaded.settings)
 				preloaded = loaded
 			}
 			health, err := s.executeNodeAccessFlight(ctx, l, st.call, preloaded, mode, priority, stats)
-			return health, nodeChainProbeOutcome{Sampled: st.call.sampled}, err
+			return health, NodeAccessProbeOutcome{Sampled: st.call.sampled}, err
 		}
 	}
 }
@@ -569,18 +394,18 @@ func (s *ProbeService) probeNodeAccessLandingShared(ctx context.Context, l domai
 // availability so a concurrent delete cannot be probed with a stale snapshot.
 // The leader alone writes path health, landing health and pushes incremental
 // evaluation; waiters never hold the landing lock.
-func (s *ProbeService) executeNodeAccessFlight(ctx context.Context, l domain.NodeAccessLanding, call *nodeChainFlightCall, snap *nodeChainProbeSnapshot, mode nodeChainProbeMode, priority probePriority, stats *nodeChainProbeRoundStats) (health domain.Health, err error) {
+func (s *ProbeService) executeNodeAccessFlight(ctx context.Context, l domain.NodeAccessLanding, call *nodeAccessFlightCall, snap *nodeAccessProbeSnapshot, mode nodeAccessProbeMode, priority probePriority, stats *nodeAccessProbeRoundStats) (health domain.Health, err error) {
 	landing := l.LandingNodeKey
-	interval := domain.NodeAccessTierInterval(nodeChainSchedulingTier(snap.tierOf(landing)))
-	round := &nodeChainProbeRoundOutcome{}
+	interval := domain.NodeAccessTierInterval(snap.quality.Tier(landing))
+	round := &nodeAccessProbeRoundOutcome{}
 	defer func() {
-		usable := !isNodeChainContextError(err) && ctx.Err() == nil
-		cache := usable && round.samples > 0
-		advanced := round.advanced && cache
+		usable := !isNodeAccessContextError(err) && ctx.Err() == nil
+		sampled := usable && round.samples > 0
+		advanced := round.advanced && usable && err == nil
 		var nextDue *time.Time
-		if round.zeroProbeCooldown && !round.earliestCooldown.IsZero() && usable {
+		if !round.retryAt.IsZero() && usable && err == nil {
 			now := s.clock.Now()
-			wait := round.earliestCooldown.Sub(now)
+			wait := round.retryAt.Sub(now)
 			if wait < 0 {
 				wait = 0
 			}
@@ -590,7 +415,7 @@ func (s *ProbeService) executeNodeAccessFlight(ctx context.Context, l domain.Nod
 			t := now.Add(wait)
 			nextDue = &t
 		}
-		s.nodeFlights.complete(landing, call, health, err, s.clock.Now(), cache, advanced, nextDue)
+		s.nodeFlights.complete(landing, call, health, err, s.clock.Now(), sampled, advanced && nextDue == nil, nextDue)
 	}()
 
 	unlock := lockNodeAccessLanding(landing)
@@ -601,8 +426,8 @@ func (s *ProbeService) executeNodeAccessFlight(ctx context.Context, l domain.Nod
 		if errors.Is(rerr, domain.ErrNotFound) {
 			s.nodeFlights.forget(landing)
 		}
-		if mode == nodeChainProbeTier {
-			return domain.Health{}, errNodeChainProbeSkipped
+		if mode == nodeAccessProbeTier {
+			return domain.Health{}, errNodeAccessProbeSkipped
 		}
 		return domain.Health{}, mapStoreErr(rerr)
 	}
@@ -637,8 +462,8 @@ func (s *ProbeService) executeNodeAccessFlight(ctx context.Context, l domain.Nod
 // exists and is enabled, and every transit hop is not health-down. Degraded or
 // stale transit nodes remain usable, matching the node routing rule. The last
 // (landing) hop only needs to exist and be enabled so transit paths to a
-// down-landing keep being explored.
-func nodeAccessPathHopsUsable(hops []domain.NodeKey, snap *nodeChainProbeSnapshot) bool {
+// down-landing remain eligible for verification.
+func nodeAccessPathHopsUsable(hops []domain.NodeKey, snap *nodeAccessProbeSnapshot) bool {
 	if len(hops) == 0 {
 		return false
 	}
@@ -661,24 +486,17 @@ func nodeAccessPathHopsUsable(hops []domain.NodeKey, snap *nodeChainProbeSnapsho
 // one node access landing. It never regenerates candidates. The landing node is checked
 // first: a missing or disabled landing skips the whole round without writing
 // candidate failures and returns target_unavailable. Candidates whose
-// transit hop is missing/disabled/down are skipped (the landing hop only needs
-// to exist and be enabled); degraded hops are still probed. All snapshots are
+// transit hop is missing or disabled are skipped. Only scheduled keepalive
+// skips a down transit hop; manual measurement ignores its health. All snapshots are
 // read once per round by the caller.
-func (s *ProbeService) probeNodeAccessLandingLocked(ctx context.Context, l domain.NodeAccessLanding, snap *nodeChainProbeSnapshot, priority probePriority, stats *nodeChainProbeRoundStats, round *nodeChainProbeRoundOutcome, mode nodeChainProbeMode) (domain.Health, error) {
-	if round == nil {
-		round = &nodeChainProbeRoundOutcome{}
-	}
-	if s.prober == nil {
-		return domain.Health{}, InternalError("prober is not configured", nil)
-	}
+func (s *ProbeService) probeNodeAccessLandingLocked(ctx context.Context, l domain.NodeAccessLanding, snap *nodeAccessProbeSnapshot, priority probePriority, stats *nodeAccessProbeRoundStats, round *nodeAccessProbeRoundOutcome, mode nodeAccessProbeMode) (domain.Health, error) {
 	settings := snap.settings
 	landing := l.LandingNodeKey
 	nodeHealth := snap.health
-	if !nodeChainLandingProbeable(landing, snap.configByKey, nodeHealth) {
+	if !nodeAccessLandingProbeable(landing, snap.configByKey) {
 		if stats != nil {
-			stats.chainsSkippedLanding.Add(1)
+			stats.landingsSkippedLanding.Add(1)
 		}
-		round.advanced = true
 		return domain.Health{}, landingUnavailableError(landing)
 	}
 
@@ -686,9 +504,18 @@ func (s *ProbeService) probeNodeAccessLandingLocked(ctx context.Context, l domai
 	if err != nil {
 		return domain.Health{}, mapStoreErr(err)
 	}
+	// Isolated scan results remain stored, but neither manual probes nor
+	// keepalive can dial a relay that is outside the published policy.
+	if s.catalog != nil && s.catalog.relayCapped(landing) {
+		if direct, ok := findUsableNodeAccessPath(candidates, directPath(landing).Tag); ok {
+			candidates = []domain.NodeAccessPath{direct}
+		} else {
+			candidates = nil
+		}
+	}
 	if len(candidates) == 0 {
 		if stats != nil {
-			stats.chainsSkippedCandidates.Add(1)
+			stats.landingsSkippedCandidates.Add(1)
 		}
 		round.advanced = true
 		now := s.clock.Now()
@@ -701,221 +528,113 @@ func (s *ProbeService) probeNodeAccessLandingLocked(ctx context.Context, l domai
 		}
 		return h, nil
 	}
-	oldHealth, err := s.store.GetNodeAccessPathHealth(ctx, landing)
-	if err != nil {
-		return domain.Health{}, mapStoreErr(err)
-	}
+	// ListNodeAccessPaths already joined the active paths and their health
+	// under the landing lock. Only changed samples need a separate map.
 	routes := snap.routes
 
-	valid := make([]domain.NodeAccessPath, 0, len(candidates))
+	pathSnap := *snap
+	if mode == nodeAccessProbeManual {
+		pathSnap.health = nil
+	}
+	usable := make([]domain.NodeAccessPath, 0, len(candidates))
 	for _, cand := range candidates {
-		if !cand.Active {
-			continue
+		if cand.Active && domain.ValidateNodeAccessPath(landing, cand.RelayNodeKey, cand.Tag, cand.Hops) == nil && nodeAccessPathHopsUsable(cand.Hops, &pathSnap) {
+			usable = append(usable, cand)
 		}
-		if err := domain.ValidateNodeAccessPath(landing, cand.RelayNodeKey, cand.Tag, cand.Hops); err != nil {
-			continue
-		}
-		valid = append(valid, cand)
 	}
-	usable := make([]domain.NodeAccessPath, 0, len(valid))
-	for _, cand := range valid {
-		if !nodeAccessPathHopsUsable(cand.Hops, snap) {
-			if stats != nil {
-				stats.candidatesSkipped.Add(1)
-			}
-			continue
-		}
-		usable = append(usable, cand)
+	if len(usable) == 0 && stats != nil {
+		stats.landingsSkippedCandidates.Add(1)
 	}
 
-	now := s.clock.Now()
-	tierInterval := domain.NodeAccessTierInterval(nodeChainSchedulingTier(snap.tierOf(landing)))
-	staleAfter := nodeAccessSampleTTL(snap.tierOf(landing))
-
-	currentTag := ""
-	if p, ok := s.catalog.currentNodeAccessPath(landing); ok {
-		currentTag = p
-	} else if chosen, ok := domain.SelectNodeAccessCandidate(usable, oldHealth, routes, nodeHealth, landing, domain.NodeAccessSelection{}, now, 0, staleAfter); ok {
-		currentTag = chosen.Tag
-	}
-	// Tier rounds reuse a fresh direct-candidate sample (from a sweep or an
-	// earlier candidate probe, regardless of Source) instead of probing [L]
-	// again: remove it from the selectable set before slot selection so the
-	// budget goes to transit candidates and it is not counted as skipped for
-	// cooldown or budget. Stale/missing direct samples stay in the selection.
-	selectUsable := usable
-	if mode == nodeChainProbeTier {
-		for i, cand := range usable {
-			if len(cand.Hops) != 1 || cand.Hops[0] != landing {
-				continue
-			}
-			h, ok := nodeAccessPathHealthFor(cand, oldHealth)
-			if !nodeAccessPathExploration(h, ok, now, staleAfter) {
-				selectUsable = make([]domain.NodeAccessPath, 0, len(usable)-1)
-				selectUsable = append(selectUsable, usable[:i]...)
-				selectUsable = append(selectUsable, usable[i+1:]...)
-				if stats != nil {
-					stats.candidatesReusedSweep.Add(1)
-				}
-			}
-			break
-		}
-	}
-	selection := selectNodeChainProbeSet(selectUsable, oldHealth, currentTag, now, tierInterval, staleAfter, nodeChainMaxProbeCandidates)
-	if stats != nil {
-		stats.candidatesCooldown.Add(int64(selection.skippedCooldown))
-		stats.candidatesBudget.Add(int64(selection.skippedBudget))
-	}
-
-	if len(usable) == 0 {
-		if stats != nil {
-			stats.chainsSkippedCandidates.Add(1)
-		}
-		round.advanced = true
-	} else if len(selectUsable) > 0 && len(selection.probes) == 0 && selection.skippedCooldown == len(selectUsable) {
-		// Every remaining selectable candidate is in failure cooldown: zero
-		// probes this round. Keep health/stale untouched and let the coordinator
-		// push the next due time to min(cooldown expiry, interval).
-		round.zeroProbeCooldown = true
-		round.earliestCooldown = selection.earliestCooldown
-		round.advanced = false
-		aggregate := aggregateNodeAccessHealth(landing, candidates, oldHealth, routes, nodeHealth, settings.NodeAccessToleranceMS, now, staleAfter)
-		return aggregate, nil
-	} else {
-		if stats != nil && len(selection.probes) > 0 {
-			stats.chainsProbed.Add(1)
-		}
-		round.advanced = true
-	}
-
-	// Candidate measurements use only the first global heartbeat target and
-	// skip the extra exit-profile request.
-	opts := s.chainCandidateProbeOptions(settings)
-
-	type nodeProbeSample struct {
-		cand    domain.NodeAccessPath
-		outcome ProbeOutcome
-		at      time.Time
-	}
-	samples := make([]nodeProbeSample, 0, len(selection.probes))
-	for _, cand := range selection.probes {
-		tag := cand.Tag
-		if tag == "" {
-			continue
+	landingTier := snap.quality.Tier(landing)
+	tierInterval := domain.NodeAccessTierInterval(landingTier)
+	staleAfter := domain.NodeAccessCandidateSampleTTL(landingTier)
+	opts := pathProbeOptions(settings)
+	policy := probePolicy(settings)
+	healthMap := make(domain.PathHealthIndex)
+	probe := func(cand domain.NodeAccessPath) (domain.NodeAccessPathHealth, bool) {
+		if ctx.Err() != nil {
+			return domain.NodeAccessPathHealth{}, false
 		}
 		if stats != nil {
 			stats.candidatesProbed.Add(1)
 		}
-		outcome, perr := s.probeLimited(ctx, priority, ProbeTarget{
-			Kind:    ProbeTargetNodeAccessPath,
-			NodeKey: landing,
-			Tag:     tag,
+		outcome, err := s.probeLimited(ctx, priority, ProbeTarget{
+			Kind: ProbeTargetNodeAccessPath, NodeKey: landing, Tag: cand.Tag,
 		}, opts)
-		if perr != nil {
-			if ctx.Err() != nil {
-				return domain.Health{}, ctx.Err()
-			}
-			// Prober errors indicate unusable inputs/infrastructure, not a
-			// measured failure; skip the sample and do not record a failure.
-			continue
-		}
-		if !outcome.OK && isNodeChainProbeInfraFailure(outcome.Error) {
-			continue
+		if err != nil || (!outcome.OK && isNodeAccessProbeInfraFailure(outcome.Error)) {
+			return domain.NodeAccessPathHealth{}, false
 		}
 		at := outcome.At
 		if at.IsZero() {
 			at = s.clock.Now()
 		}
-		samples = append(samples, nodeProbeSample{cand: cand, outcome: outcome, at: at})
-		round.samples++
-	}
-
-	if len(selection.probes) > 0 && len(samples) == 0 {
-		// Every scheduled probe was skipped for infrastructure reasons (the
-		// candidate outbound tag is not in the active engine yet, the engine
-		// is rebuilding, or the prober failed before measuring). Nothing was
-		// measured, so do not write candidate health, mark stale or update
-		// chain health, and do not advance the tier schedule: the next tick
-		// retries instead of waiting a whole interval.
-		round.advanced = false
-		aggregate := aggregateNodeAccessHealth(landing, candidates, oldHealth, routes, nodeHealth, settings.NodeAccessToleranceMS, now, staleAfter)
-		return aggregate, nil
-	}
-
-	failed := 0
-	for _, sm := range samples {
-		if !sm.outcome.OK {
-			failed++
-		}
-	}
-	if domain.ProbeRoundSuspect(failed, len(samples), settings.ProbeRoundSuspectRatio, domain.DefaultProbeRoundMinSample) {
-		// Discard the whole round: no candidate health is written. With the
-		// per-round probe budget of 2 a single-chain round cannot reach the
-		// 5-sample suspect threshold; this remains for larger explicit budgets.
-		s.logNodeChainProbe(ctx, "warn", "node chain probe round suspect; results discarded", map[string]any{
-			"landing_node_key": string(landing),
-			"total":            len(samples),
-			"failed":           failed,
-		})
-		aggregate := aggregateNodeAccessHealth(landing, candidates, oldHealth, routes, nodeHealth, settings.NodeAccessToleranceMS, now, staleAfter)
-		return aggregate, nil
-	}
-
-	newHealth := make(domain.PathHealthIndex, len(candidates))
-	for _, cand := range candidates {
-		h, ok := oldHealth[cand.Tag]
-		if !ok {
-			continue
-		}
-		if selection.cooldownTags[cand.Tag] {
-			// Cooldown-skipped candidates keep their Stale flag unchanged so
-			// backoff does not trigger a false selection switch.
-			newHealth[cand.Tag] = h
-			continue
-		}
-		newHealth[cand.Tag] = markNodeCandidateStale(h, now, staleAfter)
-	}
-	policy := probePolicy(settings)
-	probed := make(map[string]bool, len(samples))
-	for _, sm := range samples {
-		prev := newHealth[sm.cand.Tag]
-		if prev.State == "" {
-			prev.State = domain.HealthUnknown
-		}
-		next := applyNodeAccessCandidateSample(prev, sm.outcome, sm.at, policy, tierInterval, staleAfter, "active")
-		probed[sm.cand.Tag] = true
-		newHealth[sm.cand.Tag] = next
-	}
-	healthMap := domain.PathHealthIndex{}
-	for _, cand := range candidates {
-		next, ok := newHealth[cand.Tag]
-		if !ok {
-			continue
-		}
-		old, hadOld := oldHealth[cand.Tag]
-		if !probed[cand.Tag] && hadOld && old.Stale == next.Stale {
-			continue
-		}
+		next := applyNodeAccessCandidateSample(cand.Health, outcome, at, policy, tierInterval, staleAfter, "active")
 		healthMap[cand.Tag] = next
+		round.samples++
+		return next, true
 	}
+	attempts := len(usable)
+	if mode == nodeAccessProbeManual {
+		for _, cand := range usable {
+			probe(cand)
+		}
+	} else {
+		var ready int
+		current, _ := s.catalog.currentNodeAccessPath(landing)
+		limit := nodeAccessKeepaliveLimit(landing, landingTier, routes, snap.entries)
+		ready, attempts, round.retryAt = nodeAccessKeepalive(usable, current, limit, s.clock.Now, tierInterval, staleAfter, probe)
+		round.advanced = ready > 0 || len(usable) == 0 || round.samples > 0
+	}
+	if ctx.Err() != nil {
+		return domain.Health{}, ctx.Err()
+	}
+	now := s.clock.Now()
+	if attempts > 0 && stats != nil {
+		stats.landingsProbed.Add(1)
+	}
+	// An infrastructure-only round cannot update any health or pretend to be
+	// a completed measurement. Fresh reuse likewise generates no event.
+	if len(healthMap) == 0 && len(usable) > 0 {
+		aggregate := aggregateNodeAccessHealth(landing, candidates, nil, routes, nodeHealth, now, staleAfter)
+		if attempts == 0 && l.Health.CheckedAt == nil && round.advanced {
+			if err := s.store.SetNodeAccessLandingHealth(ctx, landing, aggregate); err != nil {
+				return domain.Health{}, mapStoreErr(err)
+			}
+		}
+		return aggregate, nil
+	}
+	round.advanced = true
+	for _, cand := range candidates {
+		if _, measured := healthMap[cand.Tag]; measured {
+			continue
+		}
+		if next := markNodeCandidateStale(cand.Health, now, staleAfter); next.Stale != cand.Health.Stale {
+			healthMap[cand.Tag] = next
+		}
+	}
+
 	if len(healthMap) > 0 {
 		// One transaction per landing: the store guards landing existence and
 		// active path tags, discarding the whole batch if any guard fails
 		// (e.g. a concurrent landing delete).
 		if err := s.store.SetNodeAccessPathHealthBatch(ctx, landing, healthMap); err != nil {
+			// No committed sample: do not cache the result or publish a
+			// synthetic aggregate for a path that has already been replaced.
+			round.samples, round.advanced, round.retryAt = 0, false, time.Time{}
 			if !errors.Is(err, domain.ErrNotFound) && !errors.Is(err, domain.ErrConflict) {
 				return domain.Health{}, mapStoreErr(err)
 			}
+			return domain.Health{}, nil
 		}
 	}
 
-	aggregate := aggregateNodeAccessHealth(landing, candidates, newHealth, routes, nodeHealth, settings.NodeAccessToleranceMS, now, staleAfter)
+	aggregate := aggregateNodeAccessHealth(landing, candidates, healthMap, routes, nodeHealth, now, staleAfter)
 	if err := s.store.SetNodeAccessLandingHealth(ctx, landing, aggregate); err != nil {
 		return domain.Health{}, mapStoreErr(err)
 	}
 	if s.catalog != nil {
-		// Incremental per-chain path-health push + single-chain selection
-		// evaluation; the full catalog policy is not rebuilt here.
+		// Publish incremental health and evaluate only this landing.
 		_ = s.catalog.PushNodeAccessPathHealth(ctx, landing)
 	}
 	return aggregate, nil
@@ -929,11 +648,11 @@ func landingUnavailableError(landing domain.NodeKey) error {
 	return &Error{Code: CodeTargetUnavailable, Detail: detail}
 }
 
-// isNodeChainProbeInfraFailure reports whether a failed probe outcome carries
+// isNodeAccessProbeInfraFailure reports whether a failed probe outcome carries
 // an infrastructure error (missing outbound tag, engine rebuilding/closed,
 // policy not loaded, dialer not configured) that must not be recorded as a
 // candidate failure.
-func isNodeChainProbeInfraFailure(msg string) bool {
+func isNodeAccessProbeInfraFailure(msg string) bool {
 	m := strings.ToLower(strings.TrimSpace(msg))
 	if m == "" {
 		return false
@@ -970,13 +689,13 @@ func markNodeCandidateStale(h domain.NodeAccessPathHealth, now time.Time, staleA
 	return h
 }
 
-func aggregateNodeAccessHealth(landing domain.NodeKey, candidates []domain.NodeAccessPath, healthIdx domain.PathHealthIndex, routes []domain.NodeRoute, nodeHealth domain.HealthIndex, toleranceMS int, now time.Time, staleAfter time.Duration) domain.Health {
+func aggregateNodeAccessHealth(landing domain.NodeKey, candidates []domain.NodeAccessPath, healthIdx domain.PathHealthIndex, routes []domain.NodeRoute, nodeHealth domain.HealthIndex, now time.Time, staleAfter time.Duration) domain.Health {
 	if len(candidates) == 0 {
 		return domain.Health{State: domain.HealthUnknown, CheckedAt: &now, Source: "active"}
 	}
 	chosen, ok := domain.SelectNodeAccessCandidate(
 		candidates, healthIdx, routes, nodeHealth, landing,
-		domain.NodeAccessSelection{}, now, toleranceMS, staleAfter,
+		domain.NodeAccessSelection{}, now, 0, staleAfter,
 	)
 	if !ok {
 		return domain.Health{
@@ -1006,20 +725,7 @@ func aggregateNodeAccessHealth(landing domain.NodeKey, candidates []domain.NodeA
 	return out
 }
 
-// nodeAccessReferences returns the landing keys the engine builds node-access
-// outbounds for, matching BuildSpec: every non-empty landing in
-// PolicySnapshot.NodeAccessLandings is implicitly referenced.
-func (s *ProbeService) nodeAccessReferences(ctx context.Context, landings []domain.NodeAccessLanding) (map[domain.NodeKey]bool, error) {
-	refs := map[domain.NodeKey]bool{}
-	for _, l := range landings {
-		if l.LandingNodeKey != "" {
-			refs[l.LandingNodeKey] = true
-		}
-	}
-	return refs, nil
-}
-
-func (s *ProbeService) logNodeChainProbe(ctx context.Context, level, message string, attrs map[string]any) {
+func (s *ProbeService) logNodeAccessProbe(ctx context.Context, level, message string, attrs map[string]any) {
 	if s.bus == nil {
 		return
 	}

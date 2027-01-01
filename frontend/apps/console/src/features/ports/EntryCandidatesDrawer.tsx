@@ -370,10 +370,10 @@ export function EntryCandidatesDrawer({
                   </span>
                 </Badge>
                 <Badge
-                  tone={(data.to_explore_count ?? 0) > 0 ? 'warning' : 'neutral'}
+                  tone={data.unmeasured_count > 0 ? 'warning' : 'neutral'}
                 >
-                  <span data-testid="candidates-to-explore-count">
-                    待探索 {data.to_explore_count ?? 0} 个
+                  <span data-testid="candidates-unmeasured-count">
+                    待测量 {data.unmeasured_count} 个
                   </span>
                 </Badge>
                 <Badge
@@ -384,7 +384,7 @@ export function EntryCandidatesDrawer({
                   </span>
                 </Badge>
                 <span>
-                  合格基础＝通过过滤/健康且有可用生效路径；待探索＝尚无新鲜生效延迟；超限待优化＝延迟高于上限、等待更快的已测路径。
+                  合格基础＝通过过滤/健康且有可用生效路径；待测量＝尚无新鲜生效延迟；超限待优化＝延迟高于上限、等待更快的已测路径。
                 </span>
               </div>
 

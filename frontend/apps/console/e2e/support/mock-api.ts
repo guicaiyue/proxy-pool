@@ -396,7 +396,6 @@ export class MockApi {
         stale: false,
         waiting_reason: null,
         waiting_detail: '',
-        last_attempt_at: FIXTURE_TIME,
         measured_at: FIXTURE_TIME,
       };
       const created = current.managed !== true;
@@ -745,7 +744,7 @@ export class MockApi {
               source_missing: false,
             };
           });
-    const toExploreCount = eligibleItems.filter(
+    const unmeasuredCount = eligibleItems.filter(
       (candidate) => candidate.latency_ms == null,
     ).length;
     const overLimitCount =
@@ -801,7 +800,7 @@ export class MockApi {
       known_exit_count: knownExits.size,
       unknown_exit_count: items.filter((item) => !item.exit_ip).length,
       eligible_count: eligibleItems.length,
-      to_explore_count: toExploreCount,
+      unmeasured_count: unmeasuredCount,
       over_limit_count: overLimitCount,
       failover_preview:
         entry.failover != null

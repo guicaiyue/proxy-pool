@@ -25,6 +25,7 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/adapters/source"
 	"github.com/guicaiyue/proxy-pool/backend/internal/adapters/store"
 	"github.com/guicaiyue/proxy-pool/backend/internal/app"
+	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 	"github.com/guicaiyue/proxy-pool/backend/internal/entry"
 	"github.com/guicaiyue/proxy-pool/backend/internal/runtime"
 )
@@ -33,7 +34,7 @@ import (
 // newE2EStack, with two differences the node-access tests need:
 //
 //   - the runtime manager's clock is the injected (manual) clock, so managed
-//     path dwell/cooldown/selection state advance with the probe clock;
+//     path evidence expiry and selection advance with the probe clock;
 //   - the entry listener manager is wired as the ConnectionRegistry, so
 //     GET /api/v1/connections exposes the routes of real forwarded traffic.
 //
@@ -97,7 +98,68 @@ func newNodeAccessStack(t *testing.T, clock app.Clock, wrap func(*probe.Prober) 
 		_ = st.Close()
 	})
 	e := &env{t: t, baseURL: httpSrv.URL, token: token, http: &http.Client{Timeout: 20 * time.Second}}
-	return &e2eStack{env: e, app: a, mgr: mgr, store: st}
+	return &e2eStack{env: e, app: a, mgr: mgr, store: st, relayNow: clock.Now}
+}
+
+// e2eRelayProbeFactoryAt uses a real isolated sing-box runtime, not the
+// serving runtime and not a substitute path-selection algorithm.
+func e2eRelayProbeFactoryAt(now func() time.Time) app.RelayProbeFactory {
+	return func(ctx context.Context, input app.EngineInput) (app.Prober, func(), error) {
+		mgr := runtime.NewManager(singbox.NewBuilder(), runtime.Options{})
+		cleanup := func() { _ = mgr.Close() }
+		spec, err := mgr.BuildSpec(input)
+		if err == nil {
+			_, err = mgr.Apply(ctx, spec)
+		}
+		if err != nil {
+			cleanup()
+			return nil, nil, err
+		}
+		return &probe.Prober{Dialers: &probe.RuntimeDialers{Nodes: mgr, Tags: mgr}, Now: now}, cleanup, nil
+	}
+}
+
+func startE2ERelayScans(t *testing.T, ctx context.Context, stack *e2eStack, factories ...app.RelayProbeFactory) func() {
+	t.Helper()
+	factory := e2eRelayProbeFactoryAt(stack.relayNow)
+	if len(factories) != 0 {
+		factory = factories[0]
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		stack.app.NodeAccess.RunRelayScans(ctx, factory)
+	}()
+	stop := func() { cancel(); <-done }
+	t.Cleanup(stop)
+	return stop
+}
+
+func waitE2ERelayScan(t *testing.T, ctx context.Context, stack *e2eStack, keys ...string) {
+	t.Helper()
+	for _, key := range keys {
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			landing := domain.NodeKey(key)
+			paths, err := stack.store.ListNodeAccessPaths(ctx, landing)
+			view := stack.mgr.NodeAccessRuntimeView(landing)
+			ready, ranked := !view.Pending, false
+			for _, p := range paths {
+				ranked = ranked || p.ScanRank == 1
+				if p.Active && !view.CandidateReady[p.Tag] {
+					ready = false
+				}
+			}
+			if err == nil && ready && ranked {
+				break
+			}
+			if time.Now().After(deadline) || ctx.Err() != nil {
+				t.Fatalf("relay scan not published for %s: paths=%+v err=%v", key, paths, err)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
 }
 
 // rewriteSOCKSServer is an instrumented no-auth SOCKS5 CONNECT upstream that

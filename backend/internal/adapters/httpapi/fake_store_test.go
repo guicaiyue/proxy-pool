@@ -830,11 +830,12 @@ func (f *fakeStore) GetNodeAccessLanding(_ context.Context, landing domain.NodeK
 	return nodeAccessLandingView(rec), nil
 }
 
-func (f *fakeStore) CreateNodeAccessLandingWithPaths(_ context.Context, landing domain.NodeAccessLanding, now time.Time, build func(domain.NodeAccessLanding) []domain.NodeAccessPath) (domain.NodeAccessLanding, error) {
-	if now.IsZero() {
-		return domain.NodeAccessLanding{}, fmt.Errorf("%w: paths refresh time must not be zero", domain.ErrInvalid)
+func (f *fakeStore) CreateRelayLanding(_ context.Context, key domain.NodeKey, direct domain.NodeAccessPath) (domain.NodeAccessLanding, error) {
+	if direct.RelayNodeKey != "" || direct.ScanRank != 0 {
+		return domain.NodeAccessLanding{}, domain.ErrInvalid
 	}
-	landing = landing.Normalize()
+	now := time.Now().UTC()
+	landing := domain.NodeAccessLanding{LandingNodeKey: key}.Normalize()
 	if err := landing.Validate(); err != nil {
 		return domain.NodeAccessLanding{}, err
 	}
@@ -848,17 +849,12 @@ func (f *fakeStore) CreateNodeAccessLandingWithPaths(_ context.Context, landing 
 	landing.UpdatedAt = now
 	landing.Health = domain.Health{State: domain.HealthUnknown}
 	rec := &fakeNodeAccessLanding{landing: landing, health: domain.Health{State: domain.HealthUnknown}, rev: 1}
-	paths := []domain.NodeAccessPath{}
-	if build != nil {
-		paths = build(nodeAccessLandingView(rec))
-	}
-	normalized, err := normalizeFakeNodeAccessPaths(landing.LandingNodeKey, paths)
+	normalized, err := normalizeFakeNodeAccessPaths(key, []domain.NodeAccessPath{direct})
 	if err != nil {
 		return domain.NodeAccessLanding{}, err
 	}
 	f.nodeAccessLandings[landing.LandingNodeKey] = rec
-	refreshedAt := now
-	if _, err := f.replaceNodeAccessPathsLocked(landing.LandingNodeKey, normalized, &refreshedAt, now); err != nil {
+	if _, err := f.replaceNodeAccessPathsLocked(key, normalized, nil, now); err != nil {
 		delete(f.nodeAccessLandings, landing.LandingNodeKey)
 		delete(f.nodeAccessPaths, landing.LandingNodeKey)
 		delete(f.nodeAccessHealth, landing.LandingNodeKey)
@@ -1331,8 +1327,11 @@ func (f *fakeStore) seedNode(n domain.Node) {
 	f.health[n.Key] = n.Health
 }
 
-// ListNodeQualityStates is not persisted by the HTTP fake; node quality
-// display fields are seeded directly on the domain.Node by tests.
+// The HTTP fake seeds display fields on domain.Node, not the quality index.
+func (f *fakeStore) GetNodeQualityState(context.Context, domain.NodeKey) (domain.NodeQualityState, bool, error) {
+	return domain.NodeQualityState{}, false, nil
+}
+
 func (f *fakeStore) ListNodeQualityStates(context.Context) ([]domain.NodeQualityState, error) {
 	return nil, nil
 }
