@@ -72,27 +72,27 @@ func recheckBudgetApp(t *testing.T, keys ...string) (*app.App, *store.Store) {
 
 // TestNodeAccessBudgetReservesShortHopsActualOutbounds keeps the evidence-based
 // 4096 budget and reserves the fixed managed outbound cost
-// (NodeAccessCandidateLimit 4 x (NodeAccessMaxHops 2 - 1) = 4) per node-access
+// (NodeAccessCandidateLimit 4 x (NodeAccessMaxHops 3 - 1) = 8) per node-access
 // landing. Entries and accounts no longer reference paths explicitly, so the
 // shared budget is consumed by node-access landings. The fixture seeds
-// maxLandings = app.NodeAccessMaxLandings = 1024 landings through the store
-// exactly as the node-access service does; they reserve 1024 x 4 = 4096
+// maxLandings = app.NodeAccessMaxLandings = 512 landings through the store
+// exactly as the node-access service does; they reserve 512 x 8 = 4096
 // outbounds, i.e. the entire budget. Each landing is then given the maximum 4
 // paths of the managed shape — one direct [landing] path (1 hop) plus three
 // [relay, landing] paths (2 hops each) — which is exactly what candidate
 // generation produces. Because hop 0 reuses n:<h0> and dedicated p: outbounds
-// are deduplicated by path-content tag, each landing occupies 3 x 1 = 3
-// dedicated outbounds, which never exceeds its 4-outbound reservation, and the
-// sum across all 1024 landings (3072) stays within the 4096 budget.
+// are deduplicated by path-content tag, each landing occupies 3 dedicated
+// outbounds (<= its 8-outbound reservation for up to two-relay chains), and the
+// sum across all 512 landings (1536) stays within the 4096 budget.
 func TestNodeAccessBudgetReservesShortHopsActualOutbounds(t *testing.T) {
 	ctx := context.Background()
 	start := time.Now()
-	// Reserved per landing: NodeAccessCandidateLimit x (NodeAccessMaxHops - 1) = 4.
+	// Reserved per landing: NodeAccessCandidateLimit x (NodeAccessMaxHops - 1) = 8.
 	const perLanding = domain.NodeAccessCandidateLimit * (domain.NodeAccessMaxHops - 1)
-	if perLanding != 4 {
-		t.Fatalf("per-landing reservation = %d, want 4", perLanding)
+	if perLanding != 8 {
+		t.Fatalf("per-landing reservation = %d, want 8", perLanding)
 	}
-	maxLandings := app.NodeAccessMaxLandings // 1024
+	maxLandings := app.NodeAccessMaxLandings // 512
 	if maxLandings*perLanding != app.NodeAccessOutboundBudget {
 		t.Fatalf("NodeAccessMaxLandings x perLanding = %d x %d = %d, want budget %d",
 			maxLandings, perLanding, maxLandings*perLanding, app.NodeAccessOutboundBudget)
@@ -175,7 +175,7 @@ func TestNodeAccessBudgetReservesShortHopsActualOutbounds(t *testing.T) {
 
 	// Dedicated outbounds per landing are computed from the fixed paths
 	// [landing] (0) and [relay, landing] (1 each -> 3 total).
-	expectedDedicatedPerLanding := len(relays) * (domain.NodeAccessMaxHops - 1) // 3
+	expectedDedicatedPerLanding := len(relays) // 3 one-relay chains -> 3 p: outbounds
 	totalReservedBySpec := 0
 	for _, l := range beforeLandings {
 		landing := l.LandingNodeKey

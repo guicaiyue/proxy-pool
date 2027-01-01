@@ -135,9 +135,10 @@ func (s *Server) ProbeNode(w http.ResponseWriter, r *http.Request, key string, p
 }
 
 // MeasureNodeAccess implements POST /api/v1/nodes/{key}/access/measure
-// (202 Operation). It raises the landing's discovery priority in the shared
-// queue and runs one reconcile + single-chain probe; it never writes accounts,
-// ports or chain configuration.
+// (202 Operation). It reconciles eligibility and re-measures the landing's
+// already-published paths (direct-only when cap-exceeded), refreshing path and
+// landing health and re-evaluating path selection without re-ranking or changing
+// the relay set. It never writes accounts or port configuration.
 func (s *Server) MeasureNodeAccess(w http.ResponseWriter, r *http.Request, key string, params gen.MeasureNodeAccessParams) {
 	ctx := r.Context()
 	k := domain.NodeKey(key)

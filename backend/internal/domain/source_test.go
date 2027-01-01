@@ -93,7 +93,7 @@ func TestValidateNodeAccessHops(t *testing.T) {
 	landing := NodeKey("nk_land")
 	// A persisted node-access path is either the direct [L] path or one
 	// single-relay [R, L] path. Longer prefixes are rejected.
-	for _, hops := range [][]NodeKey{{landing}, {"nk_relay", landing}} {
+	for _, hops := range [][]NodeKey{{landing}, {"nk_relay", landing}, {"nk_r1", "nk_r2", landing}} {
 		if err := ValidateNodeAccessHops(hops, landing); err != nil {
 			t.Fatalf("ValidateNodeAccessHops(%v) = %v, want nil", hops, err)
 		}
@@ -105,7 +105,6 @@ func TestValidateNodeAccessHops(t *testing.T) {
 	}{
 		{"nil hops", landing, nil},
 		{"empty hops", landing, []NodeKey{}},
-		{"three hops rejected", landing, []NodeKey{"nk_r1", "nk_r2", landing}},
 		{"four hops rejected", landing, []NodeKey{"nk_r1", "nk_r2", "nk_r3", landing}},
 		{"last hop not landing", landing, []NodeKey{"nk_r1"}},
 		{"two hops ending elsewhere", landing, []NodeKey{"nk_r1", "nk_other"}},

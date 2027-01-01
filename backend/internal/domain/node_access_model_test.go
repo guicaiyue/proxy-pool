@@ -21,7 +21,7 @@ func TestValidateNodeAccessHopsAndPath(t *testing.T) {
 	invalidHops := [][]NodeKey{
 		nil,
 		{},
-		{"R1", "R2", landing},
+		{"R1", "R2", "R3", landing},
 		{"R1", "other"},
 		{"R1", "R1", landing},
 		{"", landing},
@@ -42,17 +42,21 @@ func TestValidateNodeAccessHopsAndPath(t *testing.T) {
 	if err := ValidateNodeAccessPath(landing, "R1", "p:R1/L", []NodeKey{"R1", landing}); err != nil {
 		t.Fatalf("relay path err = %v", err)
 	}
+	if err := ValidateNodeAccessPath(landing, "R1", "p:R1/R2/L", []NodeKey{"R1", "R2", landing}); err != nil {
+		t.Fatalf("double-relay path err = %v", err)
+	}
 	badPaths := []struct {
 		relay NodeKey
 		tag   string
 		hops  []NodeKey
 	}{
-		{"R1", "n:L", []NodeKey{landing}},          // relay set on direct
-		{"", "p:R1/L", []NodeKey{"R1", landing}},   // empty relay on relay path
-		{"R2", "p:R2/L", []NodeKey{"R1", landing}}, // relay != hops[0]
-		{"R1", "n:L", []NodeKey{"R1", landing}},    // tag mismatch
-		{"R1", "", []NodeKey{"R1", landing}},       // empty tag
-		{"R1", "p:R1/L", []NodeKey{landing}},       // relay with direct hops
+		{"R1", "n:L", []NodeKey{landing}},                   // relay set on direct
+		{"", "p:R1/L", []NodeKey{"R1", landing}},            // empty relay on relay path
+		{"R2", "p:R1/R2/L", []NodeKey{"R1", "R2", landing}}, // relay must be first hop R1
+		{"R2", "p:R2/L", []NodeKey{"R1", landing}},          // relay != hops[0]
+		{"R1", "n:L", []NodeKey{"R1", landing}},             // tag mismatch
+		{"R1", "", []NodeKey{"R1", landing}},                // empty tag
+		{"R1", "p:R1/L", []NodeKey{landing}},                // relay with direct hops
 	}
 	for i, bp := range badPaths {
 		if err := ValidateNodeAccessPath(landing, bp.relay, bp.tag, bp.hops); !errors.Is(err, ErrInvalid) {
@@ -62,8 +66,8 @@ func TestValidateNodeAccessHopsAndPath(t *testing.T) {
 }
 
 func TestNodeAccessLandingModel(t *testing.T) {
-	if NodeAccessCandidateLimit != 4 || NodeAccessMaxHops != 2 {
-		t.Fatalf("landing limits = %d/%d, want 4/2", NodeAccessCandidateLimit, NodeAccessMaxHops)
+	if NodeAccessCandidateLimit != 4 || NodeAccessMaxHops != 3 {
+		t.Fatalf("landing limits = %d/%d, want 4/3", NodeAccessCandidateLimit, NodeAccessMaxHops)
 	}
 	l := NodeAccessLanding{LandingNodeKey: "  nk_a  "}.Normalize()
 	if l.LandingNodeKey != "nk_a" || l.Hops == nil || l.Paths == nil || len(l.Hops) != 0 || len(l.Paths) != 0 {

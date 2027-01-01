@@ -43,12 +43,11 @@ func newRestartReviewApp(t *testing.T, st *Store) *app.App {
 	return a
 }
 
-// TestNodeAccessRestartAgedTransitUnavailable covers the persisted restart
-// case: a 7-day-old successful transit sample is still stored with Stale=false,
-// but after the process restarts and the landing's direct probe is down it
-// cannot prove the landing reachable. The view shows no current path and an
-// unavailable state; a fresh successful sample restores the path.
-func TestNodeAccessRestartAgedTransitUnavailable(t *testing.T) {
+// TestNodeAccessRestartAgedTransitRemainsUsable covers the persisted restart
+// case: a 7-day-old successful transit sample is still stored with Stale=false
+// and remains the current path after a process restart (samples do not expire
+// by age); a newer measurement replaces it in place.
+func TestNodeAccessRestartAgedTransitRemainsUsable(t *testing.T) {
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 	src := mustCreateSource(t, st, tsrc("test", 1))
@@ -121,11 +120,12 @@ func TestNodeAccessRestartAgedTransitUnavailable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view.Current != nil || view.State != app.NodeAccessStateUnavailable {
-		t.Fatalf("aged sample after restart current=%+v state=%s reason=%s, want unavailable", view.Current, view.State, view.ReasonCode)
+	// Path samples never expire by age: the stored transit sample stays usable
+	// across restart until a newer measurement replaces it.
+	if view.Current == nil || view.Current.Tag != transit.Tag || view.Current.Stale {
+		t.Fatalf("last-good sample after restart current=%+v state=%s reason=%s, want non-stale transit current", view.Current, view.State, view.ReasonCode)
 	}
-	// Control: writing a fresh successful sample lets the same stored chain
-	// recover the down landing.
+	// Control: writing a fresh successful sample updates the current path sample.
 	now := time.Now().UTC()
 	if err := st.SetNodeAccessPathHealth(ctx, "nk_land", transit.Tag, domain.NodeAccessPathHealth{
 		State: domain.HealthHealthy, SuccessCount: 3, SampleCount: 3,

@@ -359,7 +359,7 @@ function AccessView({ view }: { view: NodeAccessView }) {
             data-testid="node-access-stale"
             className="mt-1 rounded-md border border-warning/40 bg-warning/10 px-2 py-1 text-xs text-warning"
           >
-            上次测量结果已失效（超过有效期或已标记过期）：当前显示的延迟与收益不再作为有效证据，请重新测路径。
+            上次测量结果已失效（已标记过期）：当前显示的延迟与收益不再作为有效证据，请点击「复测已发布路径」刷新当前路径样本，或等待下次周期检测。
           </p>
         ) : null}
         {waitingReason ? (
@@ -626,21 +626,24 @@ export function NodeAccessSection({ node }: { node: NodeRow }) {
           <p className="mt-1 text-xs text-text-muted">
             普通端口按落地节点自动选择路径，程序负责探测与切换，无需创建链路；落地固定。
           </p>
+          <p className="mt-0.5 text-xs text-text-muted">
+            周期内先测上次最优路径（样本不过期），非中继池节点超触发门槛或测不通时才用池内前 3 个中继链再比选。
+          </p>
         </div>
         <button
           type="button"
           onClick={handleMeasure}
           disabled={node.disabled || measuring}
-          aria-label="立即测路径"
+          aria-label="复测已发布路径"
           data-testid="node-access-measure-button"
           title={
             node.disabled
               ? '节点已停用，不参与自动路径优化'
-              : '立即测量该节点的路径，不抢占正式中继发布名额'
+              : '只复测当前已发布的直连/中转路径并刷新健康与切换；不重新比选中继、不改变排名或路径集合'
           }
           className="shrink-0 whitespace-nowrap rounded-md border border-border bg-surface px-2.5 py-1 text-xs font-medium text-text hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-50"
         >
-          {measuring ? '测路径中…' : '立即测路径'}
+          {measuring ? '复测中…' : '复测已发布路径'}
         </button>
       </div>
       {notice ? (

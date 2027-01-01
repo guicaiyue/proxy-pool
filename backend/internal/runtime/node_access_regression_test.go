@@ -137,6 +137,7 @@ func TestNodeAccessAgedSamplesRequireRecentSuccess(t *testing.T) {
 	via := testPath(l, "nk_a", l)
 	direct := testPath(l, l)
 	p := nodeAccessPolicy(l, []domain.NodeAccessPath{via, direct})
+	p.NodeAccessSampleTTL = 3 * time.Minute
 	modes := []struct {
 		name string
 		set  func(*domain.NodeAccessPathHealth, time.Time)
@@ -195,6 +196,7 @@ func TestNodeAccessAgedDirectDoesNotWinSelection(t *testing.T) {
 	direct := testPath(l, l)
 	direct.ScanRank, via.ScanRank = 1, 2
 	p := nodeAccessPolicy(l, []domain.NodeAccessPath{via, direct})
+	p.NodeAccessSampleTTL = time.Hour
 	now := time.Now().UTC()
 
 	m, _, _ := setupNodeAccessRuntime(t, p, Options{})
@@ -281,11 +283,10 @@ func freshSampleAt(lat int64, at time.Time) domain.NodeAccessPathHealth {
 	}
 }
 
-// TestNodeAccessSampleTTLFollowsTierSchedule verifies the node-access sample
-// validity is aligned with the actual tier probe cadence: T1 expires after
-// 180s, and T2 plus a managed T3 landing scheduled at T2 expire after
-// 900s. The view uses the same rule and does not mutate selection state.
-func TestNodeAccessSampleTTLFollowsTierSchedule(t *testing.T) {
+// TestNodeAccessSampleTTLWindowAndZeroNoExpiry verifies both explicit positive
+// TTL behavior and the production scan-only configuration (TTL <= 0), where
+// samples never expire by age and stay selectable until the next measurement.
+func TestNodeAccessSampleTTLWindowAndZeroNoExpiry(t *testing.T) {
 	base := time.Unix(10000, 0).UTC()
 	l := domain.NodeKey("nk_l")
 	via := testPath(l, "nk_a", l)
@@ -304,8 +305,10 @@ func TestNodeAccessSampleTTLFollowsTierSchedule(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			pt := p
+			pt.NodeAccessSampleTTL = tc.ttl
 			now := base
-			m, _, _ := setupNodeAccessRuntime(t, p, Options{Now: func() time.Time { return now }})
+			m, _, _ := setupNodeAccessRuntime(t, pt, Options{Now: func() time.Time { return now }})
 			m.SetQuality(domain.QualityIndex{l: tc.tier})
 			m.SetHealth(domain.HealthIndex{l: {State: domain.HealthDown}})
 			m.SetPathHealth(domain.PathHealthIndex{via.Tag: freshSampleAt(40, base), direct.Tag: down})
@@ -329,6 +332,27 @@ func TestNodeAccessSampleTTLFollowsTierSchedule(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("zero TTL never expires by age", func(t *testing.T) {
+		now := base
+		m, _, _ := setupNodeAccessRuntime(t, p, Options{Now: func() time.Time { return now }})
+		m.SetQuality(domain.QualityIndex{l: domain.NodeTierNormal})
+		m.SetHealth(domain.HealthIndex{l: {State: domain.HealthDown}})
+		m.SetPathHealth(domain.PathHealthIndex{via.Tag: freshSampleAt(40, base), direct.Tag: down})
+		now = base.Add(7 * 24 * time.Hour)
+		if view := m.NodeAccessRuntimeView(l); view.CurrentTag != "p:nk_a/nk_l" {
+			t.Fatalf("zero-TTL prediction after 7 days = %q, want transit", view.CurrentTag)
+		}
+		ep := m.EffectivePaths()[l]
+		if !ep.LatencyFresh || ep.LatencyMS == nil || *ep.LatencyMS != 40 {
+			t.Fatalf("zero-TTL effective path latency must stay fresh: %+v", ep)
+		}
+		conn, route, err := m.DialWithRoute(context.Background(), 3, "", "tcp", "example.test", 443)
+		if err != nil || route.Tag != "p:nk_a/nk_l" {
+			t.Fatalf("zero-TTL dial = %q, %v", route.Tag, err)
+		}
+		_ = conn.Close()
+	})
 }
 
 // TestDialNodeAccessRefusesDisabledNodeInPendingWindow keeps the old engine
@@ -462,6 +486,7 @@ func TestNodeAccessRuntimeViewPredictsExpiredTransitAsDirect(t *testing.T) {
 	via := testPath(l, "nk_a", l)
 	direct := testPath(l, l)
 	p := nodeAccessPolicy(l, []domain.NodeAccessPath{via, direct})
+	p.NodeAccessSampleTTL = 900 * time.Second
 	base := time.Unix(14000, 0).UTC()
 	now := base
 	m, _, _ := setupNodeAccessRuntime(t, p, Options{Now: func() time.Time { return now }})

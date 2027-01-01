@@ -236,7 +236,7 @@ func TestNodeAccessColdStartTransitSuccess(t *testing.T) {
 				t.Fatal(err)
 			}
 			stop := startE2ERelayScans(t, ctx, stack)
-			waitE2ERelayScan(t, ctx, stack, keyLanding)
+			waitE2ERelayOptimized(t, ctx, stack, keyLanding)
 			stop()
 			access := nodeAccessGet(t, e, keyLanding)
 			if !nodeAccessPathIs(access, keyTransit, keyLanding) {

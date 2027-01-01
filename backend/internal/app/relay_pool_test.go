@@ -46,10 +46,7 @@ func TestRelayPoolAdmission(t *testing.T) {
 		{key: "stale", mutate: func(h *domain.Health) { h.Stale = true }},
 		{key: "missing-time", mutate: func(h *domain.Health) { h.CheckedAt = nil }},
 		{key: "missing-latency", mutate: func(h *domain.Health) { h.LatencyMS = nil }},
-		{key: "expired", mutate: func(h *domain.Health) {
-			at := now.Add(-domain.NodeAccessScanSampleTTL - time.Second)
-			h.CheckedAt = &at
-		}},
+		// Samples never expire by age: a 30-day-old sample still qualifies.
 		{key: "future", mutate: func(h *domain.Health) { at := now.Add(time.Second); h.CheckedAt = &at }},
 		{key: "at-limit", mutate: func(h *domain.Health) { *h.LatencyMS = 400 }},
 		{key: "slow", mutate: func(h *domain.Health) { *h.LatencyMS = 401 }},
@@ -66,11 +63,19 @@ func TestRelayPoolAdmission(t *testing.T) {
 	}
 	configs = append(configs, relayPoolTestConfig("missing"))
 	health["deleted"] = relayPoolTestHealth(now, 1)
-	got := pool.update(configs, health, domain.Settings{}, now)
+	got := pool.update(configs, health, nil, domain.Settings{}, now)
 	assertRelayPoolKeys(t, got, "a", "b")
+	// A 30-day-old sample does not expire by age and keeps pool membership.
+	oldAt := now.Add(-30 * 24 * time.Hour)
+	health["ancient"] = relayPoolTestHealth(oldAt, 50)
+	configs = append(configs, relayPoolTestConfig("ancient"))
+	got = pool.update(configs, health, nil, domain.Settings{}, now)
+	if len(got) != 3 || !slices.Contains(got, "ancient") {
+		t.Fatalf("aged healthy sample evicted: %v", got)
+	}
 	got[0] = "changed"
 	pool.members()[1] = "changed"
-	assertRelayPoolKeys(t, pool.members(), "a", "b")
+	assertRelayPoolKeys(t, pool.members(), "a", "b", "ancient")
 }
 
 func TestRelayPoolStickyAndDistinctBadSamples(t *testing.T) {
@@ -79,7 +84,7 @@ func TestRelayPoolStickyAndDistinctBadSamples(t *testing.T) {
 	configs := []domain.NodeConfig{relayPoolTestConfig("a"), relayPoolTestConfig("b")}
 	health := domain.HealthIndex{"a": relayPoolTestHealth(now, 60)}
 	settings := domain.Settings{RelayPoolSize: 1}
-	update := func() []domain.NodeKey { return pool.update(configs, health, settings, now) }
+	update := func() []domain.NodeKey { return pool.update(configs, health, nil, settings, now) }
 	assertRelayPoolKeys(t, update(), "a")
 	health["b"] = relayPoolTestHealth(now, 20)
 	assertRelayPoolKeys(t, update(), "a")
@@ -100,13 +105,13 @@ func TestRelayPoolStickyAndDistinctBadSamples(t *testing.T) {
 
 func TestRelayPoolImmediateChanges(t *testing.T) {
 	now := time.Unix(10000, 0)
-	for _, reason := range []string{"deleted", "disabled", "orphan", "invalid", "down", "expired", "tightened"} {
+	for _, reason := range []string{"deleted", "disabled", "orphan", "invalid", "down", "tightened"} {
 		t.Run(reason, func(t *testing.T) {
 			var pool relayPool
 			configs := []domain.NodeConfig{relayPoolTestConfig("a"), relayPoolTestConfig("b")}
 			health := domain.HealthIndex{"a": relayPoolTestHealth(now, 61)}
 			settings := domain.Settings{RelayPoolSize: 1}
-			assertRelayPoolKeys(t, pool.update(configs, health, settings, now), "a")
+			assertRelayPoolKeys(t, pool.update(configs, health, nil, settings, now), "a")
 			at := now.Add(time.Second)
 			switch reason {
 			case "deleted":
@@ -121,13 +126,11 @@ func TestRelayPoolImmediateChanges(t *testing.T) {
 				h := health["a"]
 				h.State = domain.HealthDown
 				health["a"] = h
-			case "expired":
-				at = now.Add(domain.NodeAccessScanSampleTTL + time.Second)
 			case "tightened":
 				settings.RelayMaxLatencyMS = 60
 			}
 			health["b"] = relayPoolTestHealth(at, 10)
-			assertRelayPoolKeys(t, pool.update(configs, health, settings, at), "b")
+			assertRelayPoolKeys(t, pool.update(configs, health, nil, settings, at), "b")
 		})
 	}
 }
@@ -138,7 +141,7 @@ func TestRelayPoolPassiveFailuresDoNotCountAsSamples(t *testing.T) {
 	configs := []domain.NodeConfig{relayPoolTestConfig("a")}
 	health := domain.HealthIndex{"a": relayPoolTestHealth(now, 60)}
 	settings := domain.Settings{}
-	update := func() []domain.NodeKey { return pool.update(configs, health, settings, now) }
+	update := func() []domain.NodeKey { return pool.update(configs, health, nil, settings, now) }
 	assertRelayPoolKeys(t, update(), "a")
 	for range 3 {
 		now = now.Add(time.Second)
@@ -167,11 +170,11 @@ func TestRelayPoolLimitsAndConcurrentCopies(t *testing.T) {
 		configs = append(configs, relayPoolTestConfig(key))
 		health[key] = relayPoolTestHealth(now, int64(i))
 	}
-	if got := pool.update(configs, health, domain.Settings{}, now); len(got) != 10 || got[0] != "node-01" || got[9] != "node-10" {
+	if got := pool.update(configs, health, nil, domain.Settings{}, now); len(got) != 10 || got[0] != "node-01" || got[9] != "node-10" {
 		t.Fatalf("default pool = %v", got)
 	}
 	settings := domain.Settings{RelayPoolSize: 99}
-	if got := pool.update(configs, health, settings, now); len(got) != 16 || got[15] != "node-16" {
+	if got := pool.update(configs, health, nil, settings, now); len(got) != 16 || got[15] != "node-16" {
 		t.Fatalf("grown pool = %v", got)
 	}
 	settings.RelayPoolSize = 1
@@ -179,7 +182,7 @@ func TestRelayPoolLimitsAndConcurrentCopies(t *testing.T) {
 	for range 8 {
 		wg.Go(func() {
 			for range 100 {
-				pool.update(configs, health, settings, now)[0] = "modified"
+				pool.update(configs, health, nil, settings, now)[0] = "modified"
 				pool.members()[0] = "modified"
 			}
 		})

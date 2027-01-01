@@ -72,9 +72,10 @@ func TestRelayPublicationPriorityAndIsolation(t *testing.T) {
 	}
 }
 
-func TestNodeAccessMaxLandingsIs1024(t *testing.T) {
-	if NodeAccessMaxLandings != 1024 {
-		t.Fatalf("NodeAccessMaxLandings = %d, want 1024", NodeAccessMaxLandings)
+func TestNodeAccessMaxLandingsMatchesOutboundBudget(t *testing.T) {
+	// NodeAccessCandidateLimit (4) x (NodeAccessMaxHops (3) - 1) = 8 reserved slots per landing.
+	if NodeAccessMaxLandings != 512 {
+		t.Fatalf("NodeAccessMaxLandings = %d, want 512", NodeAccessMaxLandings)
 	}
 	if NodeAccessOutboundBudget != 4096 {
 		t.Fatalf("NodeAccessOutboundBudget = %d, want 4096", NodeAccessOutboundBudget)

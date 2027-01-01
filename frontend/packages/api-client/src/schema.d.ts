@@ -531,8 +531,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Measure one landing's automatic access paths now
-         * @description Explicit manual "measure now" action for a single landing. It does not reserve or preempt production relay capacity, changes no account or port configuration, and never runs inside a dial request. Returns 202 with an operation; the operation result carries node_key, created, managed, probed, waiting_reason and the refreshed NodeAccessView.
+         * Re-measure one landing's published access paths now
+         * @description Explicit manual re-measure ("re-probe published paths") action for a single landing. It re-probes currently published paths (direct only when cap_exceeded) to refresh path and landing health and re-evaluate path selection; it does not re-compare relay candidates, change scan_rank or paths_updated_at, change relay pool membership, or preempt relay scans. It changes no account or port configuration and never runs inside a dial request. Returns 202 with an operation; the operation result carries node_key, created, managed, probed, waiting_reason and the refreshed NodeAccessView.
          */
         post: operations["measureNodeAccess"];
         delete?: never;
@@ -1431,11 +1431,11 @@ export interface components {
         NodeAccessLanding: {
             /** @description Fixed landing node key of this node-access landing. */
             landing_node_key: string;
-            /** @description Read-only view of the currently predicted selected path (empty array when no path is selected). */
+            /** @description Read-only view of the currently predicted selected path (empty array when no path is selected); up to 3 hops including the landing (one or two transit relays plus the landing). */
             hops: string[];
             /**
              * Format: date-time
-             * @description When the path set for this landing was last successfully refreshed.
+             * @description When relay optimization last refreshed this landing's path rankings. Plain current-path cycle checks only update samples and landing health and do not advance it.
              */
             paths_updated_at?: string | null;
             revision: string;
@@ -1495,7 +1495,7 @@ export interface components {
             transit_measured: number;
         };
         NodeAccessPath: {
-            /** @description Content path tag (direct n:<landing>, transit p:<relay>/<landing>); also the engine outbound tag. */
+            /** @description Content path tag (direct n:<landing>, one-relay transit p:<relay>/<landing>, two-relay chain p:<r1>/<r2>/<landing>); also the engine outbound tag. */
             tag: string;
             hops: string[];
             /** @description Transit prefix; an empty array means the direct landing. */
@@ -1518,7 +1518,7 @@ export interface components {
             source?: string;
         };
         NodeAccessCandidate: {
-            /** @description Content path tag (direct n:<landing>, transit p:<relay>/<landing>). */
+            /** @description Content path tag (direct n:<landing>, one-relay transit p:<relay>/<landing>, two-relay chain p:<r1>/<r2>/<landing>). */
             tag: string;
             hops: string[];
             prefix: string[];
@@ -1752,11 +1752,11 @@ export interface components {
             probe_geo_ttl_s: number;
             /** @description Maximum number of relays in the pool, default 10. */
             relay_pool_size?: number;
-            /** @description Relay admission requires direct latency strictly below this threshold in milliseconds, default 400. */
+            /** @description Relay pool admission requires the member's current best-path measured latency strictly below this threshold in milliseconds, default 400. */
             relay_max_latency_ms?: number;
-            /** @description Direct landing latency in milliseconds at or above which all relay candidates are compared, default 700. */
+            /** @description During each periodic cycle, a landing outside the relay pool whose measured current best-path latency reaches or exceeds this threshold, exceeds the strictest matching port max_latency_ms, or fails to measure is compared against direct and the pool's top 3 relay chains; otherwise its current paths are kept. Default 700. */
             relay_landing_min_latency_ms?: number;
-            /** @description Relay scan interval in seconds, default 14400. */
+            /** @description Periodic node-access cycle interval in seconds, default 14400 (4h). Every landing's last best path is re-measured (samples never expire by age); relay pool members only re-measure their current best path and are not re-optimized. */
             relay_scan_interval_s?: number;
             /** @enum {string} */
             log_level: "debug" | "info" | "warn" | "error";
@@ -1788,11 +1788,11 @@ export interface components {
             probe_geo_ttl_s?: number;
             /** @description Maximum number of relays in the pool, default 10. */
             relay_pool_size?: number;
-            /** @description Relay admission requires direct latency strictly below this threshold in milliseconds, default 400. */
+            /** @description Relay pool admission requires the member's current best-path measured latency strictly below this threshold in milliseconds, default 400. */
             relay_max_latency_ms?: number;
-            /** @description Direct landing latency in milliseconds at or above which all relay candidates are compared, default 700. */
+            /** @description During each periodic cycle, a landing outside the relay pool whose measured current best-path latency reaches or exceeds this threshold, exceeds the strictest matching port max_latency_ms, or fails to measure is compared against direct and the pool's top 3 relay chains; otherwise its current paths are kept. Default 700. */
             relay_landing_min_latency_ms?: number;
-            /** @description Relay scan interval in seconds, default 14400. */
+            /** @description Periodic node-access cycle interval in seconds, default 14400 (4h). Every landing's last best path is re-measured (samples never expire by age); relay pool members only re-measure their current best path and are not re-optimized. */
             relay_scan_interval_s?: number;
             /** @enum {string} */
             log_level?: "debug" | "info" | "warn" | "error";
@@ -1917,7 +1917,7 @@ export interface components {
         ConnectionState: "active" | "closed";
         DialRoute: {
             node_key: string;
-            /** @description Outbound tag actually dialed, also the content path tag (p:<relay>/<landing> for optimized transit, n:<node_key> for direct node access, or a regular node tag). */
+            /** @description Outbound tag actually dialed, also the content path tag (p:<relay>/<landing> or p:<r1>/<r2>/<landing> for optimized transit, n:<node_key> for direct node access, or a regular node tag). */
             tag: string;
             /** @description Effective exit country (configured, else measured) at dial time. */
             country: string;

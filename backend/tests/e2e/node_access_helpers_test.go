@@ -136,13 +136,16 @@ func startE2ERelayScans(t *testing.T, ctx context.Context, stack *e2eStack, fact
 	return stop
 }
 
-func waitE2ERelayScan(t *testing.T, ctx context.Context, stack *e2eStack, keys ...string) {
+// waitE2ERelayOptimized waits until relay optimization has committed ranked
+// paths (PathsUpdatedAt set) and all active candidates are engine-ready.
+func waitE2ERelayOptimized(t *testing.T, ctx context.Context, stack *e2eStack, keys ...string) {
 	t.Helper()
 	for _, key := range keys {
-		deadline := time.Now().Add(10 * time.Second)
+		deadline := time.Now().Add(15 * time.Second)
 		for {
 			landing := domain.NodeKey(key)
 			paths, err := stack.store.ListNodeAccessPaths(ctx, landing)
+			row, lerr := stack.store.GetNodeAccessLanding(ctx, landing)
 			view := stack.mgr.NodeAccessRuntimeView(landing)
 			ready, ranked := !view.Pending, false
 			for _, p := range paths {
@@ -151,7 +154,36 @@ func waitE2ERelayScan(t *testing.T, ctx context.Context, stack *e2eStack, keys .
 					ready = false
 				}
 			}
-			if err == nil && ready && ranked {
+			if err == nil && lerr == nil && row.PathsUpdatedAt != nil && ready && ranked {
+				break
+			}
+			if time.Now().After(deadline) || ctx.Err() != nil {
+				t.Fatalf("relay optimization not published for %s: paths=%+v err=%v", key, paths, err)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}
+
+func waitE2ERelayScan(t *testing.T, ctx context.Context, stack *e2eStack, keys ...string) {
+	t.Helper()
+	for _, key := range keys {
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			landing := domain.NodeKey(key)
+			paths, err := stack.store.ListNodeAccessPaths(ctx, landing)
+			row, lerr := stack.store.GetNodeAccessLanding(ctx, landing)
+			view := stack.mgr.NodeAccessRuntimeView(landing)
+			ready := !view.Pending
+			for _, p := range paths {
+				if p.Active && !view.CandidateReady[p.Tag] {
+					ready = false
+				}
+			}
+			// Fast landings whose current best path stays under threshold keep
+			// direct and only record cycle samples (PathsUpdatedAt unchanged).
+			tested := lerr == nil && row.Health.CheckedAt != nil
+			if err == nil && ready && tested {
 				break
 			}
 			if time.Now().After(deadline) || ctx.Err() != nil {

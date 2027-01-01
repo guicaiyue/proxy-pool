@@ -12,10 +12,18 @@ import (
 
 type relayOverviewTestStore struct {
 	Store
+	landingHealth map[domain.NodeKey]domain.Health
 }
 
 func (relayOverviewTestStore) GetNode(_ context.Context, key domain.NodeKey) (domain.Node, error) {
 	return domain.Node{NodeBase: domain.NodeBase{Key: key, Name: "Relay " + string(key), Country: "JP", Server: "private.example.test"}}, nil
+}
+
+func (s relayOverviewTestStore) GetNodeAccessLanding(_ context.Context, key domain.NodeKey) (domain.NodeAccessLanding, error) {
+	if h, ok := s.landingHealth[key]; ok {
+		return domain.NodeAccessLanding{LandingNodeKey: key, Health: h}, nil
+	}
+	return domain.NodeAccessLanding{}, domain.ErrNotFound
 }
 
 type relayOverviewTestEngine struct {
@@ -37,6 +45,7 @@ func TestRelayOverviewUsesMembersAndEffectivePathsOnly(t *testing.T) {
 		Effective: map[domain.NodeKey]domain.EffectivePathObservation{
 			"nk_z":       {Known: true, Usable: true, Transit: true, Tag: "p:nk_a/nk_z"},
 			"nk_c":       {Known: true, Usable: true, Transit: true, Tag: "p:nk_a/nk_c"},
+			"nk_via2":    {Known: true, Usable: true, Transit: true, Tag: "p:nk_x/nk_a/nk_via2"},
 			"nk_direct":  {Known: true, Usable: true, Tag: "n:nk_direct"},
 			"nk_down":    {Known: true, Transit: true, Tag: "p:nk_a/nk_down"},
 			"nk_pending": {Usable: true, Transit: true, Tag: "p:nk_a/nk_pending"},
@@ -52,7 +61,7 @@ func TestRelayOverviewUsesMembersAndEffectivePathsOnly(t *testing.T) {
 		t.Fatalf("overview=%+v err=%v", overview, err)
 	}
 	b, item := overview.Items[0], overview.Items[1]
-	if item.NodeKey != "nk_a" || item.Name != "Relay nk_a" || item.Country != "JP" || item.State != domain.HealthHealthy || item.LatencyMS == nil || *item.LatencyMS != ms || item.UsageCount != 4 || item.ActiveConnections != 2 || item.LandingCount != 2 || !slices.Equal(item.LandingKeys, []domain.NodeKey{"nk_c", "nk_z"}) {
+	if item.NodeKey != "nk_a" || item.Name != "Relay nk_a" || item.Country != "JP" || item.State != domain.HealthHealthy || item.LatencyMS == nil || *item.LatencyMS != ms || item.UsageCount != 4 || item.ActiveConnections != 2 || item.LandingCount != 3 || !slices.Equal(item.LandingKeys, []domain.NodeKey{"nk_c", "nk_via2", "nk_z"}) {
 		t.Fatalf("used relay = %+v", item)
 	}
 	if b.NodeKey != "nk_b" || b.State != domain.HealthUnknown || b.LatencyMS != nil || b.UsageCount != 0 || b.ActiveConnections != 0 || b.LandingCount != 0 || b.LandingKeys == nil {

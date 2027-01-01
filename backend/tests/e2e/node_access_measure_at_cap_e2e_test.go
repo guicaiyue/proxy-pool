@@ -221,10 +221,38 @@ func TestNodeAccessMeasureExistingAtCap(t *testing.T) {
 	// Publish the pinned relay, then add a third, initially unknown landing.
 	// Simulated samples make the winner deterministic; the engine, storage,
 	// HTTP import and port decisions are real. The clock never advances.
+	poolRelayKey := domain.NodeKey(keys["local-001"])
+	// The manual measure above hit the real local SOCKS (1ms), which admitted
+	// L into the <400ms relay pool. Feed two distinct-time slow direct samples
+	// so the normal pool retirement rule evicts L before simulated scans run.
+	for i := 0; i < 2; i++ {
+		pinnedHealth, err := stack.store.GetNodeAccessPathHealth(ctx, domain.NodeKey(keyPinned))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for tag, v := range pinnedHealth {
+			ms := int64(700)
+			v.LatencyMS, v.EWMAms, v.State, v.Stale = &ms, 700, domain.HealthHealthy, false
+			v.CheckedAt = &[]time.Time{clock.Now()}[0]
+			pinnedHealth[tag] = v
+		}
+		if err := stack.store.SetNodeAccessPathHealthBatch(ctx, domain.NodeKey(keyPinned), pinnedHealth); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stack.app.NodeAccess.Reconcile(ctx); err != nil {
+			t.Fatal(err)
+		}
+		clock.Advance(2 * time.Minute)
+	}
+	if _, err := stack.app.NodeAccess.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
 	factory := func(context.Context, app.EngineInput) (app.Prober, func(), error) {
 		return relayScanTestProber(func(_ context.Context, target app.ProbeTarget, _ app.ProbeOptions) (app.ProbeOutcome, error) {
 			ms := int64(700)
-			if target.Tag != domain.NodeOutboundTag(target.NodeKey) {
+			if target.Tag == domain.NodeOutboundTag(poolRelayKey) {
+				ms = 100 // one fast relay (<400ms) to seed and hold the pool
+			} else if target.Tag != domain.NodeOutboundTag(target.NodeKey) {
 				ms = 35
 			}
 			return app.ProbeOutcome{Target: target, At: clock.Now(), OK: true, LatencyMS: ms}, nil
@@ -232,7 +260,7 @@ func TestNodeAccessMeasureExistingAtCap(t *testing.T) {
 	}
 	stop := startE2ERelayScans(t, ctx, stack, factory)
 	defer stop()
-	waitE2ERelayScan(t, ctx, stack, keyPinned)
+	waitE2ERelayOptimized(t, ctx, stack, keyPinned)
 	extra := newRewriteSOCKSServer(t, nil, 0)
 	more := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("proxies:\n" + proxyYAML("additional", extra.addr)))
@@ -253,6 +281,9 @@ func TestNodeAccessMeasureExistingAtCap(t *testing.T) {
 	}
 	if added == "" {
 		t.Fatal("new landing missing")
+	}
+	if _, err := stack.app.NodeAccess.Reconcile(ctx); err != nil {
+		t.Fatal(err)
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {

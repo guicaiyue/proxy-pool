@@ -70,9 +70,9 @@ it('校验并试算草稿，仅 PATCH 实际修改字段和编辑时的 revision
   await screen.findByRole('table');
   await user.click(screen.getByRole('button', { name: '筛选规则' }));
   const dialog = within(await screen.findByRole('dialog', { name: '中继筛选规则' }));
-  const maxLatency = await dialog.findByLabelText(/中继直连延迟上限/);
+  const maxLatency = await dialog.findByLabelText(/中继准入延迟上限/);
   expect(maxLatency).toHaveValue(400);
-  expect(dialog.getByLabelText(/落地直连延迟门槛/)).toHaveValue(700);
+  expect(dialog.getByLabelText(/优化触发延迟门槛/)).toHaveValue(700);
   await user.clear(maxLatency);
   await user.click(dialog.getByRole('button', { name: '试算规则' }));
   expect(dialog.getByRole('alert')).toHaveTextContent('1–60000 之间的整数');

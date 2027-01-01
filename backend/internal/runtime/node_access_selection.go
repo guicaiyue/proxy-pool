@@ -231,6 +231,10 @@ func (m *Manager) nodeAccessEligibleCandidates(p *domain.PolicySnapshot, landing
 			if cand.Tag != "p:"+string(cand.Hops[0])+"/"+string(cand.Hops[1]) {
 				continue
 			}
+		case 3:
+			if cand.Tag != "p:"+string(cand.Hops[0])+"/"+string(cand.Hops[1])+"/"+string(cand.Hops[2]) {
+				continue
+			}
 		default:
 			continue
 		}

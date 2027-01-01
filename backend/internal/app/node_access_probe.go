@@ -548,7 +548,12 @@ func (s *ProbeService) probeNodeAccessLandingLocked(ctx context.Context, l domai
 
 	landingTier := snap.quality.Tier(landing)
 	tierInterval := domain.NodeAccessTierInterval(landingTier)
-	staleAfter := domain.NodeAccessCandidateSampleTTL(landingTier)
+	// Path samples never expire by age: manual probes only refresh measured
+	// health and must never mark older standby samples stale in storage.
+	staleAfter := time.Duration(0)
+	if mode == nodeAccessProbeTier {
+		staleAfter = domain.NodeAccessCandidateSampleTTL(landingTier)
+	}
 	opts := pathProbeOptions(settings)
 	policy := probePolicy(settings)
 	healthMap := make(domain.PathHealthIndex)

@@ -6,7 +6,9 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
-// Each published relay landing reserves four slots. Direct paths reuse n:L.
+// Each published relay landing reserves up to NodeAccessCandidateLimit x
+// (NodeAccessMaxHops - 1) transit outbound slots (4 x 2 = 8 for two-relay
+// chains; shared intermediate prefixes dedupe further). Direct paths reuse n:L.
 const NodeAccessOutboundBudget = 4096
 
 type relayLimits map[domain.NodeKey]bool

@@ -79,10 +79,8 @@ func (m *Manager) computeNodeAccessSelection(p *domain.PolicySnapshot, health do
 	if q := m.quality.Load(); q != nil {
 		tier = q.Tier(landing.LandingNodeKey)
 	}
+	// ttl <= 0 means path samples do not expire by age (updated every cycle).
 	ttl := p.NodeAccessSampleTTL
-	if ttl <= 0 {
-		ttl = domain.NodeAccessCandidateSampleTTL(tier)
-	}
 	res := nodeAccessSelectionResult{ttl: ttl, scanAt: cur.scanAt}
 	lookup := m.nodeRouteLookup(p)
 	route, ok := lookup(landing.LandingNodeKey)
@@ -93,9 +91,13 @@ func (m *Manager) computeNodeAccessSelection(p *domain.PolicySnapshot, health do
 	res.pathHealth = m.nodeAccessPathHealth(res.eligible)
 	res.limitMS = domain.NodeAccessLatencyLimit(p.Entries, route, tier)
 	// Direct sweep evidence measures the exact same route. Only reuse it for
-	// bootstrap, never to mask a current path failure or a stale ranked sample.
+	// bootstrap, never to mask a current path failure or an invalid ranked sample.
 	if h := res.pathHealth[NodeTag(route.Key)]; h.CheckedAt == nil && (h.State == "" || h.State == domain.HealthUnknown) {
-		ep := directEffectivePath(route, health, tags, now, min(res.ttl, m.healthSampleTTL()))
+		bootTTL := m.healthSampleTTL()
+		if res.ttl > 0 {
+			bootTTL = min(res.ttl, bootTTL)
+		}
+		ep := directEffectivePath(route, health, tags, now, bootTTL)
 		if health[route.Key].State == domain.HealthHealthy && ep.LatencyFresh {
 			res.pathHealth[NodeTag(route.Key)] = domain.NodeAccessPathHealth{State: domain.HealthHealthy, SuccessCount: 1, LatencyMS: ep.LatencyMS, CheckedAt: ep.CheckedAt}
 		}

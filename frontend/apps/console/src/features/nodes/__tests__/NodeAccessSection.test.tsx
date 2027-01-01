@@ -933,7 +933,7 @@ describe('NodeAccessSection measure action', () => {
       expect(portCandidateCalls).toBe(1);
     });
 
-    await user.click(screen.getByRole('button', { name: '立即测路径' }));
+    await user.click(screen.getByRole('button', { name: '复测已发布路径' }));
     await waitFor(() => expect(postedKey).toBe(LANDING));
     expect(idempotencyHeader).toBeTruthy();
 
@@ -978,7 +978,7 @@ describe('NodeAccessSection measure action', () => {
     renderSection();
     expect(await screen.findByTestId('node-access-state')).toHaveTextContent('已优化');
 
-    await user.click(screen.getByRole('button', { name: '立即测路径' }));
+    await user.click(screen.getByRole('button', { name: '复测已发布路径' }));
     await waitFor(() =>
       expect(screen.getByTestId('node-access-measure-notice')).toHaveTextContent(
         '测路径失败：measurement backend rejected',

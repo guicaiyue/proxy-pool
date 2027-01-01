@@ -166,8 +166,10 @@ func TestNodeAccessGainRequiresFreshSuccessfulSides(t *testing.T) {
 		{"fresh both", successAt(now), freshTransit, floatPtr(240), NodeAccessReasonTransitFaster, "", ""},
 		{"failed direct", failed, freshTransit, nil, NodeAccessReasonDirectUnavailable, "直连不可用", ""},
 		{"stale direct", stale, freshTransit, nil, NodeAccessReasonDirectUnmeasured, "过期", "direct"},
-		{"aged direct", aged, freshTransit, nil, NodeAccessReasonDirectUnmeasured, "过期", "direct"},
-		{"aged transit", successAt(now), aged, nil, NodeAccessReasonDirectFaster, "", "transit"},
+		// Samples do not age out: 7-day-old samples without explicit Stale flag
+		// still compare normally and are never marked stale by the view.
+		{"aged direct", aged, freshTransit, floatPtr(240), NodeAccessReasonTransitFaster, "", ""},
+		{"aged transit", successAt(now), agedTransitFast(aged), floatPtr(180), NodeAccessReasonTransitFaster, "", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -214,11 +216,17 @@ func TestNodeAccessGainRequiresFreshSuccessfulSides(t *testing.T) {
 
 func floatPtr(v float64) *float64 { return &v }
 
-// TestNodeAccessViewRejectsAgedTransitPathWhenLandingDown: the view shares the
-// sample freshness window. An aged transit sample (not flagged stale) cannot
-// keep or prove a down landing reachable, including when the runtime reports it
-// as the current path key.
-func TestNodeAccessViewRejectsAgedTransitPathWhenLandingDown(t *testing.T) {
+func agedTransitFast(aged domain.NodeAccessPathHealth) domain.NodeAccessPathHealth {
+	v := int64(100)
+	aged.LatencyMS = &v
+	aged.EWMAms, aged.P95ms = 100, 100
+	return aged
+}
+
+// TestNodeAccessViewKeepsLastGoodTransitWithoutExpiry: an aged transit sample
+// that is not explicitly flagged Stale stays usable in the view and keeps a
+// directly-down landing reachable; samples never expire by age.
+func TestNodeAccessViewKeepsLastGoodTransitWithoutExpiry(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
@@ -247,15 +255,15 @@ func TestNodeAccessViewRejectsAgedTransitPathWhenLandingDown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view.Current != nil || view.State != NodeAccessStateUnavailable {
-		t.Fatalf("aged transit current=%+v state=%s, want unavailable", view.Current, view.State)
+	if view.Current == nil || view.Current.Tag != transitTag || view.Current.Stale {
+		t.Fatalf("last-good transit current=%+v state=%s, want non-stale transit current", view.Current, view.State)
 	}
 	if len(view.Candidates) == 0 {
 		t.Fatal("candidates missing")
 	}
 	for _, c := range view.Candidates {
-		if c.Tag == transitTag && !c.Health.Stale {
-			t.Fatalf("aged transit candidate not shown stale: %+v", c)
+		if c.Tag == transitTag && c.Health.Stale {
+			t.Fatalf("aged transit candidate wrongly marked stale: %+v", c)
 		}
 	}
 	// A fresh successful transit sample restores the path (control).

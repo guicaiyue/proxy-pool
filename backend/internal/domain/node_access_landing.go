@@ -8,11 +8,11 @@ import (
 
 const (
 	// NodeAccessCandidateLimit is the fixed number of paths materialized per
-	// landing: one direct path plus up to three single-relay paths.
+	// landing: one direct path plus up to three transit relay chains.
 	NodeAccessCandidateLimit = 4
 	// NodeAccessMaxHops is the maximum persisted path length (including the
-	// landing hop): [L] or [R, L].
-	NodeAccessMaxHops = 2
+	// landing hop): [L], [R, L], or a two-relay chain [R1, R2, L].
+	NodeAccessMaxHops = 3
 )
 
 // NodeAccessLanding is one optimized landing node and its materialized paths.
@@ -49,7 +49,7 @@ func (l NodeAccessLanding) Validate() error {
 		return fmt.Errorf("%w: landing_node_key is required", ErrInvalid)
 	}
 	// Hops view may be empty before the first selection; when non-empty it
-	// must be a valid 1..2 hop path ending at the landing.
+	// must be a valid 1..NodeAccessMaxHops path ending at the landing.
 	if len(l.Hops) > 0 {
 		if err := ValidateNodeAccessHops(l.Hops, l.LandingNodeKey); err != nil {
 			return err

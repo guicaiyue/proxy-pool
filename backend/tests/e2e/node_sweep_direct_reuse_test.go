@@ -45,9 +45,9 @@ func (p *sweepReuseRecordingProber) reset() {
 }
 
 // TestNodeSweepDirectCandidateReuseEndToEnd covers the full loop with real
-// store, runtime, prober and HTTP API: a sweep writes direct-candidate samples
-// (Source == "sweep"), a subsequent tier probe round does not dial n:<landing>
-// and still leaves the direct candidate fresh with latency and not stale.
+// store, runtime, prober and HTTP API: a manual sweep writes direct-candidate
+// samples (Source == "sweep") that never expire by age, and manual measure
+// re-probes published paths without changing ranks.
 func TestNodeSweepDirectCandidateReuseEndToEnd(t *testing.T) {
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -143,9 +143,8 @@ func TestNodeSweepDirectCandidateReuseEndToEnd(t *testing.T) {
 	stop := startE2ERelayScans(t, ctx, stack)
 	waitE2ERelayScan(t, ctx, stack, landings...)
 	stop()
-	// The scan's transit samples will need renewal at the tier horizon,
-	// unlike the direct samples freshly collected by the following sweep.
-	clock.Advance(2 * domain.NodeAccessTierInterval(domain.NodeTierNormal))
+	// Samples do not expire by age: advancing past the retired tier horizon is fine.
+	clock.Advance(10 * time.Minute)
 
 	res, err := stack.app.Probes.Sweep(ctx)
 	if err != nil || !res.Applied || res.Suspect {
@@ -192,91 +191,51 @@ func TestNodeSweepDirectCandidateReuseEndToEnd(t *testing.T) {
 		}
 	}
 
-	// Run T2 ticks until every landing has hit its deterministic slot once.
-	// Direct samples are fresh from the sweep and must be reused, not re-probed
-	// via n:<landing>, so the round dials only the ranked standby.
-	rec.reset()
-	t2Interval := domain.NodeAccessTierInterval(domain.NodeTierNormal)
-	t2Tick := domain.NodeAccessTierTick(domain.NodeTierNormal)
-	probedLandings := map[string]bool{}
-	for i := 0; i < int(t2Interval/t2Tick)+2 && len(probedLandings) < len(landings); i++ {
-		clock.Advance(t2Tick)
-		if err := stack.app.Probes.ProbeNodeAccessForTier(ctx, domain.NodeTierNormal); err != nil {
-			t.Fatalf("tier round tick %d: %v", i, err)
-		}
-		for _, tag := range rec.candidateTags() {
-			for _, landing := range landings {
-				if strings.HasSuffix(tag, "/"+landing) {
-					probedLandings[landing] = true
-				}
-			}
-		}
-	}
-	for _, landing := range landings {
-		if !probedLandings[landing] {
-			t.Fatalf("tier rounds never probed a transit path of landing %s; tags=%v", landing, rec.candidateTags())
-		}
-	}
-	candTags := rec.candidateTags()
-	if len(candTags) == 0 {
-		t.Fatal("tier rounds probed no relay candidates at all")
-	}
-	// Assert the exact probed tag set for each landing: only the rank-2
-	// standby, never the already fresh direct primary.
-	expectedTransit := map[string]map[string]bool{}
-	for _, landing := range landings {
-		view := e.doOK(http.MethodGet, "/api/v1/nodes/"+landing+"/access", nil, nil, http.StatusOK)
-		want := map[string]bool{}
-		for _, raw := range view["candidates"].([]any) {
-			c := mustMap(t, raw, "candidate")
-			tag := mustString(t, c["tag"], "candidate.tag")
-			if c["scan_rank"] == float64(2) && strings.HasPrefix(tag, "p:") && strings.HasSuffix(tag, "/"+landing) {
-				want[tag] = true
-			}
-		}
-		if len(want) != 1 {
-			t.Fatalf("landing %s rank-2 standby candidates = %v, want one relay", landing, want)
-		}
-		expectedTransit[landing] = want
-	}
-	gotTransit := map[string]map[string]bool{}
-	for _, tag := range candTags {
-		if !strings.HasPrefix(tag, "p:") && !strings.HasPrefix(tag, "n:") {
-			t.Fatalf("tier round probed tag %q with no content tag prefix", tag)
-		}
-		for _, landing := range landings {
-			if tag == domain.NodeOutboundTag(domain.NodeKey(landing)) {
-				t.Fatalf("tier round dialed direct outbound %s; all candidate tags=%v", tag, candTags)
-			}
-			if !strings.HasSuffix(tag, "/"+landing) {
-				continue
-			}
-			if !strings.HasPrefix(tag, "p:") {
-				t.Fatalf("landing %s probed tag %q, want a transit p: tag", landing, tag)
-			}
-			if !expectedTransit[landing][tag] {
-				t.Fatalf("landing %s probed unexpected tag %q, want one of %v", landing, tag, expectedTransit[landing])
-			}
-			if gotTransit[landing] == nil {
-				gotTransit[landing] = map[string]bool{}
-			}
-			gotTransit[landing][tag] = true
-		}
-	}
-	for _, landing := range landings {
-		if len(gotTransit[landing]) != 1 {
-			t.Fatalf("landing %s probed transit tag set = %v, want %v (direct reused)", landing, gotTransit[landing], expectedTransit[landing])
-		}
-	}
-
+	// Beyond the retired 180/300s tier TTL, sweep direct samples are still not
+	// marked stale by age.
+	clock.Advance(10 * time.Minute)
 	for _, landing := range landings {
 		view := e.doOK(http.MethodGet, "/api/v1/nodes/"+landing+"/access", nil, nil, http.StatusOK)
 		direct := mustMap(t, view["direct"], "access.direct")
-		if got := int(mustNumber(t, direct["sample_count"], "direct.sample_count")); got != directSamplesAfterSweep[landing] {
-			t.Fatalf("landing %s direct sample_count after tier rounds = %d, want unchanged %d", landing, got, directSamplesAfterSweep[landing])
+		if direct["stale"] != false || direct["source"] != "sweep" {
+			t.Fatalf("landing %s sweep direct expired by age after 20m: %v", landing, direct)
 		}
-		if direct["latency_ms"] == nil || direct["stale"] != false {
-			t.Fatalf("landing %s direct after tier rounds latency/stale wrong: %v", landing, direct)
+	}
+
+	// Manual measure re-probes all published paths (including direct), sets
+	// their sample source to active and leaves paths_updated_at unchanged.
+	for _, landing := range landings {
+		beforeView := e.doOK(http.MethodGet, "/api/v1/nodes/"+landing+"/access", nil, nil, http.StatusOK)
+		stampBefore := beforeView["paths_updated_at"]
+		rec.reset()
+		mResp, mBody := e.do(http.MethodPost, "/api/v1/nodes/"+landing+"/access/measure", nil,
+			map[string]string{"Idempotency-Key": "sdr-manual-" + landing})
+		if mResp.StatusCode != http.StatusAccepted {
+			t.Fatalf("manual measure %s: status=%d body=%s", landing, mResp.StatusCode, mBody)
+		}
+		if op := e.waitOperation(mResp.Header.Get("Location")); op["state"] != "succeeded" {
+			t.Fatalf("manual measure operation = %v", op)
+		}
+		dialed := false
+		allTags := rec.candidateTags()
+		for _, tag := range allTags {
+			if tag == domain.NodeOutboundTag(domain.NodeKey(landing)) {
+				dialed = true
+			}
+			if !strings.HasSuffix(tag, "/"+landing) && tag != domain.NodeOutboundTag(domain.NodeKey(landing)) {
+				t.Fatalf("manual measure for %s dialed foreign tag %q (all=%v)", landing, tag, allTags)
+			}
+		}
+		if !dialed {
+			t.Fatalf("manual measure did not dial direct tag of %s: %v", landing, allTags)
+		}
+		view := e.doOK(http.MethodGet, "/api/v1/nodes/"+landing+"/access", nil, nil, http.StatusOK)
+		direct := mustMap(t, view["direct"], "access.direct")
+		if direct["source"] != "active" || direct["stale"] != false || direct["latency_ms"] == nil {
+			t.Fatalf("landing %s direct after manual measure = %v, want active fresh sample", landing, direct)
+		}
+		if view["paths_updated_at"] != stampBefore {
+			t.Fatalf("manual measure changed paths_updated_at for %s: %v -> %v", landing, stampBefore, view["paths_updated_at"])
 		}
 	}
 }

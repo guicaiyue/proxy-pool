@@ -9,10 +9,10 @@ import (
 
 // NodeAccessPath is one materialized path to a landing. Its identity is the
 // pair (LandingNodeKey, Tag) where Tag is the content tag PathTerminalTag(Hops):
-// "n:<L>" for direct [L], or "p:<R>/<L>" for [R, L].
+// "n:<L>" for direct [L], or "p:<hops...>" (e.g. p:<R>/<L>, p:<R1>/<R2>/<L>) for transit chains.
 type NodeAccessPath struct {
 	LandingNodeKey NodeKey `json:"landing_node_key"`
-	// RelayNodeKey is "" for the direct [L] path, otherwise Hops[0].
+	// RelayNodeKey is "" for the direct [L] path, otherwise the first transit hop Hops[0].
 	RelayNodeKey NodeKey   `json:"relay_node_key"`
 	Hops         []NodeKey `json:"hops"`
 	Tag          string    `json:"tag"`
@@ -86,7 +86,7 @@ func ValidateNodeAccessHops(hops []NodeKey, landing NodeKey) error {
 	if len(hops) > NodeAccessMaxHops {
 		return fmt.Errorf("%w: node access path supports at most %d hops", ErrInvalid, NodeAccessMaxHops)
 	}
-	// Max 2 hops: pairwise distinctness check avoids heap map allocation on
+	// Pairwise distinctness check avoids heap map allocation on
 	// the routing hot path. Non-empty hops without "/" also guarantee a
 	// non-empty PathTerminalTag, so no string building is needed here.
 	for i, h := range hops {
@@ -112,7 +112,7 @@ func ValidateNodeAccessPath(landing NodeKey, relay NodeKey, tag string, hops []N
 		return err
 	}
 	wantRelay := NodeKey("")
-	if len(hops) == 2 {
+	if len(hops) > 1 {
 		wantRelay = hops[0]
 	}
 	if relay != wantRelay {
@@ -276,6 +276,8 @@ func CandidateSampleLatency(h NodeAccessPathHealth, now time.Time, maxAge time.D
 }
 
 func candidateSampleLatencyMS(h NodeAccessPathHealth, now time.Time, maxAge time.Duration) (int64, bool) {
+	// maxAge <= 0 means samples never expire by age (scan-only continuous
+	// refresh); explicit Stale flags and degraded/down state still apply.
 	if h.State != HealthHealthy || h.SuccessCount <= 0 || h.Stale || h.CheckedAt == nil || now.Sub(*h.CheckedAt) < -time.Minute || CandidateSampleExpired(h, now, maxAge) {
 		return 0, false
 	}

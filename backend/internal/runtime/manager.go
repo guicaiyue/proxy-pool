@@ -1090,14 +1090,18 @@ func (m *Manager) DialWithRoute(ctx context.Context, entryID int64, username, ne
 			route.Country = nodeRoute.EffectiveCountry()
 		}
 	}
-	var relay domain.NodeKey
-	if len(decision.Hops) == 2 && !app.IsEntryProbe(ctx) {
-		relay = decision.Hops[0]
-		m.relayUsage.dialSucceeded(relay)
+	var relays []domain.NodeKey
+	if len(decision.Hops) > 1 && !app.IsEntryProbe(ctx) {
+		relays = append([]domain.NodeKey(nil), decision.Hops[:len(decision.Hops)-1]...)
+		for _, relay := range relays {
+			m.relayUsage.dialSucceeded(relay)
+		}
 	}
 	return h.track(conn, func() {
 		m.addLoad(decision.Node, -1)
-		m.relayUsage.connectionClosed(relay)
+		for _, relay := range relays {
+			m.relayUsage.connectionClosed(relay)
+		}
 	}), route, nil
 }
 

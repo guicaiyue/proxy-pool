@@ -11,12 +11,6 @@ const (
 	// NodeAccessTierT2Interval is the semantic probe period for T2 landings.
 	NodeAccessTierT2Interval = 300 * time.Second
 
-	// NodeAccessScanSampleTTL is the path-sample validity window in scan-only
-	// mode. The full-pool comparison is the only periodic measurement; it runs
-	// every RelayScanIntervalS (default 4h), so samples must survive until the
-	// next scan plus a margin.
-	NodeAccessScanSampleTTL = 8 * time.Hour
-
 	// NodeAccessTierT1Tick is the scheduler job tick for T1.
 	NodeAccessTierT1Tick = 10 * time.Second
 	// NodeAccessTierT2Tick is the scheduler job tick for T2.
@@ -53,20 +47,6 @@ func NodeAccessSchedulingTier(tier NodeTier) NodeTier {
 // the runtime uses PolicySnapshot.NodeAccessSampleTTL instead.
 func NodeAccessCandidateSampleTTL(tier NodeTier) time.Duration {
 	return 3 * NodeAccessTierInterval(tier)
-}
-
-// NodeAccessSampleTTLForScanInterval derives the path-sample validity window
-// from the configured full-pool comparison interval. The extra interval is the
-// margin needed when a scan is delayed or fails and must be retried.
-func NodeAccessSampleTTLForScanInterval(scanInterval time.Duration) time.Duration {
-	if scanInterval <= 0 {
-		return NodeAccessScanSampleTTL
-	}
-	ttl := 2 * scanInterval
-	if ttl < time.Hour {
-		ttl = time.Hour
-	}
-	return ttl
 }
 
 // NodeAccessTierTick returns the scheduler job tick for a tier.

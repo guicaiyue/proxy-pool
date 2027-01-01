@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/guicaiyue/proxy-pool/backend/internal/adapters/store"
 	"github.com/guicaiyue/proxy-pool/backend/internal/app"
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 	"github.com/guicaiyue/proxy-pool/backend/internal/runtime"
@@ -37,6 +36,7 @@ func TestNewLandingRelayScanAdmitsToLatencyFilteredPort(t *testing.T) {
 	var landing domain.NodeKey
 	var winnerTag, failedTag, backupTag string
 	pathLatency := map[string]int64{}
+	directProbeMS := map[domain.NodeKey]int64{}
 	var mu sync.Mutex
 	probed := map[string]int{}
 	factory := func(_ context.Context, input app.EngineInput) (app.Prober, func(), error) {
@@ -52,6 +52,9 @@ func TestNewLandingRelayScanAdmitsToLatencyFilteredPort(t *testing.T) {
 				return app.ProbeOutcome{}, fmt.Errorf("probe target not in batch: %+v", target)
 			}
 			out := app.ProbeOutcome{Target: target, At: clock.Now(), OK: true, LatencyMS: directLatency}
+			if ms, ok := directProbeMS[target.NodeKey]; ok && target.Tag == domain.NodeOutboundTag(target.NodeKey) {
+				out.LatencyMS = ms
+			}
 			if target.NodeKey == landing {
 				mu.Lock()
 				probed[target.Tag]++
@@ -70,7 +73,7 @@ func TestNewLandingRelayScanAdmitsToLatencyFilteredPort(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	settings := e.doOK(http.MethodGet, "/api/v1/settings", nil, nil, http.StatusOK)
-	for _, legacy := range []string{"node_access_tolerance_ms", "node_access_probe_interval_s"} {
+	for _, legacy := range []string{"node_access_tolerance_ms", "node_access_probe_interval_s", "probe_interval_s"} {
 		if _, exists := settings[legacy]; exists {
 			t.Fatalf("GET /settings exposed obsolete %s", legacy)
 		}
@@ -79,6 +82,13 @@ func TestNewLandingRelayScanAdmitsToLatencyFilteredPort(t *testing.T) {
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Fatalf("PATCH obsolete %s: status=%d body=%s", legacy, resp.StatusCode, body)
 		}
+	}
+	// Threshold setting remains live and tunable.
+	settings = e.doOK(http.MethodGet, "/api/v1/settings", nil, nil, http.StatusOK)
+	settings = e.doOK(http.MethodPatch, "/api/v1/settings", map[string]any{"relay_landing_min_latency_ms": 600},
+		map[string]string{"If-Match": `"` + mustString(t, settings["revision"], "settings.revision") + `"`}, http.StatusOK)
+	if mustNumber(t, settings["relay_landing_min_latency_ms"], "relay_landing_min_latency_ms") != 600 {
+		t.Fatalf("relay_landing_min_latency_ms did not persist: %v", settings)
 	}
 
 	// Give each endpoint a distinct address so import keeps all the nodes.
@@ -117,53 +127,36 @@ func TestNewLandingRelayScanAdmitsToLatencyFilteredPort(t *testing.T) {
 	landing = domain.NodeKey(keys[landingName])
 	directTag := domain.PathTerminalTag([]domain.NodeKey{landing})
 	seedFailoverNode(t, stack.store, string(landing), "203.0.113.1", "jp", directLatency)
-	wantProbed := map[string]int{directTag: 1}
-	wantRanks := map[string]int{directTag: 4}
-	// Nine faster-prior relays and one of two 399ms relays fit in the default
-	// top ten. A 400ms, explicitly stale, and down node must not be tried.
-	boundaryA, boundaryB := keys["scan-relay-09"], keys["scan-relay-10"]
+	// Pool admission uses measured best-path (direct for unmeasured nodes)
+	// latency < 400ms. Top 3 pool relays by latency are relay-00, 01, 02.
+	wantProbed := map[string]int{directTag: 2} // Phase 1 current direct + Phase 2 baseline direct.
+	wantRanks := map[string]int{directTag: 3}
 	for i := range 14 {
 		key := keys[fmt.Sprintf("scan-relay-%02d", i)]
 		latency := int64(20 + i)
 		switch i {
 		case 9, 10:
 			latency = 399
-		case 11:
-			latency = 400
-		case 12, 13:
-			latency = 1
+		case 11, 12, 13:
+			latency = 450 // excluded from pool by measured direct latency
 		}
+		directProbeMS[domain.NodeKey(key)] = latency
 		seedFailoverNode(t, stack.store, key, fmt.Sprintf("203.0.113.%d", i+2), "us", latency)
-		if i >= 12 {
-			if _, err := stack.store.UpdateNodeHealth(ctx, domain.NodeKey(key), func(h *domain.Health) error {
-				if i == 12 {
-					h.Stale = true
-				} else {
-					h.State = domain.HealthDown
-				}
-				return nil
-			}); err != nil {
-				t.Fatalf("seed ineligible health: %v", err)
-			}
-		}
 		tag := domain.PathTerminalTag([]domain.NodeKey{domain.NodeKey(key), landing})
-		pathLatency[tag] = int64(200 - i)
-		if i < 9 || key == min(boundaryA, boundaryB) {
-			wantProbed[tag] = 1
-		}
-		if i == 0 {
+		switch i {
+		case 0:
 			failedTag = tag
-		}
-		if i == 8 {
+			wantProbed[tag] = 1 // top-3 relay #0 measured once and fails.
+		case 1:
 			winnerTag = tag
 			pathLatency[tag] = winnerLatency
-		}
-		if i == 8 {
+			wantProbed[tag] = 1
 			wantRanks[tag] = 1
-		} else if key == min(boundaryA, boundaryB) {
-			backupTag, wantRanks[tag] = tag, 2
-		} else if i == 7 {
-			wantRanks[tag] = 3
+		case 2:
+			backupTag = tag
+			pathLatency[tag] = 40
+			wantProbed[tag] = 1
+			wantRanks[tag] = 2
 		}
 	}
 	if err := stack.app.Catalog.Refresh(ctx); err != nil {
@@ -291,44 +284,75 @@ func TestNewLandingRelayScanAdmitsToLatencyFilteredPort(t *testing.T) {
 	updateHealth(15, 20, false)
 	assertTag(unfilteredID, backupTag)
 
-	// Simulate four hours of uninterrupted first-hop sweeps, not a four-hour
-	// outage. A pending wake can run as soon as the clock advances: publish
-	// the whole next sweep first so it never observes a partially expired pool.
+	// After 4h, every landing re-measures its current best path. Winner is
+	// still 35ms (<= threshold and port limit), so only that current transit
+	// path is dialed and neither direct nor paths_updated_at changes.
 	interval := time.Duration(domain.DefaultSettings().RelayScanIntervalS) * time.Second
-	at := clock.Now().Add(interval)
-	if err := stack.store.Tx(ctx, func(tx *store.Store) error {
-		for _, key := range keys {
-			if _, err := tx.UpdateNodeHealth(ctx, domain.NodeKey(key), func(h *domain.Health) error {
-				h.CheckedAt = &at
-				return nil
-			}); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+	curTag := stack.mgr.NodeAccessRuntimeView(landing).CurrentTag
+	otherTag := winnerTag
+	if curTag == winnerTag {
+		otherTag = backupTag
 	}
+	if curTag == "" || curTag == domain.NodeOutboundTag(landing) {
+		t.Fatalf("expected a transit current best path, got %q", curTag)
+	}
+	mu.Lock()
+	curBefore := probed[curTag]
+	directBefore := probed[directTag]
+	mu.Unlock()
+	lBefore, err := stack.store.GetNodeAccessLanding(ctx, landing)
+	if err != nil || lBefore.PathsUpdatedAt == nil {
+		t.Fatalf("landing stamp before rescan: %+v %v", lBefore, err)
+	}
+	stampBefore := *lBefore.PathsUpdatedAt
 	clock.Advance(interval)
-	if err := stack.app.Catalog.Refresh(ctx); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := stack.app.NodeAccess.Reconcile(ctx); err != nil {
-		t.Fatal(err)
+		t.Fatalf("Reconcile at 4h: %v", err)
 	}
 	deadline = time.Now().Add(10 * time.Second)
 	for {
-		l, err := stack.store.GetNodeAccessLanding(ctx, landing)
-		if err == nil && l.PathsUpdatedAt != nil && l.PathsUpdatedAt.Equal(clock.Now()) && stack.mgr.NodeAccessRuntimeView(landing).CurrentTag == winnerTag {
+		mu.Lock()
+		winsNow := probed[curTag]
+		mu.Unlock()
+		lNow, _ := stack.store.GetNodeAccessLanding(ctx, landing)
+		if winsNow > curBefore && lNow.Health.CheckedAt != nil && lNow.Health.CheckedAt.After(stampBefore) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("rescan did not reset selection to %s: landing=%+v err=%v runtime=%+v", winnerTag, l, err, stack.mgr.NodeAccessRuntimeView(landing))
+			t.Fatalf("4h cycle did not re-measure current best path %s: probed=%d (was %d)", curTag, winsNow, curBefore)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	assertTag(entryID, winnerTag)
-	clock.Advance(time.Second)
-	updateHealth(120, 20, false)
-	assertTag(entryID, backupTag)
+	lAfterKeep, _ := stack.store.GetNodeAccessLanding(ctx, landing)
+	if lAfterKeep.PathsUpdatedAt == nil || !lAfterKeep.PathsUpdatedAt.Equal(stampBefore) {
+		t.Fatalf("acceptable current path must not re-run relay optimization: stamp=%v want %v", lAfterKeep.PathsUpdatedAt, stampBefore)
+	}
+	mu.Lock()
+	directAfterKeep := probed[directTag]
+	mu.Unlock()
+	if directAfterKeep != directBefore {
+		t.Fatalf("keep round re-probed direct baseline: before=%d after=%d", directBefore, directAfterKeep)
+	}
+	assertTag(entryID, curTag)
+
+	// Next 4h cycle: current best path degraded above the 600ms threshold ->
+	// re-optimize using top-3 pool relays and switch to the fastest chain.
+	mu.Lock()
+	pathLatency[curTag] = 850
+	mu.Unlock()
+	clock.Advance(interval)
+	if _, err := stack.app.NodeAccess.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile degraded 4h: %v", err)
+	}
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		if stack.mgr.NodeAccessRuntimeView(landing).CurrentTag == otherTag {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("degraded current path %s did not re-optimize to %s: runtime=%+v", curTag, otherTag, stack.mgr.NodeAccessRuntimeView(landing))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	assertTag(entryID, otherTag)
 }

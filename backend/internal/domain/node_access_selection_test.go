@@ -38,7 +38,7 @@ func TestNodeAccessLandingValidate(t *testing.T) {
 		{"last hop not landing", []NodeKey{"nk_a"}, false},
 		{"two hops ending elsewhere", []NodeKey{"nk_a", "nk_other"}, false},
 		{"landing repeated in prefix", []NodeKey{"nk_land", "nk_land"}, false},
-		{"three hops", []NodeKey{"nk_a", "nk_b", "nk_land"}, false},
+		{"three hops", []NodeKey{"nk_a", "nk_b", "nk_land"}, true},
 		{"four hops", []NodeKey{"nk_a", "nk_b", "nk_c", "nk_land"}, false},
 	}
 	for _, tc := range cases {

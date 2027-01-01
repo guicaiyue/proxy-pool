@@ -97,6 +97,8 @@ func (s *ProbeService) recordSweepDirectCandidateSamples(
 		sample := byLanding[key]
 		landingTier := qualityByKey.Tier(key)
 		tierInterval := domain.NodeAccessTierInterval(landingTier)
+		// Cooldown cap uses the tier window, while samples themselves never age
+		// out (applyNodeAccessCandidateSample never writes Stale=true).
 		staleAfter := domain.NodeAccessCandidateSampleTTL(landingTier)
 
 		unlock := lockNodeAccessLanding(key)

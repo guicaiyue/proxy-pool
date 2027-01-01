@@ -197,8 +197,8 @@ func TestCandidateReadyPathTagPresence(t *testing.T) {
 }
 
 // TestBuildSpecThreeHopCandidateTagChain keeps the content-derived tag chain
-// coverage for multi-hop paths. NodeAccessMaxHops is 2, so BuildSpec omits a
-// three-hop path as invalid; candidateOutbounds still derives the tag chain
+// coverage for over-length paths. NodeAccessMaxHops is 3, so BuildSpec omits a
+// four-hop path as invalid; candidateOutbounds still derives the tag chain
 // (p:<h0>/<h1> detouring n:<h0>, p:<h0>/<h1>/<h2> detouring p:<h0>/<h1>) from
 // the hop sequence itself.
 func TestBuildSpecThreeHopCandidateTagChain(t *testing.T) {
@@ -248,7 +248,7 @@ func TestBuildSpecThreeHopCandidateTagChain(t *testing.T) {
 // TestBuildSpecDuplicatePathTagDeduplicated pins tag deduplication for paths
 // sharing the same content tag: a landing with the same [R, L] path listed
 // twice emits its dedicated p:R/L outbound once. (The former three-hop
-// shared-prefix dedupe scenario no longer exists under NodeAccessMaxHops=2;
+// shared-prefix dedupe scenario no longer exists under NodeAccessMaxHops=3;
 // shared relay n: outbounds are covered by
 // TestBuildSpecCandidatesAcrossLandingsShareRelay.)
 func TestBuildSpecDuplicatePathTagDeduplicated(t *testing.T) {
@@ -280,6 +280,41 @@ func TestBuildSpecDuplicatePathTagDeduplicated(t *testing.T) {
 	ob := outboundByTag(t, spec, "p:nk_r1/nk_l1")
 	if ob.Detour != "n:nk_r1" || ob.Server != "127.0.0.43" {
 		t.Fatalf("path outbound = %+v, want server 127.0.0.43 detour n:nk_r1", ob)
+	}
+}
+
+// TestBuildSpecTwoRelayChainEmitted pins that a valid three-hop [R1, X, L]
+// chain is materialized into the engine with chained detours and terminal tag.
+func TestBuildSpecTwoRelayChainEmitted(t *testing.T) {
+	m := newTestManager(t, newFakeBuilder(), Options{Debounce: time.Hour})
+	hops := []domain.NodeKey{"nk_r1", "nk_r2", "nk_l"}
+	cand := domain.NodeAccessPath{
+		LandingNodeKey: "nk_l", RelayNodeKey: "nk_r1", Hops: hops,
+		Tag: domain.PathTerminalTag(hops), Active: true, ScanRank: 1,
+	}
+	if err := domain.ValidateNodeAccessPath(cand.LandingNodeKey, cand.RelayNodeKey, cand.Tag, cand.Hops); err != nil {
+		t.Fatalf("three-hop [R1, X, L] rejected by ValidateNodeAccessPath: %v", err)
+	}
+	nodes := []domain.NodeConfig{
+		testNode("nk_r1", "socks", "127.0.0.31", 1080),
+		testNode("nk_r2", "socks", "127.0.0.32", 1081),
+		testNode("nk_l", "socks", "127.0.0.33", 1082),
+	}
+	spec, err := m.BuildSpec(buildInput(nodeAccessLandingPolicy("nk_l", []domain.NodeAccessPath{cand}), nodes...))
+	if err != nil {
+		t.Fatalf("BuildSpec: %v", err)
+	}
+	byTag := map[string]domain.OutboundSpec{}
+	for _, ob := range spec.Outbounds {
+		byTag[ob.Tag] = ob
+	}
+	first, ok1 := byTag["p:nk_r1/nk_r2"]
+	last, ok2 := byTag["p:nk_r1/nk_r2/nk_l"]
+	if !ok1 || !ok2 {
+		t.Fatalf("two-relay chain outbounds missing from spec: tags=%v", outboundTagSet(spec))
+	}
+	if first.Detour != "n:nk_r1" || last.Detour != "p:nk_r1/nk_r2" {
+		t.Fatalf("detour chain wrong: first=%+v last=%+v", first, last)
 	}
 }
 

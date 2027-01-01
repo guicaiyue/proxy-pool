@@ -326,10 +326,6 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 	if err != nil {
 		return NodeAccessView{}, mapStoreErr(err)
 	}
-	settings := domain.DefaultSettings()
-	if got, settingsErr := s.store.GetSettings(ctx); settingsErr == nil {
-		settings = got
-	}
 	entries, err := s.store.ListEntries(ctx)
 	if err != nil {
 		return NodeAccessView{}, mapStoreErr(err)
@@ -390,7 +386,8 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 	if q, ok, err := s.store.GetNodeQualityState(ctx, key); err == nil && ok && q.Tier.Valid() {
 		tier = q.Tier
 	}
-	staleAfter := domain.NodeAccessSampleTTLForScanInterval(time.Duration(settings.RelayScanIntervalS) * time.Second)
+	// Samples never expire by age; the next cycle measurement overwrites them.
+	staleAfter := time.Duration(0)
 	// Keep the current path's validity separate from dormant backup samples.
 	var directCand *domain.NodeAccessPath
 	var anyTransitData bool
@@ -743,20 +740,12 @@ func nodeAccessDetail(reason, state string, chosen *domain.NodeAccessPath) strin
 		if prefix != "" {
 			return fmt.Sprintf("当前经 %s 中转，保活测量不改变主备顺序", prefix)
 		}
-		return "当前保持直连，保活测量不改变主备顺序"
+		return "当前保持直连，周期测量不改变主备顺序"
 	}
 	if state == NodeAccessStateDisabled {
 		return "节点已禁用，不参与自动路径优化"
 	}
 	return "自动路径优化状态未知"
-}
-
-func keySet(keys []domain.NodeKey) map[domain.NodeKey]bool {
-	out := make(map[domain.NodeKey]bool, len(keys))
-	for _, k := range keys {
-		out[k] = true
-	}
-	return out
 }
 
 func nodeAccessSampleHasData(h domain.NodeAccessPathHealth) bool {

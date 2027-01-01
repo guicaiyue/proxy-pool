@@ -12,14 +12,12 @@ import (
 func TestRelayComparisonRejectsObsoleteInputs(t *testing.T) {
 	now := time.Unix(50000, 0)
 	last := now.Add(-4 * time.Hour)
-	h := relayPoolTestHealth(now, 60)
 	settings := domain.DefaultSettings()
-	if !relayScanDue(relayScanTarget{}, h, settings, now, last) {
-		t.Fatal("the full-pool comparison is due once the 4h interval has passed")
+	if !relayScanDue(settings, now, last) {
+		t.Fatal("the periodic cycle is due once the 4h interval has passed")
 	}
-	h.CheckedAt = &last
-	if !relayScanDue(relayScanTarget{}, h, settings, now, last) {
-		t.Fatal("a stale direct sample must not suppress the due comparison")
+	if relayScanDue(settings, now, now.Add(-4*time.Hour+time.Second)) {
+		t.Fatal("cycle before the interval must not run")
 	}
 	configs := []domain.NodeConfig{relayPoolTestConfig("L")}
 	before := nodeCatalogFingerprint(configs)
@@ -76,7 +74,7 @@ func TestRelayDeparturePreservesSurvivingRanksAndScanClock(t *testing.T) {
 	for i, rank := range []int{4, 1, 3, 2} {
 		paths[i].ScanRank = rank
 	}
-	changed, err := s.pruneRelayPaths(context.Background(), domain.NodeAccessLanding{LandingNodeKey: "L"}, paths, []domain.NodeKey{"b", "c"})
+	changed, err := s.pruneRelayPaths(context.Background(), domain.NodeAccessLanding{LandingNodeKey: "L"}, paths, map[domain.NodeKey]bool{"L": true, "b": true, "c": true})
 	if err != nil || !changed || st.stamp != nil || len(st.paths) != 3 {
 		t.Fatalf("prune changed=%v err=%v stamp=%v paths=%v", changed, err, st.stamp, st.paths)
 	}

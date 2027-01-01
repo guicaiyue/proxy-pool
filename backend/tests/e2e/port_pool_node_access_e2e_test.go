@@ -53,7 +53,7 @@ func TestPortPoolNodeAccessPathMeasurementKeepsBindingAndRoute(t *testing.T) {
 	// failover pool, with a slower seeded health latency.
 	upLDirect := newRewriteSOCKSServer(t, nil, 150*time.Millisecond)
 	upLFast := newRewriteSOCKSServer(t, nil, 0)
-	upM := newRewriteSOCKSServer(t, nil, 0)
+	upM := newRewriteSOCKSServer(t, nil, 20*time.Millisecond)
 	upA := newRewriteSOCKSServer(t, map[string]string{upLDirect.addr: upLFast.addr}, 0)
 
 	fixture := "proxies:\n" +
@@ -83,6 +83,10 @@ func TestPortPoolNodeAccessPathMeasurementKeepsBindingAndRoute(t *testing.T) {
 		"probe_latency_url": target.URL + "/generate_204",
 		"probe_ip_url":      target.URL + "/ip",
 		"probe_timeout_ms":  3000,
+		// L direct (~150ms) exceeds 100ms; pool size 1 holds faster relay A so
+		// L stays outside the pool and gets relay-optimized through A.
+		"relay_pool_size":              1,
+		"relay_landing_min_latency_ms": 100,
 	}, map[string]string{"If-Match": `"` + settingsRev + `"`}, http.StatusOK)
 
 	src := e.doOK(http.MethodPost, "/api/v1/sources", map[string]any{
@@ -211,7 +215,7 @@ func TestPortPoolNodeAccessPathMeasurementKeepsBindingAndRoute(t *testing.T) {
 	}
 
 	stop := startE2ERelayScans(t, ctx, stack)
-	waitE2ERelayScan(t, ctx, stack, keyL)
+	waitE2ERelayOptimized(t, ctx, stack, keyL)
 	stop()
 	access := nodeAccessGet(t, e, keyL)
 	if !nodeAccessPathIs(access, keyA, keyL) {

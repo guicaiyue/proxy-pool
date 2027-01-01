@@ -114,6 +114,11 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 		"probe_latency_url": target.URL + "/generate_204",
 		"probe_ip_url":      target.URL + "/ip",
 		"probe_timeout_ms":  3000,
+		// Pool holds only fast relay A; E3's slow direct (~120ms) exceeds the
+		// 50ms trigger threshold and E1/E2 direct probes fail, so all three
+		// non-pool landings optimize onto A's relay chain.
+		"relay_pool_size":              1,
+		"relay_landing_min_latency_ms": 50,
 	}, map[string]string{"If-Match": `"` + settingsRev + `"`}, http.StatusOK)
 
 	// --- import the four nodes from one source -----------------------------
@@ -375,7 +380,7 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	stop := startE2ERelayScans(t, ctx, stack)
-	waitE2ERelayScan(t, ctx, stack, keyE1, keyE2, keyE3, keyA)
+	waitE2ERelayOptimized(t, ctx, stack, keyE1, keyE2, keyE3)
 	stop()
 	// Evaluate the completed generation through the app's ordinary health
 	// publication path. The initial push can precede a debounced engine swap.

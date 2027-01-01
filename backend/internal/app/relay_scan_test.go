@@ -10,138 +10,150 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
-type relaySnapshotStore struct {
-	*memStore
-	clock *fixedClock
-}
-
-func (s *relaySnapshotStore) GetHealthIndex(ctx context.Context) (domain.HealthIndex, error) {
-	s.clock.now = s.clock.now.Add(time.Millisecond)
-	s.health["nk_a"] = relayPoolTestHealth(s.clock.now, 30)
-	return s.memStore.GetHealthIndex(ctx)
-}
-
-func TestRelaySnapshotTimeFollowsHealthRead(t *testing.T) {
-	ctx := context.Background()
-	base := newMemStore()
-	base.configs = []domain.NodeConfig{relayPoolTestConfig("nk_a")}
-	a, clock := newNodeProbeApp(t, base, newNodeFakeProber(), nil)
-	if _, err := a.NodeAccess.Reconcile(ctx); err != nil {
-		t.Fatal(err)
-	}
-	a.NodeAccess.store = &relaySnapshotStore{memStore: base, clock: clock}
-	if _, err := a.NodeAccess.Reconcile(ctx); err != nil {
-		t.Fatal(err)
-	}
-	assertRelayPoolKeys(t, a.NodeAccess.relayMembers(), "nk_a")
-}
-
-func TestRelayScanScheduleAndRecovery(t *testing.T) {
-	now := time.Unix(20000, 0).UTC()
+func TestRelayScheduleEveryIntervalSeedOnEmptyPoolAndFairness(t *testing.T) {
+	now := time.Unix(10000, 0)
+	settings := domain.DefaultSettings() // 4h interval
 	last := now.Add(-4 * time.Hour)
-	almost := last.Add(time.Second)
-	settings := domain.DefaultSettings()
-	q := newRelayScanner(nil)
+	recent := now.Add(-time.Minute)
 	snap := map[domain.NodeKey]relayScanTarget{
-		"slow":   {row: domain.NodeAccessLanding{PathsUpdatedAt: &last}, directMS: 700},
-		"fast":   {row: domain.NodeAccessLanding{PathsUpdatedAt: &last}, directMS: 699},
-		"strict": {row: domain.NodeAccessLanding{PathsUpdatedAt: &last}, directMS: 125, limitMS: 100},
-		"recent": {row: domain.NodeAccessLanding{PathsUpdatedAt: &almost}, directMS: 1000},
-		"new":    {directMS: 20},
+		"due":     {row: domain.NodeAccessLanding{LandingNodeKey: "due", PathsUpdatedAt: &last, Health: domain.Health{State: domain.HealthHealthy, CheckedAt: &last, LatencyMS: int64Ptr(20)}}},
+		"fresh":   {row: domain.NodeAccessLanding{LandingNodeKey: "fresh", PathsUpdatedAt: &last, Health: domain.Health{State: domain.HealthHealthy, CheckedAt: &recent, LatencyMS: int64Ptr(20)}}},
+		"initial": {row: domain.NodeAccessLanding{LandingNodeKey: "initial"}},
 	}
-	q.schedule(now, snap, nil, settings)
-	if got := q.take(); len(got) != 0 {
-		t.Fatalf("empty relay pool: %+v", got)
-	}
-	snap["new"] = relayScanTarget{directMS: 20, outbound: true}
-	q.schedule(now, snap, nil, settings)
-	seed := q.take()
-	if len(seed) != 1 || !seed[0].seed || seed[0].key != "new" {
-		t.Fatalf("cold start: %+v", seed)
-	}
-	q.finish(seed, now, false)
-	q.pool.update([]domain.NodeConfig{relayPoolTestConfig("a")}, domain.HealthIndex{"a": relayPoolTestHealth(now, 15)}, settings, now)
-	q.schedule(now, snap, nil, settings)
+	q := newRelayScanner(nil)
+	q.schedule(now, snap, settings)
+	// Empty pool marks due jobs as seed (plain current-path tests first).
 	batch := q.take()
-	if len(batch) != 4 || batch[0].key != "new" || batch[1].key != "fast" || batch[2].key != "slow" || batch[3].key != "strict" {
-		t.Fatalf("due at four hours: %+v", batch)
+	keys := []domain.NodeKey{batch[0].key, batch[1].key}
+	slices.Sort(keys)
+	if len(batch) != 2 || !batch[0].seed || !slices.Equal(keys, []domain.NodeKey{"due", "initial"}) {
+		t.Fatalf("cold start batch = %+v", batch)
 	}
-	q.schedule(now.Add(time.Second), snap, nil, settings)
-	next := q.take()
-	if len(next) != 1 || next[0].key != "recent" {
-		t.Fatalf("duplicate in-flight scan or late boundary: %+v", next)
+	if !slices.Contains([]domain.NodeKey{batch[0].key, batch[1].key}, "initial") {
+		t.Fatal("new initial landing must be scheduled immediately")
 	}
-	q.finish(batch, now, true)
-	q.schedule(now.Add(59*time.Second), snap, nil, settings)
+	// Seed job finished (landing health CheckedAt advanced) and pool has members.
+	for k, at := range map[domain.NodeKey]time.Time{"due": now, "initial": now} {
+		h := snap[k].row
+		h.Health.CheckedAt = &at
+		h.Health.State = domain.HealthHealthy
+		h.Health.LatencyMS = int64Ptr(20)
+		snap[k] = relayScanTarget{row: h}
+	}
+	q.finish(batch, now, false)
+	q.pool.update([]domain.NodeConfig{relayPoolTestConfig("a")}, domain.HealthIndex{"a": relayPoolTestHealth(now, 15)}, nil, settings, now)
+	q.schedule(now, snap, settings)
+	// Seed-only job "initial" still needs its first non-seed cycle now that the
+	// pool exists; "due" and "fresh" (already fully committed, recent cycle) do not.
+	got := q.take()
+	if len(got) != 1 || got[0].key != "initial" || got[0].seed {
+		t.Fatalf("post-seed non-seed batch = %+v, want only initial", got)
+	}
+	initRow := snap["initial"].row
+	initRow.Health.CheckedAt = &now
+	initRow.Health.State = domain.HealthHealthy
+	initRow.Health.LatencyMS = int64Ptr(20)
+	snap["initial"] = relayScanTarget{row: initRow}
+	q.finish(got, now, false)
+	q.schedule(now, snap, settings)
+	if got2 := q.take(); len(got2) != 0 {
+		t.Fatalf("recently tested landings re-queued before interval: %v", got2)
+	}
+	// After another full interval they are due, non-seed, ordered by oldest cycle.
+	later := now.Add(4 * time.Hour)
+	dueRow := snap["due"].row
+	dueRow.Health.CheckedAt = &last
+	snap["due"] = relayScanTarget{row: dueRow}
+	for _, k := range []domain.NodeKey{"fresh", "initial"} {
+		r := snap[k].row
+		r.Health.CheckedAt = &later
+		snap[k] = relayScanTarget{row: r}
+	}
+	q.schedule(later, snap, settings)
+	got = q.take()
+	if len(got) != 1 || got[0].key != "due" || got[0].seed {
+		t.Fatalf("steady-state batch = %+v", got)
+	}
+	// Failure backoff blocks retry until the backoff expires.
+	q.finish(got, later, true)
+	q.schedule(later.Add(30*time.Second), snap, settings)
 	if len(q.take()) != 0 {
-		t.Fatal("failed comparison retried without backoff")
+		t.Fatal("failed batch retried before backoff")
 	}
-	q.schedule(now.Add(time.Minute), snap, nil, settings)
-	if len(q.take()) != 4 {
-		t.Fatal("incomplete scans should retry before the full period")
+	q.schedule(later.Add(2*time.Minute), snap, settings)
+	if len(q.take()) != 1 {
+		t.Fatal("failed batch not retried after backoff")
 	}
 }
 
-func TestRelayScanCoversWholePoolExcludesSelfAndInfrastructureFailures(t *testing.T) {
-	now := time.Unix(40000, 0)
+func TestRelayChainCandidatesAndProbeInput(t *testing.T) {
+	members := []domain.NodeKey{"d", "b", "c", "e"}
+	prefixes := map[domain.NodeKey][]domain.NodeKey{"d": {"x", "d"}, "b": {"b"}}
+	chains := relayChainCandidates("c", members, prefixes)
+	// Top-3 non-self pool relays for c are d, b, e (c skipped, e fills in).
+	wantTags := []string{"p:x/d/c", "p:b/c", "p:e/c"}
+	gotTags := make([]string, len(chains))
+	for i, ch := range chains {
+		gotTags[i] = ch.Tag
+		if err := domain.ValidateNodeAccessPath("c", ch.RelayNodeKey, ch.Tag, ch.Hops); err != nil {
+			t.Fatalf("chain %v invalid: %v", ch.Hops, err)
+		}
+	}
+	if !slices.Equal(gotTags, wantTags) {
+		t.Fatalf("chains = %v, want %v", gotTags, wantTags)
+	}
+	// Pool member d itself is not in candidates for its own optimization, and
+	// even a relay in top 3 gets 3 non-self candidates.
+	selfChains := relayChainCandidates("d", members, prefixes)
+	if len(selfChains) != 3 || selfChains[0].Tag != "p:b/d" {
+		t.Fatalf("self-excluded chains = %+v", selfChains)
+	}
+	// Overlong prefix falls back to one-hop [Q, L].
+	long := relayChainCandidates("c", []domain.NodeKey{"z"}, map[domain.NodeKey][]domain.NodeKey{"z": {"z", "m", "n"}})
+	if len(long) != 1 || !slices.Equal(long[0].Hops, []domain.NodeKey{"z", "c"}) {
+		t.Fatalf("overlong prefix fallback = %+v", long)
+	}
+
 	settings := domain.DefaultSettings()
-	members := []domain.NodeKey{"a", "b", "c", "d", "e", "f"}
-	var configs []domain.NodeConfig
-	for _, key := range append(slices.Clone(members), "unused") {
-		configs = append(configs, relayPoolTestConfig(key))
+	configs := []domain.NodeConfig{relayPoolTestConfig("x"), relayPoolTestConfig("d"), relayPoolTestConfig("c")}
+	input, rows := relayProbeInput([]relayScanJob{{key: "c"}}, [][]domain.NodeAccessPath{chains[:1]}, configs, settings)
+	if len(rows) != 1 || len(input.Nodes) != 3 {
+		t.Fatalf("probe input nodes=%v rows=%d", input.Nodes, len(rows))
 	}
-	input, rows := relayProbeInput([]relayScanJob{{key: "c"}}, members, configs, settings)
-	if len(rows) != 1 || len(rows[0].paths) != 6 || len(input.Nodes) != 6 {
-		t.Fatalf("unexpected batch shape: %d rows, %d configs", len(rows), len(input.Nodes))
-	}
+
+	now := time.Unix(40000, 0)
 	p := newNodeFakeProber()
-	p.outcomes["p:a/c"] = ProbeOutcome{Error: "timeout"}
-	p.outcomes["p:f/c"] = ProbeOutcome{OK: true, LatencyMS: 15}
-	p.outcomes["p:e/c"] = ProbeOutcome{OK: true, LatencyMS: 17}
-	p.outcomes["p:d/c"] = ProbeOutcome{OK: true, LatencyMS: 17}
+	p.outcomes["p:x/d/c"] = ProbeOutcome{OK: true, LatencyMS: 15}
+	p.outcomes["p:b/c"] = ProbeOutcome{OK: true, LatencyMS: 20}
+	p.outcomes["p:e/c"] = ProbeOutcome{OK: true, LatencyMS: 25}
 	closed := 0
 	factory := func(context.Context, EngineInput) (Prober, func(), error) { return p, func() { closed++ }, nil }
 	q := newRelayScanner(&ProbeService{clock: &fixedClock{now: now}})
-	if err := q.measure(context.Background(), factory, input, rows); err != nil {
+	inputAll, rowsAll := relayProbeInput([]relayScanJob{{key: "c"}}, [][]domain.NodeAccessPath{chains}, configs, settings)
+	if err := q.measure(context.Background(), factory, inputAll, rowsAll); err != nil {
 		t.Fatal(err)
 	}
-	if p.callCount() != 6 || closed != 1 {
-		t.Fatalf("calls=%d closes=%d", p.callCount(), closed)
+	winners, err := rowsAll[0].winners()
+	if err != nil || closed != 1 {
+		t.Fatalf("winners=%v err=%v closed=%d", winners, err, closed)
 	}
-	for _, call := range p.snapshotCalls() {
-		if call.Tag == "p:c/c" {
-			t.Fatal("self used as relay")
-		}
-	}
-	winners, err := rows[0].winners()
-	if err != nil {
+	p.errs["p:x/d/c"] = errors.New("outbound not available")
+	_, rowsErr := relayProbeInput([]relayScanJob{{key: "c"}}, [][]domain.NodeAccessPath{chains}, configs, settings)
+	if err := q.measure(context.Background(), factory, inputAll, rowsErr); err != nil {
 		t.Fatal(err)
 	}
-	var tags []string
-	for _, idx := range winners {
-		tags = append(tags, rows[0].paths[idx].Tag)
-	}
-	if !slices.Equal(tags, []string{"n:c", "p:f/c", "p:d/c", "p:e/c"}) {
-		t.Fatalf("winners: %v", tags)
-	}
-	p.errs["p:f/c"] = errors.New("not configured")
-	_, rows = relayProbeInput([]relayScanJob{{key: "c"}}, members, configs, settings)
-	if err := q.measure(context.Background(), factory, input, rows); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := rows[0].winners(); err == nil {
+	if _, err := rowsErr[0].winners(); err == nil {
 		t.Fatal("incomplete scan must not replace active paths")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := q.measure(ctx, factory, input, rows); !errors.Is(err, context.Canceled) || closed != 3 {
+	if err := q.measure(ctx, factory, inputAll, rowsErr); !errors.Is(err, context.Canceled) || closed != 3 {
 		t.Fatalf("cancellation=%v closes=%d", err, closed)
 	}
 }
 
 // TestRelayScanWritesNodeHealthFromDirectRow pins scan-only node health: the
-// direct [L] row of the full-pool comparison is the node-level direct sample,
-// so the relay pool and direct-path bootstrap see the same 4h evidence.
+// direct [L] row of relay optimization also writes the node-level direct sample.
 func TestRelayScanWritesNodeHealthFromDirectRow(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
@@ -166,19 +178,6 @@ func TestRelayScanWritesNodeHealthFromDirectRow(t *testing.T) {
 	}
 }
 
-func TestRelayScanMembersLimitsToFirstThree(t *testing.T) {
-	members := []domain.NodeKey{"a", "b", "c", "d", "e"}
-	if got := relayScanMembers(members); !slices.Equal(got, []domain.NodeKey{"a", "b", "c"}) {
-		t.Fatalf("scan members = %v", got)
-	}
-	if got := relayScanMembers(members[:2]); !slices.Equal(got, []domain.NodeKey{"a", "b"}) {
-		t.Fatalf("short scan members = %v", got)
-	}
-}
-
-// TestRelayScanMarksNodeDownAfterOneFailedDirectRow pins the scan-only policy:
-// with no faster retry, a failed 4h direct measurement is already confirmed
-// down instead of waiting for three failures (12h).
 func TestRelayScanMarksNodeDownAfterOneFailedDirectRow(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
@@ -203,53 +202,168 @@ func TestRelayScanMarksNodeDownAfterOneFailedDirectRow(t *testing.T) {
 	}
 }
 
-func TestRelayScanPublishesMeasuredPathsAfterDirectOnlyCreation(t *testing.T) {
-	ctx := context.Background()
+// cycleBatchFixture builds 4 fast pool relays (a, b, c, d) and one landing L.
+func cycleBatchFixture(t *testing.T) (*memStore, *App, *fixedClock, domain.NodeAccessLanding) {
+	t.Helper()
 	store := newMemStore()
 	clock := &fixedClock{now: time.Unix(90000, 0).UTC()}
 	const landing domain.NodeKey = "nk_l"
 	store.configs = append(store.configs, relayPoolTestConfig(landing))
-	for i, key := range []domain.NodeKey{"nk_a", "nk_b", "nk_c"} {
+	for i, key := range []domain.NodeKey{"nk_a", "nk_b", "nk_c", "nk_d"} {
 		store.configs = append(store.configs, relayPoolTestConfig(key))
 		store.health[key] = relayPoolTestHealth(clock.now, int64(15+i))
 	}
-	p := newNodeFakeProber()
-	p.outcomes["n:nk_l"] = ProbeOutcome{OK: true, LatencyMS: 60}
-	p.outcomes["p:nk_a/nk_l"] = ProbeOutcome{OK: true, LatencyMS: 90}
-	p.outcomes["p:nk_b/nk_l"] = ProbeOutcome{OK: true, LatencyMS: 70}
-	p.outcomes["p:nk_c/nk_l"] = ProbeOutcome{OK: true, LatencyMS: 80}
-	factory := func(context.Context, EngineInput) (Prober, func(), error) { return p, func() {}, nil }
 	a, err := New(Deps{Clock: clock, Store: store, Engine: &fakeEngine{}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	pauseNodeAccessWake(a)
-	if _, err := a.NodeAccess.Reconcile(ctx); err != nil {
-		t.Fatal(err)
+	pauseFailoverWake(a)
+	settings := store.settings
+	prefixes := map[domain.NodeKey][]domain.NodeKey{"nk_a": {"nk_a"}, "nk_b": {"nk_b"}, "nk_c": {"nk_c"}, "nk_d": {"nk_d"}}
+	health := domain.HealthIndex{}
+	for _, key := range []domain.NodeKey{"nk_a", "nk_b", "nk_c", "nk_d"} {
+		health[key] = relayPoolTestHealth(clock.now, 20)
 	}
-	row, err := store.GetNodeAccessLanding(ctx, landing)
+	a.NodeAccess.scans.pool.update(nil, health, prefixes, settings, clock.now)
+	// Seed landing row without a full Reconcile removing catalog fixtures.
+	row, err := store.CreateRelayLanding(context.Background(), landing, directPath(landing))
 	if err != nil {
 		t.Fatal(err)
 	}
-	initial := mustListNodeAccessPaths(t, store, landing)
-	if row.PathsUpdatedAt != nil || len(initial) != 1 || initial[0].Tag != "n:nk_l" || initial[0].ScanRank != 0 {
-		t.Fatalf("unmeasured landing: stamp=%v paths=%+v", row.PathsUpdatedAt, initial)
-	}
-	if err := a.NodeAccess.runRelayBatch(ctx, factory, []relayScanJob{{key: landing, created: row.CreatedAt, tier: domain.NodeTierT1, initial: true}}); err != nil {
+	return store, a, clock, row
+}
+
+func TestRelayCycleFastDirectSkipsRelayOptimization(t *testing.T) {
+	store, a, _, row := cycleBatchFixture(t)
+	p := newNodeFakeProber()
+	p.outcomes["n:nk_l"] = ProbeOutcome{OK: true, LatencyMS: 60}
+	factory := func(context.Context, EngineInput) (Prober, func(), error) { return p, func() {}, nil }
+
+	if err := a.NodeAccess.runRelayBatch(context.Background(), factory, []relayScanJob{{
+		key: row.LandingNodeKey, created: row.CreatedAt, initial: true, current: directPath(row.LandingNodeKey),
+	}}); err != nil {
 		t.Fatal(err)
 	}
-	row, err = store.GetNodeAccessLanding(ctx, landing)
-	if err != nil || row.PathsUpdatedAt == nil || !row.PathsUpdatedAt.Equal(clock.now) || p.callCount() != 4 {
-		t.Fatalf("comparison: stamp=%v probes=%d err=%v", row.PathsUpdatedAt, p.callCount(), err)
+	got, err := store.GetNodeAccessLanding(context.Background(), row.LandingNodeKey)
+	if err != nil {
+		t.Fatal(err)
 	}
-	want := map[string]int{"n:nk_l": 1, "p:nk_b/nk_l": 2, "p:nk_c/nk_l": 3, "p:nk_a/nk_l": 4}
-	paths := mustListNodeAccessPaths(t, store, landing)
+	if got.PathsUpdatedAt != nil || got.Health.CheckedAt == nil || got.Health.LatencyMS == nil || *got.Health.LatencyMS != 60 {
+		t.Fatalf("fast direct keep result = %+v", got)
+	}
+	paths := mustListNodeAccessPaths(t, store, row.LandingNodeKey)
+	if len(paths) != 1 || paths[0].Tag != "n:nk_l" || p.callCount() != 1 {
+		t.Fatalf("fast direct must not probe relays: paths=%+v calls=%d", paths, p.callCount())
+	}
+}
+
+func TestRelayCycleOverThresholdOptimizesTopThreeAndDoubleRelayPrefix(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	clock := &fixedClock{now: time.Unix(91000, 0).UTC()}
+	// Pool relays d (reached via upstream x!), b, e; landing L.
+	for _, key := range []domain.NodeKey{"x", "d", "b", "e", "nk_l"} {
+		store.configs = append(store.configs, relayPoolTestConfig(key))
+		store.health[key] = relayPoolTestHealth(clock.now, 20)
+	}
+	a, err := New(Deps{Clock: clock, Store: store, Engine: &fakeEngine{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pauseNodeAccessWake(a)
+	pauseFailoverWake(a)
+	prefixes := map[domain.NodeKey][]domain.NodeKey{"d": {"x", "d"}, "b": {"b"}, "e": {"e"}}
+	health := domain.HealthIndex{}
+	for _, k := range []domain.NodeKey{"d", "b", "e"} {
+		health[k] = relayPoolTestHealth(clock.now, 50)
+	}
+	a.NodeAccess.scans.pool.update([]domain.NodeConfig{relayPoolTestConfig("d"), relayPoolTestConfig("b"), relayPoolTestConfig("e")}, health, prefixes, store.settings, clock.now)
+
+	p := newNodeFakeProber()
+	p.outcomes["n:nk_l"] = ProbeOutcome{OK: true, LatencyMS: 900}
+	p.outcomes["p:x/d/nk_l"] = ProbeOutcome{OK: true, LatencyMS: 120}
+	p.outcomes["p:b/nk_l"] = ProbeOutcome{OK: true, LatencyMS: 150}
+	p.outcomes["p:e/nk_l"] = ProbeOutcome{OK: true, LatencyMS: 180}
+	factory := func(context.Context, EngineInput) (Prober, func(), error) { return p, func() {}, nil }
+	row, err := store.CreateRelayLanding(ctx, "nk_l", directPath("nk_l"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 1: current direct is 900ms (>700) -> relay optimization across d, b, e.
+	job := relayScanJob{key: row.LandingNodeKey, created: row.CreatedAt, initial: true, current: directPath("nk_l")}
+	if err := a.NodeAccess.runRelayBatch(ctx, factory, []relayScanJob{job}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetNodeAccessLanding(ctx, "nk_l")
+	if err != nil || got.PathsUpdatedAt == nil || got.Health.LatencyMS == nil || *got.Health.LatencyMS != 120 {
+		t.Fatalf("optimized landing = %+v err=%v", got, err)
+	}
+	want := map[string]int{"p:x/d/nk_l": 1, "p:b/nk_l": 2, "p:e/nk_l": 3, "n:nk_l": 4}
+	paths := mustListNodeAccessPaths(t, store, "nk_l")
 	if len(paths) != len(want) {
 		t.Fatalf("measured paths = %+v", paths)
 	}
 	for _, path := range paths {
-		if path.ScanRank == 0 || path.ScanRank != want[path.Tag] || path.Health.LatencyMS == nil {
-			t.Fatalf("incorrect measured rank or health: %+v; wanted ranks %v", path, want)
+		if path.ScanRank != want[path.Tag] || path.Health.LatencyMS == nil {
+			t.Fatalf("path %+v, want rank %v", path, want)
 		}
+		if path.Tag == "p:x/d/nk_l" && len(path.Hops) != 3 {
+			t.Fatalf("double-relay path hops = %v", path.Hops)
+		}
+	}
+
+	// Round 2: best path [x, d, nk_l] improved to 200ms (<=700): test only that
+	// current best path and do NOT re-optimize or advance paths_updated_at.
+	stamp := *got.PathsUpdatedAt
+	p.calls = nil
+	p.outcomes["p:x/d/nk_l"] = ProbeOutcome{OK: true, LatencyMS: 200}
+	clock.now = clock.now.Add(4 * time.Hour)
+	cur := paths[0]
+	for _, cp := range paths {
+		if cp.Tag == "p:x/d/nk_l" {
+			cur = cp
+		}
+	}
+	nextJob := relayScanJob{key: "nk_l", created: row.CreatedAt, updated: stamp, lastCycle: clock.now.Add(-4 * time.Hour), current: cur}
+	if err := a.NodeAccess.runRelayBatch(ctx, factory, []relayScanJob{nextJob}); err != nil {
+		t.Fatal(err)
+	}
+	if p.callCount() != 1 || p.snapshotCalls()[0].Tag != "p:x/d/nk_l" {
+		t.Fatalf("round 2 calls = %+v, want only current best path", p.snapshotCalls())
+	}
+	got2, _ := store.GetNodeAccessLanding(ctx, "nk_l")
+	if got2.PathsUpdatedAt == nil || !got2.PathsUpdatedAt.Equal(stamp) || got2.Health.LatencyMS == nil || *got2.Health.LatencyMS != 200 {
+		t.Fatalf("round 2 keep state = %+v (stamp %v want %v)", got2, got2.PathsUpdatedAt, stamp)
+	}
+	paths2 := mustListNodeAccessPaths(t, store, "nk_l")
+	for _, path := range paths2 {
+		if path.Tag == "p:x/d/nk_l" && path.ScanRank != 1 {
+			t.Fatalf("keep round must not change scan_rank: %+v", path)
+		}
+	}
+
+	// Pool member itself (e.g. b, whose best path exceeds threshold) is NEVER
+	// re-optimized: only its current best path is measured.
+	p.outcomes["p:relay-src/b"] = ProbeOutcome{OK: true, LatencyMS: 800}
+	prefixB := domain.NodeAccessPath{LandingNodeKey: "b", RelayNodeKey: "relay-src", Hops: []domain.NodeKey{"relay-src", "b"}, Tag: "p:relay-src/b", Active: true}
+	bRow, err := store.CreateRelayLanding(ctx, "b", directPath("b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := directPath("b")
+	d.ScanRank = 1
+	prefixB.ScanRank = 2
+	if _, err := store.ReplaceNodeAccessPaths(ctx, "b", bRow.Revision, []domain.NodeAccessPath{d, prefixB}, nil); err != nil {
+		t.Fatal(err)
+	}
+	p.calls = nil
+	bJob := relayScanJob{key: "b", created: bRow.CreatedAt, current: prefixB}
+	if err := a.NodeAccess.runRelayBatch(ctx, factory, []relayScanJob{bJob}); err != nil {
+		t.Fatal(err)
+	}
+	if p.callCount() != 1 || p.snapshotCalls()[0].Tag != "p:relay-src/b" {
+		t.Fatalf("pool member was re-optimized: %+v", p.snapshotCalls())
 	}
 }

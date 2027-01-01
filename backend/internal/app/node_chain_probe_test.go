@@ -528,7 +528,7 @@ func TestProbeNodeAccessPathInfraErrorsSkipSamples(t *testing.T) {
 	}
 }
 
-func TestProbeNodeAccessPathMarksStalePaths(t *testing.T) {
+func TestProbeNodeAccessPathPreservesUnprobedSampleWithoutStale(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
@@ -558,8 +558,10 @@ func TestProbeNodeAccessPathMarksStalePaths(t *testing.T) {
 	}
 	idx, _ := store.GetNodeAccessPathHealth(ctx, landing.LandingNodeKey)
 	stale := idx[tagStale]
-	if !stale.Stale || stale.CheckedAt == nil || !stale.CheckedAt.Equal(oldChecked) || stale.SampleCount != 1 {
-		t.Fatalf("unprobed stale path = %+v", stale)
+	// Samples never expire by age: an infra-skipped path keeps its stored
+	// healthy sample unmarked instead of being marked stale in storage.
+	if stale.Stale || stale.CheckedAt == nil || !stale.CheckedAt.Equal(oldChecked) || stale.SampleCount != 1 {
+		t.Fatalf("unprobed path health was altered or marked stale = %+v", stale)
 	}
 	ok := idx[tagOK]
 	if ok.Stale || ok.SampleCount != 1 || !ok.RecentSamples[0].OK {

@@ -10,9 +10,9 @@ import {
 type RelayItem = components['schemas']['RelayItem'];
 const fields = [
   { key: 'relay_pool_size', label: '中继池容量', unit: '个', initial: 10, min: 1, max: 16, hint: '最多保留多少个中继。' },
-  { key: 'relay_max_latency_ms', label: '中继直连延迟上限', unit: 'ms', initial: 400, min: 1, max: 60_000, hint: '直连延迟必须低于此值才能入池，不含等于。' },
-  { key: 'relay_landing_min_latency_ms', label: '落地直连延迟门槛', unit: 'ms', initial: 700, min: 1, max: 60_000, hint: '直连达到此值、超过匹配端口上限或不可用时，定期比选整个中继池。' },
-  { key: 'relay_scan_interval_s', label: '全池比选间隔', unit: '秒', initial: 14_400, min: 600, max: 86_400, hint: '默认每 4 小时比选一次；新节点不必等待此周期。' },
+  { key: 'relay_max_latency_ms', label: '中继准入延迟上限', unit: 'ms', initial: 400, min: 1, max: 60_000, hint: '节点当前最优路径（直连或中转）延迟低于此值才能入池/留池，不含等于。' },
+  { key: 'relay_landing_min_latency_ms', label: '优化触发延迟门槛', unit: 'ms', initial: 700, min: 1, max: 60_000, hint: '每轮先测当前最优路径；不在中继池且延迟达到此值、超端口延迟上限或测不通时，才测池内前 3 个中继链。' },
+  { key: 'relay_scan_interval_s', label: '周期检测间隔', unit: '秒', initial: 14_400, min: 600, max: 86_400, hint: '默认每 4 小时测一次所有节点的当前最优路径（样本不过期）；新节点立即排队。' },
 ] as const;
 
 type RuleKey = (typeof fields)[number]['key'];
@@ -102,7 +102,7 @@ function RulesForm({ settings, items, onSaved, onReload }: {
         <section aria-label="规则预览" className="space-y-2 rounded-lg border border-border bg-surface p-3 text-sm">
           <h3 className="font-medium">规则预览</h3>
           {items ? <p>当前 {items.length} 个在池节点中，有 {items.filter((item) => item.latency_ms !== null && item.latency_ms < preview.relay_max_latency_ms).length} 个满足延迟上限；新规则容量为 {preview.relay_pool_size} 个。</p> : <p>中继列表尚不可用，无法比较当前节点延迟。</p>}
-          <p>落地直连达到 {preview.relay_landing_min_latency_ms} ms 时纳入比选，每 {preview.relay_scan_interval_s.toLocaleString('zh-CN')} 秒执行一次。</p>
+          <p>每 {preview.relay_scan_interval_s.toLocaleString('zh-CN')} 秒先测当前最优路径；非中继池节点延迟 ≥ {preview.relay_landing_min_latency_ms} ms、超端口上限或测不通时用前 3 个中继链再比选，池内成员不再二次优化。</p>
           <p className="text-xs text-text-muted">仅对当前数据做阈值试算，不发起探测，也不预测实际池成员。</p>
         </section>
       )}

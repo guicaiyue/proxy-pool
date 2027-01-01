@@ -71,6 +71,9 @@ func TestNodeAccessEnginePublishKeepsLooserPortDialable(t *testing.T) {
 		"probe_latency_url": target.URL + "/generate_204",
 		"probe_ip_url":      target.URL + "/ip",
 		"probe_timeout_ms":  3000,
+		// Pool top 2 holds M (~1ms) and A (120ms); landing L (300ms direct)
+		// stays outside the pool while A still ranks first for A→L (~120ms).
+		"relay_pool_size": 2,
 	}, map[string]string{"If-Match": `"` + settingsRev + `"`}, http.StatusOK)
 
 	src := e.doOK(http.MethodPost, "/api/v1/sources", map[string]any{
@@ -139,7 +142,7 @@ func TestNodeAccessEnginePublishKeepsLooserPortDialable(t *testing.T) {
 	}
 	e.waitEngineReady("")
 	stop := startE2ERelayScans(t, ctx, stack)
-	waitE2ERelayScan(t, ctx, stack, keyL)
+	waitE2ERelayOptimized(t, ctx, stack, keyL)
 	stop()
 	access := nodeAccessGet(t, e, keyL)
 	if !nodeAccessPathIs(access, keyA, keyL) {

@@ -17,9 +17,15 @@ type RelayProbeFactory func(context.Context, EngineInput) (Prober, func(), error
 type relayScanJob struct {
 	key              domain.NodeKey
 	created, updated time.Time
-	tier             domain.NodeTier
-	initial          bool
-	seed             bool
+	// lastCycle is the landing aggregate health CheckedAt of the last completed
+	// cycle test (used for due scheduling and fairness, never for CAS).
+	lastCycle time.Time
+	// current is the materialized best path measured first each cycle.
+	current domain.NodeAccessPath
+	limitMS int64
+	initial bool
+	// seed marks cold-start batches queued while the relay pool is empty.
+	seed bool
 }
 
 type relayScanner struct {
@@ -32,6 +38,8 @@ type relayScanner struct {
 	pending    map[domain.NodeKey]relayScanJob
 	active     map[domain.NodeKey]time.Time
 	retry      map[domain.NodeKey]relayRetry
+	cycled     map[domain.NodeKey]bool
+	poolSet    map[domain.NodeKey]bool
 	batchLimit int
 }
 
@@ -62,18 +70,32 @@ func (s *NodeAccessService) wakeRelayDiscovery() {
 	s.Wake()
 }
 
-// Reconcile holds reconcileMu from the snapshot read through pruning, excluding
-// scan commits. The landing lock also serializes the write with health probes.
-// A repair is not a comparison and must not advance the full-scan clock.
-func (s *NodeAccessService) pruneRelayPaths(ctx context.Context, l domain.NodeAccessLanding, paths []domain.NodeAccessPath, members []domain.NodeKey) (bool, error) {
-	departed := func(path domain.NodeAccessPath) bool {
-		return path.RelayNodeKey != "" && !slices.Contains(members, path.RelayNodeKey)
+// pruneRelayPaths drops transit paths containing missing or disabled nodes and
+// guarantees a direct path. Pool departure alone does not prune working chains
+// (a chain may pass through a non-pool upstream relay). Pruning never advances
+// the cycle clock.
+func (s *NodeAccessService) pruneRelayPaths(ctx context.Context, l domain.NodeAccessLanding, paths []domain.NodeAccessPath, validNodes map[domain.NodeKey]bool) (bool, error) {
+	broken := func(path domain.NodeAccessPath) bool {
+		if len(path.Hops) == 0 || domain.ValidateNodeAccessPath(l.LandingNodeKey, path.RelayNodeKey, path.Tag, path.Hops) != nil {
+			return true
+		}
+		for _, hop := range path.Hops {
+			if !validNodes[hop] {
+				return true
+			}
+		}
+		return false
 	}
 	direct := slices.ContainsFunc(paths, func(p domain.NodeAccessPath) bool { return p.RelayNodeKey == "" })
-	if direct && !slices.ContainsFunc(paths, departed) {
+	if direct && !slices.ContainsFunc(paths, broken) {
 		return false, nil
 	}
-	keep := slices.DeleteFunc(slices.Clone(paths), departed)
+	keep := make([]domain.NodeAccessPath, 0, len(paths))
+	for _, path := range paths {
+		if !broken(path) {
+			keep = append(keep, path)
+		}
+	}
 	if !direct {
 		keep = append(keep, directPath(l.LandingNodeKey))
 	}
@@ -82,23 +104,15 @@ func (s *NodeAccessService) pruneRelayPaths(ctx context.Context, l domain.NodeAc
 	return s.store.ReplaceNodeAccessPaths(ctx, l.LandingNodeKey, l.Revision, keep, nil)
 }
 
-func relayScanDue(_ relayScanTarget, _ domain.Health, settings domain.Settings, now, last time.Time) bool {
-	if now.Sub(last) < time.Duration(settings.RelayScanIntervalS)*time.Second {
-		return false
-	}
-	// Scan-only mode: every measured landing is re-evaluated once per interval,
-	// regardless of its current direct latency. The interval is the only
-	// freshness source for path samples.
-	return true
+func relayScanDue(settings domain.Settings, now, last time.Time) bool {
+	return now.Sub(last) >= time.Duration(settings.RelayScanIntervalS)*time.Second
 }
 
-func (q *relayScanner) schedule(now time.Time, targets map[domain.NodeKey]relayScanTarget, health domain.HealthIndex, settings domain.Settings) {
+func (q *relayScanner) schedule(now time.Time, targets map[domain.NodeKey]relayScanTarget, settings domain.Settings) {
 	members := q.pool.members()
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.pending = make(map[domain.NodeKey]relayScanJob)
-	// Even if every dial times out, leave ample headroom before the
-	// shortest path TTL. A single row is the minimum unit of comparison.
 	waves := int(time.Minute / (time.Duration(max(1, settings.ProbeTimeoutMS)) * time.Millisecond))
 	q.batchLimit = max(1, min(relayScanBatchSize, waves*settings.ProbeConcurrency/(1+len(members))))
 	for key, retry := range q.retry {
@@ -106,27 +120,52 @@ func (q *relayScanner) schedule(now time.Time, targets map[domain.NodeKey]relayS
 			delete(q.retry, key)
 		}
 	}
+	// Landings that just left the relay pool must get a fresh non-seed pass
+	// (while in the pool their keep-only round legitimately set cycled).
+	curPool := make(map[domain.NodeKey]bool, len(members))
+	for _, m := range members {
+		curPool[m] = true
+	}
+	if q.cycled != nil {
+		for k := range q.poolSet {
+			if !curPool[k] {
+				delete(q.cycled, k)
+			}
+		}
+	}
+	q.poolSet = curPool
 	for key, n := range targets {
 		if _, retry := q.retry[key]; retry {
 			continue
 		}
 		l := n.row
-		job := relayScanJob{key: key, created: l.CreatedAt, tier: n.tier}
+		job := relayScanJob{key: key, created: l.CreatedAt, current: n.current, limitMS: n.limitMS}
 		if l.PathsUpdatedAt != nil {
 			job.updated = *l.PathsUpdatedAt
+		}
+		if l.Health.CheckedAt != nil {
+			job.lastCycle = *l.Health.CheckedAt
+		}
+		// A landing is "initial" until it has completed a real path-set commit
+		// or one non-seed cycle in this process (pool members' keep-only cycle
+		// counts as their complete cycle until they leave the pool).
+		if q.cycled == nil {
+			q.cycled = map[domain.NodeKey]bool{}
+		}
+		if l.PathsUpdatedAt == nil && !q.cycled[key] {
+			job.initial = true
 		}
 		if started, ok := q.active[key]; ok && started.Equal(job.created) {
 			continue
 		}
-		// The direct-only row stays due even across an empty pool or restart.
-		job.initial = job.updated.IsZero()
-		if !job.initial && !relayScanDue(n, health[key], settings, now, job.updated) {
+		if !job.initial && !relayScanDue(settings, now, job.lastCycle) {
 			continue
 		}
-		if len(members) == 0 || (len(members) == 1 && members[0] == key) {
-			// Cold start: get real direct samples to seed the pool. Never fill
-			// it with unmeasured nodes, nor mark an empty scan as complete.
-			if health[key].CheckedAt != nil || !n.outbound {
+		// Empty pool: run seed current-path tests to form the pool, but back
+		// off at least 1m between seed-only tests of the same landing so an
+		// empty pool never causes a probe spin loop.
+		if len(members) == 0 {
+			if l.Health.CheckedAt != nil && now.Sub(*l.Health.CheckedAt) < time.Minute {
 				continue
 			}
 			job.seed = true
@@ -160,8 +199,8 @@ func (q *relayScanner) take() []relayScanJob {
 		if a.initial != b.initial {
 			return a.initial
 		}
-		if !a.updated.Equal(b.updated) {
-			return a.updated.Before(b.updated)
+		if !a.lastCycle.Equal(b.lastCycle) {
+			return a.lastCycle.Before(b.lastCycle)
 		}
 		return a.key < b.key
 	})
@@ -176,15 +215,20 @@ func (q *relayScanner) take() []relayScanJob {
 	return jobs
 }
 
-// Infrastructure failures and suspect seed rounds must not spin. A failed
-// batch is eligible again after a short backoff, not after a full scan period.
+// Infrastructure failures and suspect rounds must not spin. A failed batch
+// is eligible again after a short backoff, not after a full scan period.
 func (q *relayScanner) finish(batch []relayScanJob, now time.Time, failed bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.cycled == nil {
+		q.cycled = map[domain.NodeKey]bool{}
+	}
 	for _, job := range batch {
 		delete(q.active, job.key)
 		if failed {
 			q.retry[job.key] = relayRetry{created: job.created, until: now.Add(time.Minute)}
+		} else if !job.seed {
+			q.cycled[job.key] = true
 		}
 	}
 }
@@ -204,21 +248,19 @@ func (s *NodeAccessService) RunRelayScans(ctx context.Context, factory RelayProb
 			if len(batch) == 0 {
 				break
 			}
-			if batch[0].seed {
-				err := s.runRelayBatch(ctx, factory, batch)
-				q.finish(batch, s.clock.Now(), err != nil)
-				if err != nil {
-					s.logNodeAccess(ctx, "warn", "relay seed scan failed", map[string]any{"error": err.Error()})
-				}
-				if ctx.Err() == nil {
-					_, _ = s.Reconcile(ctx)
-				}
-				continue
-			}
 			err := s.runRelayBatch(ctx, factory, batch)
 			q.finish(batch, s.clock.Now(), err != nil)
 			if err != nil && ctx.Err() == nil {
 				s.logNodeAccess(ctx, "warn", "relay comparison failed", map[string]any{"landings": len(batch), "error": err.Error()})
+			}
+			// Refresh pool membership and due jobs from measured health after
+			// every batch (seed samples form the pool; keep/opt samples can
+			// also move nodes in or out of the pool). schedule() only queues
+			// initial or interval-due jobs, so this never spins.
+			if ctx.Err() == nil {
+				if _, rerr := s.Reconcile(ctx); rerr != nil {
+					s.logNodeAccess(ctx, "warn", "relay post-batch reconcile failed", map[string]any{"error": rerr.Error()})
+				}
 			}
 		}
 	}

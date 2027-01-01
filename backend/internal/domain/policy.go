@@ -14,8 +14,8 @@ type Zone struct {
 type PolicySnapshot struct {
 	Revision    string    `json:"revision"`
 	GeneratedAt time.Time `json:"generated_at"`
-	// NodeAccessSampleTTL is the path-sample validity window derived from the
-	// relay scan interval (two scan intervals, default 8h).
+	// NodeAccessSampleTTL is the optional path-sample age limit; <=0 means
+	// samples never expire by age and stay valid until the next measurement.
 	NodeAccessSampleTTL time.Duration       `json:"node_access_sample_ttl"`
 	Entries             []Entry             `json:"entries"`
 	Accounts            []Account           `json:"accounts"`

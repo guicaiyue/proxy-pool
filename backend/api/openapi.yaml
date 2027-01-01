@@ -771,13 +771,17 @@ paths:
           type: string
     post:
       operationId: measureNodeAccess
-      summary: Measure one landing's automatic access paths now
+      summary: Re-measure one landing's published access paths now
       description: >
-        Explicit manual "measure now" action for a single landing. It does
-        not reserve or preempt production relay capacity, changes no account
-        or port configuration, and never runs inside a dial request. Returns
-        202 with an operation; the operation result carries node_key, created,
-        managed, probed, waiting_reason and the refreshed NodeAccessView.
+        Explicit manual re-measure ("re-probe published paths") action for a
+        single landing. It re-probes currently published paths (direct only when
+        cap_exceeded) to refresh path and landing health and re-evaluate path
+        selection; it does not re-compare relay candidates, change scan_rank or
+        paths_updated_at, change relay pool membership, or preempt relay scans.
+        It changes no account or port configuration and never runs inside a dial
+        request. Returns 202 with an operation; the operation result carries
+        node_key, created, managed, probed, waiting_reason and the refreshed
+        NodeAccessView.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       responses:
@@ -2794,15 +2798,15 @@ components:
         hops:
           type: array
           minItems: 0
-          maxItems: 2
+          maxItems: 3
           items:
             type: string
-          description: Read-only view of the currently predicted selected path (empty array when no path is selected).
+          description: Read-only view of the currently predicted selected path (empty array when no path is selected); up to 3 hops including the landing (one or two transit relays plus the landing).
         paths_updated_at:
           type: string
           format: date-time
           nullable: true
-          description: When the path set for this landing was last successfully refreshed.
+          description: When relay optimization last refreshed this landing's path rankings. Plain current-path cycle checks only update samples and landing health and do not advance it.
         revision:
           type: string
         health:
@@ -2935,7 +2939,7 @@ components:
       properties:
         tag:
           type: string
-          description: Content path tag (direct n:<landing>, transit p:<relay>/<landing>); also the engine outbound tag.
+          description: Content path tag (direct n:<landing>, one-relay transit p:<relay>/<landing>, two-relay chain p:<r1>/<r2>/<landing>); also the engine outbound tag.
         hops:
           type: array
           items:
@@ -2986,7 +2990,7 @@ components:
       properties:
         tag:
           type: string
-          description: Content path tag (direct n:<landing>, transit p:<relay>/<landing>).
+          description: Content path tag (direct n:<landing>, one-relay transit p:<relay>/<landing>, two-relay chain p:<r1>/<r2>/<landing>).
         hops:
           type: array
           items:
@@ -3540,17 +3544,17 @@ components:
           type: integer
           minimum: 1
           maximum: 60000
-          description: Relay admission requires direct latency strictly below this threshold in milliseconds, default 400.
+          description: Relay pool admission requires the member's current best-path measured latency strictly below this threshold in milliseconds, default 400.
         relay_landing_min_latency_ms:
           type: integer
           minimum: 1
           maximum: 60000
-          description: Direct landing latency in milliseconds at or above which all relay candidates are compared, default 700.
+          description: During each periodic cycle, a landing outside the relay pool whose measured current best-path latency reaches or exceeds this threshold, exceeds the strictest matching port max_latency_ms, or fails to measure is compared against direct and the pool's top 3 relay chains; otherwise its current paths are kept. Default 700.
         relay_scan_interval_s:
           type: integer
           minimum: 600
           maximum: 86400
-          description: Relay scan interval in seconds, default 14400.
+          description: Periodic node-access cycle interval in seconds, default 14400 (4h). Every landing's last best path is re-measured (samples never expire by age); relay pool members only re-measure their current best path and are not re-optimized.
         log_level:
           type: string
           enum: [debug, info, warn, error]
@@ -3627,17 +3631,17 @@ components:
           type: integer
           minimum: 1
           maximum: 60000
-          description: Relay admission requires direct latency strictly below this threshold in milliseconds, default 400.
+          description: Relay pool admission requires the member's current best-path measured latency strictly below this threshold in milliseconds, default 400.
         relay_landing_min_latency_ms:
           type: integer
           minimum: 1
           maximum: 60000
-          description: Direct landing latency in milliseconds at or above which all relay candidates are compared, default 700.
+          description: During each periodic cycle, a landing outside the relay pool whose measured current best-path latency reaches or exceeds this threshold, exceeds the strictest matching port max_latency_ms, or fails to measure is compared against direct and the pool's top 3 relay chains; otherwise its current paths are kept. Default 700.
         relay_scan_interval_s:
           type: integer
           minimum: 600
           maximum: 86400
-          description: Relay scan interval in seconds, default 14400.
+          description: Periodic node-access cycle interval in seconds, default 14400 (4h). Every landing's last best path is re-measured (samples never expire by age); relay pool members only re-measure their current best path and are not re-optimized.
         log_level:
           type: string
           enum: [debug, info, warn, error]
@@ -3874,7 +3878,7 @@ components:
           type: string
         tag:
           type: string
-          description: Outbound tag actually dialed, also the content path tag (p:<relay>/<landing> for optimized transit, n:<node_key> for direct node access, or a regular node tag).
+          description: Outbound tag actually dialed, also the content path tag (p:<relay>/<landing> or p:<r1>/<r2>/<landing> for optimized transit, n:<node_key> for direct node access, or a regular node tag).
         country:
           type: string
           description: Effective exit country (configured, else measured) at dial time.
