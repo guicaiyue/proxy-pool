@@ -41,15 +41,11 @@ const healthCountsFixture: components['schemas']['HealthCounts'] = {
 };
 
 const nodeHealthFixture: components['schemas']['Health'] = {
-  state: 'healthy',
   latency_ms: 120,
   checked_at: '2026-12-18T05:01:00Z',
-  success_streak: 3,
   fail_streak: 0,
   last_error: '',
-  stale: false,
-  source: 'probe',
-  cooldown_until: null,
+  disabled_until: null,
 };
 
 const statusFixture: StatusResponse = {

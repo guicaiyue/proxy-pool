@@ -16,10 +16,10 @@ func TestProbeNodeAccessLandingDegradedStillProbed(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
-	// Degraded landing with FailStreak/Stale must still be probed: only down is
-	// unusable for routing. A degraded transit hop is also still probed.
-	store.health["nk_l"] = domain.Health{State: domain.HealthDegraded, FailStreak: 2, Stale: true}
-	store.health["nk_a"] = domain.Health{State: domain.HealthDegraded, FailStreak: 1}
+	// Degraded means FailStreak > 0 while usably outside any disabled window:
+	// such a node (and a degraded transit hop) must still be probed.
+	store.health["nk_l"] = domain.Health{FailStreak: 2}
+	store.health["nk_a"] = domain.Health{FailStreak: 1}
 	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
 	prober := newNodeFakeProber()
 	a, err := New(Deps{Clock: clock, Store: store, Prober: prober})
@@ -27,53 +27,48 @@ func TestProbeNodeAccessLandingDegradedStillProbed(t *testing.T) {
 		t.Fatal(err)
 	}
 	pauseNodeAccessWake(a)
-	landing := createNodeProbeLanding(t, store, clock, "nk_l")
-	cands, err := store.ListNodeAccessPaths(ctx, landing.LandingNodeKey)
-	if err != nil || len(cands) != 4 {
-		t.Fatalf("paths = %d, %v, want 4", len(cands), err)
-	}
+	pauseFailoverWake(a)
+	landing := createNodeProbeTransitLanding(t, store, clock, "nk_l", "nk_a")
 	manualStart := clock.now
 	if _, _, err := a.Probes.ProbeNodeAccessLanding(ctx, landing.LandingNodeKey); err != nil {
 		t.Fatalf("ProbeNodeAccessLanding with degraded landing: %v", err)
 	}
-	if got := prober.callCount(); got != 4 {
-		t.Fatalf("probe calls with degraded landing = %d, want 4", got)
+	if got := prober.callCount(); got != 1 {
+		t.Fatalf("probe calls = %d, want 1 (the single current path)", got)
 	}
-	if got := tagsOf(prober.snapshotCalls()); !reflectStrings(got, []string{"n:nk_l", "p:nk_a/nk_l", "p:nk_b/nk_l", "p:nk_c/nk_l"}) {
-		t.Fatalf("degraded landing probed tags = %v, want all 4 paths", got)
+	if got := tagsOf(prober.snapshotCalls()); !reflectStrings(got, []string{"p:nk_a/nk_l"}) {
+		t.Fatalf("degraded landing probed tags = %v, want the current transit path", got)
 	}
-	idx, err := store.GetNodeAccessPathHealth(ctx, landing.LandingNodeKey)
-	if err != nil {
-		t.Fatal(err)
+	paths := mustListNodeAccessPaths(t, store, landing.LandingNodeKey)
+	if len(paths) != 1 || paths[0].LatencyMS == nil || *paths[0].LatencyMS != 100 ||
+		paths[0].CheckedAt == nil || !paths[0].CheckedAt.Equal(manualStart) {
+		t.Fatalf("path sample after degraded round = %+v", paths)
 	}
-	for _, tag := range []string{"n:nk_l", "p:nk_a/nk_l", "p:nk_b/nk_l", "p:nk_c/nk_l"} {
-		h, ok := idx[tag]
-		if !ok || h.SampleCount != 1 || h.SuccessCount != 1 || h.State != domain.HealthHealthy {
-			t.Fatalf("path %s health after degraded round = %+v ok=%v", tag, h, ok)
-		}
-	}
-	if len(idx) != 4 {
-		t.Fatalf("sampled paths = %d, want 4", len(idx))
+	// A transit-path success refreshes the landing health observation
+	// (latency/checked_at) but does not clear the node-level fail_streak:
+	// only a direct [L] path success resets that streak.
+	if h := store.health["nk_l"]; h.FailStreak != 2 || h.LatencyMS == nil || *h.LatencyMS != 100 ||
+		h.CheckedAt == nil || !h.CheckedAt.Equal(manualStart) {
+		t.Fatalf("node health after degraded transit round = %+v, want latency refreshed and fail_streak kept", h)
 	}
 
-	// When the evidence is near expiry, keep both highest ranks fresh.
+	// The tier keepalive probes the same single current path again.
 	store.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierNormal}
 	resetProberCalls(prober)
-	advanceFixedClockToNodeAccessDue(clock, landing.LandingNodeKey, domain.NodeAccessTierInterval(domain.NodeTierNormal), domain.NodeAccessTierTick(domain.NodeTierNormal), manualStart)
+	interval, tick := domain.NodeAccessTierInterval(domain.NodeTierNormal), domain.NodeAccessTierTick(domain.NodeTierNormal)
+	advanceFixedClockToNodeAccessDue(clock, landing.LandingNodeKey, interval, tick, manualStart)
 	if err := a.Probes.ProbeNodeAccessForTier(ctx, domain.NodeTierNormal); err != nil {
 		t.Fatalf("tier keepalive with degraded node: %v", err)
 	}
-	if got := tagsOf(prober.snapshotCalls()); !reflectStrings(got, []string{"n:nk_l", "p:nk_a/nk_l"}) {
-		t.Fatalf("tier keepalive with degraded node probed %v", got)
+	if got := tagsOf(prober.snapshotCalls()); !reflectStrings(got, []string{"p:nk_a/nk_l"}) {
+		t.Fatalf("tier keepalive probed %v, want current path", got)
 	}
 }
 
-func TestProbeNodeAccessPathsSkipDownDisabledOrMissingTransitHops(t *testing.T) {
+func TestProbeNodeAccessPathSkipsUnusableHopsAndReselects(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
-	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
-	store.health["nk_a"] = domain.Health{State: domain.HealthDown}
 	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
 	prober := newNodeFakeProber()
 	a, err := New(Deps{Clock: clock, Store: store, Prober: prober})
@@ -81,125 +76,29 @@ func TestProbeNodeAccessPathsSkipDownDisabledOrMissingTransitHops(t *testing.T) 
 		t.Fatal(err)
 	}
 	pauseNodeAccessWake(a)
-	landing := createNodeProbeLanding(t, store, clock, "nk_l")
-	// Keep only the 3 transit paths so disabling/removing their transit hops
-	// leaves no direct path to probe.
-	allCands, lerr := store.ListNodeAccessPaths(ctx, landing.LandingNodeKey)
-	if lerr != nil {
-		t.Fatal(lerr)
+	pauseFailoverWake(a)
+	landing := createNodeProbeTransitLanding(t, store, clock, "nk_l", "nk_a")
+	// The current path runs through a node inside its disabled window: the round
+	// must not dial it and instead reselects the fastest usable relay (nk_b).
+	until := clock.now.Add(time.Hour)
+	store.health["nk_a"] = domain.Health{FailStreak: 2, DisabledUntil: &until}
+	if _, _, err := a.Probes.ProbeNodeAccessLanding(ctx, landing.LandingNodeKey); err != nil {
+		t.Fatalf("ProbeNodeAccessLanding with down transit: %v", err)
 	}
-	transitOnly := make([]domain.NodeAccessPath, 0, len(allCands))
-	for _, c := range allCands {
-		if len(c.Hops) > 1 {
-			transitOnly = append(transitOnly, c)
-		}
+	if got := prober.callCount(); got != 0 {
+		t.Fatalf("probe calls with down transit = %d, want 0", got)
 	}
-	replaceProbeLandingPaths(t, store, landing.LandingNodeKey, transitOnly, &clock.now)
-	cands, err := store.ListNodeAccessPaths(ctx, landing.LandingNodeKey)
-	if err != nil || len(cands) != 3 {
-		t.Fatalf("paths = %d, %v, want 3", len(cands), err)
+	paths, err := store.ListNodeAccessPaths(ctx, landing.LandingNodeKey)
+	if err != nil || len(paths) != 1 || paths[0].Tag != "p:nk_b/nk_l" {
+		t.Fatalf("paths after down transit = %+v, %v; want reselected p:nk_b/nk_l", paths, err)
 	}
-	skippedTag := ""
-	expectedTags := map[string]bool{}
-	for _, c := range cands {
-		if c.Hops[0] == "nk_a" {
-			skippedTag = c.Tag
-			continue
-		}
-		expectedTags[c.Tag] = true
-	}
-	if skippedTag == "" {
-		t.Fatal("no path routed through nk_a")
-	}
-	if err := a.Probes.ProbeNodeAccessForTier(ctx, domain.NodeTierNormal); err != nil {
-		t.Fatalf("ProbeNodeAccessForTier: %v", err)
-	}
-	calls := prober.snapshotCalls()
-	if len(calls) != len(expectedTags) {
-		t.Fatalf("probe calls = %d, want %d (down transit path skipped)", len(calls), len(expectedTags))
-	}
-	for _, call := range calls {
-		if !expectedTags[call.Tag] {
-			t.Fatalf("probed a path with a down transit hop: %+v", call)
-		}
-	}
-	if got, want := tagsOf(calls), []string{"p:nk_b/nk_l", "p:nk_c/nk_l"}; !reflectStrings(got, want) {
-		t.Fatalf("probed tags = %v, want %v", got, want)
-	}
-	idx, err := store.GetNodeAccessPathHealth(ctx, landing.LandingNodeKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := idx[skippedTag]; ok {
-		t.Fatalf("down transit path received health: %+v", idx[skippedTag])
-	}
-	for _, c := range cands {
-		if c.Tag == skippedTag {
-			continue
-		}
-		if h, ok := idx[c.Tag]; !ok || h.SampleCount != 1 {
-			t.Fatalf("healthy transit path %s health = %+v ok=%v", c.Tag, h, ok)
-		}
+	if paths[0].LatencyMS != nil || paths[0].CheckedAt != nil {
+		t.Fatalf("skipped probe recorded a sample: %+v", paths[0])
 	}
 
-	// Disabled and missing transit nodes are skipped too: all paths are now
-	// unusable, so no probe runs even when the next tier round is due.
-	interval, tick := domain.NodeAccessTierInterval(domain.NodeTierNormal), domain.NodeAccessTierTick(domain.NodeTierNormal)
-	advanceFixedClockToNodeAccessDue(clock, landing.LandingNodeKey, interval, tick, clock.now)
-	before := prober.callCount()
-	for i := range store.configs {
-		if store.configs[i].Key == "nk_b" {
-			store.configs[i].Disabled = true
-		}
-	}
-	kept := make([]domain.NodeConfig, 0, len(store.configs))
-	for _, cfg := range store.configs {
-		if cfg.Key == "nk_c" {
-			continue
-		}
-		kept = append(kept, cfg)
-	}
-	store.configs = kept
-	if err := a.Probes.ProbeNodeAccessForTier(ctx, domain.NodeTierNormal); err != nil {
-		t.Fatalf("ProbeNodeAccessForTier with all paths skipped: %v", err)
-	}
-	if got := prober.callCount(); got != before {
-		t.Fatalf("probe calls with disabled/missing transit = %d, want unchanged %d", got, before)
-	}
-	stored, err := store.GetNodeAccessLanding(ctx, landing.LandingNodeKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stored.Health.State != domain.HealthDown {
-		t.Fatalf("landing health with all paths unavailable = %q, want down", stored.Health.State)
-	}
-	if stored.Health.LastError != "no usable node access path" {
-		t.Fatalf("landing health last error = %q, want no usable node access path", stored.Health.LastError)
-	}
-}
-
-// TestProbeNodeAccessManualMeasuresDownTransitAndDirect verifies that manual
-// measurements may recheck a known-down relay, but cannot dial disabled or
-// missing nodes.
-func TestProbeNodeAccessManualMeasuresDownTransitAndDirect(t *testing.T) {
-	ctx := context.Background()
-	store := newMemStore()
-	store.configs = nodeTestConfigs()
-	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
-	store.health["nk_a"] = domain.Health{State: domain.HealthDown}
-	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
-	prober := newNodeFakeProber()
-	a, err := New(Deps{Clock: clock, Store: store, Prober: prober})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pauseNodeAccessWake(a)
-	landing := createNodeProbeLanding(t, store, clock, "nk_l")
-	cands, err := store.ListNodeAccessPaths(ctx, landing.LandingNodeKey)
-	if err != nil || len(cands) != 4 {
-		t.Fatalf("paths = %d, %v, want 4 (direct + 3 relays)", len(cands), err)
-	}
-	// One transit down (nk_a already), one disabled (nk_b), one removed (nk_c).
+	// Now the reselected relay is disabled and the other relay was removed:
+	// the round still dials nothing and falls back to the direct path.
+	clock.now = clock.now.Add(nodeAccessProbeReuseWindow + time.Second)
 	for i := range store.configs {
 		if store.configs[i].Key == "nk_b" {
 			store.configs[i].Disabled = true
@@ -212,55 +111,84 @@ func TestProbeNodeAccessManualMeasuresDownTransitAndDirect(t *testing.T) {
 		}
 	}
 	store.configs = kept
+	if _, _, err := a.Probes.ProbeNodeAccessLanding(ctx, landing.LandingNodeKey); err != nil {
+		t.Fatalf("ProbeNodeAccessLanding with no usable relay: %v", err)
+	}
+	if got := prober.callCount(); got != 0 {
+		t.Fatalf("probe calls with no usable hop = %d, want 0", got)
+	}
+	paths, err = store.ListNodeAccessPaths(ctx, landing.LandingNodeKey)
+	if err != nil || len(paths) != 1 || paths[0].Tag != "n:nk_l" {
+		t.Fatalf("paths with no usable relay = %+v, %v; want direct fallback", paths, err)
+	}
+	if paths[0].LatencyMS != nil || paths[0].CheckedAt != nil {
+		t.Fatalf("skipped probe recorded a sample on direct fallback: %+v", paths[0])
+	}
+}
+
+// TestProbeNodeAccessManualOnlyDialsCurrentUsablePath verifies that manual
+// measurements dial only the landing's current path and cannot reach disabled
+// or missing nodes.
+func TestProbeNodeAccessManualOnlyDialsCurrentUsablePath(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	store.configs = nodeTestConfigs()
+	// One relay down (nk_a), one disabled (nk_b), one removed (nk_c): only the
+	// direct path remains usable.
+	until := time.Date(2026, 12, 19, 3, 0, 0, 0, time.UTC)
+	store.health["nk_a"] = domain.Health{FailStreak: 2, DisabledUntil: &until}
+	for i := range store.configs {
+		if store.configs[i].Key == "nk_b" {
+			store.configs[i].Disabled = true
+		}
+	}
+	kept := make([]domain.NodeConfig, 0, len(store.configs))
+	for _, cfg := range store.configs {
+		if cfg.Key != "nk_c" {
+			kept = append(kept, cfg)
+		}
+	}
+	store.configs = kept
+	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
+	prober := newNodeFakeProber()
+	a, err := New(Deps{Clock: clock, Store: store, Prober: prober})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pauseNodeAccessWake(a)
+	pauseFailoverWake(a)
+	landing := createNodeProbeLanding(t, store, clock, "nk_l")
 
 	health, _, err := a.Probes.ProbeNodeAccessLanding(ctx, landing.LandingNodeKey)
 	if err != nil {
-		t.Fatalf("ProbeNodeAccessLanding with broken transits: %v", err)
+		t.Fatalf("ProbeNodeAccessLanding: %v", err)
 	}
-	calls := prober.snapshotCalls()
-	if got := tagsOf(calls); !reflectStrings(got, []string{"n:nk_l", "p:nk_a/nk_l"}) {
-		t.Fatalf("manual probes = %v, want direct and down relay", got)
+	if got := tagsOf(prober.snapshotCalls()); !reflectStrings(got, []string{"n:nk_l"}) {
+		t.Fatalf("manual probes = %v, want only the direct path", got)
 	}
-	idx, err := store.GetNodeAccessPathHealth(ctx, landing.LandingNodeKey)
-	if err != nil {
-		t.Fatal(err)
+	paths := mustListNodeAccessPaths(t, store, landing.LandingNodeKey)
+	if len(paths) != 1 || paths[0].Tag != "n:nk_l" || paths[0].LatencyMS == nil || *paths[0].LatencyMS != 100 {
+		t.Fatalf("direct path sample = %+v", paths)
 	}
-	for _, c := range cands {
-		if len(c.Hops) == 1 || c.RelayNodeKey == "nk_a" {
-			h, ok := idx[c.Tag]
-			if !ok || h.SampleCount != 1 || h.State != domain.HealthHealthy {
-				t.Fatalf("direct path health = %+v ok=%v, want 1 healthy sample", h, ok)
-			}
-			continue
-		}
-		if _, ok := idx[c.Tag]; ok {
-			t.Fatalf("broken transit path %v received health: %+v", c.Hops, idx[c.Tag])
-		}
-	}
-	stored, err := store.GetNodeAccessLanding(ctx, landing.LandingNodeKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stored.Health.State != domain.HealthHealthy || health.State != domain.HealthHealthy {
-		t.Fatalf("landing aggregate health = stored %q / returned %q, want healthy", stored.Health.State, health.State)
+	if health.LatencyMS == nil || *health.LatencyMS != 100 || health.FailStreak != 0 {
+		t.Fatalf("node health after probe = %+v, want healthy sample", health)
 	}
 }
 
 type countingNodeProbeStore struct {
 	*memStore
-	listConfigs   atomic.Int32
-	getHealth     atomic.Int32
-	pathReads     atomic.Int32
-	getSettings   atomic.Int32
-	listLandings  atomic.Int32
-	listQuality   atomic.Int32
-	listEntries   atomic.Int32
-	listAccounts  atomic.Int32
-	singleWrites  atomic.Int32
-	batchWrites   atomic.Int32
-	batchMu       sync.Mutex
-	batchLandings []domain.NodeKey
-	batchSizes    []int
+	listConfigs  atomic.Int32
+	getHealth    atomic.Int32
+	getSettings  atomic.Int32
+	listLandings atomic.Int32
+	listQuality  atomic.Int32
+	listEntries  atomic.Int32
+	listAccounts atomic.Int32
+	listAllPaths atomic.Int32
+	sampleWrites atomic.Int32
+	sampleMu     sync.Mutex
+	sampleTags   []string
+	sampleErr    error
 }
 
 func (s *countingNodeProbeStore) GetSettings(ctx context.Context) (domain.Settings, error) {
@@ -274,10 +202,6 @@ func (s *countingNodeProbeStore) ListNodeConfigs(ctx context.Context) ([]domain.
 func (s *countingNodeProbeStore) GetHealthIndex(ctx context.Context) (domain.HealthIndex, error) {
 	s.getHealth.Add(1)
 	return s.memStore.GetHealthIndex(ctx)
-}
-func (s *countingNodeProbeStore) GetNodeAccessPathHealth(ctx context.Context, key domain.NodeKey) (domain.PathHealthIndex, error) {
-	s.pathReads.Add(1)
-	return s.memStore.GetNodeAccessPathHealth(ctx, key)
 }
 func (s *countingNodeProbeStore) ListNodeAccessLandings(ctx context.Context) ([]domain.NodeAccessLanding, error) {
 	s.listLandings.Add(1)
@@ -295,24 +219,28 @@ func (s *countingNodeProbeStore) ListAccounts(ctx context.Context, entryID int64
 	s.listAccounts.Add(1)
 	return s.memStore.ListAccounts(ctx, entryID)
 }
-func (s *countingNodeProbeStore) SetNodeAccessPathHealth(ctx context.Context, landing domain.NodeKey, tag string, health domain.NodeAccessPathHealth) error {
-	s.singleWrites.Add(1)
-	return s.memStore.SetNodeAccessPathHealth(ctx, landing, tag, health)
+func (s *countingNodeProbeStore) ListAllNodeAccessPaths(ctx context.Context) (map[domain.NodeKey][]domain.NodeAccessPath, error) {
+	s.listAllPaths.Add(1)
+	return s.memStore.ListAllNodeAccessPaths(ctx)
 }
-func (s *countingNodeProbeStore) SetNodeAccessPathHealthBatch(ctx context.Context, landing domain.NodeKey, health map[string]domain.NodeAccessPathHealth) error {
-	s.batchWrites.Add(1)
-	s.batchMu.Lock()
-	s.batchLandings = append(s.batchLandings, landing)
-	s.batchSizes = append(s.batchSizes, len(health))
-	s.batchMu.Unlock()
-	return s.memStore.SetNodeAccessPathHealthBatch(ctx, landing, health)
+func (s *countingNodeProbeStore) SetNodeAccessPathSample(ctx context.Context, landing domain.NodeKey, tag string, latencyMS *int64, checkedAt time.Time) (bool, error) {
+	s.sampleWrites.Add(1)
+	s.sampleMu.Lock()
+	if s.sampleErr != nil {
+		err := s.sampleErr
+		s.sampleMu.Unlock()
+		return false, err
+	}
+	s.sampleTags = append(s.sampleTags, tag)
+	s.sampleMu.Unlock()
+	return s.memStore.SetNodeAccessPathSample(ctx, landing, tag, latencyMS, checkedAt)
 }
 
-func TestProbeNodeAccessForTierLoadsSnapshotOnceAndBatchesHealth(t *testing.T) {
+func TestProbeNodeAccessForTierLoadsSnapshotOnceAndWritesSingleSamples(t *testing.T) {
 	ctx := context.Background()
 	base := newMemStore()
 	base.configs = nodeTestConfigs()
-	base.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
+	base.health["nk_l"] = domain.Health{}
 	base.settings.ProbeConcurrency = 1
 	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
 	interval := domain.NodeAccessTierInterval(domain.NodeTierNormal)
@@ -329,6 +257,7 @@ func TestProbeNodeAccessForTierLoadsSnapshotOnceAndBatchesHealth(t *testing.T) {
 		t.Fatal(err)
 	}
 	pauseNodeAccessWake(a)
+	pauseFailoverWake(a)
 	advanceFixedClockToNodeAccessDue(clock, keys[0], interval, tick, time.Time{})
 	if err := a.Probes.ProbeNodeAccessForTier(ctx, domain.NodeTierNormal); err != nil {
 		t.Fatalf("ProbeNodeAccessForTier: %v", err)
@@ -339,12 +268,9 @@ func TestProbeNodeAccessForTierLoadsSnapshotOnceAndBatchesHealth(t *testing.T) {
 	if got := store.listConfigs.Load(); got != 1 {
 		t.Fatalf("ListNodeConfigs calls = %d, want 1 per round", got)
 	}
-	// One snapshot read plus one landing-availability re-read per leader.
+	// One snapshot read plus one health re-read per leader.
 	if got := store.getHealth.Load(); got != 4 {
 		t.Fatalf("GetHealthIndex calls = %d, want 4 (snapshot + 3 leader re-reads)", got)
-	}
-	if got := store.pathReads.Load(); got != 0 {
-		t.Fatalf("redundant path health reads before publication: %d", got)
 	}
 	if got := store.listLandings.Load(); got != 1 {
 		t.Fatalf("ListNodeAccessLandings calls = %d, want 1 per round", got)
@@ -352,256 +278,158 @@ func TestProbeNodeAccessForTierLoadsSnapshotOnceAndBatchesHealth(t *testing.T) {
 	if got := store.listQuality.Load(); got != 1 {
 		t.Fatalf("ListNodeQualityStates calls = %d, want 1 per round", got)
 	}
+	if got := store.listAllPaths.Load(); got != 1 {
+		t.Fatalf("ListAllNodeAccessPaths calls = %d, want 1 per round", got)
+	}
 	if got := store.listEntries.Load(); got != 1 {
 		t.Fatalf("ListEntries calls = %d, want 1 per round (port latency limits)", got)
 	}
 	if got := store.listAccounts.Load(); got != 0 {
 		t.Fatalf("ListAccounts calls = %d, want 0 (landing references no longer read accounts)", got)
 	}
-	if got := store.singleWrites.Load(); got != 0 {
-		t.Fatalf("single path health writes = %d, want 0 (batch only)", got)
+	if got := store.sampleWrites.Load(); got != 3 {
+		t.Fatalf("path sample writes = %d, want 3 (one per probed landing)", got)
 	}
-	if got := store.batchWrites.Load(); got != 3 {
-		t.Fatalf("batch path health writes = %d, want 3 (one per landing)", got)
+	if got := prober.callCount(); got != 3 {
+		t.Fatalf("probe calls = %d, want 3 (3 landings x 1 current path)", got)
 	}
-	store.batchMu.Lock()
-	defer store.batchMu.Unlock()
-	seenLandings := map[domain.NodeKey]bool{}
-	for i, landing := range store.batchLandings {
-		seenLandings[landing] = true
-		if store.batchSizes[i] != 2 {
-			t.Fatalf("batch %d size = %d, want 2 (primary and standby)", i, store.batchSizes[i])
-		}
-	}
-	for _, key := range keys {
-		if !seenLandings[key] {
-			t.Fatalf("batch writes missing landing %s: %v", key, store.batchLandings)
-		}
-	}
-	if got := prober.callCount(); got != 6 {
-		t.Fatalf("probe calls = %d, want 6 (3 landings x 2 maintained paths)", got)
-	}
-	// Every landing probes its direct path plus its tag-lowest relay.
 	gotTags := tagsOf(prober.snapshotCalls())
 	wantTags := map[string]bool{}
 	for _, key := range keys {
 		wantTags["n:"+string(key)] = true
-		wantTags["p:nk_a/"+string(key)] = true
 	}
-	if len(gotTags) != 6 {
-		t.Fatalf("probed tags = %v, want 6", gotTags)
+	if len(gotTags) != 3 {
+		t.Fatalf("probed tags = %v, want 3", gotTags)
 	}
 	for _, tag := range gotTags {
 		if !wantTags[tag] {
 			t.Fatalf("unexpected probed tag %q (all=%v)", tag, gotTags)
 		}
 	}
-}
-
-type batchGuardStore struct {
-	*memStore
-	mu          sync.Mutex
-	calls       int
-	ret         error
-	lastLanding domain.NodeKey
-	lastSize    int
-}
-
-func (s *batchGuardStore) SetNodeAccessPathHealthBatch(ctx context.Context, landing domain.NodeKey, health map[string]domain.NodeAccessPathHealth) error {
-	s.mu.Lock()
-	s.calls++
-	s.lastLanding = landing
-	s.lastSize = len(health)
-	ret := s.ret
-	s.mu.Unlock()
-	if ret != nil {
-		return ret
+	store.sampleMu.Lock()
+	tags := append([]string(nil), store.sampleTags...)
+	store.sampleMu.Unlock()
+	if len(tags) != 3 {
+		t.Fatalf("sampled tags = %v, want 3", tags)
 	}
-	return s.memStore.SetNodeAccessPathHealthBatch(ctx, landing, health)
 }
 
-func (s *batchGuardStore) setRet(err error) {
-	s.mu.Lock()
-	s.ret = err
-	s.mu.Unlock()
-}
-
-func (s *batchGuardStore) snapshot() (int, domain.NodeKey, int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.calls, s.lastLanding, s.lastSize
-}
-
-func TestProbeNodeAccessLandingBatchGuardDiscardAndError(t *testing.T) {
+func TestProbeNodeAccessLandingSampleWriteFailureSkipsRound(t *testing.T) {
 	ctx := context.Background()
 	base := newMemStore()
 	base.configs = nodeTestConfigs()
-	base.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
+	base.health["nk_l"] = domain.Health{}
 	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
 	landing := createNodeProbeLanding(t, base, clock, "nk_l")
-	store := &batchGuardStore{memStore: base}
+	store := &countingNodeProbeStore{memStore: base}
 	prober := newNodeFakeProber()
 	a, err := New(Deps{Clock: clock, Store: store, Prober: prober})
 	if err != nil {
 		t.Fatal(err)
 	}
 	pauseNodeAccessWake(a)
+	pauseFailoverWake(a)
 
-	// A concurrent path/landing change makes the guarded batch discard the
-	// writes; the round is not treated as a failure.
+	// A path write that fails (e.g. the path row disappeared concurrently)
+	// makes the probe closure report no sampled evidence, so the round is not
+	// counted and no node health is published. The dial itself did happen.
+	wantCalls := 0
 	for _, guardErr := range []error{
 		fmt.Errorf("%w: path removed", domain.ErrNotFound),
 		fmt.Errorf("%w: landing changed", domain.ErrConflict),
 	} {
-		store.setRet(guardErr)
-		clock.now = clock.now.Add(6 * time.Second)
+		store.sampleMu.Lock()
+		store.sampleErr = guardErr
+		store.sampleMu.Unlock()
+		clock.now = clock.now.Add(nodeAccessProbeReuseWindow + time.Second)
 		if _, outcome, err := a.Probes.ProbeNodeAccessLanding(ctx, landing.LandingNodeKey); err != nil || outcome.Sampled {
-			t.Fatalf("discarded batch %v: outcome=%+v err=%v", guardErr, outcome, err)
+			t.Fatalf("failed sample write %v: outcome=%+v err=%v; want no sampled evidence", guardErr, outcome, err)
 		}
-		calls, batchLanding, size := store.snapshot()
-		if batchLanding != "nk_l" || size != 4 {
-			t.Fatalf("batch call landing/size = %q/%d, want nk_l/4", batchLanding, size)
-		}
-		if calls == 0 {
-			t.Fatal("batch write was never attempted")
+		wantCalls++
+		if got := prober.callCount(); got != wantCalls {
+			t.Fatalf("probe calls after %v = %d, want %d (dialed but sample write discarded the round)", guardErr, got, wantCalls)
 		}
 	}
-	idx, err := base.GetNodeAccessPathHealth(ctx, landing.LandingNodeKey)
-	if err != nil {
-		t.Fatal(err)
+	paths := mustListNodeAccessPaths(t, base, landing.LandingNodeKey)
+	if paths[0].LatencyMS != nil || paths[0].CheckedAt != nil {
+		t.Fatalf("failed sample write stored a sample: %+v", paths[0])
 	}
-	if len(idx) != 0 {
-		t.Fatalf("guarded batch still wrote path health: %+v", idx)
-	}
-	stored, err := base.GetNodeAccessLanding(ctx, landing.LandingNodeKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stored.Health.CheckedAt != nil {
-		t.Fatal("discarded batch published a landing aggregate without path evidence")
+	if h := base.health["nk_l"]; h.LatencyMS != nil || h.CheckedAt != nil || h.FailStreak != 0 {
+		t.Fatalf("failed sample write changed node health: %+v", h)
 	}
 
-	// A real store failure still fails the round.
-	store.setRet(errors.New("disk failure"))
-	clock.now = clock.now.Add(6 * time.Second)
-	if _, _, err := a.Probes.ProbeNodeAccessLanding(ctx, landing.LandingNodeKey); err == nil {
-		t.Fatal("ProbeNodeAccessLanding succeeded despite store batch failure")
+	// With the store healthy again the same probe records its sample.
+	store.sampleMu.Lock()
+	store.sampleErr = nil
+	store.sampleMu.Unlock()
+	clock.now = clock.now.Add(nodeAccessProbeReuseWindow + time.Second)
+	if _, outcome, err := a.Probes.ProbeNodeAccessLanding(ctx, landing.LandingNodeKey); err != nil || !outcome.Sampled {
+		t.Fatalf("recovered probe = %+v, %v; want sampled", outcome, err)
+	}
+	if paths := mustListNodeAccessPaths(t, base, landing.LandingNodeKey); paths[0].LatencyMS == nil || *paths[0].LatencyMS != 100 {
+		t.Fatalf("recovered path sample = %+v", paths[0])
 	}
 }
 
-type incrementalProbeEngine struct {
-	*fakeEngine
-	mu       sync.Mutex
-	updates  []domain.PathHealthIndex
-	evaluted []domain.NodeKey
-}
-
-func (e *incrementalProbeEngine) UpdatePathHealth(index domain.PathHealthIndex) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	cp := domain.PathHealthIndex{}
-	for k, v := range index {
-		cp[k] = v
-	}
-	e.updates = append(e.updates, cp)
-}
-
-func (e *incrementalProbeEngine) EvaluateNodeAccessSelection(landing domain.NodeKey) (NodeAccessSelectionTransition, bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.evaluted = append(e.evaluted, landing)
-	return NodeAccessSelectionTransition{}, false
-}
-
-func (e *incrementalProbeEngine) snapshot() (updates []domain.PathHealthIndex, evaluated []domain.NodeKey) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return append([]domain.PathHealthIndex(nil), e.updates...), append([]domain.NodeKey(nil), e.evaluted...)
-}
-
-func TestProbeNodeAccessLandingPushesOnlyPerLandingPathHealth(t *testing.T) {
+// TestProbeNodeAccessLandingWritesOnlyItsOwnPathAndHealth pins per-landing
+// isolation in the single-path model: a probe refreshes the current path sample
+// and node target_health of the probed landing only, never another landing's
+// rows, and never bumps paths_updated_at.
+func TestProbeNodeAccessLandingWritesOnlyItsOwnPathAndHealth(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
-	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
+	store.health["nk_l"] = domain.Health{}
 	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
-	landing := createNodeProbeLanding(t, store, clock, "nk_l")
-	other := createNodeProbeLanding(t, store, clock, "nk_other")
-	cands, err := store.ListNodeAccessPaths(ctx, landing.LandingNodeKey)
-	if err != nil || len(cands) != 4 {
-		t.Fatalf("paths = %d, %v, want 4", len(cands), err)
-	}
-	otherCands, err := store.ListNodeAccessPaths(ctx, other.LandingNodeKey)
-	if err != nil || len(otherCands) != 4 {
-		t.Fatalf("other paths = %d, %v, want 4", len(otherCands), err)
-	}
-	engine := &incrementalProbeEngine{fakeEngine: &fakeEngine{}}
-	prober := newNodeFakeProber()
-	a, err := New(Deps{Clock: clock, Store: store, Prober: prober, Engine: engine})
+	landing := createNodeProbeTransitLanding(t, store, clock, "nk_l", "nk_a")
+	other := createNodeProbeTransitLanding(t, store, clock, "nk_other", "nk_a")
+	engine := &fakeEngine{}
+	a, err := New(Deps{Clock: clock, Store: store, Prober: newNodeFakeProber(), Engine: engine})
 	if err != nil {
 		t.Fatal(err)
 	}
 	pauseNodeAccessWake(a)
+	pauseFailoverWake(a)
 	if _, _, err := a.Probes.ProbeNodeAccessLanding(ctx, landing.LandingNodeKey); err != nil {
 		t.Fatalf("ProbeNodeAccessLanding: %v", err)
 	}
-	if engine.setPolicy != 0 {
-		t.Fatalf("SetPolicy calls = %d, want 0 (PublishPolicy must be removed from probe)", engine.setPolicy)
+	// The probed landing carries the fresh sample and node health.
+	paths := mustListNodeAccessPaths(t, store, landing.LandingNodeKey)
+	if len(paths) != 1 || paths[0].Tag != "p:nk_a/nk_l" || paths[0].LatencyMS == nil || *paths[0].LatencyMS != 100 {
+		t.Fatalf("probed landing paths = %+v", paths)
 	}
-	if engine.applyCalls != 0 {
-		t.Fatalf("Apply calls = %d, want 0 (no engine rebuild from probe)", engine.applyCalls)
+	if h := store.health["nk_l"]; h.LatencyMS == nil || *h.LatencyMS != 100 {
+		t.Fatalf("probed landing node health = %+v", h)
 	}
-	updates, evaluated := engine.snapshot()
-	if len(updates) != 1 {
-		t.Fatalf("incremental path-health updates = %d, want 1", len(updates))
+	// The other landing keeps its path untouched and its node health absent.
+	otherPaths := mustListNodeAccessPaths(t, store, other.LandingNodeKey)
+	if len(otherPaths) != 1 || otherPaths[0].Tag != "p:nk_a/nk_other" || otherPaths[0].LatencyMS != nil || otherPaths[0].CheckedAt != nil {
+		t.Fatalf("other landing paths changed by probe = %+v", otherPaths)
 	}
-	wantKeys := map[string]bool{}
-	for _, c := range cands {
-		wantKeys[c.Tag] = true
+	if h, ok := store.health["nk_other"]; ok && (h.LatencyMS != nil || h.CheckedAt != nil) {
+		t.Fatalf("other landing node health changed by probe = %+v", h)
 	}
-	probedIdx, err := store.GetNodeAccessPathHealth(ctx, landing.LandingNodeKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(probedIdx) != 4 {
-		t.Fatalf("store path health entries = %d, want all 4", len(probedIdx))
-	}
-	if len(updates[0]) != len(probedIdx) {
-		t.Fatalf("updated path tags = %d, want %d (probed paths only)", len(updates[0]), len(probedIdx))
-	}
-	for key := range updates[0] {
-		if !wantKeys[key] {
-			t.Fatalf("incremental update included foreign path tag %q", key)
+	for _, key := range []domain.NodeKey{landing.LandingNodeKey, other.LandingNodeKey} {
+		got, err := store.GetNodeAccessLanding(ctx, key)
+		if err != nil || got.PathsUpdatedAt == nil || !got.PathsUpdatedAt.Equal(clock.now) {
+			t.Fatalf("paths_updated_at for %s changed by probe = %+v, %v", key, got.PathsUpdatedAt, err)
 		}
-	}
-	for _, c := range otherCands {
-		if _, ok := updates[0][c.Tag]; ok {
-			t.Fatalf("incremental update included other landing path %q", c.Tag)
-		}
-	}
-	if len(evaluated) != 1 || evaluated[0] != landing.LandingNodeKey {
-		t.Fatalf("selection evaluations = %v, want [%s]", evaluated, landing.LandingNodeKey)
 	}
 
-	// A landing with no paths still pushes/evaluates only itself and never
-	// rebuilds the policy.
+	// A landing with no active path still completes without writing anything
+	// and without affecting other landings.
 	ensureProbeNodeConfig(store, "nk_empty")
-	empty, err := store.CreateNodeAccessLanding(ctx, domain.NodeAccessLanding{LandingNodeKey: "nk_empty"})
-	if err != nil {
+	if _, err := store.CreateNodeAccessLanding(ctx, domain.NodeAccessLanding{LandingNodeKey: "nk_empty"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := a.Probes.ProbeNodeAccessLanding(ctx, empty.LandingNodeKey); err != nil {
-		t.Fatalf("ProbeNodeAccessLanding empty: %v", err)
+	if _, outcome, err := a.Probes.ProbeNodeAccessLanding(ctx, "nk_empty"); err != nil || outcome.Sampled {
+		t.Fatalf("empty landing probe = %+v, %v; want no samples", outcome, err)
 	}
-	updates, evaluated = engine.snapshot()
-	if len(updates) != 1 {
-		t.Fatalf("empty landing triggered path-health update: %d updates", len(updates))
+	if paths := mustListNodeAccessPaths(t, store, "nk_empty"); len(paths) != 0 {
+		t.Fatalf("empty landing gained paths: %+v", paths)
 	}
-	if len(evaluated) != 2 || evaluated[1] != empty.LandingNodeKey {
-		t.Fatalf("selection evaluations = %v, want landing then empty landing", evaluated)
-	}
-	if engine.setPolicy != 0 {
-		t.Fatalf("SetPolicy calls after empty probe = %d, want 0", engine.setPolicy)
+	if h, ok := store.health["nk_empty"]; ok && (h.LatencyMS != nil || h.CheckedAt != nil) {
+		t.Fatalf("empty landing gained node health: %+v", h)
 	}
 }
 
@@ -609,7 +437,7 @@ func TestProbeNodeAccessForTierLogsRoundSummary(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
-	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
+	store.health["nk_l"] = domain.Health{}
 	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
 	landing := createNodeProbeLanding(t, store, clock, "nk_l")
 	store.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierNormal}
@@ -619,6 +447,7 @@ func TestProbeNodeAccessForTierLogsRoundSummary(t *testing.T) {
 		t.Fatal(err)
 	}
 	pauseNodeAccessWake(a)
+	pauseFailoverWake(a)
 	interval := domain.NodeAccessTierInterval(domain.NodeTierNormal)
 	tick := domain.NodeAccessTierTick(domain.NodeTierNormal)
 	advanceFixedClockToNodeAccessDue(clock, landing.LandingNodeKey, interval, tick, time.Time{})
@@ -652,8 +481,8 @@ func TestProbeNodeAccessForTierLogsRoundSummary(t *testing.T) {
 	if attrs["skipped_unprobeable_landings"] != int64(0) || attrs["skipped_no_path_landings"] != int64(0) {
 		t.Fatalf("log skipped landings = %#v", attrs)
 	}
-	if attrs["probed_candidates"] != int64(2) {
-		t.Fatalf("log candidate counts = %#v", attrs)
+	if attrs["probed_candidates"] != int64(1) {
+		t.Fatalf("log candidate counts = %#v, want 1 current path", attrs)
 	}
 	if attrs["skipped_inflight_landings"] != int64(0) || attrs["skipped_not_due_landings"] != int64(0) {
 		t.Fatalf("log due filter counts = %#v", attrs)
@@ -663,9 +492,7 @@ func TestProbeNodeAccessForTierLogsRoundSummary(t *testing.T) {
 	}
 
 	// Landing disabled: advance to the next due slot; the landing is counted as
-	// skipped (unprobeable) and not probed. A landing keeps exploring transit
-	// while its direct probe is down, so the landing gate is triggered by a
-	// disabled/missing landing config instead.
+	// skipped (unprobeable) and not probed.
 	advanceFixedClockToNodeAccessDue(clock, landing.LandingNodeKey, interval, tick, firstStart)
 	for i := range store.configs {
 		if store.configs[i].Key == "nk_l" {
@@ -685,20 +512,21 @@ func TestProbeNodeAccessForTierLogsRoundSummary(t *testing.T) {
 }
 
 // TestProbeNodeAccessForTierEmptyRoundSkipsSnapshotLoad verifies that an
-// empty tier tick (no due landings) reads only landings and landing tiers and
-// never loads settings, configs, health or entry/account references.
+// empty tier tick (no due landings) reads only landings, landing tiers and
+// current-path timestamps, and never loads settings, configs, health or
+// entry/account references.
 func TestProbeNodeAccessForTierEmptyRoundSkipsSnapshotLoad(t *testing.T) {
 	ctx := context.Background()
 	base := newMemStore()
 	base.configs = nodeTestConfigs()
-	base.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
+	base.health["nk_l"] = domain.Health{}
 	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
 	landing := createNodeProbeLanding(t, base, clock, "nk_l")
-	// Give the landing a recent probe timestamp so it is not force-due as a
+	// Give the landing a recent current-path sample so it is not force-due as a
 	// never-probed landing; its T2 slot is also non-matching below.
 	checkedAt := clock.now
-	if err := base.SetNodeAccessLandingHealth(ctx, landing.LandingNodeKey, domain.Health{State: domain.HealthHealthy, CheckedAt: &checkedAt}); err != nil {
-		t.Fatal(err)
+	if ok, err := base.SetNodeAccessPathSample(ctx, landing.LandingNodeKey, "n:nk_l", int64Ptr(80), checkedAt); err != nil || !ok {
+		t.Fatalf("seed path sample = %v, %v", ok, err)
 	}
 	base.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierNormal}
 	store := &countingNodeProbeStore{memStore: base}
@@ -709,6 +537,7 @@ func TestProbeNodeAccessForTierEmptyRoundSkipsSnapshotLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	pauseNodeAccessWake(a)
+	pauseFailoverWake(a)
 	// Pick a clock time that is NOT the landing's T2 slot.
 	interval := domain.NodeAccessTierInterval(domain.NodeTierNormal)
 	tick := domain.NodeAccessTierTick(domain.NodeTierNormal)
@@ -730,6 +559,9 @@ func TestProbeNodeAccessForTierEmptyRoundSkipsSnapshotLoad(t *testing.T) {
 	if got := store.listQuality.Load(); got != 1 {
 		t.Fatalf("ListNodeQualityStates calls = %d, want 1", got)
 	}
+	if got := store.listAllPaths.Load(); got != 1 {
+		t.Fatalf("ListAllNodeAccessPaths calls = %d, want 1 (current-path timestamps)", got)
+	}
 	if got := store.listEntries.Load(); got != 0 {
 		t.Fatalf("ListEntries calls in empty round = %d, want 0", got)
 	}
@@ -745,6 +577,9 @@ func TestProbeNodeAccessForTierEmptyRoundSkipsSnapshotLoad(t *testing.T) {
 	if got := store.getHealth.Load(); got != 0 {
 		t.Fatalf("GetHealthIndex calls in empty round = %d, want 0", got)
 	}
+	if got := store.sampleWrites.Load(); got != 0 {
+		t.Fatalf("sample writes in empty round = %d, want 0", got)
+	}
 	// The empty round must not publish a durable bus log; it only goes to the
 	// process debug logger with due_landings=0.
 	base.mu.Lock()
@@ -757,6 +592,42 @@ func TestProbeNodeAccessForTierEmptyRoundSkipsSnapshotLoad(t *testing.T) {
 	if !debugLog.Contains("node access tier probe round finished") || !debugLog.Contains("due_landings=0") {
 		t.Fatalf("debug log missing empty round summary: %s", debugLog.String())
 	}
+}
+
+// TestProbeNodeAccessLandingStoreHealthFailureLeavesNoSampledEvidence: a store
+// error from the node health writer does not panic and does not fail the probe
+// caller, but it also leaves the round unsampled and the node health unwritten.
+func TestProbeNodeAccessLandingStoreHealthFailureLeavesNoSampledEvidence(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	store.configs = nodeTestConfigs()
+	store.health["nk_l"] = domain.Health{}
+	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
+	landing := createNodeProbeLanding(t, store, clock, "nk_l")
+	a, err := New(Deps{Clock: clock, Store: &failingHealthUpdateStore{memStore: store}, Prober: newNodeFakeProber()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pauseNodeAccessWake(a)
+	pauseFailoverWake(a)
+	_, outcome, err := a.Probes.ProbeNodeAccessLanding(ctx, landing.LandingNodeKey)
+	if err != nil {
+		t.Fatalf("ProbeNodeAccessLanding returned the health write error: %v", err)
+	}
+	if outcome.Sampled {
+		t.Fatalf("outcome = %+v, want no sampled evidence when node health could not be written", outcome)
+	}
+	if h := store.health["nk_l"]; h.LatencyMS != nil || h.CheckedAt != nil || h.FailStreak != 0 {
+		t.Fatalf("node health was written despite the store failure: %+v", h)
+	}
+}
+
+type failingHealthUpdateStore struct {
+	*memStore
+}
+
+func (s *failingHealthUpdateStore) UpdateNodeHealth(context.Context, domain.NodeKey, func(*domain.Health) error) (domain.Health, error) {
+	return domain.Health{}, errors.New("disk failure")
 }
 
 // reflectStrings compares two string slices without importing reflect in every

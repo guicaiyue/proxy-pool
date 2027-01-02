@@ -23,9 +23,11 @@ import {
   filterNodes,
   filterOptions,
   hasActiveFilters,
+  healthStateAt,
   healthLabel,
   INITIAL_NODE_FILTERS,
   mergeNodes,
+  normalizeProbeLadder,
   patchSnapshotNodes,
   patchStatusNodes,
   sortNodes,
@@ -34,6 +36,7 @@ import {
   type NodeSortState,
   type SortField,
 } from './model';
+import { settingsQueryOptions } from '../../shared/api/settings';
 import {
   nodesListQueryOptions,
   nodeQueryKeys,
@@ -81,7 +84,7 @@ function PageHeading({
       <div>
         <h1 className="text-2xl font-semibold">节点</h1>
         <p className="mt-1 text-sm text-text-muted">
-          目录快照与健康/画像状态独立加载；未知与过期分别标记。
+          目录快照与健康/画像状态独立加载；未测速与异常禁用分别标记。
         </p>
         <p className="mt-1 text-xs text-text-muted">
           目录 {snapshotRevision ?? '—'} · 状态 {statusRevision ?? '—'} · 生成于{' '}
@@ -130,6 +133,14 @@ export function NodesPage() {
   const snapshotQuery = useQuery(snapshotQueryOptions);
   const statusQuery = useQuery(nodeStatusQueryOptions);
   const qualityQuery = useQuery(nodesListQueryOptions);
+  // The disable ladder only decorates the abnormal-disable notice; when the
+  // settings read fails (or is not loaded yet) the default ladder is used.
+  const settingsLadderQuery = useQuery({
+    ...settingsQueryOptions(),
+    retry: false,
+    select: (settings) => settings.node_probe_ladder_s,
+  });
+  const probeLadderS = normalizeProbeLadder(settingsLadderQuery.data);
   useNodeRealtime();
 
   const [filters, setFilters] = useState<NodeFilterState>(INITIAL_NODE_FILTERS);
@@ -170,7 +181,7 @@ export function NodesPage() {
       disabled: 0,
     };
     for (const node of allRows) {
-      counts[node.health.state] += 1;
+      counts[healthStateAt(node.health)] += 1;
       if (node.disabled) counts.disabled += 1;
     }
     return counts;
@@ -553,6 +564,7 @@ export function NodesPage() {
             nodes={pageRows}
             selectedKeys={selectedKeys}
             sort={sort}
+            probeLadderS={probeLadderS}
             busyToggleKey={busyToggleKey}
             busyProbeKey={busyProbeKey}
             onSort={handleSort}

@@ -55,9 +55,13 @@ func portPoolGuardFixture(t *testing.T) (*Store, domain.Entry, domain.Source, []
 			v := int64(50 + i*10)
 			h.LatencyMS = &v
 			h.CheckedAt = &now
-			h.State = domain.HealthHealthy
+			h.FailStreak = 0
+			h.DisabledUntil = nil
 			if i == 0 {
-				h.State = domain.HealthDown
+				// nk_old starts inside a disabled_until window.
+				until := now.Add(time.Hour)
+				h.FailStreak = 2
+				h.DisabledUntil = &until
 			}
 			return nil
 		}); err != nil {
@@ -300,7 +304,8 @@ func TestPortPoolAutoAssignSpreadTwelveAccountsAcrossThreeExits(t *testing.T) {
 			v := int64(50 + i*10)
 			h.LatencyMS = &v
 			h.CheckedAt = &now
-			h.State = domain.HealthHealthy
+			h.FailStreak = 0
+			h.DisabledUntil = nil
 			return nil
 		}); err != nil {
 			t.Fatal(err)

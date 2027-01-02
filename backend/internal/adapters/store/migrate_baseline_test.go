@@ -97,7 +97,7 @@ func TestBaselineFreshSchema(t *testing.T) {
 
 	wantTables := []string{
 		"account_failover_switches", "accounts", "entries", "entry_categories",
-		"events", "logs", "node_access_landings", "node_access_path_health",
+		"events", "logs", "node_access_landings",
 		"node_access_paths", "node_profiles", "node_quality_state", "node_reachability",
 		"nodes", "operations", "schema_migrations", "settings", "source_nodes",
 		"source_runs", "sources", "target_health", "zones",
@@ -111,7 +111,7 @@ func TestBaselineFreshSchema(t *testing.T) {
 		"idx_accounts_entry", "idx_accounts_target_node", "idx_entries_category",
 		"idx_entries_port", "idx_entries_system_slot", "idx_entry_categories_system",
 		"idx_events_type_seq", "idx_logs_level_seq", "idx_node_access_paths_landing_active",
-		"idx_node_access_paths_relay", "idx_node_quality_state_tier", "idx_nodes_country",
+		"idx_node_access_paths_one_active", "idx_node_access_paths_relay", "idx_node_quality_state_tier", "idx_nodes_country",
 		"idx_nodes_disabled", "idx_nodes_protocol", "idx_operations_idempotency",
 		"idx_operations_state_kind", "idx_source_nodes_node", "idx_source_runs_source",
 		"idx_sources_priority",
@@ -149,8 +149,15 @@ func TestBaselineFreshSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	compactTH := strings.ToLower(strings.Join(strings.Fields(thDDL), ""))
-	if !strings.Contains(compactTH, "check(target_kindin('node','landing'))") || strings.Contains(compactTH, "'chain'") {
+	if !strings.Contains(compactTH, "check(target_kind='node')") || strings.Contains(compactTH, "'chain'") || strings.Contains(compactTH, "'landing'") {
 		t.Fatalf("target_health CHECK wrong: %s", thDDL)
+	}
+	wantTargetHealthCols := []string{
+		"target_kind", "target_id", "latency_ms", "checked_at", "fail_streak",
+		"last_error", "disabled_until", "updated_at",
+	}
+	if got := tableColumnsList(t, st.writeDB, "target_health"); !reflect.DeepEqual(got, wantTargetHealthCols) {
+		t.Fatalf("target_health columns = %v, want %v", got, wantTargetHealthCols)
 	}
 	srcDDL, err := tableDDL(ctx, st.writeDB, "sources")
 	if err != nil {
@@ -186,9 +193,13 @@ func TestBaselineFreshSchema(t *testing.T) {
 	if err := st.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM node_reachability`).Scan(&nrCount); err != nil || nrCount != 0 {
 		t.Fatalf("node_reachability backfill rows on fresh DB = %d, %v", nrCount, err)
 	}
-	// node_access_path_health keeps 0010 columns and recent_samples default.
-	if cols := tableColumnsList(t, st.writeDB, "node_access_path_health"); len(cols) != 18 || cols[17] != "recent_samples" {
-		t.Fatalf("node_access_path_health columns = %v", cols)
+	// The retired path-health table is absent from the fresh baseline.
+	if has, err := tableExists(ctx, st.writeDB, "node_access_path_health"); err != nil || has {
+		t.Fatalf("node_access_path_health present on fresh baseline = %v, %v", has, err)
+	}
+	// The retired scan rank column is absent from node_access_paths.
+	if has, err := tableHasColumn(ctx, st.writeDB, "node_access_paths", legacyPathRankColumn); err != nil || has {
+		t.Fatalf("node_access_paths scan rank present on fresh baseline = %v, %v", has, err)
 	}
 
 	var smCount int
@@ -238,6 +249,25 @@ func buildV10LegacyDB(t *testing.T, dir string) string {
 	}
 	now := "2026-12-31T00:00:00.000000000Z"
 	stmts := []string{
+		`DROP INDEX IF EXISTS idx_node_access_paths_one_active`,
+		`DROP TABLE node_access_paths`,
+		`CREATE TABLE node_access_paths (
+			landing_node_key TEXT NOT NULL REFERENCES node_access_landings(landing_node_key) ON DELETE CASCADE,
+			relay_node_key TEXT NOT NULL DEFAULT '', hops TEXT NOT NULL DEFAULT '[]', tag TEXT NOT NULL,
+			active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+			created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+			` + legacyPathRankColumn + ` INTEGER NOT NULL DEFAULT 0 CHECK (` + legacyPathRankColumn + ` BETWEEN 0 AND 4),
+			PRIMARY KEY (landing_node_key, tag))`,
+		`CREATE TABLE node_access_path_health (
+			landing_node_key TEXT NOT NULL, tag TEXT NOT NULL,
+			state TEXT NOT NULL DEFAULT 'unknown' CHECK (state IN ('unknown', 'healthy', 'degraded', 'down')),
+			latency_ms INTEGER, ewma_ms REAL NOT NULL DEFAULT 0, p95_ms REAL NOT NULL DEFAULT 0,
+			jitter_ms REAL NOT NULL DEFAULT 0, success_count INTEGER NOT NULL DEFAULT 0,
+			failure_count INTEGER NOT NULL DEFAULT 0, consecutive_failures INTEGER NOT NULL DEFAULT 0,
+			sample_count INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '',
+			checked_at TEXT, stale INTEGER NOT NULL DEFAULT 0 CHECK (stale IN (0, 1)),
+			source TEXT NOT NULL DEFAULT '', cooldown_until TEXT, updated_at TEXT NOT NULL,
+			recent_samples TEXT NOT NULL DEFAULT '[]', PRIMARY KEY (landing_node_key, tag))`,
 		`DROP TABLE accounts`,
 		`DROP TABLE entries`,
 		`DROP TABLE target_health`,
@@ -352,17 +382,24 @@ func buildV10LegacyDB(t *testing.T, dir string) string {
 		 VALUES (2, 1, 'u_none', 'p2', 1, '', '', NULL, '` + now + `', '` + now + `', 1)`,
 		`INSERT INTO accounts (id, entry_id, username, password, enabled, target_kind, target_node_key, target_chain_id, created_at, updated_at, revision)
 		 VALUES (3, 2, 'u_chain', 'p3', 0, 'chain', 'nk_stale', 102, '` + now + `', '` + now + `', 4)`,
-		`INSERT INTO target_health (target_kind, target_id, state, latency_ms, updated_at) VALUES ('node', 'nk_land', 'healthy', 42, '` + now + `')`,
+		`INSERT INTO target_health (target_kind, target_id, state, latency_ms, checked_at, fail_streak, last_error, cooldown_until, updated_at)
+		 VALUES ('node', 'nk_land', 'healthy', 42, '` + now + `', 1, 'probe failed', '` + now + `', '` + now + `')`,
 		`INSERT INTO target_health (target_kind, target_id, state, latency_ms, updated_at) VALUES ('landing', 'nk_land', 'healthy', 45, '` + now + `')`,
 		`INSERT INTO target_health (target_kind, target_id, state, latency_ms, updated_at) VALUES ('chain', '101', 'down', 999, '` + now + `')`,
 		`INSERT INTO node_access_landings (landing_node_key, hops, paths_updated_at, revision, created_at, updated_at)
 		 VALUES ('nk_land', '["nk_land"]', '` + now + `', 2, '` + now + `', '` + now + `')`,
-		`INSERT INTO node_access_paths (landing_node_key, relay_node_key, hops, tag, active, created_at, updated_at)
-		 VALUES ('nk_land', '', '["nk_land"]', 'n:nk_land', 1, '` + now + `', '` + now + `')`,
-		`INSERT INTO node_access_paths (landing_node_key, relay_node_key, hops, tag, active, created_at, updated_at)
-		 VALUES ('nk_land', 'nk_old', '["nk_old","nk_land"]', 'p:nk_old/nk_land', 0, '` + now + `', '` + now + `')`,
-		`INSERT INTO node_access_path_health (landing_node_key, tag, state, ewma_ms, updated_at, recent_samples)
-		 VALUES ('nk_land', 'n:nk_land', 'healthy', 41.5, '` + now + `', '[{"at":"` + now + `","latency_ms":41,"ok":true}]')`,
+		`INSERT INTO node_access_paths (landing_node_key, relay_node_key, hops, tag, active, created_at, updated_at, ` + legacyPathRankColumn + `)
+		 VALUES ('nk_land', '', '["nk_land"]', 'n:nk_land', 1, '` + now + `', '` + now + `', 2)`,
+		`INSERT INTO node_access_paths (landing_node_key, relay_node_key, hops, tag, active, created_at, updated_at, ` + legacyPathRankColumn + `)
+		 VALUES ('nk_land', 'nk_old', '["nk_old","nk_land"]', 'p:nk_old/nk_land', 1, '` + now + `', '` + now + `', 1)`,
+		`INSERT INTO node_access_paths (landing_node_key, relay_node_key, hops, tag, active, created_at, updated_at, ` + legacyPathRankColumn + `)
+		 VALUES ('nk_land', 'nk_down', '["nk_down","nk_land"]', 'p:nk_down/nk_land', 0, '` + now + `', '` + now + `', 0)`,
+		`INSERT INTO node_access_path_health (landing_node_key, tag, state, latency_ms, ewma_ms, checked_at, updated_at, recent_samples)
+		 VALUES ('nk_land', 'n:nk_land', 'healthy', 41, 41.5, '` + now + `', '` + now + `', '[{"at":"` + now + `","latency_ms":41,"ok":true}]')`,
+		`INSERT INTO node_access_path_health (landing_node_key, tag, state, latency_ms, ewma_ms, checked_at, updated_at)
+		 VALUES ('nk_land', 'p:nk_old/nk_land', 'healthy', 120, 120, '` + now + `', '` + now + `')`,
+		`INSERT INTO node_access_path_health (landing_node_key, tag, state, latency_ms, ewma_ms, checked_at, updated_at)
+		 VALUES ('nk_land', 'p:nk_down/nk_land', 'down', 999, 999, '` + now + `', '` + now + `')`,
 		`INSERT INTO sources (id, name, url, kind, content, created_at, updated_at)
 		 VALUES (7, 'manual-src', '', 'manual', 'vless://u@h:1', '` + now + `', '` + now + `')`,
 		`INSERT INTO settings (key, value, updated_at) VALUES ('migration.node_access_tables', '{"landings":1}', '` + now + `')`,
@@ -389,6 +426,8 @@ func TestUpgradeLegacySchemaConvergesV10Database(t *testing.T) {
 	ctx := context.Background()
 	dir := filepath.Join(t.TempDir(), "data")
 	buildV10LegacyDB(t, dir)
+	// Fixture timestamp shared by the legacy schema and data rows.
+	now := "2026-12-31T00:00:00.000000000Z"
 
 	st, err := Open(dir)
 	if err != nil {
@@ -396,10 +435,10 @@ func TestUpgradeLegacySchemaConvergesV10Database(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	if got := tableNamesList(t, st.writeDB); len(got) != 21 {
+	if got := tableNamesList(t, st.writeDB); len(got) != 20 {
 		t.Fatalf("tables after upgrade = %v", got)
 	}
-	for _, tbl := range []string{"chains", "chain_candidates", "chain_candidate_health"} {
+	for _, tbl := range []string{"chains", "chain_candidates", "chain_candidate_health", "node_access_path_health"} {
 		var n int
 		if err := st.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE name = ?`, tbl).Scan(&n); err != nil || n != 0 {
 			t.Fatalf("legacy object %s still present: %d, %v", tbl, n, err)
@@ -429,8 +468,15 @@ func TestUpgradeLegacySchemaConvergesV10Database(t *testing.T) {
 	}
 	thDDL, _ := tableDDL(ctx, st.writeDB, "target_health")
 	compactTH := strings.ToLower(strings.Join(strings.Fields(thDDL), ""))
-	if !strings.Contains(compactTH, "check(target_kindin('node','landing'))") || strings.Contains(compactTH, "'chain'") {
+	if !strings.Contains(compactTH, "check(target_kind='node')") || strings.Contains(compactTH, "'chain'") || strings.Contains(compactTH, "'landing'") {
 		t.Fatalf("upgraded target_health CHECK wrong: %s", thDDL)
+	}
+	wantTargetHealthCols := []string{
+		"target_kind", "target_id", "latency_ms", "checked_at", "fail_streak",
+		"last_error", "disabled_until", "updated_at",
+	}
+	if got := tableColumnsList(t, st.writeDB, "target_health"); !reflect.DeepEqual(got, wantTargetHealthCols) {
+		t.Fatalf("upgraded target_health columns = %v, want %v", got, wantTargetHealthCols)
 	}
 
 	// Entry data preserved (fields, category_id, system_slot, failover, revision).
@@ -489,25 +535,35 @@ func TestUpgradeLegacySchemaConvergesV10Database(t *testing.T) {
 		t.Fatalf("accounts after upgrade = %+v, want %+v", accs, wantAccs)
 	}
 
-	// target_health keeps only node/landing rows with their values.
-	thRows, err := st.writeDB.QueryContext(ctx, `SELECT target_kind, target_id, state, latency_ms FROM target_health ORDER BY target_kind`)
+	// target_health keeps only the node row with its values; cooldown_until is
+	// renamed disabled_until and the derived state/stale/source columns are gone.
+	thRows, err := st.writeDB.QueryContext(ctx,
+		`SELECT target_kind, target_id, latency_ms, checked_at, fail_streak, last_error, disabled_until FROM target_health ORDER BY target_id`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var thKinds []string
-	var thVals []int64
+	type thRow struct {
+		kind, id, lastErr   string
+		latency             int64
+		checkedAt, disabled sql.NullString
+		failStreak          int64
+	}
+	var ths []thRow
 	for thRows.Next() {
-		var k, id, state string
-		var lat int64
-		if err := thRows.Scan(&k, &id, &state, &lat); err != nil {
+		var r thRow
+		if err := thRows.Scan(&r.kind, &r.id, &r.latency, &r.checkedAt, &r.failStreak, &r.lastErr, &r.disabled); err != nil {
 			t.Fatal(err)
 		}
-		thKinds = append(thKinds, k+":"+id+":"+state)
-		thVals = append(thVals, lat)
+		ths = append(ths, r)
 	}
 	_ = thRows.Close()
-	if !reflect.DeepEqual(thKinds, []string{"landing:nk_land:healthy", "node:nk_land:healthy"}) || !reflect.DeepEqual(thVals, []int64{45, 42}) {
-		t.Fatalf("target_health rows after upgrade = %v %v", thKinds, thVals)
+	if len(ths) != 1 {
+		t.Fatalf("target_health rows after upgrade = %+v, want only the node row", ths)
+	}
+	gotTH := ths[0]
+	if gotTH.kind != "node" || gotTH.id != "nk_land" || gotTH.latency != 42 || !gotTH.checkedAt.Valid || gotTH.checkedAt.String != now ||
+		gotTH.failStreak != 1 || gotTH.lastErr != "probe failed" || !gotTH.disabled.Valid || gotTH.disabled.String != now {
+		t.Fatalf("node target_health row after upgrade = %+v", gotTH)
 	}
 
 	// Marker and retired keys gone; unrelated KV and current control settings preserved.
@@ -541,7 +597,9 @@ func TestUpgradeLegacySchemaConvergesV10Database(t *testing.T) {
 		t.Fatalf("GetSettings after cleanup = %+v, %v", s, err)
 	}
 
-	// node_access_* tables (including active=0 paths) and source rows untouched.
+	// node_access_paths converges to one active path per landing: the fastest
+	// active path (direct, 41ms) keeps its migrated latency/checked_at, other
+	// active and inactive rows are dropped with the retired health table.
 	var activePaths, inactivePaths int
 	if err := st.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM node_access_paths WHERE active = 1`).Scan(&activePaths); err != nil {
 		t.Fatal(err)
@@ -549,12 +607,25 @@ func TestUpgradeLegacySchemaConvergesV10Database(t *testing.T) {
 	if err := st.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM node_access_paths WHERE active = 0`).Scan(&inactivePaths); err != nil {
 		t.Fatal(err)
 	}
-	if activePaths != 1 || inactivePaths != 1 {
-		t.Fatalf("node_access_paths counts = active %d inactive %d, want 1/1", activePaths, inactivePaths)
+	if activePaths != 1 || inactivePaths != 0 {
+		t.Fatalf("node_access_paths counts = active %d inactive %d, want 1/0", activePaths, inactivePaths)
 	}
-	var samples string
-	if err := st.writeDB.QueryRowContext(ctx, `SELECT recent_samples FROM node_access_path_health WHERE landing_node_key = 'nk_land' AND tag = 'n:nk_land'`).Scan(&samples); err != nil || samples == "[]" {
-		t.Fatalf("path health recent_samples lost: %q, %v", samples, err)
+	var gotTag, gotChecked string
+	var gotLatency int64
+	if err := st.writeDB.QueryRowContext(ctx,
+		`SELECT tag, latency_ms, checked_at FROM node_access_paths WHERE landing_node_key = 'nk_land' AND active = 1`).
+		Scan(&gotTag, &gotLatency, &gotChecked); err != nil {
+		t.Fatal(err)
+	}
+	if gotTag != "n:nk_land" || gotLatency != 41 || gotChecked != now {
+		t.Fatalf("migrated active path = %s/%d/%s, want n:nk_land/41/%s", gotTag, gotLatency, gotChecked, now)
+	}
+	if has, err := tableExists(ctx, st.writeDB, "node_access_path_health"); err != nil || has {
+		t.Fatalf("node_access_path_health still present = %v, %v", has, err)
+	}
+	var oneActiveIdx int
+	if err := st.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_node_access_paths_one_active'`).Scan(&oneActiveIdx); err != nil || oneActiveIdx != 1 {
+		t.Fatalf("one-active-path index missing: %d, %v", oneActiveIdx, err)
 	}
 
 	// schema_migrations collapsed to baseline, user_version = 1, FK clean and ON.
@@ -659,13 +730,16 @@ func TestUpgradeLegacySchemaConvergesV10Database(t *testing.T) {
 	if _, err := st2.ReplaceNodeAccessPaths(ctx, "nk_post_land", land.Revision, []domain.NodeAccessPath{naTestPath("nk_post_land")}, &nowT); err != nil {
 		t.Fatalf("ReplaceNodeAccessPaths after upgrade: %v", err)
 	}
-	if err := st2.SetNodeAccessPathHealth(ctx, "nk_post_land", "n:nk_post_land", domain.NodeAccessPathHealth{
-		State: domain.HealthHealthy, UpdatedAt: nowT,
-	}); err != nil {
-		t.Fatalf("SetNodeAccessPathHealth after upgrade: %v", err)
+	postLatency := int64(55)
+	if ok, err := st2.SetNodeAccessPathSample(ctx, "nk_post_land", "n:nk_post_land", &postLatency, nowT); err != nil || !ok {
+		t.Fatalf("SetNodeAccessPathSample after upgrade = %v, %v", ok, err)
 	}
-	if err := st2.SetNodeAccessLandingHealth(ctx, "nk_post_land", domain.Health{State: domain.HealthHealthy}); err != nil {
-		t.Fatalf("SetNodeAccessLandingHealth after upgrade: %v", err)
+	if _, err := st2.UpdateNodeHealth(ctx, "nk_target", func(h *domain.Health) error {
+		h.FailStreak = 0
+		h.DisabledUntil = nil
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateNodeHealth after upgrade: %v", err)
 	}
 }
 
@@ -746,9 +820,12 @@ func TestUpgradeLegacyForeignKeyIntegrity(t *testing.T) {
 		 VALUES (1, 'badkind', 'x', 1, 'chain', '', 't', 't', 1)`); err == nil {
 		t.Fatal("target_kind='chain' accepted: CHECK not enforced")
 	}
-	if _, err := st.writeDB.ExecContext(ctx,
-		`INSERT INTO target_health (target_kind, target_id, state, updated_at) VALUES ('chain', 'x', 'unknown', 't')`); err == nil {
-		t.Fatal("target_health target_kind='chain' accepted: CHECK not enforced")
+	for _, kind := range []string{"chain", "landing"} {
+		if _, err := st.writeDB.ExecContext(ctx,
+			`INSERT INTO target_health (target_kind, target_id, latency_ms, checked_at, fail_streak, last_error, disabled_until, updated_at)
+			 VALUES (?, 'x', NULL, NULL, 0, '', NULL, 't')`, kind); err == nil {
+			t.Fatalf("target_health target_kind=%q accepted: CHECK not enforced", kind)
+		}
 	}
 	assertForeignKeyCheckZero(t, st.writeDB)
 }
@@ -760,4 +837,123 @@ func containsString(list []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// TestUpgradeDropsLegacyPathRankColumnPreservingRows verifies that a baseline
+// database still carrying the retired rank column and the retired path-health
+// table is rebuilt: the chosen active path keeps its migrated latency/checked_at
+// and paths_updated_at, extra active/inactive rows are dropped, indexes are
+// recreated and the retired health table is removed.
+func TestUpgradeDropsLegacyPathRankColumnPreservingRows(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "data")
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
+	checked := at.Add(time.Minute)
+	if _, err := st.CreateNodeAccessLanding(ctx, domain.NodeAccessLanding{LandingNodeKey: "nk_l"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.writeDB.ExecContext(ctx, `UPDATE node_access_landings SET paths_updated_at = ? WHERE landing_node_key = 'nk_l'`, fmtTime(at)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	dbPath := filepath.Join(dir, DBFileName)
+	raw, err := sql.Open("sqlite", sqliteDSN(dbPath, writeParam))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw.SetMaxOpenConns(1)
+	stmts := []string{
+		`PRAGMA foreign_keys = OFF`,
+		`DROP INDEX IF EXISTS idx_node_access_paths_one_active`,
+		`DROP TABLE node_access_paths`,
+		`CREATE TABLE node_access_paths (
+			landing_node_key TEXT NOT NULL REFERENCES node_access_landings(landing_node_key) ON DELETE CASCADE,
+			relay_node_key TEXT NOT NULL DEFAULT '', hops TEXT NOT NULL DEFAULT '[]', tag TEXT NOT NULL,
+			active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+			created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+			` + legacyPathRankColumn + ` INTEGER NOT NULL DEFAULT 0 CHECK (` + legacyPathRankColumn + ` BETWEEN 0 AND 4),
+			PRIMARY KEY (landing_node_key, tag))`,
+		`CREATE TABLE node_access_path_health (
+			landing_node_key TEXT NOT NULL, tag TEXT NOT NULL,
+			state TEXT NOT NULL DEFAULT 'unknown' CHECK (state IN ('unknown', 'healthy', 'degraded', 'down')),
+			latency_ms INTEGER, ewma_ms REAL NOT NULL DEFAULT 0, p95_ms REAL NOT NULL DEFAULT 0,
+			jitter_ms REAL NOT NULL DEFAULT 0, success_count INTEGER NOT NULL DEFAULT 0,
+			failure_count INTEGER NOT NULL DEFAULT 0, consecutive_failures INTEGER NOT NULL DEFAULT 0,
+			sample_count INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '',
+			checked_at TEXT, stale INTEGER NOT NULL DEFAULT 0 CHECK (stale IN (0, 1)),
+			source TEXT NOT NULL DEFAULT '', cooldown_until TEXT, updated_at TEXT NOT NULL,
+			recent_samples TEXT NOT NULL DEFAULT '[]', PRIMARY KEY (landing_node_key, tag))`,
+		`INSERT INTO node_access_paths (landing_node_key, relay_node_key, hops, tag, active, created_at, updated_at, ` + legacyPathRankColumn + `)
+		 VALUES ('nk_l', '', '["nk_l"]', 'n:nk_l', 1, '` + fmtTime(at) + `', '` + fmtTime(at) + `', 2)`,
+		`INSERT INTO node_access_paths (landing_node_key, relay_node_key, hops, tag, active, created_at, updated_at, ` + legacyPathRankColumn + `)
+		 VALUES ('nk_l', 'nk_r', '["nk_r","nk_l"]', 'p:nk_r/nk_l', 1, '` + fmtTime(at) + `', '` + fmtTime(at) + `', 1)`,
+		`INSERT INTO node_access_paths (landing_node_key, relay_node_key, hops, tag, active, created_at, updated_at, ` + legacyPathRankColumn + `)
+		 VALUES ('nk_l', 'nk_old', '["nk_old","nk_l"]', 'p:nk_old/nk_l', 0, '` + fmtTime(at) + `', '` + fmtTime(at) + `', 0)`,
+		`INSERT INTO node_access_path_health (landing_node_key, tag, state, latency_ms, ewma_ms, checked_at, updated_at, recent_samples)
+		 VALUES ('nk_l', 'n:nk_l', 'healthy', 41, 41.5, '` + fmtTime(checked) + `', '` + fmtTime(checked) + `', '[{"at":"` + fmtTime(checked) + `","latency_ms":41,"ok":true}]')`,
+		`INSERT INTO node_access_path_health (landing_node_key, tag, state, latency_ms, ewma_ms, checked_at, updated_at)
+		 VALUES ('nk_l', 'p:nk_r/nk_l', 'healthy', 120, 120, '` + fmtTime(checked) + `', '` + fmtTime(checked) + `')`,
+		`INSERT INTO node_access_path_health (landing_node_key, tag, state, latency_ms, ewma_ms, checked_at, updated_at)
+		 VALUES ('nk_l', 'p:nk_old/nk_l', 'down', 999, 999, '` + fmtTime(checked) + `', '` + fmtTime(checked) + `')`,
+		`PRAGMA foreign_keys = ON`,
+	}
+	for _, stmt := range stmts {
+		if _, err := raw.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("build legacy paths fixture: %v\n%s", err, stmt)
+		}
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	upgraded, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open legacy database with rank column: %v", err)
+	}
+	defer func() { _ = upgraded.Close() }()
+
+	if has, err := tableHasColumn(ctx, upgraded.writeDB, "node_access_paths", legacyPathRankColumn); err != nil || has {
+		t.Fatalf("retired column still present = %v, %v", has, err)
+	}
+	if has, err := tableHasColumn(ctx, upgraded.writeDB, "node_access_paths", "latency_ms"); err != nil || !has {
+		t.Fatalf("latency_ms column missing = %v, %v", has, err)
+	}
+	if has, err := tableHasColumn(ctx, upgraded.writeDB, "node_access_paths", "checked_at"); err != nil || !has {
+		t.Fatalf("checked_at column missing = %v, %v", has, err)
+	}
+	if has, err := tableExists(ctx, upgraded.writeDB, "node_access_path_health"); err != nil || has {
+		t.Fatalf("retired path-health table still present = %v, %v", has, err)
+	}
+	paths, err := upgraded.ListNodeAccessPaths(ctx, "nk_l")
+	if err != nil || len(paths) != 1 || paths[0].Tag != "n:nk_l" || !paths[0].Active {
+		t.Fatalf("active paths after rebuild = %+v, %v", paths, err)
+	}
+	if paths[0].LatencyMS == nil || *paths[0].LatencyMS != 41 || paths[0].CheckedAt == nil || !paths[0].CheckedAt.Equal(checked) {
+		t.Fatalf("migrated active path sample = %+v, want 41ms at %v", paths[0], checked)
+	}
+	var inactive int
+	if err := upgraded.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM node_access_paths WHERE active = 0`).Scan(&inactive); err != nil || inactive != 0 {
+		t.Fatalf("inactive paths after rebuild = %d, %v; want 0 (migration keeps only the chosen active path)", inactive, err)
+	}
+	gotLanding, err := upgraded.GetNodeAccessLanding(ctx, "nk_l")
+	if err != nil || gotLanding.PathsUpdatedAt == nil || !gotLanding.PathsUpdatedAt.Equal(at) {
+		t.Fatalf("paths_updated_at after rebuild = %+v, %v", gotLanding, err)
+	}
+	for _, idx := range []string{"idx_node_access_paths_landing_active", "idx_node_access_paths_relay", "idx_node_access_paths_one_active"} {
+		var n int
+		if err := upgraded.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, idx).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("index %s missing after rebuild: n=%d err=%v", idx, n, err)
+		}
+	}
+	assertForeignKeyCheckZero(t, upgraded.writeDB)
+	if need, err := needsLegacyBaselineUpgrade(ctx, upgraded.writeDB); err != nil || need {
+		t.Fatalf("needsLegacyBaselineUpgrade after rebuild = %v, %v", need, err)
+	}
 }

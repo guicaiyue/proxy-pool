@@ -136,8 +136,8 @@ func startE2ERelayScans(t *testing.T, ctx context.Context, stack *e2eStack, fact
 	return stop
 }
 
-// waitE2ERelayOptimized waits until relay optimization has committed ranked
-// paths (PathsUpdatedAt set) and all active candidates are engine-ready.
+// waitE2ERelayOptimized waits until relay optimization has committed paths
+// (PathsUpdatedAt set) and all active candidates are engine-ready.
 func waitE2ERelayOptimized(t *testing.T, ctx context.Context, stack *e2eStack, keys ...string) {
 	t.Helper()
 	for _, key := range keys {
@@ -147,14 +147,13 @@ func waitE2ERelayOptimized(t *testing.T, ctx context.Context, stack *e2eStack, k
 			paths, err := stack.store.ListNodeAccessPaths(ctx, landing)
 			row, lerr := stack.store.GetNodeAccessLanding(ctx, landing)
 			view := stack.mgr.NodeAccessRuntimeView(landing)
-			ready, ranked := !view.Pending, false
+			ready := !view.Pending
 			for _, p := range paths {
-				ranked = ranked || p.ScanRank == 1
 				if p.Active && !view.CandidateReady[p.Tag] {
 					ready = false
 				}
 			}
-			if err == nil && lerr == nil && row.PathsUpdatedAt != nil && ready && ranked {
+			if err == nil && lerr == nil && row.PathsUpdatedAt != nil && ready && len(paths) > 0 {
 				break
 			}
 			if time.Now().After(deadline) || ctx.Err() != nil {
@@ -172,7 +171,6 @@ func waitE2ERelayScan(t *testing.T, ctx context.Context, stack *e2eStack, keys .
 		for {
 			landing := domain.NodeKey(key)
 			paths, err := stack.store.ListNodeAccessPaths(ctx, landing)
-			row, lerr := stack.store.GetNodeAccessLanding(ctx, landing)
 			view := stack.mgr.NodeAccessRuntimeView(landing)
 			ready := !view.Pending
 			for _, p := range paths {
@@ -181,8 +179,10 @@ func waitE2ERelayScan(t *testing.T, ctx context.Context, stack *e2eStack, keys .
 				}
 			}
 			// Fast landings whose current best path stays under threshold keep
-			// direct and only record cycle samples (PathsUpdatedAt unchanged).
-			tested := lerr == nil && row.Health.CheckedAt != nil
+			// their path and only refresh the current path sample (PathsUpdatedAt
+			// unchanged); the landing row no longer stores aggregate health, so
+			// the path sample's checked_at is the observation that the round ran.
+			tested := len(paths) > 0 && paths[0].CheckedAt != nil
 			if err == nil && ready && tested {
 				break
 			}

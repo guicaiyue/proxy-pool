@@ -78,6 +78,8 @@ type App struct {
 	// the pool. It is always wired; the store must implement the optional
 	// account-switch capability for commits to succeed.
 	Failover *FailoverService
+	// Recovery runs per-node ladder probes for nodes with active disabled_until.
+	Recovery *NodeRecovery
 }
 
 // New wires the application services. It does not start background work;
@@ -127,6 +129,7 @@ func New(deps Deps) (*App, error) {
 		probes: a.Probes, scans: newRelayScanner(a.Probes), maxLandings: deps.NodeAccessMaxLandings,
 	}
 	a.Catalog.nodeAccess = a.NodeAccess
+	a.Probes.nodeAccess = a.NodeAccess
 	a.Connections = &ConnectionService{registry: deps.Connections}
 	// Optional capability wiring: the reachability check needs the persisted
 	// result store (adapters/store), the per-target prober
@@ -152,6 +155,8 @@ func New(deps Deps) (*App, error) {
 	a.Failover.SetAccounts(a.Accounts)
 	a.Failover.SetReachability(a.Reachability)
 	a.Failover.SetNodeProber(a.Probes.ProbeNode)
+	a.Recovery = NewNodeRecovery(a.clock, a.store, a.Probes, a.NodeAccess, a.Catalog)
+	a.Probes.recovery = a.Recovery
 	a.Catalog.failover = a.Failover
 	a.Entries.failover = a.Failover
 	a.Accounts.failover = a.Failover

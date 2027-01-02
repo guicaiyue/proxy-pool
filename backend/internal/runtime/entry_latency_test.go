@@ -31,9 +31,9 @@ func TestDecideHonoursEntryLatencyGate(t *testing.T) {
 	slow := int64(800)
 	checkedAt := time.Now()
 	m.SetHealth(domain.HealthIndex{
-		"nk_fast":       {State: domain.HealthHealthy, LatencyMS: &fast, CheckedAt: &checkedAt},
-		"nk_slow":       {State: domain.HealthHealthy, LatencyMS: &slow, CheckedAt: &checkedAt},
-		"nk_unmeasured": {State: domain.HealthUnknown},
+		"nk_fast":       {LatencyMS: &fast, CheckedAt: &checkedAt},
+		"nk_slow":       {LatencyMS: &slow, CheckedAt: &checkedAt},
+		"nk_unmeasured": {},
 	})
 	for i := 0; i < 8; i++ {
 		decision, err := m.Decide(1, "")
@@ -48,8 +48,8 @@ func TestDecideHonoursEntryLatencyGate(t *testing.T) {
 	// Only unmeasured/slow nodes: the entry has no candidate instead of
 	// silently falling back to a slow node.
 	m.SetHealth(domain.HealthIndex{
-		"nk_slow":       {State: domain.HealthHealthy, LatencyMS: &slow, CheckedAt: &checkedAt},
-		"nk_unmeasured": {State: domain.HealthUnknown},
+		"nk_slow":       {LatencyMS: &slow, CheckedAt: &checkedAt},
+		"nk_unmeasured": {},
 	})
 	if _, err := m.Decide(1, ""); err == nil {
 		t.Fatal("entry routed to a node above the latency limit")

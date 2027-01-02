@@ -41,12 +41,13 @@ func TestPolicyIndexMatchesLinear(t *testing.T) {
 		t.Fatal("expected published policy index for loaded snapshot")
 	}
 
+	now := time.Now().UTC()
 	health := domain.HealthIndex{
-		"nk_a":         {State: domain.HealthDown},
-		"land_a":       {State: domain.HealthUnknown},
-		"land_b":       {State: domain.HealthHealthy},
-		"nk_disabled":  {State: domain.HealthHealthy},
-		"nk_missing_h": {State: domain.HealthHealthy},
+		"nk_a":         downHealth(now),
+		"land_a":       {},
+		"land_b":       {},
+		"nk_disabled":  {},
+		"nk_missing_h": {},
 	}
 	keys := []domain.NodeKey{"", "nk_a", "nk_dup", "nk_disabled", "land_a", "land_b", "missing_1", "missing_2", "nk_missing_h"}
 	for _, r := range p.Nodes {
@@ -71,8 +72,8 @@ func TestPolicyIndexMatchesLinear(t *testing.T) {
 		if got := m.nodeAccessLandingUsable(p, key); got != nodeAccessLandingUsable(p.Nodes, key) {
 			t.Errorf("nodeAccessLandingUsable(%q) = %v, want %v", key, got, nodeAccessLandingUsable(p.Nodes, key))
 		}
-		if got := m.nodeRouteUsable(p, health, key); got != nodeRouteUsable(p.Nodes, health, key) {
-			t.Errorf("nodeRouteUsable(%q) = %v, want %v", key, got, nodeRouteUsable(p.Nodes, health, key))
+		if got := m.nodeRouteUsable(p, health, key, now); got != nodeRouteUsable(p.Nodes, health, key, now) {
+			t.Errorf("nodeRouteUsable(%q) = %v, want %v", key, got, nodeRouteUsable(p.Nodes, health, key, now))
 		}
 	}
 

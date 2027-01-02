@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"errors"
-	"slices"
 	"time"
 
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
@@ -64,7 +63,6 @@ func (s *NodeAccessService) Reconcile(ctx context.Context) (NodeAccessSyncResult
 	result.Eligible = len(eligible)
 	result.Managed = len(rows)
 	probes := make(map[domain.NodeKey]relayScanTarget, len(eligible))
-	bestHealth := make(domain.HealthIndex, len(eligible))
 	bestPrefixes := make(map[domain.NodeKey][]domain.NodeKey, len(eligible))
 	var firstErr error
 	failed := func(key domain.NodeKey, err error) {
@@ -110,20 +108,21 @@ func (s *NodeAccessService) Reconcile(ctx context.Context) (NodeAccessSyncResult
 			failed(key, mapStoreErr(perr))
 			continue
 		} else if changed {
-			// Re-read active paths so cycle targets and pool prefixes never use
-			// paths that were just pruned.
 			if fresh, lerr := s.store.ListNodeAccessPaths(ctx, key); lerr == nil {
 				paths[key] = fresh
 			}
 			s.publishPending = true
 		}
-		current, bh, prefix := s.bestMaterializedPath(row, paths[key], routes, health, now)
-		bestHealth[key] = bh
+		current := currentPathForLanding(row, paths[key], key, routes, health, now)
+		prefix := []domain.NodeKey{key}
+		if len(current.Hops) > 0 {
+			prefix = append([]domain.NodeKey(nil), current.Hops...)
+		}
 		bestPrefixes[key] = prefix
 		limitMS := domain.NodeAccessLatencyLimit(entries, nodeRouteForKey(routes, key), domain.NodeTierNormal)
 		probes[key] = relayScanTarget{row: row, current: current, limitMS: limitMS}
 	}
-	s.scans.pool.update(configs, bestHealth, bestPrefixes, settings, now)
+	s.scans.pool.update(configs, health, bestPrefixes, settings, now)
 	if s.publishPending {
 		if err := s.catalog.Refresh(ctx); err != nil {
 			if firstErr == nil {
@@ -147,31 +146,20 @@ func (s *NodeAccessService) Reconcile(ctx context.Context) (NodeAccessSyncResult
 	return result, firstErr
 }
 
-// bestMaterializedPath picks the path a new connection would prefer from the
-// materialized candidates (runtime current path when available, otherwise the
-// pure selection over stored candidates), returning its best-path health and
-// prefix hops ending at the landing.
-func (s *NodeAccessService) bestMaterializedPath(l domain.NodeAccessLanding, cands []domain.NodeAccessPath, routes []domain.NodeRoute, nodeHealth domain.HealthIndex, now time.Time) (domain.NodeAccessPath, domain.Health, []domain.NodeKey) {
-	key := l.LandingNodeKey
+// currentPathForLanding returns the stored single active path when usable and
+// present, otherwise selects by current node availability and latency.
+func currentPathForLanding(l domain.NodeAccessLanding, cands []domain.NodeAccessPath, key domain.NodeKey, routes []domain.NodeRoute, nodeHealth domain.HealthIndex, now time.Time) domain.NodeAccessPath {
 	curTag := ""
-	if s.catalog != nil {
-		curTag, _ = s.catalog.currentNodeAccessPath(key)
-	}
-	if chosen, ok := domain.SelectNodeAccessCandidate(cands, nil, routes, nodeHealth, key, domain.NodeAccessSelection{Tag: curTag}, now, 0, 0); ok {
-		h := chosen.Health
-		out := domain.Health{State: h.State, LatencyMS: h.LatencyMS, CheckedAt: h.CheckedAt, LastError: h.LastError, Source: h.Source}
-		if out.State == "" {
-			out.State = domain.HealthUnknown
+	for _, c := range cands {
+		if c.Active {
+			curTag = c.Tag
+			break
 		}
-		if out.CheckedAt == nil {
-			out.CheckedAt = l.Health.CheckedAt
-		}
-		return chosen, out, slices.Clone(chosen.Hops)
 	}
-	if l.Health.CheckedAt != nil {
-		return directPath(key), l.Health, []domain.NodeKey{key}
+	if chosen, ok := domain.SelectNodeAccessCandidate(cands, routes, nodeHealth, key, domain.NodeAccessSelection{Tag: curTag}, now, 0); ok {
+		return chosen
 	}
-	return directPath(key), domain.Health{}, []domain.NodeKey{key}
+	return directPath(key)
 }
 
 func (s *NodeAccessService) removeInvalidLanding(ctx context.Context, row domain.NodeAccessLanding) error {

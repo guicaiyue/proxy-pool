@@ -24,6 +24,8 @@ interface NodesTableProps {
   nodes: NodeRow[];
   selectedKeys: ReadonlySet<string>;
   sort: NodeSortState;
+  /** Settings probe ladder used only for the abnormal-disable tier label. */
+  probeLadderS: readonly number[];
   busyToggleKey: string | null;
   busyProbeKey: string | null;
   onSort: (field: SortField) => void;
@@ -144,6 +146,7 @@ export function NodesTable({
   nodes,
   selectedKeys,
   sort,
+  probeLadderS,
   busyToggleKey,
   busyProbeKey,
   onSort,
@@ -321,7 +324,7 @@ export function NodesTable({
                 </td>
                 <td className="px-2 py-2 align-top">
                   <div title={node.health.last_error || undefined}>
-                    <HealthBadge health={node.health} />
+                    <HealthBadge health={node.health} probeLadderS={probeLadderS} />
                   </div>
                 </td>
                 <td className="px-2 py-2 align-top">

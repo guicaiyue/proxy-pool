@@ -333,7 +333,10 @@ func TestCatalogRefreshPairsPolicyAndNodeConfigs(t *testing.T) {
 func TestCatalogRefreshKeepsQualityOnReadFailure(t *testing.T) {
 	store := newPairingStore("nk_old")
 	store.setQuality(domain.NodeQualityState{NodeKey: "nk_old", Tier: domain.NodeTierHigh})
-	store.setHealthIndex(domain.HealthIndex{"nk_old": {State: domain.HealthHealthy}})
+	now := time.Now().UTC()
+	stamp := now
+	lat := int64(90)
+	store.setHealthIndex(domain.HealthIndex{"nk_old": {LatencyMS: &lat, CheckedAt: &stamp}})
 	a, m, builder := newPairingFixture(t, true, store)
 	ctx := context.Background()
 	if err := a.Catalog.Refresh(ctx); err != nil {
@@ -343,14 +346,14 @@ func TestCatalogRefreshKeepsQualityOnReadFailure(t *testing.T) {
 	if got := m.Quality().Tier("nk_old"); got != domain.NodeTierHigh {
 		t.Fatalf("published quality tier = %v, want %v", got, domain.NodeTierHigh)
 	}
-	if got := m.Health().State("nk_old"); got != domain.HealthHealthy {
+	if got := m.Health()["nk_old"].StateAt(now); got != domain.HealthHealthy {
 		t.Fatalf("published health state after the baseline = %v, want %v", got, domain.HealthHealthy)
 	}
 	builds := builder.buildCount()
 
 	// Move health on while the quality read is about to fail: a refresh that
 	// skipped its health push on that failure would leave the baseline value.
-	store.setHealthIndex(domain.HealthIndex{"nk_old": {State: domain.HealthDegraded}})
+	store.setHealthIndex(domain.HealthIndex{"nk_old": {FailStreak: 1, CheckedAt: &stamp}})
 	store.setQualityErr(errors.New("quality table unavailable"))
 	if err := a.Catalog.Refresh(ctx); err != nil {
 		t.Fatalf("refresh failed for a read-only quality table: %v", err)
@@ -360,7 +363,7 @@ func TestCatalogRefreshKeepsQualityOnReadFailure(t *testing.T) {
 		t.Fatalf("quality read state = %+v, want stale with the read error", read)
 	}
 	// Assertion 1: a failed quality read still pushes health.
-	if got := m.Health().State("nk_old"); got != domain.HealthDegraded {
+	if got := m.Health()["nk_old"].StateAt(now); got != domain.HealthDegraded {
 		t.Fatalf("health state after the failed quality read = %v, want %v (the refresh must still push health)", got, domain.HealthDegraded)
 	}
 	// Assertion 2: the old tier stays usable.

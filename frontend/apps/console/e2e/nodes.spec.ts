@@ -3,7 +3,6 @@ import {
   NODE_KEYS,
   nodeAccessCandidateFixture,
   nodeAccessFixture,
-  unmeasuredNodeAccessHealth,
 } from './support/fixtures';
 import { expect, isMockMode, seedSession, test } from './support/test';
 
@@ -108,17 +107,14 @@ test.describe('节点页', () => {
     await expect(accessSection.getByTestId('node-access-gain')).toHaveText(
       '节省 240 ms · 86%',
     );
-    await expect(
-      accessSection.locator('[data-access-candidate="p:nk_unknown/nk_healthy"]'),
-    ).toContainText('当前选中');
-    await expect(
-      accessSection.locator('[data-access-candidate="p:nk_unknown/nk_healthy"]'),
-    ).toContainText('EWMA 40 ms · P95 44 ms');
-    const unmeasuredCandidate = accessSection.locator(
-      '[data-access-candidate="p:nk_t3/nk_healthy"]',
+    const activeCandidate = accessSection.locator(
+      '[data-access-candidate="p:nk_unknown/nk_healthy"]',
     );
-    await expect(unmeasuredCandidate).toContainText('未测');
-    await expect(unmeasuredCandidate).not.toContainText('0 ms');
+    await expect(activeCandidate).toContainText('当前选中');
+    // Flat single active path: the latest latency and check time only.
+    await expect(activeCandidate).toContainText('40 ms');
+    await expect(activeCandidate).not.toContainText('EWMA');
+    await expect(accessSection.locator('[data-access-candidate]')).toHaveCount(1);
 
     // Manual measure submits a 202 operation, polls it and refreshes the view.
     await accessSection.getByTestId('node-access-measure-button').click();
@@ -202,7 +198,8 @@ test.describe('节点页', () => {
           tag: 'p:nk_healthy/nk_unknown',
           hops: [NODE_KEYS.healthy, NODE_KEYS.unknown],
           prefix: [NODE_KEYS.healthy],
-          health: unmeasuredNodeAccessHealth(),
+          latency_ms: null,
+          checked_at: null,
         }),
       ],
     });

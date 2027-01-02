@@ -14,14 +14,14 @@ import (
 
 // TestReplaceNodeAccessPathsRejectsStaleRevision: path replacement is guarded
 // by the landing revision the paths were built from. A stale snapshot must get
-// a precondition conflict, leaving the newer paths, health and refresh time
+// a precondition conflict, leaving the newer path, its sample and refresh time
 // untouched; the current revision can still write.
 func TestReplaceNodeAccessPathsRejectsStaleRevision(t *testing.T) {
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 	landing := domain.NodeKey("nk_land")
 	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
-	created, err := seedPathRows(ctx, st, landing, now)
+	created, err := seedPathRows(ctx, st, landing, now, "nk_r")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,13 +40,20 @@ func TestReplaceNodeAccessPathsRejectsStaleRevision(t *testing.T) {
 		t.Fatalf("seed paths = %d, want 1", len(oldPaths))
 	}
 	seedTag := oldPaths[0].Tag
-	if err := st.SetNodeAccessPathHealth(ctx, landing, seedTag, domain.NodeAccessPathHealth{
-		State: domain.HealthHealthy, EWMAms: 55, SampleCount: 5, UpdatedAt: now,
-	}); err != nil {
+	seedLatency := int64(55)
+	seedChecked := now.Add(time.Minute)
+	if ok, err := st.SetNodeAccessPathSample(ctx, landing, seedTag, &seedLatency, seedChecked); err != nil || !ok {
+		t.Fatalf("SetNodeAccessPathSample seed = %t, %v", ok, err)
+	}
+	beforePaths, err := st.ListNodeAccessPaths(ctx, landing)
+	if err != nil {
 		t.Fatal(err)
 	}
-	beforeHealth, err := st.GetNodeAccessPathHealth(ctx, landing)
-	if err != nil {
+	if beforePaths[0].LatencyMS == nil || *beforePaths[0].LatencyMS != seedLatency || beforePaths[0].CheckedAt == nil || !beforePaths[0].CheckedAt.Equal(seedChecked) {
+		t.Fatalf("seed path sample = %+v", beforePaths[0])
+	}
+	var rowsBefore int
+	if err := st.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM node_access_paths WHERE landing_node_key = ?`, string(landing)).Scan(&rowsBefore); err != nil {
 		t.Fatal(err)
 	}
 	committedStamp := *before.PathsUpdatedAt
@@ -70,19 +77,13 @@ func TestReplaceNodeAccessPathsRejectsStaleRevision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(gotPaths) != 1 || gotPaths[0].Tag != oldPaths[0].Tag {
-		t.Fatalf("stale replacement overwrote paths: got %+v", gotPaths)
+	if !reflect.DeepEqual(gotPaths, beforePaths) {
+		t.Fatalf("stale replacement overwrote paths:\n got=%+v\nwant=%+v", gotPaths, beforePaths)
 	}
-	gotHealth, err := st.GetNodeAccessPathHealth(ctx, landing)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(gotHealth, beforeHealth) {
-		t.Fatalf("stale replacement changed path health:\n got=%+v\nwant=%+v", gotHealth, beforeHealth)
-	}
-	var healthRows int
-	if err := st.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM node_access_path_health WHERE landing_node_key = ?`, string(landing)).Scan(&healthRows); err != nil || healthRows != 1 {
-		t.Fatalf("health rows after stale replacement = %d, %v; want 1", healthRows, err)
+	// The row set is unchanged: the conflicting path was never inserted.
+	var pathRows int
+	if err := st.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM node_access_paths WHERE landing_node_key = ?`, string(landing)).Scan(&pathRows); err != nil || pathRows != rowsBefore {
+		t.Fatalf("path rows after stale replacement = %d, %v; want %d", pathRows, err, rowsBefore)
 	}
 	gotLanding, err := st.GetNodeAccessLanding(ctx, landing)
 	if err != nil {
@@ -178,7 +179,7 @@ func TestNodeAccessLandingCreateFailureRollsBackAndRetrySucceeds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(paths) != 1 || paths[0].ScanRank != 0 || paths[0].RelayNodeKey != "" {
-		t.Fatalf("retried landing paths = %+v, want unranked direct only", paths)
+	if len(paths) != 1 || paths[0].RelayNodeKey != "" {
+		t.Fatalf("retried landing paths = %+v, want direct only", paths)
 	}
 }

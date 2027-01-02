@@ -17,28 +17,24 @@ export const NODE_KEYS = {
 
 export function health(overrides: Partial<Schemas['Health']> = {}): Schemas['Health'] {
   return {
-    state: 'unknown',
     latency_ms: null,
     checked_at: null,
-    success_streak: 0,
     fail_streak: 0,
     last_error: '',
-    stale: false,
-    source: '',
-    cooldown_until: null,
+    disabled_until: null,
     ...overrides,
   };
 }
 
 export function healthyHealth(latencyMs = 88): Schemas['Health'] {
   return health({
-    state: 'healthy',
     latency_ms: latencyMs,
     checked_at: FIXTURE_TIME,
-    success_streak: 3,
-    source: 'probe',
   });
 }
+
+/** Far-future abnormal-disable deadline: the derived state stays `down`. */
+export const DISABLED_UNTIL = '2099-01-02T03:04:05Z';
 
 export function profileFixture(overrides: Partial<Schemas['NodeProfile']> = {}): Schemas['NodeProfile'] {
   return {
@@ -190,11 +186,11 @@ export function nodeStatusView(): Schemas['NodeStatusView'] {
       {
         node_key: NODE_KEYS.t3,
         health: health({
-          state: 'down',
           latency_ms: null,
           checked_at: FIXTURE_TIME,
           fail_streak: 3,
           last_error: 'dial timeout',
+          disabled_until: DISABLED_UNTIL,
         }),
         profile: null,
         access: {
@@ -237,7 +233,6 @@ export function nodeAccessLandingsFixture(): Schemas['NodeAccessLanding'][] {
       hops: [NODE_KEYS.unknown, NODE_KEYS.healthy],
       paths_updated_at: FIXTURE_TIME,
       revision: 'c4',
-      health: healthyHealth(40),
     },
   ];
 }
@@ -408,7 +403,7 @@ export function settingsFixture(): Schemas['Settings'] {
     probe_ip_urls: ['https://api.example.invalid/ip'],
     probe_timeout_ms: 5000,
     probe_concurrency: 8,
-    probe_down_after: 3,
+    node_probe_ladder_s: [5, 20, 60, 600, 3600],
     probe_round_suspect_ratio: 0.8,
     engine_drain_timeout_s: 30,
     default_source_user_agent: 'proxy-pool-e2e/1.0',
@@ -473,45 +468,6 @@ export function operationFixture(overrides: Partial<Schemas['Operation']> = {}):
   };
 }
 
-export function nodeAccessHealthFixture(
-  overrides: Partial<Schemas['NodeAccessPathHealth']> = {},
-): Schemas['NodeAccessPathHealth'] {
-  return {
-    state: 'healthy',
-    latency_ms: 40,
-    ewma_ms: 40,
-    p95_ms: 44,
-    jitter_ms: 2,
-    success_count: 5,
-    failure_count: 0,
-    consecutive_failures: 0,
-    sample_count: 5,
-    last_error: '',
-    checked_at: FIXTURE_TIME,
-    stale: false,
-    source: 'probe',
-    updated_at: FIXTURE_TIME,
-    recent_samples: [],
-    ...overrides,
-  };
-}
-
-export function unmeasuredNodeAccessHealth(): Schemas['NodeAccessPathHealth'] {
-  return nodeAccessHealthFixture({
-    state: 'unknown',
-    latency_ms: null,
-    ewma_ms: 0,
-    p95_ms: 0,
-    jitter_ms: 0,
-    success_count: 0,
-    failure_count: 0,
-    consecutive_failures: 0,
-    sample_count: 0,
-    last_error: '',
-    checked_at: null,
-  });
-}
-
 export function nodeAccessPathFixture(
   overrides: Partial<Schemas['NodeAccessPath']> = {},
 ): Schemas['NodeAccessPath'] {
@@ -520,18 +476,9 @@ export function nodeAccessPathFixture(
     hops: [NODE_KEYS.unknown, NODE_KEYS.healthy],
     prefix: [NODE_KEYS.unknown],
     direct: false,
-    scan_rank: 0,
     selected: false,
     latency_ms: 40,
-    ewma_ms: 40,
-    p95_ms: 44,
-    state: 'healthy',
-    sample_count: 5,
-    success_count: 5,
-    failure_count: 0,
-    stale: false,
     checked_at: FIXTURE_TIME,
-    source: 'probe',
     ...overrides,
   };
 }
@@ -545,8 +492,8 @@ export function nodeAccessCandidateFixture(
     prefix: [NODE_KEYS.unknown],
     active: true,
     selected: false,
-    scan_rank: 0,
-    health: nodeAccessHealthFixture(),
+    latency_ms: 40,
+    checked_at: FIXTURE_TIME,
     ...overrides,
   };
 }
@@ -591,10 +538,6 @@ export function nodeAccessFixtures(): Record<string, Schemas['NodeAccessView']> 
     direct: true,
     selected: false,
     latency_ms: 280,
-    ewma_ms: 280,
-    p95_ms: 300,
-    sample_count: 4,
-    success_count: 4,
   });
   const healthyTransitPath = nodeAccessPathFixture({
     tag: `p:${NODE_KEYS.unknown}/${NODE_KEYS.healthy}`,
@@ -603,10 +546,6 @@ export function nodeAccessFixtures(): Record<string, Schemas['NodeAccessView']> 
     direct: false,
     selected: true,
     latency_ms: 40,
-    ewma_ms: 40,
-    p95_ms: 44,
-    sample_count: 5,
-    success_count: 5,
   });
   const unknownDirectPath = nodeAccessPathFixture({
     tag: `n:${NODE_KEYS.unknown}`,
@@ -615,10 +554,6 @@ export function nodeAccessFixtures(): Record<string, Schemas['NodeAccessView']> 
     direct: true,
     selected: true,
     latency_ms: 180,
-    ewma_ms: 180,
-    p95_ms: 200,
-    sample_count: 3,
-    success_count: 3,
   });
   const t3DirectPath = nodeAccessPathFixture({
     tag: `n:${NODE_KEYS.t3}`,
@@ -627,12 +562,6 @@ export function nodeAccessFixtures(): Record<string, Schemas['NodeAccessView']> 
     direct: true,
     selected: false,
     latency_ms: null,
-    ewma_ms: 0,
-    p95_ms: 0,
-    state: 'down',
-    sample_count: 3,
-    success_count: 0,
-    failure_count: 3,
   });
 
   return {
@@ -651,31 +580,9 @@ export function nodeAccessFixtures(): Record<string, Schemas['NodeAccessView']> 
       measured_at: FIXTURE_TIME,
       candidates: [
         nodeAccessCandidateFixture({
-          tag: `n:${NODE_KEYS.healthy}`,
-          hops: [NODE_KEYS.healthy],
-          prefix: [],
-          health: nodeAccessHealthFixture({
-            latency_ms: 280,
-            ewma_ms: 280,
-            p95_ms: 300,
-            sample_count: 4,
-            success_count: 4,
-          }),
-        }),
-        nodeAccessCandidateFixture({
           tag: `p:${NODE_KEYS.unknown}/${NODE_KEYS.healthy}`,
           selected: true,
-          health: nodeAccessHealthFixture({
-            latency_ms: 40,
-            ewma_ms: 40,
-            p95_ms: 44,
-          }),
-        }),
-        nodeAccessCandidateFixture({
-          tag: `p:${NODE_KEYS.t3}/${NODE_KEYS.healthy}`,
-          hops: [NODE_KEYS.t3, NODE_KEYS.healthy],
-          prefix: [NODE_KEYS.t3],
-          health: unmeasuredNodeAccessHealth(),
+          latency_ms: 40,
         }),
       ],
     }),
@@ -698,19 +605,7 @@ export function nodeAccessFixtures(): Record<string, Schemas['NodeAccessView']> 
           hops: [NODE_KEYS.unknown],
           prefix: [],
           selected: true,
-          health: nodeAccessHealthFixture({
-            latency_ms: 180,
-            ewma_ms: 180,
-            p95_ms: 200,
-            sample_count: 3,
-            success_count: 3,
-          }),
-        }),
-        nodeAccessCandidateFixture({
-          tag: `p:${NODE_KEYS.healthy}/${NODE_KEYS.unknown}`,
-          hops: [NODE_KEYS.healthy, NODE_KEYS.unknown],
-          prefix: [NODE_KEYS.healthy],
-          health: unmeasuredNodeAccessHealth(),
+          latency_ms: 180,
         }),
       ],
     }),
@@ -727,31 +622,8 @@ export function nodeAccessFixtures(): Record<string, Schemas['NodeAccessView']> 
       gain_ms: null,
       gain_percent: null,
       measured_at: null,
-      candidates: [
-        nodeAccessCandidateFixture({
-          tag: `n:${NODE_KEYS.t3}`,
-          hops: [NODE_KEYS.t3],
-          prefix: [],
-          health: nodeAccessHealthFixture({
-            state: 'down',
-            latency_ms: null,
-            ewma_ms: 0,
-            p95_ms: 0,
-            jitter_ms: 0,
-            success_count: 0,
-            failure_count: 3,
-            consecutive_failures: 3,
-            sample_count: 3,
-            last_error: 'dial timeout',
-          }),
-        }),
-        nodeAccessCandidateFixture({
-          tag: `p:${NODE_KEYS.healthy}/${NODE_KEYS.t3}`,
-          hops: [NODE_KEYS.healthy, NODE_KEYS.t3],
-          prefix: [NODE_KEYS.healthy],
-          health: unmeasuredNodeAccessHealth(),
-        }),
-      ],
+      // No usable path: the landing has no active materialized path.
+      candidates: [],
     }),
     [NODE_KEYS.disabled]: nodeAccessFixture({
       node_key: NODE_KEYS.disabled,

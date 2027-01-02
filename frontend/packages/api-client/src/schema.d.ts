@@ -508,7 +508,7 @@ export interface paths {
         };
         /**
          * Get the automatic path optimization view of one landing node
-         * @description Reports the managed node-access path state of one node: the current path a new ordinary connection would use, the direct baseline measurement, the candidate paths with their health and the reason code explaining the current state. Read-only; it never creates or mutates chains or selection state.
+         * @description Reports the node-access path state of one node: the current path a new ordinary connection would use and the single active path (candidates holds 0..1 entry) with its latency_ms/checked_at. Read-only; it never creates or mutates paths or selection state.
          */
         get: operations["getNodeAccess"];
         put?: never;
@@ -532,7 +532,7 @@ export interface paths {
         put?: never;
         /**
          * Re-measure one landing's published access paths now
-         * @description Explicit manual re-measure ("re-probe published paths") action for a single landing. It re-probes currently published paths (direct only when cap_exceeded) to refresh path and landing health and re-evaluate path selection; it does not re-compare relay candidates, change scan_rank or paths_updated_at, change relay pool membership, or preempt relay scans. It changes no account or port configuration and never runs inside a dial request. Returns 202 with an operation; the operation result carries node_key, created, managed, probed, waiting_reason and the refreshed NodeAccessView.
+         * @description Explicit manual re-measure action for a single landing. It re-probes its single current path (direct when cap_exceeded) to refresh path latency_ms and node health and re-evaluate path selection; it does not compare relay candidates, change paths_updated_at, or preempt relay scans. It changes no account or port configuration and never runs inside a dial request. Returns 202 with an operation; the operation result carries node_key, created, managed, probed, waiting_reason and the refreshed NodeAccessView.
          */
         post: operations["measureNodeAccess"];
         delete?: never;
@@ -994,19 +994,16 @@ export interface components {
         NetworkType: "residential" | "datacenter" | "mobile" | "proxy" | "unknown";
         /** @enum {string} */
         HealthState: "unknown" | "healthy" | "degraded" | "down";
+        /** @description Node-level health from target_health (target_kind='node'). disabled_until is the abnormal-disable deadline (null when usable); fail_streak is the consecutive failure count; latency_ms/checked_at are the latest measured end-to-end latency and check time of the node's current path. */
         Health: {
-            state: components["schemas"]["HealthState"];
             /** Format: int64 */
             latency_ms: number | null;
             /** Format: date-time */
             checked_at: string | null;
-            success_streak: number;
             fail_streak: number;
             last_error: string;
-            stale: boolean;
-            source: string;
             /** Format: date-time */
-            cooldown_until: string | null;
+            disabled_until: string | null;
         };
         NodeBase: {
             key: string;
@@ -1435,11 +1432,10 @@ export interface components {
             hops: string[];
             /**
              * Format: date-time
-             * @description When relay optimization last refreshed this landing's path rankings. Plain current-path cycle checks only update samples and landing health and do not advance it.
+             * @description When this landing's current path was last replaced by relay optimization or relay reselection. Plain current-path re-measurement refreshes latency_ms/checked_at without advancing it.
              */
             paths_updated_at?: string | null;
             revision: string;
-            health: components["schemas"]["Health"];
         };
         NodeAccessView: {
             node_key: string;
@@ -1449,7 +1445,7 @@ export interface components {
              */
             state: "optimized" | "direct" | "unmeasured" | "unavailable" | "disabled";
             /**
-             * @description Why the view is in its state: transit_faster / direct_unavailable (optimized through transit), direct_faster / direct_unmeasured / transit_unmeasured / primary_retained (direct or transit kept), pending_engine (engine build or candidate outbound tags not ready), no_source (no present source or invalid config), no_candidates, cap_exceeded (the landing is managed and can be compared, but production relay paths are not published because of the capacity limit; production uses only direct access), landing_unavailable / no_usable_path (unavailable), disabled.
+             * @description Why the view is in its state: transit_faster / direct_unavailable (optimized through transit), direct_faster / direct_unmeasured / transit_unmeasured / primary_retained (direct or transit kept), pending_engine (engine build or candidate outbound tags not ready), no_source (no present source or invalid config), no_candidates, cap_exceeded (the landing is managed and can be compared, but its relay path is not published in the formal engine because of the relay landing cap: NodeAccessMaxLandings = 4096/(3-1) = 2048 by default, reserving 2 transit slots per landing; production uses only direct access until a slot is available), landing_unavailable / no_usable_path (unavailable), disabled.
              * @enum {string}
              */
             reason_code: "transit_faster" | "direct_faster" | "direct_unmeasured" | "transit_unmeasured" | "primary_retained" | "direct_unavailable" | "landing_unavailable" | "no_usable_path" | "pending_engine" | "no_candidates" | "cap_exceeded" | "disabled" | "no_source";
@@ -1468,19 +1464,20 @@ export interface components {
             current?: components["schemas"]["NodeAccessPath"] | null;
             /** @description Measurement of the direct candidate path (hops=[landing]). */
             direct?: components["schemas"]["NodeAccessPath"] | null;
-            /** @description direct baseline latency minus current path latency, computed only when both carry a valid end-to-end sample with the same measure (latest successful latency_ms); null otherwise. */
+            /** @description Reserved comparison field; each landing materializes only one current best path so a separate direct baseline is not retained (null). */
             gain_ms?: number | null;
             gain_percent?: number | null;
+            /** @description Active materialized path of this landing (at most 1 path per landing). */
             candidates: components["schemas"]["NodeAccessCandidate"][];
             /**
              * Format: date-time
              * @description When the current path was last measured.
              */
             measured_at?: string | null;
-            /** @description True when at least one current/direct/transit candidate sample is aged past the chain validity window (or already marked stale), so the last displayed result is no longer valid evidence. */
+            /** @description Compatibility field, always false. Node-access path samples never expire by age and carry no stale flag; a node is instead excluded while its disabled_until window is in effect. */
             stale: boolean;
             /**
-             * @description Why the landing is waiting instead of settled: capacity (production relay paths are not published because of the capacity limit; comparison is not blocked), measurement (waiting for candidate probes or a stale/direct sample refresh), pending_engine (engine build/tags not ready), no_source (no present source or invalid config). Null/omitted when the current result is settled.
+             * @description Why the landing is waiting instead of settled: capacity (production relay paths are not published because of the capacity limit; comparison is not blocked), measurement (waiting for a current-path probe), pending_engine (the committed path tag is not carried by the serving engine generation yet), no_source (no present source or invalid config). Null/omitted when the current result is settled.
              * @enum {string|null}
              */
             waiting_reason?: "capacity" | "measurement" | "pending_engine" | "no_source" | null;
@@ -1488,73 +1485,42 @@ export interface components {
             waiting_detail?: string;
             /**
              * Format: int64
-             * @description Fastest fresh transit candidate sample in milliseconds, shown for information only. It never grants admission or gain without a fresh effective-path selection.
+             * @description Retained compatibility field, always null: a landing materializes exactly one path, so there is no separate fastest transit sample.
              */
             transit_best_ms?: number | null;
-            /** @description Number of transit candidates with a fresh sample. */
+            /** @description Retained compatibility field, always 0. */
             transit_measured: number;
         };
         NodeAccessPath: {
-            /** @description Content path tag (direct n:<landing>, one-relay transit p:<relay>/<landing>, two-relay chain p:<r1>/<r2>/<landing>); also the engine outbound tag. */
+            /** @description Content path tag (direct n:<landing>, transit p:<relay>/<landing> or p:<r1>/<r2>/<landing>); also the engine outbound tag. */
             tag: string;
             hops: string[];
             /** @description Transit prefix; an empty array means the direct landing. */
             prefix: string[];
             direct: boolean;
-            /** @description Rank in the relay scan (1..4, including the direct path); 0 if unranked. */
-            scan_rank: number;
             selected?: boolean;
-            /** Format: int64 */
-            latency_ms?: number | null;
-            ewma_ms?: number | null;
-            p95_ms?: number | null;
-            state?: string;
-            sample_count?: number;
-            success_count?: number;
-            failure_count?: number;
-            stale?: boolean;
-            /** Format: date-time */
-            checked_at?: string | null;
-            source?: string;
+            /**
+             * Format: int64
+             * @description Latest measured end-to-end latency of this path (null when unmeasured).
+             */
+            latency_ms: number | null;
+            /**
+             * Format: date-time
+             * @description Latest check time of this path.
+             */
+            checked_at: string | null;
         };
         NodeAccessCandidate: {
-            /** @description Content path tag (direct n:<landing>, one-relay transit p:<relay>/<landing>, two-relay chain p:<r1>/<r2>/<landing>). */
+            /** @description Content path tag of the single active path (candidates holds at most 1 item). */
             tag: string;
             hops: string[];
             prefix: string[];
             active: boolean;
-            /** @description Rank in the relay scan (1..4, including the direct path); 0 if unranked. */
-            scan_rank: number;
             selected: boolean;
-            health: components["schemas"]["NodeAccessPathHealth"];
-        };
-        NodeAccessPathSample: {
-            /** Format: date-time */
-            at: string;
-            /** Format: int64 */
-            latency_ms: number;
-            ok: boolean;
-        };
-        NodeAccessPathHealth: {
-            state: components["schemas"]["HealthState"];
             /** Format: int64 */
             latency_ms: number | null;
-            ewma_ms: number;
-            p95_ms: number;
-            jitter_ms: number;
-            success_count: number;
-            failure_count: number;
-            consecutive_failures: number;
-            sample_count: number;
-            last_error: string;
             /** Format: date-time */
             checked_at: string | null;
-            stale: boolean;
-            source: string;
-            /** Format: date-time */
-            updated_at: string;
-            /** @description Recent successful and failed probe samples in chronological order. */
-            recent_samples?: components["schemas"]["NodeAccessPathSample"][];
         };
         /** @enum {string} */
         SourceKind: "url" | "file" | "manual";
@@ -1734,7 +1700,8 @@ export interface components {
             probe_ip_urls: string[];
             probe_timeout_ms: number;
             probe_concurrency: number;
-            probe_down_after: number;
+            /** @description Strictly increasing node-disable probe ladder in seconds, default [5,20,60,600,3600]. Two consecutive failures disable a node for ladder[0] seconds; failed recovery probes advance along the ladder. */
+            node_probe_ladder_s: number[];
             probe_round_suspect_ratio: number;
             engine_drain_timeout_s: number;
             default_source_user_agent: string;
@@ -1752,11 +1719,11 @@ export interface components {
             probe_geo_ttl_s: number;
             /** @description Maximum number of relays in the pool, default 10. */
             relay_pool_size?: number;
-            /** @description Relay pool admission requires the member's current best-path measured latency strictly below this threshold in milliseconds, default 400. */
+            /** @description Retained relay latency setting (default 400); relay pool members are ranked by target_health.latency_ms among available nodes. */
             relay_max_latency_ms?: number;
             /** @description During each periodic cycle, a landing outside the relay pool whose measured current best-path latency reaches or exceeds this threshold, exceeds the strictest matching port max_latency_ms, or fails to measure is compared against direct and the pool's top 3 relay chains; otherwise its current paths are kept. Default 700. */
             relay_landing_min_latency_ms?: number;
-            /** @description Periodic node-access cycle interval in seconds, default 14400 (4h). Every landing's last best path is re-measured (samples never expire by age); relay pool members only re-measure their current best path and are not re-optimized. */
+            /** @description Periodic node-access cycle interval in seconds, default 14400 (4h). Every landing's last best path is re-measured (samples never expire by age); a landing whose current path fails, meets relay_landing_min_latency_ms or exceeds the strictest port max_latency_ms is compared against direct plus the top three non-self pool relay chains, and the single fastest path is kept. */
             relay_scan_interval_s?: number;
             /** @enum {string} */
             log_level: "debug" | "info" | "warn" | "error";
@@ -1770,7 +1737,8 @@ export interface components {
             probe_ip_urls?: string[];
             probe_timeout_ms?: number;
             probe_concurrency?: number;
-            probe_down_after?: number;
+            /** @description Strictly increasing node-disable probe ladder in seconds, default [5,20,60,600,3600]. Two consecutive failures disable a node for ladder[0] seconds; failed recovery probes advance along the ladder. */
+            node_probe_ladder_s?: number[];
             probe_round_suspect_ratio?: number;
             engine_drain_timeout_s?: number;
             default_source_user_agent?: string;
@@ -1788,11 +1756,11 @@ export interface components {
             probe_geo_ttl_s?: number;
             /** @description Maximum number of relays in the pool, default 10. */
             relay_pool_size?: number;
-            /** @description Relay pool admission requires the member's current best-path measured latency strictly below this threshold in milliseconds, default 400. */
+            /** @description Retained relay latency setting (default 400); relay pool members are ranked by target_health.latency_ms among available nodes. */
             relay_max_latency_ms?: number;
             /** @description During each periodic cycle, a landing outside the relay pool whose measured current best-path latency reaches or exceeds this threshold, exceeds the strictest matching port max_latency_ms, or fails to measure is compared against direct and the pool's top 3 relay chains; otherwise its current paths are kept. Default 700. */
             relay_landing_min_latency_ms?: number;
-            /** @description Periodic node-access cycle interval in seconds, default 14400 (4h). Every landing's last best path is re-measured (samples never expire by age); relay pool members only re-measure their current best path and are not re-optimized. */
+            /** @description Periodic node-access cycle interval in seconds, default 14400 (4h). Every landing's last best path is re-measured (samples never expire by age); a landing whose current path fails, meets relay_landing_min_latency_ms or exceeds the strictest port max_latency_ms is compared against direct plus the top three non-self pool relay chains, and the single fastest path is kept. */
             relay_scan_interval_s?: number;
             /** @enum {string} */
             log_level?: "debug" | "info" | "warn" | "error";

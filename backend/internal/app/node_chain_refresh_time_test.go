@@ -30,7 +30,7 @@ func TestNodeAccessRefreshTimestampDoesNotRebuildEngine(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
-	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
+	store.health["nk_l"] = domain.Health{}
 	clk := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
 	engine := &fakeEngine{}
 	bus := &captureBus{}

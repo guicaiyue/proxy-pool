@@ -384,8 +384,8 @@ func TestProbeServiceGlobalLimiterAcrossEntryPoints(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
-	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
-	store.health["nk_b"] = domain.Health{State: domain.HealthHealthy}
+	store.health["nk_l"] = domain.Health{}
+	store.health["nk_b"] = domain.Health{}
 	store.settings.ProbeConcurrency = 2
 
 	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}

@@ -48,7 +48,7 @@ func TestPortPoolConcurrentGatePublicationKeepsSwitchedAccountGated(t *testing.T
 	if _, err := st.UpdateNode(ctx, "nk_old", func(n *domain.Node) error { n.Country = "JP"; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UpdateNodeHealth(ctx, "nk_old", func(h *domain.Health) error { h.State = domain.HealthHealthy; return nil }); err != nil {
+	if _, err := st.UpdateNodeHealth(ctx, "nk_old", func(h *domain.Health) error { h.FailStreak = 0; h.DisabledUntil = nil; return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.UpdateEntry(ctx, entry.ID, entry.Revision, func(e *domain.Entry) error {
@@ -68,7 +68,12 @@ func TestPortPoolConcurrentGatePublicationKeepsSwitchedAccountGated(t *testing.T
 	if _, err := st.CreateAccount(ctx, domain.Account{EntryID: sibling.ID, Username: "bob", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_spare"}}, "pw-bob"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UpdateNodeHealth(ctx, "nk_spare", func(h *domain.Health) error { h.State = domain.HealthDown; return nil }); err != nil {
+	if _, err := st.UpdateNodeHealth(ctx, "nk_spare", func(h *domain.Health) error {
+		until := time.Now().UTC().Add(time.Hour)
+		h.FailStreak = 2
+		h.DisabledUntil = &until
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	mgr := &portPoolPausedGateManager{Manager: runtime.NewManager(singbox.NewBuilder(), runtime.Options{}), paused: make(chan struct{}), release: make(chan struct{})}
@@ -187,7 +192,7 @@ func TestPortPoolRefreshPublicationOrdering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateAccount(alice): %v", err)
 	}
-	if _, err := st.UpdateNodeHealth(ctx, "nk_old", func(h *domain.Health) error { h.State = domain.HealthHealthy; return nil }); err != nil {
+	if _, err := st.UpdateNodeHealth(ctx, "nk_old", func(h *domain.Health) error { h.FailStreak = 0; h.DisabledUntil = nil; return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.UpdateEntry(ctx, entry.ID, entry.Revision, func(e *domain.Entry) error {

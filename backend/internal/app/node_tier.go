@@ -44,7 +44,7 @@ const (
 )
 
 // nodeTierStreak holds the in-memory consecutive round counters used for
-// hysteresis. Persisted health State/FailStreak/SuccessStreak and
+// hysteresis. Persisted health FailStreak/DisabledUntil and
 // NodeQualityState.LastTierChangeAt carry the durable hysteresis; these
 // counters only avoid flapping from isolated score dips and reset on restart
 // (a restart needs two fresh rounds before promoting, which is conservative).
@@ -88,13 +88,11 @@ func nodePurityNorm(profile *domain.NodeProfile) float64 {
 }
 
 // nodeStabilityNorm derives a 0..1 stability value from the persisted node
-// health (state, success/fail streaks and last latency). Unknown is neutral,
-// down is zero; latency penalties are mild so a single timeout cannot demote a
-// T1 node by itself (the round hysteresis does that).
-func nodeStabilityNorm(h domain.Health) float64 {
-	switch h.State {
+// health (disabled_until, fail_streak and last latency).
+func nodeStabilityNorm(h domain.Health, now time.Time) float64 {
+	switch h.StateAt(now) {
 	case domain.HealthHealthy:
-		v := 0.9 + 0.1*float64(minInt(h.SuccessStreak, 3))/3.0
+		v := 1.0
 		if h.LatencyMS != nil {
 			switch lat := *h.LatencyMS; {
 			case lat > 3000:
@@ -104,9 +102,6 @@ func nodeStabilityNorm(h domain.Health) float64 {
 			case lat > 800:
 				v -= 0.1
 			}
-		}
-		if h.Stale {
-			v -= 0.1
 		}
 		return clampUnit(v)
 	case domain.HealthDegraded:
@@ -130,9 +125,9 @@ func nodeBandwidthNorm(mbps *float64) float64 {
 
 // nodeQualityScore computes the 0..100 quality score and its normalized
 // components.
-func nodeQualityScore(profile *domain.NodeProfile, health domain.Health, bandwidthMbps *float64) (score, purityNorm, stabilityNorm, bandwidthNorm float64) {
+func nodeQualityScore(profile *domain.NodeProfile, health domain.Health, bandwidthMbps *float64, now time.Time) (score, purityNorm, stabilityNorm, bandwidthNorm float64) {
 	purityNorm = nodePurityNorm(profile)
-	stabilityNorm = nodeStabilityNorm(health)
+	stabilityNorm = nodeStabilityNorm(health, now)
 	bandwidthNorm = nodeBandwidthNorm(bandwidthMbps)
 	raw := nodeTierWeightPurity*purityNorm + nodeTierWeightStability*stabilityNorm + nodeTierWeightBandwidth*bandwidthNorm
 	score = roundTo(100*clampUnit(raw), 2)
@@ -145,7 +140,7 @@ func nodeQualityScore(profile *domain.NodeProfile, health domain.Health, bandwid
 func nextNodeTier(oldTier domain.NodeTier, hasOld bool, score float64, health domain.Health, downAfter int, now time.Time, lastChange *time.Time, streak *nodeTierStreak) (tier domain.NodeTier, reason string, changed bool) {
 	if !hasOld || !oldTier.Valid() {
 		streak.Low = 0
-		if health.State == domain.HealthHealthy && score >= nodeTierScoreT1Enter {
+		if health.UsableAt(now) && health.FailStreak == 0 && health.CheckedAt != nil && score >= nodeTierScoreT1Enter {
 			streak.High = 1
 		} else {
 			streak.High = 0
@@ -153,16 +148,16 @@ func nextNodeTier(oldTier domain.NodeTier, hasOld bool, score float64, health do
 		return domain.NodeTierT2, nodeTierReasonInitial, false
 	}
 	if downAfter <= 0 {
-		downAfter = domain.DefaultProbePolicy().DownAfter
+		downAfter = 2
 	}
-	healthy := health.State == domain.HealthHealthy
-	down := health.State == domain.HealthDown || health.FailStreak >= downAfter
+	healthy := health.UsableAt(now) && health.FailStreak == 0 && health.CheckedAt != nil
+	down := !health.UsableAt(now) || health.FailStreak >= downAfter
 	high := healthy && score >= nodeTierScoreT1Enter
 	// A low round is either a score below the exit threshold or a second
 	// consecutive failed probe while degraded (stability clearly dropped even
 	// if high purity/bandwidth keeps the score above 70). One timeout alone
 	// never demotes T1.
-	low := score < nodeTierScoreT1Exit || (health.State == domain.HealthDegraded && health.FailStreak >= nodeTierDemoteRounds)
+	low := score < nodeTierScoreT1Exit || (health.FailStreak >= nodeTierDemoteRounds)
 	switch oldTier {
 	case domain.NodeTierT3:
 		if healthy {
@@ -250,9 +245,9 @@ func (s *ProbeService) evaluateNodeTier(ctx context.Context, key domain.NodeKey,
 		v := *old.BandwidthMbps
 		bandwidth = &v
 	}
-	score, purityNorm, stabilityNorm, bandwidthNorm := nodeQualityScore(node.Profile, health, bandwidth)
+	score, purityNorm, stabilityNorm, bandwidthNorm := nodeQualityScore(node.Profile, health, bandwidth, at)
 	streak := s.tierStreaks[key]
-	tier, reason, changed := nextNodeTier(old.Tier, hasOld, score, health, probePolicy(settings).DownAfter, at, old.LastTierChangeAt, &streak)
+	tier, reason, changed := nextNodeTier(old.Tier, hasOld, score, health, 2, at, old.LastTierChangeAt, &streak)
 	state := domain.NodeQualityState{
 		NodeKey:       key,
 		Tier:          tier,
@@ -290,8 +285,8 @@ func (s *ProbeService) evaluateNodeTier(ctx context.Context, key domain.NodeKey,
 				"stability_norm": state.StabilityNorm,
 				"bandwidth_norm": roundTo(bandwidthNorm, 4),
 				"bandwidth_mbps": state.BandwidthMbps,
-				"health_state":   string(health.State),
-				"success_streak": health.SuccessStreak,
+				"health_state":   string(health.StateAt(at)),
+				"disabled_until": health.DisabledUntil,
 				"fail_streak":    health.FailStreak,
 				"latency_ms":     health.LatencyMS,
 				"last_probe_at":  at,

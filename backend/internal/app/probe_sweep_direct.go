@@ -19,7 +19,6 @@ const sweepCandidateDefaultProbeTimeoutMS = 8000
 // landing's direct path [L]. Success requires hitting the first heartbeat
 // target, which must equal the candidate probe target; failures require at
 // least the full configured timeout and must not be infrastructure failures.
-// Probe-level errors and suspect rounds are filtered by the caller.
 func nodeSweepSampleForDirectCandidate(outcome ProbeOutcome, opts, pathOpts ProbeOptions) bool {
 	if outcome.OK {
 		if outcome.LatencyTargetIndex != 1 || len(pathOpts.LatencyURLs) != 1 {
@@ -42,10 +41,9 @@ func nodeSweepSampleForDirectCandidate(outcome ProbeOutcome, opts, pathOpts Prob
 	return sampleMS >= fullMS
 }
 
-// recordSweepDirectCandidateSamples folds usable node heartbeat samples into
-// the active direct path of node access landings for those landing nodes.
-// The path list already contains only managed, active paths. Re-read health
-// under each landing lock to avoid overwriting a more recent comparison.
+// recordSweepDirectCandidateSamples refreshes the active direct path [L]
+// sample when the landing's single current path is direct. Landings whose
+// current path uses a transit relay keep that path's own measurements.
 func (s *ProbeService) recordSweepDirectCandidateSamples(
 	ctx context.Context,
 	targets []domain.NodeKey,
@@ -82,12 +80,7 @@ func (s *ProbeService) recordSweepDirectCandidateSamples(
 		s.logDebug("sweep direct path list failed", map[string]any{"error": err.Error()})
 		return
 	}
-	if qualityByKey == nil && len(allPaths) > 0 {
-		states, _ := s.store.ListNodeQualityStates(ctx)
-		qualityByKey = domain.NewQualityIndex(states)
-	}
 
-	policy := probePolicy(settings)
 	written := make([]domain.NodeKey, 0, len(byLanding))
 	for _, key := range slices.Sorted(maps.Keys(byLanding)) {
 		path, ok := findUsableNodeAccessPath(allPaths[key], domain.NodeOutboundTag(key))
@@ -95,35 +88,22 @@ func (s *ProbeService) recordSweepDirectCandidateSamples(
 			continue
 		}
 		sample := byLanding[key]
-		landingTier := qualityByKey.Tier(key)
-		tierInterval := domain.NodeAccessTierInterval(landingTier)
-		// Cooldown cap uses the tier window, while samples themselves never age
-		// out (applyNodeAccessCandidateSample never writes Stale=true).
-		staleAfter := domain.NodeAccessCandidateSampleTTL(landingTier)
-
 		unlock := lockNodeAccessLanding(key)
-		healthIdx, herr := s.store.GetNodeAccessPathHealth(ctx, key)
-		if herr != nil {
-			unlock()
-			if !errors.Is(herr, domain.ErrNotFound) {
-				s.logDebug("sweep direct path health read failed", map[string]any{
-					"landing_node_key": string(key), "error": herr.Error(),
-				})
-			}
-			continue
-		}
-		prev := healthIdx[path.Tag]
-		if prev.CheckedAt != nil && prev.CheckedAt.After(sample.At) {
+		if path.CheckedAt != nil && path.CheckedAt.After(sample.At) {
 			unlock()
 			continue
 		}
-		next := applyNodeAccessCandidateSample(prev, sample, sample.At, policy, tierInterval, staleAfter, "sweep")
-		werr := s.store.SetNodeAccessPathHealthBatch(ctx, key, domain.PathHealthIndex{path.Tag: next})
+		lat := path.LatencyMS
+		if sample.OK {
+			v := sample.LatencyMS
+			lat = &v
+		}
+		_, werr := s.store.SetNodeAccessPathSample(ctx, key, path.Tag, lat, sample.At)
 		unlock()
 
 		if werr != nil {
 			if !errors.Is(werr, domain.ErrNotFound) && !errors.Is(werr, domain.ErrConflict) {
-				s.logDebug("sweep direct path health write failed", map[string]any{
+				s.logDebug("sweep direct path sample write failed", map[string]any{
 					"landing_node_key": string(key), "error": werr.Error(),
 				})
 			}
@@ -132,8 +112,8 @@ func (s *ProbeService) recordSweepDirectCandidateSamples(
 		written = append(written, key)
 	}
 	if len(written) > 0 && s.catalog != nil {
-		if err := s.catalog.PushNodeAccessPathHealthBatch(ctx, written); err != nil {
-			s.logDebug("sweep direct path push failed", map[string]any{"error": err.Error()})
+		if err := s.catalog.PublishPolicy(ctx); err != nil {
+			s.logDebug("sweep direct path policy publish failed", map[string]any{"error": err.Error()})
 		}
 	}
 }

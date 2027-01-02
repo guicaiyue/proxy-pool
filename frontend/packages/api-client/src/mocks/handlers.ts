@@ -6,6 +6,7 @@ import {
   nodeAccessMeasureOperationFixture,
   problemFixture,
   sessionFixture,
+  settingsFixture,
 } from './fixtures';
 
 /**
@@ -38,6 +39,7 @@ export const handlers = [
       id: `op-node-access-measure-${params.key}`,
     }),
   ),
+  mockHttp.get('/api/v1/settings', ({ response }) => response(200).json(settingsFixture)),
 ];
 
 export const unauthenticatedHandlers = [

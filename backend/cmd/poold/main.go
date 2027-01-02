@@ -271,13 +271,19 @@ func run(args []string) int {
 		logger.Warn("initial engine reconcile failed", "error", err)
 	}
 	relayScansDone := make(chan struct{})
+	recoveryDone := make(chan struct{})
 	go func() {
 		defer close(relayScansDone)
 		a.NodeAccess.RunRelayScans(ctx, newRelayProbeFactory(singbox.NewBuilder(), logger))
 	}()
+	go func() {
+		defer close(recoveryDone)
+		a.Recovery.Run(ctx)
+	}()
 	defer func() {
 		stop()
 		<-relayScansDone
+		<-recoveryDone
 	}() // also join on startup failures before the store defer
 	// Start background node-access discovery for the persisted landing pool.
 	// Wake is coalesced and the periodic scheduler job remains the fallback.

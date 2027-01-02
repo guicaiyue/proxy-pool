@@ -228,7 +228,7 @@ CI 合并为单文件 `.github/workflows/ci.yml`（旧 `backend.yml`/`web.yml` �
 
 数据目录内容（`POOL_DATA_DIR`，默认 `/var/lib/proxy-pool` 或 compose 卷 `proxy-pool-data`）：
 
-- `pool.db`：SQLite 唯一权威（settings、sources、source_runs/source_nodes、nodes、entries、accounts（密码可逆保存）、node_access_landings、node_access_paths、node_access_path_health、target_health、node_profiles、node_quality_state、node_reachability、entry_categories、account_failover_switches、operations、events、logs、zones、schema_migrations；旧 `chains`/`chain_candidates`/`chain_candidate_health` 三表已在第五步删除）。WAL + `synchronous=NORMAL`，`pool.db-wal`/`pool.db-shm` 是运行期伴随文件。
+- `pool.db`：SQLite 唯一权威（settings、sources、source_runs/source_nodes、nodes、entries、accounts（密码可逆保存）、node_access_landings、node_access_paths、target_health、node_profiles、node_quality_state、node_reachability、entry_categories、account_failover_switches、operations、events、logs、zones、schema_migrations；旧 `chains`/`chain_candidates`/`chain_candidate_health` 三表已在第五步删除）。WAL + `synchronous=NORMAL`，`pool.db-wal`/`pool.db-shm` 是运行期伴随文件。
 - **pepper 在 `pool.db` 的 settings 里**（首次启动随机生成）。`node_key` 由节点配置 + 以 pepper 为 key 的凭证 HMAC 派生；丢失/更换 pepper 会让所有节点 key 变化、旧 entry/account 目标失效。备份必须包含数据库本体。
 - 订阅原文 blob 存储（`data/blobs/sha256/...`）由 source 层后续接入，备份时一并覆盖整个数据目录即可。
 

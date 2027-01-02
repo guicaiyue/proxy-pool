@@ -62,7 +62,7 @@ func TestPortPoolPublishWindowKeepsSwitchedAccountGated(t *testing.T) {
 	if _, err := st.UpdateNode(ctx, "nk_old", func(n *domain.Node) error { n.Country = "JP"; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UpdateNodeHealth(ctx, "nk_old", func(h *domain.Health) error { h.State = domain.HealthHealthy; return nil }); err != nil {
+	if _, err := st.UpdateNodeHealth(ctx, "nk_old", func(h *domain.Health) error { h.FailStreak = 0; h.DisabledUntil = nil; return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.UpdateEntry(ctx, entry.ID, entry.Revision, func(e *domain.Entry) error {
@@ -149,7 +149,7 @@ func TestPortPoolChangedExitRevalidatesServiceEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateAccount(alice): %v", err)
 	}
-	if _, err := st.UpdateNodeHealth(ctx, "nk_old", func(h *domain.Health) error { h.State = domain.HealthHealthy; return nil }); err != nil {
+	if _, err := st.UpdateNodeHealth(ctx, "nk_old", func(h *domain.Health) error { h.FailStreak = 0; h.DisabledUntil = nil; return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.UpdateEntry(ctx, entry.ID, entry.Revision, func(e *domain.Entry) error {

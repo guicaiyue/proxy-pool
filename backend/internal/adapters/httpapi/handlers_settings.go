@@ -70,9 +70,9 @@ func (s *Server) PatchSettings(w http.ResponseWriter, r *http.Request, params ge
 		}
 	}
 	patch := settingsPatchToMap(body)
-	for _, key := range []string{"relay_pool_size", "relay_max_latency_ms", "relay_landing_min_latency_ms", "relay_scan_interval_s"} {
+	for _, key := range []string{"relay_pool_size", "relay_max_latency_ms", "relay_landing_min_latency_ms", "relay_scan_interval_s", "node_probe_ladder_s"} {
 		if _, present := rawKeys[key]; present && patch[key] == nil {
-			s.writeProblem(w, r, app.ValidationErrorf(key, "must be an integer"))
+			s.writeProblem(w, r, app.ValidationErrorf(key, "must be a non-null value of the expected type"))
 			return
 		}
 	}

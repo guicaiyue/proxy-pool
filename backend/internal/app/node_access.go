@@ -14,7 +14,8 @@ import (
 
 // NodeAccessMaxLandings bounds dedicated relay outbounds in the live policy.
 // Direct access reuses the node outbound. Isolated scans have their own budget.
-const NodeAccessMaxLandings = NodeAccessOutboundBudget / (domain.NodeAccessCandidateLimit * (domain.NodeAccessMaxHops - 1))
+// Each landing keeps one path with at most (domain.NodeAccessMaxHops - 1) relay hops.
+const NodeAccessMaxLandings = NodeAccessOutboundBudget / (domain.NodeAccessMaxHops - 1)
 
 // Coalesce periodic and event-driven reconciliation requests.
 const nodeAccessReconcileInterval = 10 * time.Second
@@ -79,37 +80,26 @@ type NodeAccessView struct {
 	TransitMeasured int                   `json:"transit_measured"`
 }
 
-// NodeAccessPath is one end-to-end path of a landing node: a candidate path,
-// either the direct landing or a transit prefix ending at the landing.
+// NodeAccessPath is an end-to-end path of a landing node for API views.
 type NodeAccessPath struct {
-	ScanRank     int              `json:"scan_rank"`
-	Tag          string           `json:"tag"`
-	Hops         []domain.NodeKey `json:"hops"`
-	Prefix       []domain.NodeKey `json:"prefix"`
-	Direct       bool             `json:"direct"`
-	Selected     bool             `json:"selected"`
-	LatencyMS    *int64           `json:"latency_ms"`
-	EWMAms       *float64         `json:"ewma_ms"`
-	P95ms        *float64         `json:"p95_ms"`
-	State        string           `json:"state"`
-	SampleCount  int              `json:"sample_count"`
-	SuccessCount int              `json:"success_count"`
-	FailureCount int              `json:"failure_count"`
-	Stale        bool             `json:"stale"`
-	CheckedAt    *time.Time       `json:"checked_at"`
-	Source       string           `json:"source"`
+	Tag       string           `json:"tag"`
+	Hops      []domain.NodeKey `json:"hops"`
+	Prefix    []domain.NodeKey `json:"prefix"`
+	Direct    bool             `json:"direct"`
+	Selected  bool             `json:"selected"`
+	LatencyMS *int64           `json:"latency_ms"`
+	CheckedAt *time.Time       `json:"checked_at"`
 }
 
-// NodeAccessCandidate is one active path of a managed landing with
-// its rolling health snapshot.
+// NodeAccessCandidate is the active path of a managed landing (at most one).
 type NodeAccessCandidate struct {
-	ScanRank int                         `json:"scan_rank"`
-	Tag      string                      `json:"tag"`
-	Hops     []domain.NodeKey            `json:"hops"`
-	Prefix   []domain.NodeKey            `json:"prefix"`
-	Active   bool                        `json:"active"`
-	Selected bool                        `json:"selected"`
-	Health   domain.NodeAccessPathHealth `json:"health"`
+	Tag       string           `json:"tag"`
+	Hops      []domain.NodeKey `json:"hops"`
+	Prefix    []domain.NodeKey `json:"prefix"`
+	Active    bool             `json:"active"`
+	Selected  bool             `json:"selected"`
+	LatencyMS *int64           `json:"latency_ms"`
+	CheckedAt *time.Time       `json:"checked_at"`
 }
 
 // NodeAccessSyncResult describes storage changes, not engine capacity.
@@ -131,6 +121,7 @@ type NodeAccessService struct {
 	catalog     *CatalogService
 	engine      EngineRuntime
 	probes      *ProbeService
+	pathFails   pathFailCounter
 	scans       *relayScanner
 	maxLandings int
 
@@ -309,14 +300,8 @@ func (s *NodeAccessService) logNodeAccess(ctx context.Context, level, message st
 	})
 }
 
-// View computes the complete node-access view of one landing node. It is
-// read-only: it never creates or mutates landings or selection state.
-//
-// The current path comes from the runtime's live selection when the engine
-// implements NodeAccessRuntimeSource and has evaluated this landing; otherwise
-// it falls back to the same pure selection function
-// (domain.SelectNodeAccessCandidate) without mutating runtime state, so the
-// view never re-derives a different answer than routing.
+// View computes the node-access view of one landing node. It is read-only:
+// it never creates or mutates landings or selection state.
 func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeAccessView, error) {
 	cfg, err := s.store.GetNodeConfig(ctx, key)
 	if err != nil {
@@ -362,7 +347,7 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 		return out, nil
 	}
 	if landingRow == nil {
-		out.State = nodeAccessStateFromNodeHealth(nodeHealth)
+		out.State = nodeAccessStateFromNodeHealth(nodeHealth, now)
 		out.ReasonCode = NodeAccessReasonNoCandidates
 		out.WaitingReason = NodeAccessWaitMeasurement
 		if !nodeAccessEligible(cfg) {
@@ -386,32 +371,6 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 	if q, ok, err := s.store.GetNodeQualityState(ctx, key); err == nil && ok && q.Tier.Valid() {
 		tier = q.Tier
 	}
-	// Samples never expire by age; the next cycle measurement overwrites them.
-	staleAfter := time.Duration(0)
-	// Keep the current path's validity separate from dormant backup samples.
-	var directCand *domain.NodeAccessPath
-	var anyTransitData bool
-	for i := range candidates {
-		c := &candidates[i]
-		c.Health = markNodeCandidateStale(c.Health, now, staleAfter)
-		if len(c.Hops) == 1 && c.Hops[0] == key {
-			directCand = c
-			continue
-		}
-		anyTransitData = anyTransitData || nodeAccessSampleHasData(c.Health)
-		if latency, ok := domain.CandidateSampleLatency(c.Health, now, staleAfter); ok {
-			ms := int64(latency)
-			if out.TransitBestMS == nil || ms < *out.TransitBestMS {
-				out.TransitBestMS = &ms
-			}
-			out.TransitMeasured++
-		}
-	}
-	if directCand != nil {
-		p := nodeAccessPathFromCandidate(*directCand, directCand.Health, false)
-		out.Direct = &p
-	}
-	out.Stale = nodeAccessCandidatesStale(candidates, now, staleAfter)
 	limitMS := nodeAccessKeepaliveLimit(key, tier, routes, entries)
 	capped := s.catalog != nil && s.catalog.relayCapped(key)
 
@@ -434,16 +393,15 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 	}
 
 	var chosen *domain.NodeAccessPath
-	if haveRV && rv.Evaluated {
-		// The runtime computed the next connection's selection with the same
-		// read-only function routing uses (current engine generation, sample
-		// clock, scan order, failover state and tier TTL). Trust that single
-		// prediction instead of re-deriving a second answer from the view.
-		if rv.CurrentTag != "" {
-			if c, ok := findUsableNodeAccessPath(candidates, rv.CurrentTag); ok && c.Active && isReady(c.Tag) {
-				cc := c
-				chosen = &cc
-			}
+	if haveRV && rv.Evaluated && rv.CurrentTag != "" {
+		if c, ok := findUsableNodeAccessPath(candidates, rv.CurrentTag); ok && c.Active && isReady(c.Tag) {
+			cc := c
+			chosen = &cc
+		} else if capped && rv.CurrentTag == directPath(key).Tag {
+			d := directPath(key)
+			d.LatencyMS = nodeHealth.LatencyMS
+			d.CheckedAt = nodeHealth.CheckedAt
+			chosen = &d
 		}
 	} else {
 		ready := make([]domain.NodeAccessPath, 0, len(candidates))
@@ -453,16 +411,14 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 			}
 		}
 		current := domain.NodeAccessSelection{Tag: rv.CurrentTag}
-		if c, ok := domain.SelectNodeAccessCandidate(ready, nil, routes, health, key, current, now, limitMS, staleAfter); ok {
+		if c, ok := domain.SelectNodeAccessCandidate(ready, routes, health, key, current, now, limitMS); ok {
 			chosen = &c
 		}
 	}
 
-	// pendingEngine: a path exists ignoring outbound tags, but its tags are not
-	// in the active engine generation (or the engine is still building).
 	pendingEngine := false
 	if haveRV && chosen == nil && len(candidates) > 0 {
-		if c, ok := domain.SelectNodeAccessCandidate(candidates, nil, routes, health, key, domain.NodeAccessSelection{}, now, limitMS, staleAfter); ok {
+		if c, ok := domain.SelectNodeAccessCandidate(candidates, routes, health, key, domain.NodeAccessSelection{}, now, limitMS); ok {
 			if !isReady(c.Tag) {
 				pendingEngine = true
 			}
@@ -473,217 +429,96 @@ func (s *NodeAccessService) View(ctx context.Context, key domain.NodeKey) (NodeA
 
 	out.Candidates = make([]NodeAccessCandidate, 0, len(candidates))
 	for _, c := range candidates {
-		selected := chosen != nil && c.Tag == chosen.Tag
 		prefix := []domain.NodeKey{}
 		if len(c.Hops) > 1 {
 			prefix = append(prefix, c.Hops[:len(c.Hops)-1]...)
 		}
 		out.Candidates = append(out.Candidates, NodeAccessCandidate{
-			ScanRank: c.ScanRank,
-			Tag:      c.Tag,
-			Hops:     append([]domain.NodeKey(nil), c.Hops...),
-			Prefix:   prefix,
-			Active:   c.Active,
-			Selected: selected,
-			Health:   c.Health,
+			Tag:       c.Tag,
+			Hops:      append([]domain.NodeKey(nil), c.Hops...),
+			Prefix:    prefix,
+			Active:    c.Active,
+			Selected:  chosen != nil && c.Tag == chosen.Tag,
+			LatencyMS: c.LatencyMS,
+			CheckedAt: c.CheckedAt,
 		})
 	}
 
-	if capped {
-		out.State = NodeAccessStateUnavailable
-		if chosen != nil {
-			out.State = NodeAccessStateDirect
-			current := nodeAccessPathFromCandidate(*chosen, chosen.Health, true)
-			out.Current, out.MeasuredAt = &current, chosen.Health.CheckedAt
-		}
-		out.ReasonCode = NodeAccessReasonCapExceeded
-		out.Detail = nodeAccessDetail(out.ReasonCode, out.State, nil)
-		out.WaitingReason, out.WaitingDetail = NodeAccessWaitCapacity, out.Detail
-		return out, nil
-	}
 	if chosen == nil {
-		if pendingEngine {
-			out.State = nodeAccessStateFromNodeHealth(nodeHealth)
+		switch {
+		case pendingEngine:
+			out.State = nodeAccessStateFromNodeHealth(nodeHealth, now)
 			out.ReasonCode = NodeAccessReasonPendingEngine
-			out.Detail = nodeAccessDetail(out.ReasonCode, out.State, nil)
 			out.WaitingReason = NodeAccessWaitPendingEngine
 			out.WaitingDetail = "引擎尚未加载该路径的出站标签，等待引擎就绪后重新评估"
-			return out, nil
-		}
-		if len(candidates) == 0 {
-			out.State = nodeAccessStateFromNodeHealth(nodeHealth)
+		case len(candidates) == 0:
+			out.State = nodeAccessStateFromNodeHealth(nodeHealth, now)
 			out.ReasonCode = NodeAccessReasonNoCandidates
-			out.Detail = nodeAccessDetail(out.ReasonCode, out.State, nil)
 			out.WaitingReason = NodeAccessWaitMeasurement
-			out.WaitingDetail = "等待候选路径生成后开始测量"
-			return out, nil
-		}
-		if nodeHealth.State == domain.HealthDown {
+			out.WaitingDetail = "等待当前路径生成后开始测量"
+		case !nodeHealth.UsableAt(now):
 			out.State = NodeAccessStateUnavailable
 			out.ReasonCode = NodeAccessReasonLandingUnavailable
-			out.Detail = nodeAccessDetail(out.ReasonCode, out.State, nil)
 			out.WaitingReason = NodeAccessWaitMeasurement
-			out.WaitingDetail = "暂无可用路径样本，等待下一轮路径探测"
-			return out, nil
+			out.WaitingDetail = "落地节点处于异常禁用窗口，等待恢复探测"
+		default:
+			out.State = nodeAccessStateFromNodeHealth(nodeHealth, now)
+			out.ReasonCode = NodeAccessReasonNoUsablePath
+			out.WaitingReason = NodeAccessWaitMeasurement
+			out.WaitingDetail = "当前路径经过不可用节点，等待重选中继或恢复"
 		}
-		out.State = nodeAccessStateFromNodeHealth(nodeHealth)
-		out.ReasonCode = NodeAccessReasonNoUsablePath
 		out.Detail = nodeAccessDetail(out.ReasonCode, out.State, nil)
-		out.WaitingReason = NodeAccessWaitMeasurement
-		out.WaitingDetail = "暂无可用路径样本，等待下一轮路径探测"
 		return out, nil
 	}
 
-	currentPath := nodeAccessPathFromCandidate(*chosen, chosen.Health, true)
+	currentPath := nodeAccessPathFromDomain(*chosen, true)
 	out.Current = &currentPath
-	out.MeasuredAt = chosen.Health.CheckedAt
-
-	// Gain compares the direct baseline (hops=[L]) with the current path only
-	// when both carry a recent, successful end-to-end sample under the same
-	// validity rule; otherwise it stays null. Historical EWMA/P95 remain on the
-	// path entries for display only.
-	var directLatency float64
-	var directValid bool
-	if directCand != nil {
-		directLatency, directValid = domain.CandidateSampleLatency(directCand.Health, now, staleAfter)
-	}
-	currentLatency, currentValid := domain.CandidateSampleLatency(chosen.Health, now, staleAfter)
-	if directCand != nil && chosen.Tag != directCand.Tag && directValid && currentValid {
-		gain := directLatency - currentLatency
-		out.GainMS = &gain
-		if directLatency > 0 {
-			pct := gain / directLatency * 100
-			out.GainPercent = &pct
+	out.MeasuredAt = chosen.CheckedAt
+	if len(chosen.Hops) == 1 {
+		d := currentPath
+		out.Direct = &d
+		out.State = NodeAccessStateDirect
+		if chosen.LatencyMS != nil {
+			out.ReasonCode = NodeAccessReasonDirectFaster
+		} else {
+			out.ReasonCode = NodeAccessReasonDirectUnmeasured
+		}
+	} else {
+		out.State = NodeAccessStateOptimized
+		out.ReasonCode = NodeAccessReasonPrimaryRetained
+		if chosen.LatencyMS != nil {
+			ms := *chosen.LatencyMS
+			out.TransitBestMS = &ms
+			out.TransitMeasured = 1
 		}
 	}
-
-	outcome := nodeAccessOutcome(chosen, directCand, directLatency, directValid, anyTransitData, out.TransitBestMS, now, staleAfter)
-	out.State = outcome.state
-	out.ReasonCode = outcome.reason
-	if outcome.detail != "" {
-		out.Detail = outcome.detail
-	} else {
-		out.Detail = nodeAccessDetail(outcome.reason, outcome.state, chosen)
+	if capped {
+		out.WaitingReason = NodeAccessWaitCapacity
+		out.WaitingDetail = "正式引擎中继名额已满，当前仅发布直连"
 	}
-	out.WaitingReason, out.WaitingDetail = nodeAccessWaitForOutcome(outcome.reason, chosen, anyTransitData, out.TransitBestMS != nil, now, staleAfter)
+	out.Detail = nodeAccessDetail(out.ReasonCode, out.State, chosen)
 	return out, nil
 }
 
-// nodeAccessOutcome maps the current path and its direct baseline to the
-// view state and reason code. detail optionally overrides the default prose
-// when the reason code alone cannot explain why gain is not comparable (for
-// example a stale direct sample keeps direct_unmeasured but says it expired).
-type nodeAccessOutcomeResult struct {
-	state  string
-	reason string
-	detail string
-}
-
-func transitPrefixDetail(chosen *domain.NodeAccessPath, format string) string {
-	if chosen == nil || len(chosen.Hops) <= 1 {
-		switch format {
-		case "stale":
-			return "直连测量已过期，收益不可比"
-		case "stale_current":
-			return "当前中转测量已过期，收益不可比"
-		}
-		return ""
-	}
-	parts := make([]string, 0, len(chosen.Hops)-1)
-	for _, h := range chosen.Hops[:len(chosen.Hops)-1] {
-		parts = append(parts, string(h))
-	}
-	prefix := strings.Join(parts, " → ")
-	if format == "stale" {
-		return fmt.Sprintf("直连测量已过期，当前经 %s 中转，收益不可比", prefix)
-	}
-	return fmt.Sprintf("当前经 %s 的中转测量已过期，收益不可比", prefix)
-}
-
-func nodeAccessOutcome(chosen, directCand *domain.NodeAccessPath, directLatency float64, directValid, anyTransitData bool, bestTransit *int64, now time.Time, staleAfter time.Duration) nodeAccessOutcomeResult {
-	if len(chosen.Hops) > 1 {
-		// Current path goes through a transit prefix.
-		if directCand == nil || directCand.Health.State == domain.HealthDown {
-			return nodeAccessOutcomeResult{state: NodeAccessStateOptimized, reason: NodeAccessReasonDirectUnavailable}
-		}
-		if !directValid {
-			// A failed direct probe is unavailable, not unmeasured; a stale or
-			// missing successful sample stays unmeasured so the gain is not
-			// comparable while the state does not claim the direct path is down.
-			if directCand.Health.FailureCount > 0 || directCand.Health.State == domain.HealthDegraded {
-				return nodeAccessOutcomeResult{state: NodeAccessStateOptimized, reason: NodeAccessReasonDirectUnavailable}
-			}
-			if !directCand.Health.Stale && directCand.Health.CheckedAt != nil {
-				return nodeAccessOutcomeResult{state: NodeAccessStateOptimized, reason: NodeAccessReasonDirectUnmeasured}
-			}
-			return nodeAccessOutcomeResult{state: NodeAccessStateOptimized, reason: NodeAccessReasonDirectUnmeasured, detail: transitPrefixDetail(chosen, "stale")}
-		}
-		if curLatency, ok := domain.CandidateSampleLatency(chosen.Health, now, staleAfter); ok && directLatency-curLatency > 0 {
-			return nodeAccessOutcomeResult{state: NodeAccessStateOptimized, reason: NodeAccessReasonTransitFaster}
-		}
-		if !domain.CandidateSampleFresh(chosen.Health, now, staleAfter) {
-			return nodeAccessOutcomeResult{state: NodeAccessStateOptimized, reason: NodeAccessReasonPrimaryRetained, detail: transitPrefixDetail(chosen, "stale_current")}
-		}
-		return nodeAccessOutcomeResult{state: NodeAccessStateOptimized, reason: NodeAccessReasonPrimaryRetained}
-	}
-	// Current path is the direct landing.
-	if !directValid {
-		if directCand != nil && (directCand.Health.Stale || domain.CandidateSampleExpired(directCand.Health, now, staleAfter)) && directCand.Health.CheckedAt != nil {
-			return nodeAccessOutcomeResult{state: NodeAccessStateDirect, reason: NodeAccessReasonDirectUnmeasured, detail: "直连测量已过期，收益不可比"}
-		}
-		return nodeAccessOutcomeResult{state: NodeAccessStateDirect, reason: NodeAccessReasonDirectUnmeasured}
-	}
-	switch {
-	case !anyTransitData:
-		return nodeAccessOutcomeResult{state: NodeAccessStateDirect, reason: NodeAccessReasonTransitUnmeasured}
-	case bestTransit == nil || float64(*bestTransit) >= directLatency:
-		return nodeAccessOutcomeResult{state: NodeAccessStateDirect, reason: NodeAccessReasonDirectFaster}
-	default:
-		return nodeAccessOutcomeResult{state: NodeAccessStateDirect, reason: NodeAccessReasonPrimaryRetained}
-	}
-}
-
-func nodeAccessPathFromCandidate(c domain.NodeAccessPath, h domain.NodeAccessPathHealth, selected bool) NodeAccessPath {
+func nodeAccessPathFromDomain(c domain.NodeAccessPath, selected bool) NodeAccessPath {
 	hops := append([]domain.NodeKey(nil), c.Hops...)
 	prefix := []domain.NodeKey{}
 	if len(hops) > 1 {
 		prefix = append(prefix, hops[:len(hops)-1]...)
 	}
-	state := string(h.State)
-	if state == "" {
-		state = string(domain.HealthUnknown)
+	return NodeAccessPath{
+		Tag:       domain.PathTerminalTag(c.Hops),
+		Hops:      hops,
+		Prefix:    prefix,
+		Direct:    len(hops) == 1,
+		Selected:  selected,
+		LatencyMS: c.LatencyMS,
+		CheckedAt: c.CheckedAt,
 	}
-	out := NodeAccessPath{
-		ScanRank:     c.ScanRank,
-		Tag:          domain.PathTerminalTag(c.Hops),
-		Hops:         hops,
-		Prefix:       prefix,
-		Direct:       len(hops) == 1,
-		Selected:     selected,
-		LatencyMS:    h.LatencyMS,
-		State:        state,
-		SampleCount:  h.SampleCount,
-		SuccessCount: h.SuccessCount,
-		FailureCount: h.FailureCount,
-		Stale:        h.Stale,
-		CheckedAt:    h.CheckedAt,
-		Source:       h.Source,
-	}
-	if h.EWMAms > 0 {
-		v := h.EWMAms
-		out.EWMAms = &v
-	}
-	if h.P95ms > 0 {
-		v := h.P95ms
-		out.P95ms = &v
-	}
-	return out
 }
 
-// nodeAccessStateFromNodeHealth maps the landing node's own (direct) health to
-// the view state when no managed path is selected.
-func nodeAccessStateFromNodeHealth(h domain.Health) string {
-	switch h.State {
+func nodeAccessStateFromNodeHealth(h domain.Health, now time.Time) string {
+	switch h.StateAt(now) {
 	case domain.HealthHealthy, domain.HealthDegraded:
 		return NodeAccessStateDirect
 	case domain.HealthDown:
@@ -708,104 +543,39 @@ func nodeAccessDetail(reason, state string, chosen *domain.NodeAccessPath) strin
 	case NodeAccessReasonNoSource:
 		return "节点缺少有效来源或配置无效，不参与路径比选"
 	case NodeAccessReasonCapExceeded:
-		return "正式引擎中继名额已满，已保留比选结果，当前仅允许直连"
+		return "正式引擎中继名额已满，当前仅发布直连"
 	case NodeAccessReasonNoCandidates:
-		return "尚未生成可用的自动优化候选路径"
+		return "尚未生成当前路径"
 	case NodeAccessReasonPendingEngine:
 		return "引擎构建中，候选出站尚未就绪"
 	case NodeAccessReasonNoUsablePath:
 		return "没有可用的自动优化路径"
 	case NodeAccessReasonLandingUnavailable:
-		return "落地节点直连不可用且无可用中转路径"
+		return "落地节点不可用（处于异常禁用窗口或已禁用）"
 	case NodeAccessReasonDirectUnavailable:
 		if prefix != "" {
 			return fmt.Sprintf("直连不可用，当前经 %s 中转", prefix)
 		}
 		return "直连不可用"
 	case NodeAccessReasonDirectUnmeasured:
-		if prefix != "" {
-			return fmt.Sprintf("直连尚未测量，当前经 %s 中转", prefix)
-		}
 		return "直连路径尚未测量"
 	case NodeAccessReasonTransitFaster:
 		if prefix != "" {
-			return fmt.Sprintf("中转快于直连，当前经 %s 中转", prefix)
+			return fmt.Sprintf("当前经 %s 中转", prefix)
 		}
-		return "中转快于直连"
+		return "当前经中转访问"
 	case NodeAccessReasonDirectFaster:
-		return "直连快于中转，当前使用直连"
+		return "当前使用直连"
 	case NodeAccessReasonTransitUnmeasured:
-		return "中转路径尚未测量，暂用直连"
+		return "当前中转路径尚未测量"
 	case NodeAccessReasonPrimaryRetained:
 		if prefix != "" {
-			return fmt.Sprintf("当前经 %s 中转，保活测量不改变主备顺序", prefix)
+			return fmt.Sprintf("当前保持经 %s 中转的路径", prefix)
 		}
-		return "当前保持直连，周期测量不改变主备顺序"
+		return "当前保持直连"
 	}
 	if state == NodeAccessStateDisabled {
 		return "节点已禁用，不参与自动路径优化"
 	}
 	return "自动路径优化状态未知"
-}
-
-func nodeAccessSampleHasData(h domain.NodeAccessPathHealth) bool {
-	return h.SampleCount > 0 || h.CheckedAt != nil || (h.State != "" && h.State != domain.HealthUnknown)
-}
-
-// nodeAccessCandidateStale reports whether a candidate carries an aged or
-// already-flagged sample. A fresh failed sample is not stale: it is a current
-// result (unavailable health), not an invalidated one.
-func nodeAccessCandidateStale(h domain.NodeAccessPathHealth, now time.Time, staleAfter time.Duration) bool {
-	if h.CheckedAt == nil {
-		return false
-	}
-	if h.Stale {
-		return true
-	}
-	return staleAfter > 0 && now.Sub(*h.CheckedAt) > staleAfter
-}
-
-func nodeAccessCandidatesStale(candidates []domain.NodeAccessPath, now time.Time, staleAfter time.Duration) bool {
-	for _, c := range candidates {
-		if nodeAccessCandidateStale(c.Health, now, staleAfter) {
-			return true
-		}
-	}
-	return false
-}
-
-// nodeAccessWaitForOutcome derives the waiting reason shown in the detail
-// panel from the path-selection outcome. An empty reason means the current
-// result is settled (direct better, or a fresh transit path already current).
-func nodeAccessWaitForOutcome(reason string, chosen *domain.NodeAccessPath, anyTransitData, anyTransitValid bool, now time.Time, staleAfter time.Duration) (string, string) {
-	switch reason {
-	case NodeAccessReasonPendingEngine:
-		return NodeAccessWaitPendingEngine, "引擎尚未加载该路径的出站标签，等待引擎就绪后重新评估"
-	case NodeAccessReasonNoCandidates:
-		return NodeAccessWaitMeasurement, "等待候选路径生成后开始测量"
-	case NodeAccessReasonNoUsablePath, NodeAccessReasonLandingUnavailable:
-		return NodeAccessWaitMeasurement, "暂无可用路径样本，等待下一轮路径探测"
-	case NodeAccessReasonTransitUnmeasured:
-		return NodeAccessWaitMeasurement, "等待中转候选完成实测"
-	case NodeAccessReasonDirectUnmeasured:
-		if chosen != nil && len(chosen.Hops) == 1 {
-			return NodeAccessWaitMeasurement, "等待直连基准样本刷新"
-		}
-		return "", ""
-	case NodeAccessReasonDirectFaster:
-		if anyTransitData && !anyTransitValid {
-			return NodeAccessWaitMeasurement, "中转样本已过期，等待下一轮探测刷新"
-		}
-		return "", ""
-	case NodeAccessReasonPrimaryRetained:
-		if chosen != nil && len(chosen.Hops) > 1 {
-			if !domain.CandidateSampleFresh(chosen.Health, now, staleAfter) {
-				return NodeAccessWaitMeasurement, "当前中转样本已过期，等待下一轮探测刷新"
-			}
-			return "", ""
-		}
-		return "", ""
-	default:
-		return "", ""
-	}
 }

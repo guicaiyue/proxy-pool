@@ -324,21 +324,12 @@ func (r NodeRoute) EffectiveCountry() string {
 // the node's persisted quality tier; pass 0 (NodeTier's zero value) when the
 // caller has no quality index, which only matters for a filter with a
 // QualityTiers gate.
-func (f Filter) Matches(r NodeRoute, h Health, tier NodeTier) bool {
-	return f.MatchesWithReachability(r, h, tier, false)
+func (f Filter) Matches(r NodeRoute, h Health, tier NodeTier, now time.Time) bool {
+	return f.MatchesWithReachability(r, h, tier, now, false)
 }
 
-// MatchesWithReachability is Matches with an end-to-end reachability override:
-// a node whose direct health is down still passes the health gate when
-// reachable is true, because a measured transit path to the same landing node
-// proved the landing reachable. Every other filter axis (latency, quality
-// tiers, IP family, countries, protocols, sources, tags) is unchanged: an
-// unreachable direct baseline cannot satisfy a latency gate.
-func (f Filter) MatchesWithReachability(r NodeRoute, h Health, tier NodeTier, reachable bool) bool {
-	if r.Disabled {
-		return false
-	}
-	if !h.State.Usable() && !reachable {
+func (f Filter) MatchesWithReachability(r NodeRoute, h Health, tier NodeTier, now time.Time, reachable bool) bool {
+	if r.Disabled || !h.UsableAt(now) {
 		return false
 	}
 	return f.matchesAxes(r, h, tier)
@@ -513,14 +504,11 @@ func routeAxisIssues(f Filter, r NodeRoute) (fail, missing []string, reasons []F
 // node_key. Routing functions expect this order. quality supplies the persisted
 // tier per node; nil means no node has been evaluated yet (a quality-gated
 // filter then selects nothing).
-func SelectCandidates(routes []NodeRoute, health HealthIndex, quality QualityIndex, f Filter) []NodeKey {
-	return SelectCandidatesWithReachability(routes, health, quality, f, nil)
+func SelectCandidates(routes []NodeRoute, health HealthIndex, quality QualityIndex, f Filter, now time.Time) []NodeKey {
+	return SelectCandidatesWithReachability(routes, health, quality, f, now, nil)
 }
 
-// SelectCandidatesWithReachability is SelectCandidates plus the transit-path
-// reachability override: a health-down landing node listed in reachable is
-// still a candidate. A nil or empty map behaves exactly like SelectCandidates.
-func SelectCandidatesWithReachability(routes []NodeRoute, health HealthIndex, quality QualityIndex, f Filter, reachable map[NodeKey]bool) []NodeKey {
+func SelectCandidatesWithReachability(routes []NodeRoute, health HealthIndex, quality QualityIndex, f Filter, now time.Time, reachable map[NodeKey]bool) []NodeKey {
 	out := make([]NodeKey, 0, len(routes))
 	for _, r := range routes {
 		h := Health{}
@@ -529,7 +517,7 @@ func SelectCandidatesWithReachability(routes []NodeRoute, health HealthIndex, qu
 				h = v
 			}
 		}
-		if f.MatchesWithReachability(r, h, quality.Tier(r.Key), reachable[r.Key]) {
+		if f.MatchesWithReachability(r, h, quality.Tier(r.Key), now, reachable[r.Key]) {
 			out = append(out, r.Key)
 		}
 	}

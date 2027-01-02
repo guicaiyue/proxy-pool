@@ -10,46 +10,14 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
-// nodeAccessHealth builds one measured candidate health record.
-func nodeAccessHealth(ewma float64, checked time.Time) domain.NodeAccessPathHealth {
-	lat := int64(ewma)
-	return domain.NodeAccessPathHealth{
-		State:        domain.HealthHealthy,
-		LatencyMS:    &lat,
-		EWMAms:       ewma,
-		P95ms:        ewma,
-		SampleCount:  5,
-		SuccessCount: 5,
-		CheckedAt:    &checked,
-		UpdatedAt:    checked,
-		Source:       "active",
-	}
-}
-
-func nodeAccessCandidateKeys(cands []domain.NodeAccessPath, landing domain.NodeKey) (direct string, transit []string) {
-	for _, c := range cands {
-		if len(c.Hops) == 1 && c.Hops[0] == landing {
-			direct = c.Tag
-			continue
-		}
-		if len(c.Hops) > 1 {
-			transit = append(transit, c.Tag)
-		}
-	}
-	return direct, transit
-}
-
-// seedAccessLanding creates one managed landing row for landing with
-// the product path shape and returns the stored row and its paths.
+// seedAccessLanding creates one managed landing row for landing with a single
+// active direct path (the new model keeps at most one active path per landing)
+// and returns the stored row and its paths.
 func seedAccessLanding(t *testing.T, store *memStore, landing domain.NodeKey, now time.Time) (domain.NodeAccessLanding, []domain.NodeAccessPath) {
 	t.Helper()
 	ctx := context.Background()
 	row, err := store.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: landing}, now, func(l domain.NodeAccessLanding) []domain.NodeAccessPath {
-		paths := measuredTestPaths(l.LandingNodeKey, "nk_a", "nk_b", "nk_c")
-		if len(paths) > 1 {
-			paths[0].ScanRank, paths[1].ScanRank = paths[1].ScanRank, paths[0].ScanRank
-		}
-		return paths
+		return []domain.NodeAccessPath{testPath(l.LandingNodeKey, l.LandingNodeKey)}
 	})
 	if err != nil {
 		t.Fatalf("CreateNodeAccessLandingWithPaths %s: %v", landing, err)
@@ -63,16 +31,15 @@ func seedAccessLanding(t *testing.T, store *memStore, landing domain.NodeKey, no
 
 // TestNodeAccessReconcileCreatesSharedChainsAndPrunes covers the all-eligible
 // discovery lifecycle: every enabled landing with a present source gets one
-// managed chain regardless of demand (two accounts on the same landing share
-// one landing), a re-run is idempotent, demand
-// disappearing does not remove an eligible landing's chain, and a disabled
-// landing is dropped immediately even while pinned.
+// managed row regardless of demand (two accounts on the same landing share
+// one landing), a re-run is idempotent, demand disappearing does not remove an
+// eligible landing's row, and a disabled landing is dropped immediately.
 func TestNodeAccessReconcileCreatesSharedChainsAndPrunes(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
-	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
-	store.health["nk_a"] = domain.Health{State: domain.HealthHealthy}
+	store.health["nk_l"] = domain.Health{}
+	store.health["nk_a"] = domain.Health{}
 	store.entries = []domain.Entry{
 		{ID: 1, Name: "spec-l", Enabled: true, Failover: &domain.EntryFailover{}},
 		{ID: 2, Name: "spec-a", Enabled: true, Failover: &domain.EntryFailover{}},
@@ -123,8 +90,8 @@ func TestNodeAccessReconcileCreatesSharedChainsAndPrunes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(cands) != 1 || len(cands[0].Hops) != 1 || cands[0].ScanRank != 0 {
-			t.Fatalf("unmeasured landing %s paths = %+v, want only unranked direct", l.LandingNodeKey, cands)
+		if len(cands) != 1 || len(cands[0].Hops) != 1 {
+			t.Fatalf("unmeasured landing %s paths = %+v, want only direct", l.LandingNodeKey, cands)
 		}
 		for _, cand := range cands {
 			if len(cand.Hops) == 0 || cand.Hops[len(cand.Hops)-1] != l.LandingNodeKey {
@@ -149,7 +116,7 @@ func TestNodeAccessReconcileCreatesSharedChainsAndPrunes(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(res.Removed) != 0 || res.Managed != 4 {
-		t.Fatalf("reconcile before TTL = %+v, want both retained", res)
+		t.Fatalf("reconcile before TTL = %+v, want all retained", res)
 	}
 	clock.now = clock.now.Add(15 * time.Minute)
 	res, err = a.NodeAccess.Reconcile(ctx)
@@ -181,176 +148,113 @@ type nodeAccessDemandEngine struct {
 func (e *nodeAccessDemandEngine) LandingDemand() []LandingDemand { return e.demand }
 
 // TestNodeAccessViewStatesAndGain drives the read-only node-detail view through
-// the main states and checks that gain is only computed from comparable
-// end-to-end samples and the current path comes from the server selection.
+// the main states of the single-path model.
 func TestNodeAccessViewStatesAndGain(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
-	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
-	store.health["nk_a"] = domain.Health{State: domain.HealthHealthy}
-	store.health["nk_b"] = domain.Health{State: domain.HealthHealthy}
-	store.health["nk_c"] = domain.Health{State: domain.HealthHealthy}
+	healthy := domain.Health{LatencyMS: int64Ptr(100), CheckedAt: &now}
+	store.health["nk_l"] = healthy
+	store.health["nk_a"] = healthy
+	store.health["nk_b"] = healthy
+	store.health["nk_c"] = healthy
 	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Failover: &domain.EntryFailover{}}}
 	store.accounts[1] = []domain.Account{
 		{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}},
 	}
-	row, cands := seedAccessLanding(t, store, "nk_l", now)
-	directTag, transits := nodeAccessCandidateKeys(cands, "nk_l")
-	if directTag == "" || len(transits) == 0 {
-		t.Fatalf("candidate shape missing direct/transit: direct=%q transit=%v", directTag, transits)
-	}
-	transitTag := transits[0]
-	if directTag != "n:nk_l" {
-		t.Fatalf("direct content tag = %q, want literal n:nk_l", directTag)
-	}
+	directTag := "n:nk_l"
+	transitTag := domain.PathTerminalTag([]domain.NodeKey{"nk_a", "nk_l"})
+	seedAccessLanding(t, store, "nk_l", now)
 
 	a, viewClock := newNodeProbeApp(t, store, newNodeFakeProber(), &fakeEngine{})
 	viewClock.now = now
-	setFirst := func(tag string) {
-		t.Helper()
-		paths := measuredTestPaths("nk_l", "nk_a", "nk_b", "nk_c")
-		if tag == transitTag {
-			paths[0].ScanRank, paths[1].ScanRank = paths[1].ScanRank, paths[0].ScanRank
-		}
-		if _, err := store.ReplaceNodeAccessPaths(ctx, "nk_l", row.Revision, paths, &now); err != nil {
-			t.Fatal(err)
-		}
-	}
 
-	// 1) Optimized: direct 280ms, transit 40ms → transit selected, gain 240ms.
-	setFirst(transitTag)
-	store.pathHealth["nk_l"] = domain.PathHealthIndex{
-		directTag:  nodeAccessHealth(280, now),
-		transitTag: nodeAccessHealth(40, now),
-	}
+	// 1) Direct current: the single stored direct path is selected and measured.
+	path := memSamplePath(testPath("nk_l", "nk_l"), 280, now)
+	replaceProbeLandingPaths(t, store, "nk_l", []domain.NodeAccessPath{path}, &now)
 	view, err := a.NodeAccess.View(ctx, "nk_l")
 	if err != nil {
-		t.Fatalf("View optimized: %v", err)
+		t.Fatalf("View direct: %v", err)
 	}
-	if view.State != NodeAccessStateOptimized || view.ReasonCode != NodeAccessReasonTransitFaster {
-		t.Fatalf("optimized state/reason = %s/%s", view.State, view.ReasonCode)
+	if view.State != NodeAccessStateDirect || view.ReasonCode != NodeAccessReasonDirectFaster {
+		t.Fatalf("direct state/reason = %s/%s", view.State, view.ReasonCode)
 	}
 	if !view.Managed || !view.Demand {
-		t.Fatalf("optimized view metadata = %+v", view)
+		t.Fatalf("direct view metadata = %+v", view)
 	}
-	if view.Current == nil || view.Current.Tag != transitTag || !view.Current.Selected || view.Current.Direct {
-		t.Fatalf("optimized current = %+v, want selected transit", view.Current)
+	if view.Current == nil || view.Current.Tag != directTag || !view.Current.Selected || !view.Current.Direct ||
+		view.Current.LatencyMS == nil || *view.Current.LatencyMS != 280 {
+		t.Fatalf("direct current = %+v, want selected direct 280ms", view.Current)
 	}
 	if view.Direct == nil || view.Direct.Tag != directTag || !view.Direct.Direct {
-		t.Fatalf("optimized direct = %+v, want direct baseline", view.Direct)
+		t.Fatalf("direct baseline = %+v, want the current direct path", view.Direct)
 	}
-	if view.GainMS == nil || *view.GainMS != 240 {
-		t.Fatalf("gain_ms = %v, want 240", view.GainMS)
-	}
-	if view.GainPercent == nil || *view.GainPercent < 85 || *view.GainPercent > 86 {
-		t.Fatalf("gain_percent = %v, want ~85.7", view.GainPercent)
+	if view.GainMS != nil || view.GainPercent != nil {
+		t.Fatalf("direct gain = %v/%v, want null", view.GainMS, view.GainPercent)
 	}
 	if view.MeasuredAt == nil || !view.MeasuredAt.Equal(now) {
 		t.Fatalf("measured_at = %v, want %v", view.MeasuredAt, now)
 	}
-	selectedCount := 0
-	for _, c := range view.Candidates {
-		if c.Selected {
-			selectedCount++
-			if c.Tag != transitTag {
-				t.Fatalf("selected candidate tag = %s, want %s", c.Tag, transitTag)
-			}
-		}
+	if view.TransitBestMS != nil || view.TransitMeasured != 0 {
+		t.Fatalf("direct transit metrics = %v/%d, want null/0", view.TransitBestMS, view.TransitMeasured)
 	}
-	if selectedCount != 1 {
-		t.Fatalf("selected candidates = %d, want 1", selectedCount)
+	if len(view.Candidates) != 1 || !view.Candidates[0].Selected || view.Candidates[0].Tag != directTag {
+		t.Fatalf("direct candidates = %+v, want one selected direct", view.Candidates)
 	}
 
-	// 2) Direct faster: direct 40ms, transit 100ms → current direct, no gain.
-	setFirst(directTag)
-	store.pathHealth["nk_l"] = domain.PathHealthIndex{
-		directTag:  nodeAccessHealth(40, now),
-		transitTag: nodeAccessHealth(100, now),
-	}
+	// 2) Transit current: optimized/primary_retained, the transit latency is the
+	// measured transit best, gain and direct baseline are not synthesized.
+	transit := memSamplePath(testPath("nk_l", "nk_a", "nk_l"), 40, now)
+	replaceProbeLandingPaths(t, store, "nk_l", []domain.NodeAccessPath{transit}, &now)
 	view, err = a.NodeAccess.View(ctx, "nk_l")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view.State != NodeAccessStateDirect || view.ReasonCode != NodeAccessReasonDirectFaster {
-		t.Fatalf("direct-faster state/reason = %s/%s", view.State, view.ReasonCode)
+	if view.State != NodeAccessStateOptimized || view.ReasonCode != NodeAccessReasonPrimaryRetained {
+		t.Fatalf("transit state/reason = %s/%s, want optimized/primary_retained", view.State, view.ReasonCode)
 	}
-	if view.Current == nil || view.Current.Tag != directTag {
-		t.Fatalf("direct-faster current = %+v", view.Current)
+	if view.Current == nil || view.Current.Tag != transitTag || !view.Current.Selected || view.Current.Direct ||
+		view.Current.LatencyMS == nil || *view.Current.LatencyMS != 40 {
+		t.Fatalf("transit current = %+v, want selected transit 40ms", view.Current)
+	}
+	if view.Direct != nil {
+		t.Fatalf("transit direct baseline = %+v, want nil", view.Direct)
 	}
 	if view.GainMS != nil || view.GainPercent != nil {
-		t.Fatalf("direct-faster gain = %v/%v, want null", view.GainMS, view.GainPercent)
+		t.Fatalf("transit gain = %v/%v, want null", view.GainMS, view.GainPercent)
+	}
+	if view.Stale {
+		t.Fatal("fresh transit sample marked stale")
+	}
+	if view.TransitBestMS == nil || *view.TransitBestMS != 40 || view.TransitMeasured != 1 {
+		t.Fatalf("transit metrics = %v/%d, want 40/1", view.TransitBestMS, view.TransitMeasured)
+	}
+	if len(view.Candidates) != 1 || !view.Candidates[0].Selected || view.Candidates[0].Tag != transitTag ||
+		len(view.Candidates[0].Prefix) != 1 || view.Candidates[0].Prefix[0] != "nk_a" {
+		t.Fatalf("transit candidates = %+v", view.Candidates)
 	}
 
-	// 3) A faster keepalive sample does not demote the runtime's healthy primary.
-	rtEngine := &nodeAccessViewEngine{fakeEngine: &fakeEngine{}, landing: "nk_l", currentTag: directTag, ready: map[string]bool{directTag: true, transitTag: true}}
+	// 3) The runtime's current selection wins when it is ready.
+	rtEngine := &nodeAccessViewEngine{fakeEngine: &fakeEngine{}, landing: "nk_l", currentTag: transitTag, ready: map[string]bool{transitTag: true}}
 	a2, viewClock2 := newNodeProbeApp(t, store, newNodeFakeProber(), rtEngine)
 	viewClock2.now = now
-	store.pathHealth["nk_l"] = domain.PathHealthIndex{
-		directTag:  nodeAccessHealth(280, now),
-		transitTag: nodeAccessHealth(40, now),
-	}
 	view, err = a2.NodeAccess.View(ctx, "nk_l")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view.Current == nil || view.Current.Tag != directTag {
-		t.Fatalf("runtime-current view current = %+v, want runtime direct", view.Current)
+	if view.Current == nil || view.Current.Tag != transitTag {
+		t.Fatalf("runtime-current view current = %+v, want runtime transit", view.Current)
 	}
-	if view.State != NodeAccessStateDirect || view.ReasonCode != NodeAccessReasonPrimaryRetained {
-		t.Fatalf("runtime-current state/reason = %s/%s, want direct/primary_retained", view.State, view.ReasonCode)
-	}
-	if view.GainMS != nil {
-		t.Fatalf("direct current gain = %v, want null", view.GainMS)
+	if view.State != NodeAccessStateOptimized || view.ReasonCode != NodeAccessReasonPrimaryRetained {
+		t.Fatalf("runtime-current state/reason = %s/%s", view.State, view.ReasonCode)
 	}
 
-	// 4) Direct failed (degraded failure sample) while transit is current:
-	// reason is direct_unavailable, not direct_unmeasured; gain stays null.
-	failed := domain.NodeAccessPathHealth{
-		State: domain.HealthDegraded, FailureCount: 1, ConsecutiveFailures: 1, SampleCount: 1, CheckedAt: &now,
-	}
-	store.pathHealth["nk_l"] = domain.PathHealthIndex{
-		directTag:  failed,
-		transitTag: nodeAccessHealth(40, now),
-	}
-	view, err = a.NodeAccess.View(ctx, "nk_l")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Runtime source reports no current selection so the pure selector picks
-	// the measured transit path even though the direct node health is usable.
-	rtEngine.currentTag = ""
-	if view.State != NodeAccessStateOptimized || view.ReasonCode != NodeAccessReasonDirectUnavailable {
-		t.Fatalf("direct-failed state/reason = %s/%s, want optimized/direct_unavailable", view.State, view.ReasonCode)
-	}
-	if view.GainMS != nil {
-		t.Fatalf("direct-failed gain = %v, want null", view.GainMS)
-	}
-
-	// 5) Node down and all candidate paths failed: unavailable.
-	store.health["nk_l"] = domain.Health{State: domain.HealthDown}
-	store.pathHealth["nk_l"] = domain.PathHealthIndex{
-		directTag:  failed,
-		transitTag: {State: domain.HealthDown, FailureCount: 3, ConsecutiveFailures: 3, SampleCount: 3, CheckedAt: &now},
-	}
-	view, err = a.NodeAccess.View(ctx, "nk_l")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if view.State != NodeAccessStateUnavailable || view.ReasonCode != NodeAccessReasonLandingUnavailable {
-		t.Fatalf("down state/reason = %s/%s, want unavailable/landing_unavailable", view.State, view.ReasonCode)
-	}
-	if view.Current != nil {
-		t.Fatalf("down current = %+v, want null", view.Current)
-	}
-
-	// 6) Pending engine: candidates exist but no candidate outbound tag is ready
-	// in the active generation while the engine reports a pending rebuild.
-	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
-	store.pathHealth["nk_l"] = domain.PathHealthIndex{}
+	// 4) Pending engine: a candidate exists but no candidate outbound tag is
+	// ready in the active generation while the engine reports a pending rebuild.
 	pending := &nodeAccessViewEngine{fakeEngine: &fakeEngine{}, landing: "nk_l", pending: true, ready: map[string]bool{}}
-	a3, _ := newNodeProbeApp(t, store, newNodeFakeProber(), pending)
+	a3, pendingClock := newNodeProbeApp(t, store, newNodeFakeProber(), pending)
+	pendingClock.now = now
 	view, err = a3.NodeAccess.View(ctx, "nk_l")
 	if err != nil {
 		t.Fatal(err)
@@ -367,7 +271,28 @@ func TestNodeAccessViewStatesAndGain(t *testing.T) {
 		}
 	}
 
-	// 7) Disabled node.
+	// 5) Node inside its disabled window mirrors landing_unavailable: no
+	// current path and nothing selected.
+	until := now.Add(time.Hour)
+	store.health["nk_l"] = domain.Health{LatencyMS: int64Ptr(100), CheckedAt: &now, FailStreak: 2, DisabledUntil: &until}
+	view, err = a.NodeAccess.View(ctx, "nk_l")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.State != NodeAccessStateUnavailable || view.ReasonCode != NodeAccessReasonLandingUnavailable {
+		t.Fatalf("down state/reason = %s/%s, want unavailable/landing_unavailable", view.State, view.ReasonCode)
+	}
+	if view.Current != nil {
+		t.Fatalf("down current = %+v, want null", view.Current)
+	}
+	for _, c := range view.Candidates {
+		if c.Selected {
+			t.Fatalf("down view selected candidate: %+v", c)
+		}
+	}
+	store.health["nk_l"] = healthy
+
+	// 6) Disabled node.
 	store.configs[0].Disabled = true
 	view, err = a.NodeAccess.View(ctx, "nk_l")
 	if err != nil {
@@ -378,12 +303,12 @@ func TestNodeAccessViewStatesAndGain(t *testing.T) {
 	}
 	store.configs[0].Disabled = false
 
-	// 8) Before discovery, the view does not fabricate a path.
-
+	// 7) Before discovery, the view does not fabricate a path.
 	store2 := newMemStore()
 	store2.configs = nodeTestConfigs()
-	store2.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
-	a4, _ := newNodeProbeApp(t, store2, newNodeFakeProber(), &fakeEngine{})
+	store2.health["nk_l"] = healthy
+	a4, clock4 := newNodeProbeApp(t, store2, newNodeFakeProber(), &fakeEngine{})
+	clock4.now = now
 	view, err = a4.NodeAccess.View(ctx, "nk_l")
 	if err != nil {
 		t.Fatal(err)
@@ -394,7 +319,6 @@ func TestNodeAccessViewStatesAndGain(t *testing.T) {
 	if view.Current != nil || len(view.Candidates) != 0 {
 		t.Fatalf("queued view should have no current/candidates: %+v", view)
 	}
-
 }
 
 // nodeAccessViewEngine is a fake engine that also reports live node-access
@@ -418,101 +342,94 @@ func (e *nodeAccessViewEngine) NodeAccessRuntimeView(landing domain.NodeKey) Nod
 	return NodeAccessRuntimeView{CurrentTag: e.currentTag, CandidateReady: ready, Pending: e.pending}
 }
 
-// TestNodeAccessManagedProbeRecoversDownLanding covers the probe semantics:
-// a landing whose direct probe is down (quality tier T3) is still scheduled at
-// the T2 tier for a managed chain, the direct candidate's failure is recorded
-// without blocking transit exploration, and the transit success recovers the
-// landing end-to-end aggregate.
-func TestNodeAccessManagedProbeRecoversDownLanding(t *testing.T) {
+// TestNodeAccessTierProbeReselectsDisabledLandingAndRecovers covers the new
+// probe semantics: a landing inside its disabled window is skipped (never
+// dialed) and reselects a relay path without advancing health; once the node
+// health is cleared, a T2 round probes the current path and records the sample.
+func TestNodeAccessTierProbeReselectsDisabledLandingAndRecovers(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
-	store.health["nk_l"] = domain.Health{State: domain.HealthDown}
-	store.health["nk_a"] = domain.Health{State: domain.HealthHealthy}
-	store.health["nk_b"] = domain.Health{State: domain.HealthHealthy}
+	until := time.Date(2026, 12, 25, 13, 0, 0, 0, time.UTC)
+	store.health["nk_l"] = domain.Health{FailStreak: 2, DisabledUntil: &until}
+	store.health["nk_a"] = domain.Health{LatencyMS: int64Ptr(50), CheckedAt: &until}
+	store.health["nk_b"] = domain.Health{LatencyMS: int64Ptr(100), CheckedAt: &until}
+	store.health["nk_c"] = domain.Health{LatencyMS: int64Ptr(200), CheckedAt: &until}
 	store.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierBad}
 	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Failover: &domain.EntryFailover{}}}
 	store.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}}}
 	clock := &fixedClock{now: time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)}
-	_, cands := seedAccessLanding(t, store, "nk_l", clock.now)
+	seedAccessLanding(t, store, "nk_l", clock.now)
 	prober := newNodeFakeProber()
-	for _, c := range cands {
-		tag := domain.PathTerminalTag(c.Hops)
-		if len(c.Hops) == 1 {
-			prober.outcomes[tag] = ProbeOutcome{OK: false, Error: "timeout", At: clock.now}
-			continue
-		}
-		prober.outcomes[tag] = ProbeOutcome{OK: true, LatencyMS: 40, At: clock.now}
-	}
+	prober.outcomes["p:nk_a/nk_l"] = ProbeOutcome{OK: true, LatencyMS: 40, At: clock.now}
 	a, probeClock := newNodeProbeApp(t, store, prober, &fakeEngine{})
 	probeClock.now = clock.now
 
-	// T3 job never probed any chain (the landing is T3); explicit behavior
-	// stays; managed chains are scheduled by the T2 job.
+	// T3 job never probed any chain (the landing is T3); managed landings are
+	// scheduled by the T2 job.
 	if err := a.Probes.ProbeNodeAccessForTier(ctx, domain.NodeTierBad); err != nil {
 		t.Fatal(err)
 	}
 	if prober.callCount() != 0 {
 		t.Fatalf("T3 job probed %d candidates, want 0", prober.callCount())
 	}
+	// T2 job: the landing's only hop is inside its disabled window, so it is not
+	// dialed and a relay replacement is selected instead.
 	if err := a.Probes.ProbeNodeAccessForTier(ctx, domain.NodeTierNormal); err != nil {
 		t.Fatal(err)
 	}
-	if prober.callCount() != 3 {
-		t.Fatalf("T2 job probed %d candidates, want 3 (two usable ranks plus failed direct)", prober.callCount())
+	if prober.callCount() != 0 {
+		t.Fatalf("T2 job probed %d paths while the landing was disabled, want 0", prober.callCount())
 	}
-	idx, err := store.GetNodeAccessPathHealth(ctx, "nk_l")
-	if err != nil {
+	paths := mustListNodeAccessPaths(t, store, "nk_l")
+	if len(paths) != 1 || paths[0].Tag != "p:nk_a/nk_l" || paths[0].CheckedAt != nil {
+		t.Fatalf("reselect after disabled landing = %+v, want p:nk_a/nk_l without a sample", paths)
+	}
+	// The replacement carries the chosen relay's node latency as its current
+	// estimate, but never invents a checked_at sample.
+	if paths[0].LatencyMS == nil || *paths[0].LatencyMS != 50 {
+		t.Fatalf("reselect replacement latency = %v, want relay health 50ms", paths[0].LatencyMS)
+	}
+	if h := store.health["nk_l"]; h.DisabledUntil == nil || !h.DisabledUntil.Equal(until) || h.FailStreak != 2 {
+		t.Fatalf("disabled landing health changed by skipped probe = %+v", h)
+	}
+
+	// Once node health is cleared, the T2 round probes the current relay path
+	// and records its sample plus node target_health.
+	store.health["nk_l"] = domain.Health{}
+	store.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierNormal}
+	interval, tick := domain.NodeAccessTierInterval(domain.NodeTierNormal), domain.NodeAccessTierTick(domain.NodeTierNormal)
+	advanceFixedClockToNodeAccessDue(probeClock, "nk_l", interval, tick, clock.now)
+	prober.outcomes["p:nk_a/nk_l"] = ProbeOutcome{OK: true, LatencyMS: 40, At: probeClock.now}
+	if err := a.Probes.ProbeNodeAccessForTier(ctx, domain.NodeTierNormal); err != nil {
 		t.Fatal(err)
 	}
-	directKey, transits := nodeAccessCandidateKeys(cands, "nk_l")
-	if h, ok := idx[directKey]; !ok || h.State != domain.HealthDegraded || h.ConsecutiveFailures != 1 {
-		t.Fatalf("direct candidate health = %+v ok=%v, want recorded failure", h, ok)
+	if got := tagsOf(prober.snapshotCalls()); !reflectStrings(got, []string{"p:nk_a/nk_l"}) {
+		t.Fatalf("recovered tier probes = %v, want [p:nk_a/nk_l]", got)
 	}
-	successes := 0
-	for _, key := range transits {
-		if h, ok := idx[key]; ok && h.State == domain.HealthHealthy && h.SuccessCount == 1 {
-			successes++
-		}
+	paths = mustListNodeAccessPaths(t, store, "nk_l")
+	if paths[0].LatencyMS == nil || *paths[0].LatencyMS != 40 || paths[0].CheckedAt == nil || !paths[0].CheckedAt.Equal(probeClock.now) {
+		t.Fatalf("recovered path sample = %+v", paths[0])
 	}
-	if successes == 0 {
-		t.Fatalf("no transit candidate got a healthy sample: %+v", idx)
-	}
-	stored, err := store.GetNodeAccessLanding(ctx, "nk_l")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stored.Health.State != domain.HealthHealthy {
-		t.Fatalf("managed chain aggregate health = %+v, want healthy via transit recovery", stored.Health)
+	if h := store.health["nk_l"]; h.LatencyMS == nil || *h.LatencyMS != 40 || h.FailStreak != 0 || h.CheckedAt == nil || !h.CheckedAt.Equal(probeClock.now) {
+		t.Fatalf("recovered node health = %+v", h)
 	}
 }
 
-// TestNodeAccessManagedProbeInfraSkipDoesNotAdvanceDue: when every scheduled
-// probe was an infrastructure skip the round writes no health, keeps the first
+// TestNodeAccessManagedProbeInfraSkipDoesNotAdvanceDue: when the scheduled
+// probe was an infrastructure skip the round writes no sample, keeps the first
 // probe due flag and retries on the next tick.
 func TestNodeAccessManagedProbeInfraSkipDoesNotAdvanceDue(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
-	// Keep nk_l as the only eligible landing so a background wake-triggered
-	// Reconcile cannot add unrelated managed chains to the probe count.
-	for i := range store.configs {
-		if store.configs[i].Key != "nk_l" {
-			store.configs[i].SourceIDs = nil
-		}
-	}
-	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
-	store.health["nk_a"] = domain.Health{State: domain.HealthHealthy}
-	store.health["nk_b"] = domain.Health{State: domain.HealthHealthy}
-	store.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true, Failover: &domain.EntryFailover{}}}
-	store.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}}}
+	store.health["nk_l"] = domain.Health{}
+	store.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierNormal}
 	clock := &fixedClock{now: time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)}
-	_, cands := seedAccessLanding(t, store, "nk_l", clock.now)
+	seedAccessLanding(t, store, "nk_l", clock.now)
 	prober := newNodeFakeProber()
-	for _, c := range cands {
-		prober.outcomes[domain.PathTerminalTag(c.Hops)] = ProbeOutcome{
-			OK: false, Error: "runtime: target unavailable: target_unavailable: outbound not available", At: clock.now,
-		}
+	prober.outcomes["n:nk_l"] = ProbeOutcome{
+		OK: false, Error: "runtime: target unavailable: target_unavailable: outbound not available", At: clock.now,
 	}
 	a, probeClock := newNodeProbeApp(t, store, prober, &fakeEngine{})
 	probeClock.now = clock.now
@@ -520,41 +437,43 @@ func TestNodeAccessManagedProbeInfraSkipDoesNotAdvanceDue(t *testing.T) {
 	if err := a.Probes.ProbeNodeAccessForTier(ctx, domain.NodeTierNormal); err != nil {
 		t.Fatal(err)
 	}
-	firstCalls := prober.callCount()
-	if firstCalls != len(cands) {
-		t.Fatalf("first round probes = %d, want all %d candidates checked", firstCalls, len(cands))
+	if firstCalls := prober.callCount(); firstCalls != 1 {
+		t.Fatalf("first round probes = %d, want 1 (current path)", firstCalls)
 	}
-	if idx, _ := store.GetNodeAccessPathHealth(ctx, "nk_l"); len(idx) != 0 {
-		t.Fatalf("infra skips wrote candidate health: %+v", idx)
+	// Neither a path sample nor node health was written by the infra skip.
+	if paths := mustListNodeAccessPaths(t, store, "nk_l"); paths[0].LatencyMS != nil || paths[0].CheckedAt != nil {
+		t.Fatalf("infra skip wrote a path sample: %+v", paths[0])
 	}
-	stored, _ := store.GetNodeAccessLanding(ctx, "nk_l")
-	if stored.Health.CheckedAt != nil {
-		t.Fatalf("infra-only round stamped chain health: %+v", stored.Health)
+	if h := store.health["nk_l"]; h.CheckedAt != nil || h.LatencyMS != nil || h.FailStreak != 0 {
+		t.Fatalf("infra skip stamped node health: %+v", h)
 	}
-	// Same clock, next tick: the managed first probe is still due and retried.
+	// Same clock, next tick: the never-probed landing is still due and retried.
 	if err := a.Probes.ProbeNodeAccessForTier(ctx, domain.NodeTierNormal); err != nil {
 		t.Fatal(err)
 	}
-	if prober.callCount() != firstCalls*2 {
-		t.Fatalf("second round probes = %d, want %d (retry after infra skip)", prober.callCount(), firstCalls*2)
+	if prober.callCount() != 2 {
+		t.Fatalf("second round probes = %d, want 2 (retry after infra skip)", prober.callCount())
 	}
-	// Now the tags exist: one successful round writes health and advances due.
-	for _, c := range cands {
-		prober.outcomes[domain.PathTerminalTag(c.Hops)] = ProbeOutcome{OK: true, LatencyMS: 80, At: clock.now}
+	// Now the path exists: one successful round writes health and advances due.
+	prober.outcomes["n:nk_l"] = ProbeOutcome{OK: true, LatencyMS: 80, At: clock.now}
+	if err := a.Probes.ProbeNodeAccessForTier(ctx, domain.NodeTierNormal); err != nil {
+		t.Fatal(err)
+	}
+	if prober.callCount() != 3 {
+		t.Fatalf("third round probes = %d, want 3", prober.callCount())
+	}
+	paths := mustListNodeAccessPaths(t, store, "nk_l")
+	if paths[0].LatencyMS == nil || *paths[0].LatencyMS != 80 || paths[0].CheckedAt == nil {
+		t.Fatalf("successful round did not write the path sample: %+v", paths[0])
+	}
+	if h := store.health["nk_l"]; h.CheckedAt == nil || h.LatencyMS == nil || *h.LatencyMS != 80 {
+		t.Fatalf("successful round did not stamp node health: %+v", h)
 	}
 	if err := a.Probes.ProbeNodeAccessForTier(ctx, domain.NodeTierNormal); err != nil {
 		t.Fatal(err)
 	}
-	afterSuccess := prober.callCount()
-	stored, _ = store.GetNodeAccessLanding(ctx, "nk_l")
-	if stored.Health.CheckedAt == nil {
-		t.Fatalf("successful round did not stamp chain health: %+v", stored.Health)
-	}
-	if err := a.Probes.ProbeNodeAccessForTier(ctx, domain.NodeTierNormal); err != nil {
-		t.Fatal(err)
-	}
-	if prober.callCount() != afterSuccess {
-		t.Fatalf("same-clock rerun probed %d, want 0 (not due)", prober.callCount()-afterSuccess)
+	if prober.callCount() != 3 {
+		t.Fatalf("same-clock rerun probed %d, want 0 (not due)", prober.callCount()-3)
 	}
 }
 
@@ -583,14 +502,14 @@ func (s *nodeAccessPublishFaultStore) ListEntries(ctx context.Context) ([]domain
 }
 
 // TestNodeAccessReconcilePublishFailureRetries: when the catalog publish after
-// a managed-chain change fails, Reconcile reports the error and remembers the
-// pending publish so the next pass retries and publishes without recreating the
-// chain.
+// a managed-row change fails, Reconcile reports the error and remembers the
+// pending publish so the next pass retries and publishes without recreating
+// landings.
 func TestNodeAccessReconcilePublishFailureRetries(t *testing.T) {
 	ctx := context.Background()
 	base := newMemStore()
 	base.configs = nodeTestConfigs()
-	base.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
+	base.health["nk_l"] = domain.Health{}
 	base.entries = []domain.Entry{{ID: 1, Name: "spec", Enabled: true}}
 	base.accounts[1] = []domain.Account{{ID: 1, EntryID: 1, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}}}
 	fault := &nodeAccessPublishFaultStore{memStore: base}
@@ -612,7 +531,7 @@ func TestNodeAccessReconcilePublishFailureRetries(t *testing.T) {
 		t.Fatalf("Refreshed = true despite failure: %+v", res)
 	}
 	if len(res.Created) != 4 || res.Managed != 4 {
-		t.Fatalf("created/managed after failed publish = %v/%d, want all 4 chains kept", res.Created, res.Managed)
+		t.Fatalf("created/managed after failed publish = %v/%d, want all 4 landings kept", res.Created, res.Managed)
 	}
 
 	fault.setFail(false)
@@ -641,12 +560,13 @@ type nodeAccessRoutingEngine struct {
 
 func (e *nodeAccessRoutingEngine) RoutingView() RoutingView { return e.view }
 
-// TestEntryCandidatesUseReachableOverride: the ordinary entry candidate list
-// includes a health-down landing only when the runtime reports it reachable via
-// a fresh managed-path sample, and the override never bypasses the other
-// filter axes (country here).
-func TestEntryCandidatesUseReachableOverride(t *testing.T) {
+// TestEntryCandidatesUseHealthNotReachableOverride: in the simplified health
+// model a node inside its disabled window is never listed as an ordinary
+// candidate or as a missing outbound, even when a legacy runtime still reports
+// it reachable; the runtime view's other filter axes (country) still apply.
+func TestEntryCandidatesUseHealthNotReachableOverride(t *testing.T) {
 	ctx := context.Background()
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
 	store.entries = []domain.Entry{
@@ -654,19 +574,26 @@ func TestEntryCandidatesUseReachableOverride(t *testing.T) {
 		{ID: 2, Name: "jp", Enabled: true, Filter: domain.Filter{Countries: []string{"JP"}}},
 	}
 	routes := nodeRoutesFromConfigs(store.configs)
+	until := now.Add(time.Hour)
 	health := domain.HealthIndex{
-		"nk_l": {State: domain.HealthDown},
-		"nk_a": {State: domain.HealthHealthy},
-		"nk_b": {State: domain.HealthHealthy},
-		"nk_c": {State: domain.HealthHealthy},
+		"nk_l": {FailStreak: 2, DisabledUntil: &until},
+		"nk_a": {LatencyMS: int64Ptr(90), CheckedAt: &now},
+		"nk_b": {LatencyMS: int64Ptr(80), CheckedAt: &now},
+		"nk_c": {LatencyMS: int64Ptr(70), CheckedAt: &now},
 	}
-	outbounds := map[domain.NodeKey]bool{"nk_l": true, "nk_a": true, "nk_b": true, "nk_c": true}
+	outbounds := map[domain.NodeKey]bool{"nk_l": true, "nk_a": true, "nk_b": false, "nk_c": true}
 	engine := &nodeAccessRoutingEngine{fakeEngine: &fakeEngine{}}
 	engine.view = RoutingView{
 		Loaded: true, Nodes: routes, Health: health, Outbounds: outbounds,
 		Reachable: map[domain.NodeKey]bool{"nk_l": true},
 	}
-	a, _ := newNodeProbeApp(t, store, newNodeFakeProber(), engine)
+	clock := &fixedClock{now: now}
+	a, err := New(Deps{Clock: clock, Store: store, Engine: engine})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pauseNodeAccessWake(a)
+	pauseFailoverWake(a)
 
 	all, err := a.Entries.Candidates(ctx, 1)
 	if err != nil {
@@ -679,35 +606,38 @@ func TestEntryCandidatesUseReachableOverride(t *testing.T) {
 	for _, row := range all.Items {
 		keys[row.NodeKey] = true
 	}
-	if !keys["nk_l"] {
-		t.Fatalf("healthy-down but reachable landing missing from candidates: %+v", all.Items)
+	if keys["nk_l"] {
+		t.Fatalf("disabled-window landing listed even though reachable override claims it: %+v", all.Items)
 	}
-	if !keys["nk_a"] || !keys["nk_b"] || !keys["nk_c"] {
-		t.Fatalf("healthy candidates missing: %v", keys)
+	if !keys["nk_a"] || !keys["nk_c"] || keys["nk_b"] {
+		t.Fatalf("healthy candidates with active outbounds = %v, want nk_a and nk_c only", keys)
+	}
+	// nk_b passes health/filter but has no active outbound: reported missing.
+	foundMissing := false
+	for _, key := range all.MissingOutbound {
+		if key == "nk_l" {
+			t.Fatalf("disabled-window landing listed as missing outbound: %v", all.MissingOutbound)
+		}
+		if key == "nk_b" {
+			foundMissing = true
+		}
+	}
+	if !foundMissing {
+		t.Fatalf("missing outbound list = %v, want nk_b", all.MissingOutbound)
 	}
 
 	jp, err := a.Entries.Candidates(ctx, 2)
 	if err != nil {
 		t.Fatalf("Candidates(jp): %v", err)
 	}
+	jpKeys := map[domain.NodeKey]bool{}
 	for _, row := range jp.Items {
 		if row.NodeKey == "nk_l" {
-			t.Fatalf("reachable override bypassed the country filter: %+v", jp.Items)
+			t.Fatalf("disabled-window landing bypassed the country filter: %+v", jp.Items)
 		}
+		jpKeys[row.NodeKey] = true
 	}
-	if len(jp.Items) != 3 {
-		t.Fatalf("JP candidates = %d, want 3: %+v", len(jp.Items), jp.Items)
-	}
-
-	// Without the reachable override the health-down landing is excluded.
-	engine.view.Reachable = nil
-	all, err = a.Entries.Candidates(ctx, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, row := range all.Items {
-		if row.NodeKey == "nk_l" {
-			t.Fatalf("health-down landing listed without reachable override: %+v", all.Items)
-		}
+	if len(jp.Items) != 2 || !jpKeys["nk_a"] || !jpKeys["nk_c"] || jpKeys["nk_b"] {
+		t.Fatalf("JP candidates = %+v, want nk_a and nk_c only", jp.Items)
 	}
 }

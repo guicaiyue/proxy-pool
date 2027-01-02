@@ -59,7 +59,7 @@ func TestSweepDoesNotReadHealthIndexPerNode(t *testing.T) {
 	}
 	for _, k := range keys {
 		h := base.health[k]
-		if h.State != domain.HealthHealthy || h.SuccessStreak != 1 {
+		if h.StateAt(clock.Now()) != domain.HealthHealthy || h.FailStreak != 0 || h.LatencyMS == nil {
 			t.Fatalf("node %s health after sweep = %+v", k, h)
 		}
 		q, ok := base.qualityOf(k)

@@ -9,7 +9,7 @@ import (
 )
 
 // TestBuildSpecIgnoresNodeAccessPathsRefreshTimestamp proves the real
-// Manager's BuildSpec/EngineHash ignores paths_updated_at and scan ranks:
+// Manager's BuildSpec/EngineHash ignores paths_updated_at and path slice order:
 // policy-only changes keep the engine hash identical, while a real path
 // change still changes it.
 func TestBuildSpecIgnoresNodeAccessPathsRefreshTimestamp(t *testing.T) {
@@ -41,11 +41,10 @@ func TestBuildSpecIgnoresNodeAccessPathsRefreshTimestamp(t *testing.T) {
 	}
 
 	hashT0 := build("rev_timestamp_0", t0, base)
-	reranked := append([]domain.NodeAccessPath(nil), base...)
-	reranked[0].ScanRank, reranked[1].ScanRank = reranked[1].ScanRank, reranked[0].ScanRank
-	hashT1 := build("rev_timestamp_1", t1, reranked)
+	reordered := []domain.NodeAccessPath{base[1], base[0]}
+	hashT1 := build("rev_timestamp_1", t1, reordered)
 	if hashT0 != hashT1 {
-		t.Fatalf("advancing paths_updated_at and changing rank changed the engine spec hash: %s vs %s", hashT0, hashT1)
+		t.Fatalf("advancing paths_updated_at and reordering paths changed the engine spec hash: %s vs %s", hashT0, hashT1)
 	}
 	// Sanity check: a real path change does change the spec hash.
 	more := append(append([]domain.NodeAccessPath(nil), base...),

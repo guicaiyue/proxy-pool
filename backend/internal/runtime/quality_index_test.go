@@ -35,8 +35,8 @@ func TestQualityIndexPublishIsCopyIsolated(t *testing.T) {
 	fast := int64(100)
 	checkedAt := time.Now()
 	m.SetHealth(domain.HealthIndex{
-		"nk_t1": {State: domain.HealthHealthy, LatencyMS: &fast, CheckedAt: &checkedAt},
-		"nk_t2": {State: domain.HealthHealthy, LatencyMS: &fast, CheckedAt: &checkedAt},
+		"nk_t1": {LatencyMS: &fast, CheckedAt: &checkedAt},
+		"nk_t2": {LatencyMS: &fast, CheckedAt: &checkedAt},
 	})
 	m.SetPolicy(qualityGatePolicy())
 
@@ -121,7 +121,9 @@ func TestRoutingViewExposesPublishedState(t *testing.T) {
 	}
 
 	applyBase(t, m, "nk_a", "nk_b")
-	m.SetHealth(domain.HealthIndex{"nk_a": {State: domain.HealthHealthy}})
+	stamp := time.Now().UTC()
+	lat := int64(90)
+	m.SetHealth(domain.HealthIndex{"nk_a": {LatencyMS: &lat, CheckedAt: &stamp}})
 	m.SetQuality(domain.QualityIndex{"nk_a": domain.NodeTierHigh})
 	m.SetPolicy(basePolicy())
 
@@ -132,7 +134,7 @@ func TestRoutingViewExposesPublishedState(t *testing.T) {
 	if len(view.Nodes) != 3 {
 		t.Fatalf("view routes = %+v, want the three published routes", view.Nodes)
 	}
-	if got := view.Health["nk_a"].State; got != domain.HealthHealthy {
+	if got := view.Health["nk_a"].StateAt(stamp); got != domain.HealthHealthy {
 		t.Fatalf("view health = %q, want healthy", got)
 	}
 	if got := view.Quality.Tier("nk_a"); got != domain.NodeTierHigh {
@@ -146,11 +148,11 @@ func TestRoutingViewExposesPublishedState(t *testing.T) {
 	}
 
 	// The caller owns the copies: mutating them never reaches the runtime.
-	view.Health["nk_a"] = domain.Health{State: domain.HealthDown}
+	view.Health["nk_a"] = downHealth(time.Now())
 	view.Quality["nk_a"] = domain.NodeTierBad
 	view.Outbounds["nk_c"] = true
 	fresh := m.RoutingView()
-	if fresh.Health["nk_a"].State != domain.HealthHealthy {
+	if fresh.Health["nk_a"].StateAt(stamp) != domain.HealthHealthy {
 		t.Fatalf("published health changed through the view copy: %+v", fresh.Health["nk_a"])
 	}
 	if got := fresh.Quality.Tier("nk_a"); got != domain.NodeTierHigh {

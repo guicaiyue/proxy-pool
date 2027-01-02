@@ -972,6 +972,9 @@ func SelectEntryCandidates(routes []NodeRoute, health HealthIndex, quality Quali
 				h = v
 			}
 		}
+		if !h.UsableAt(now) {
+			continue
+		}
 		// The effective path's own sample is the latency gate input. A missing
 		// or stale sample is unknown, never the old direct health latency.
 		if ep.LatencyFresh && ep.LatencyMS != nil {
@@ -980,7 +983,7 @@ func SelectEntryCandidates(routes []NodeRoute, health HealthIndex, quality Quali
 		} else {
 			h.LatencyMS = nil
 		}
-		if !f.MatchesWithReachability(r, h, quality.Tier(r.Key), true) {
+		if !f.MatchesWithReachability(r, h, quality.Tier(r.Key), now, true) {
 			continue
 		}
 		if !services.RequiredPassAt(r.Key, r, f.RequiredServices, now, ReachabilityResultTTL) {

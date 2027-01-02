@@ -3,6 +3,7 @@ package domain
 import (
 	"errors"
 	"testing"
+	"time"
 )
 
 func int64Ptr(v int64) *int64 { return &v }
@@ -11,20 +12,25 @@ func TestFilterMaxLatencyAdmitsOnlyMeasuredFastNodes(t *testing.T) {
 	route := NodeRoute{Key: "nk_a", Protocol: "vless", Country: "jp"}
 	filter := Filter{MaxLatencyMS: int64Ptr(500)}
 	cases := []struct {
-		name  string
-		lat   *int64
-		state HealthState
-		want  bool
+		name string
+		lat  *int64
+		down bool
+		want bool
 	}{
-		{"fast", int64Ptr(420), HealthHealthy, true},
-		{"exactly at the limit", int64Ptr(500), HealthHealthy, true},
-		{"too slow", int64Ptr(501), HealthHealthy, false},
-		{"never measured", nil, HealthHealthy, false},
-		{"down", int64Ptr(100), HealthDown, false},
+		{"fast", int64Ptr(420), false, true},
+		{"exactly at the limit", int64Ptr(500), false, true},
+		{"too slow", int64Ptr(501), false, false},
+		{"never measured", nil, false, false},
+		{"disabled_until active", int64Ptr(100), true, false},
 	}
+	now := time.Now()
 	for _, tc := range cases {
-		health := Health{State: tc.state, LatencyMS: tc.lat}
-		if got := filter.Matches(route, health, 0); got != tc.want {
+		health := Health{LatencyMS: tc.lat}
+		if tc.down {
+			u := now.Add(time.Minute)
+			health.DisabledUntil = &u
+		}
+		if got := filter.Matches(route, health, 0, time.Now()); got != tc.want {
 			t.Errorf("%s: Matches = %v, want %v", tc.name, got, tc.want)
 		}
 	}
@@ -32,7 +38,7 @@ func TestFilterMaxLatencyAdmitsOnlyMeasuredFastNodes(t *testing.T) {
 
 func TestFilterWithoutLatencyKeepsUnknownLatencyUsable(t *testing.T) {
 	route := NodeRoute{Key: "nk_a"}
-	if !(Filter{}).Matches(route, Health{State: HealthUnknown}, 0) {
+	if !(Filter{}).Matches(route, Health{}, 0, time.Now()) {
 		t.Fatal("unbounded filter rejected an unmeasured node")
 	}
 }
@@ -40,11 +46,11 @@ func TestFilterWithoutLatencyKeepsUnknownLatencyUsable(t *testing.T) {
 func TestSelectCandidatesAppliesLatencyGate(t *testing.T) {
 	routes := []NodeRoute{{Key: "nk_fast"}, {Key: "nk_slow"}, {Key: "nk_unmeasured"}}
 	health := HealthIndex{
-		"nk_fast":       {State: HealthHealthy, LatencyMS: int64Ptr(120)},
-		"nk_slow":       {State: HealthHealthy, LatencyMS: int64Ptr(900)},
-		"nk_unmeasured": {State: HealthUnknown},
+		"nk_fast":       {LatencyMS: int64Ptr(120)},
+		"nk_slow":       {LatencyMS: int64Ptr(900)},
+		"nk_unmeasured": {},
 	}
-	got := SelectCandidates(routes, health, nil, Filter{MaxLatencyMS: int64Ptr(SystemCategoryLowLatencyMS)})
+	got := SelectCandidates(routes, health, nil, Filter{MaxLatencyMS: int64Ptr(SystemCategoryLowLatencyMS)}, time.Now())
 	if len(got) != 1 || got[0] != "nk_fast" {
 		t.Fatalf("candidates = %v, want [nk_fast]", got)
 	}

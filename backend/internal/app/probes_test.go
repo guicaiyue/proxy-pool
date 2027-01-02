@@ -41,6 +41,7 @@ type tierTestStore struct {
 	health   domain.HealthIndex
 	profiles map[domain.NodeKey]domain.NodeProfile
 	quality  map[domain.NodeKey]domain.NodeQualityState
+	landings []domain.NodeAccessLanding
 	events   []domain.Event
 	logs     []domain.LogEntry
 }
@@ -143,7 +144,7 @@ func (s *tierTestStore) nodeViewLocked(key domain.NodeKey) domain.Node {
 	if h, ok := s.health[key]; ok {
 		n.Health = h
 	} else {
-		n.Health = domain.Health{State: domain.HealthUnknown}
+		n.Health = domain.Health{}
 	}
 	if p, ok := s.profiles[key]; ok {
 		cp := p
@@ -177,15 +178,25 @@ func (s *tierTestStore) GetNodeConfig(_ context.Context, key domain.NodeKey) (do
 }
 
 func (s *tierTestStore) ListNodeAccessLandings(context.Context) ([]domain.NodeAccessLanding, error) {
-	return nil, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]domain.NodeAccessLanding(nil), s.landings...), nil
 }
 
 func (s *tierTestStore) ListAllNodeAccessPaths(context.Context) (map[domain.NodeKey][]domain.NodeAccessPath, error) {
 	return map[domain.NodeKey][]domain.NodeAccessPath{}, nil
 }
 
-func (s *tierTestStore) GetNodeAccessPathHealth(context.Context, domain.NodeKey) (domain.PathHealthIndex, error) {
-	return domain.PathHealthIndex{}, nil
+func (s *tierTestStore) DeleteNodeAccessLanding(_ context.Context, landing domain.NodeKey, _ string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.landings {
+		if s.landings[i].LandingNodeKey == landing {
+			s.landings = append(s.landings[:i], s.landings[i+1:]...)
+			return nil
+		}
+	}
+	return domain.ErrNotFound
 }
 
 func (s *tierTestStore) GetHealthIndex(context.Context) (domain.HealthIndex, error) {
@@ -204,10 +215,7 @@ func (s *tierTestStore) UpdateNodeHealth(_ context.Context, key domain.NodeKey, 
 	if _, ok := s.nodes[key]; !ok {
 		return domain.Health{}, domain.ErrNotFound
 	}
-	h, ok := s.health[key]
-	if !ok {
-		h.State = domain.HealthUnknown
-	}
+	h := s.health[key]
 	if err := mutate(&h); err != nil {
 		return domain.Health{}, err
 	}
@@ -357,8 +365,10 @@ func TestSweepWritesNodeQualityStateAndTierEvent(t *testing.T) {
 	store.addNode("nk_c", true)
 	store.setProfile("nk_a", 100)
 	store.setProfile("nk_b", 100)
-	// nk_b is a previously unavailable T3 node that now recovers.
-	store.setHealth("nk_b", domain.Health{State: domain.HealthDown, FailStreak: 3})
+	// nk_b is a previously unavailable T3 node (inside its disabled_until
+	// window) that now recovers.
+	downUntil := start.Add(time.Hour)
+	store.setHealth("nk_b", domain.Health{FailStreak: 3, DisabledUntil: &downUntil})
 	store.setQuality(domain.NodeQualityState{
 		NodeKey: "nk_b", Tier: domain.NodeTierT3, QualityScore: 10,
 		LastTierChangeAt: &start, Reason: "health_down", UpdatedAt: start,
@@ -373,12 +383,22 @@ func TestSweepWritesNodeQualityStateAndTierEvent(t *testing.T) {
 	a := newTierTestApp(t, clock, store, prober)
 	ctx := context.Background()
 
+	// A default sweep only probes nodes usable at now: the recovering T3 node
+	// inside its disabled_until window is left to the ladder recovery job.
 	result, err := a.Probes.Sweep(ctx)
 	if err != nil {
 		t.Fatalf("Sweep: %v", err)
 	}
+	if !result.Applied || result.Total != 1 || result.Succeeded != 1 || result.Failed != 0 {
+		t.Fatalf("default sweep result = %+v, want only the usable nk_a", result)
+	}
+	// Explicit keys force the recovering node into a round.
+	result, err = a.Probes.Sweep(ctx, "nk_a", "nk_b")
+	if err != nil {
+		t.Fatalf("Sweep(nk_a,nk_b): %v", err)
+	}
 	if !result.Applied || result.Total != 2 || result.Succeeded != 2 || result.Failed != 0 {
-		t.Fatalf("sweep result = %+v", result)
+		t.Fatalf("explicit sweep result = %+v, want both nodes", result)
 	}
 	qa, ok := store.qualityOf("nk_a")
 	if !ok {
@@ -419,10 +439,10 @@ func TestSweepWritesNodeQualityStateAndTierEvent(t *testing.T) {
 	}
 	// Node health itself must remain the normal applied outcome: nk_a healthy,
 	// nk_b recovered from down by the success.
-	if h := store.health["nk_a"]; h.State != domain.HealthHealthy {
+	if h := store.health["nk_a"]; h.StateAt(clock.Now()) != domain.HealthHealthy || h.FailStreak != 0 {
 		t.Fatalf("nk_a health = %+v", h)
 	}
-	if h := store.health["nk_b"]; h.State != domain.HealthHealthy || h.SuccessStreak != 1 {
+	if h := store.health["nk_b"]; h.StateAt(clock.Now()) != domain.HealthHealthy || h.FailStreak != 0 || h.LatencyMS == nil || *h.LatencyMS != 100 {
 		t.Fatalf("nk_b health = %+v", h)
 	}
 }
@@ -476,7 +496,7 @@ func TestSweepHealthyStatesUnchanged(t *testing.T) {
 		t.Fatalf("sweep result = %+v", result)
 	}
 	h := store.health["nk_a"]
-	if h.State != domain.HealthHealthy || h.SuccessStreak != 1 || h.LatencyMS == nil || *h.LatencyMS != 120 {
+	if h.StateAt(clock.Now()) != domain.HealthHealthy || h.FailStreak != 0 || h.LatencyMS == nil || *h.LatencyMS != 120 {
 		t.Fatalf("health = %+v", h)
 	}
 	if h.CheckedAt == nil || !h.CheckedAt.Equal(start) {

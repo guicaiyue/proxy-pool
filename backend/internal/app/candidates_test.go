@@ -80,9 +80,9 @@ func candidateFixture() *candidateStore {
 			{Key: "nk_new", Name: "New 01", Protocol: "trojan", Country: "SG"},
 		},
 		health: domain.HealthIndex{
-			"nk_fast": {State: domain.HealthHealthy, LatencyMS: &fast, CheckedAt: &at},
-			"nk_slow": {State: domain.HealthHealthy, LatencyMS: &slow},
-			"nk_new":  {State: domain.HealthUnknown},
+			"nk_fast": {LatencyMS: &fast, CheckedAt: &at},
+			"nk_slow": {LatencyMS: &slow},
+			"nk_new":  {},
 		},
 	}
 }
@@ -240,9 +240,9 @@ func TestCandidatesSortFastestFirstWithUnmeasuredLast(t *testing.T) {
 		{Key: "nk_c", Name: "C", Protocol: "ss", Country: "JP"},
 	}
 	store.health = domain.HealthIndex{
-		"nk_a": {State: domain.HealthHealthy, LatencyMS: latencyPtr(300), CheckedAt: &at},
-		"nk_b": {State: domain.HealthHealthy, LatencyMS: latencyPtr(100), CheckedAt: &at},
-		"nk_c": {State: domain.HealthUnknown},
+		"nk_a": {LatencyMS: latencyPtr(300), CheckedAt: &at},
+		"nk_b": {LatencyMS: latencyPtr(100), CheckedAt: &at},
+		"nk_c": {},
 	}
 	svc := newCandidateService(t, store, taggingEngine{tags: map[domain.NodeKey]bool{
 		"nk_a": true, "nk_b": true, "nk_c": true,
@@ -291,13 +291,13 @@ func TestCandidatesUnknownEntry(t *testing.T) {
 func TestCandidatesPreferPublishedRuntimeView(t *testing.T) {
 	store := candidateFixture()
 	at := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
-	store.health = domain.HealthIndex{"nk_fast": {State: domain.HealthDown}}
+	store.health = domain.HealthIndex{"nk_fast": {FailStreak: 2, DisabledUntil: &at}}
 	store.quality = domain.QualityIndex{"nk_fast": domain.NodeTierNormal}
 
 	engine := viewEngine{view: RoutingView{
 		Loaded:    true,
 		Nodes:     []domain.NodeRoute{{Key: "nk_fast", Protocol: "vless", Country: "JP", ExitIP: "203.0.113.7"}},
-		Health:    domain.HealthIndex{"nk_fast": {State: domain.HealthHealthy, LatencyMS: latencyPtr(120), CheckedAt: &at}},
+		Health:    domain.HealthIndex{"nk_fast": {LatencyMS: latencyPtr(120), CheckedAt: &at}},
 		Quality:   domain.QualityIndex{"nk_fast": domain.NodeTierHigh},
 		Outbounds: map[domain.NodeKey]bool{"nk_fast": true},
 	}}
@@ -409,7 +409,7 @@ func TestCandidatesStaleQualityKeepsRoutingOnSnapshot(t *testing.T) {
 	engine := viewEngine{view: RoutingView{
 		Loaded:    true,
 		Nodes:     []domain.NodeRoute{{Key: "nk_fast", Protocol: "vless", Country: "JP"}},
-		Health:    domain.HealthIndex{"nk_fast": {State: domain.HealthHealthy, LatencyMS: latencyPtr(120)}},
+		Health:    domain.HealthIndex{"nk_fast": {LatencyMS: latencyPtr(120)}},
 		Quality:   domain.QualityIndex{"nk_fast": domain.NodeTierHigh},
 		Outbounds: map[domain.NodeKey]bool{"nk_fast": true},
 	}}

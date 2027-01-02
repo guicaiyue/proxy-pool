@@ -155,50 +155,53 @@ func TestNodeSweepDirectCandidateReuseEndToEnd(t *testing.T) {
 		t.Fatalf("expected normalized first probe target %s, got %+v err=%v", target.URL+"/generate_204", gotSettings.ProbeLatencyURLs, err)
 	}
 
-	directSamplesAfterSweep := map[string]int{}
+	// The sweep consolidates onto the current (direct) path and refreshes its
+	// path row sample; the retired sample-source/stale/sample_count evidence no
+	// longer exists on the path DTO.
+	retired := []string{"source", "stale", "sample_count", "success_count", "ewma_ms", "failure_count", "state", "health"}
 	for _, landing := range landings {
 		view := e.doOK(http.MethodGet, "/api/v1/nodes/"+landing+"/access", nil, nil, http.StatusOK)
+		if view["stale"] != false {
+			t.Fatalf("landing %s view marked stale right after sweep: %v", landing, view)
+		}
 		direct := mustMap(t, view["direct"], "access.direct")
-		if direct["source"] != "sweep" {
-			t.Fatalf("landing %s direct source = %v, want sweep (direct=%v)", landing, direct["source"], direct)
-		}
-		if direct["latency_ms"] == nil {
-			t.Fatalf("landing %s direct missing latency_ms: %v", landing, direct)
-		}
-		if direct["stale"] != false {
-			t.Fatalf("landing %s direct marked stale right after sweep: %v", landing, direct)
-		}
-		samples := int(mustNumber(t, direct["sample_count"], "direct.sample_count"))
-		if samples < 1 {
-			t.Fatalf("landing %s direct sample_count = %d, want >= 1", landing, samples)
-		}
-		directSamplesAfterSweep[landing] = samples
-
-		// Also verify the candidate row's health map carries Source == "sweep".
-		foundDirectRow := false
-		for _, raw := range view["candidates"].([]any) {
-			c := mustMap(t, raw, "candidate")
-			if hops := nodeAccessStrings(t, c["hops"], "candidate.hops"); len(hops) == 1 && hops[0] == landing {
-				foundDirectRow = true
-				h := mustMap(t, c["health"], "candidate.health")
-				if h["source"] != "sweep" || h["stale"] != false || h["latency_ms"] == nil {
-					t.Fatalf("landing %s candidate direct health mismatch: %v", landing, h)
-				}
+		for _, field := range retired {
+			if _, has := direct[field]; has {
+				t.Fatalf("landing %s direct exposes retired field %q: %v", landing, field, direct)
 			}
 		}
-		if !foundDirectRow {
-			t.Fatalf("landing %s access candidates missing direct candidate", landing)
+		if direct["latency_ms"] == nil || direct["checked_at"] == nil {
+			t.Fatalf("landing %s direct missing the sweep-measured sample: %v", landing, direct)
+		}
+		cands := nodeAccessMapItems(t, view["candidates"], "access.candidates")
+		if len(cands) != 1 {
+			t.Fatalf("landing %s candidates = %d, want the single current path", landing, len(cands))
+		}
+		c := cands[0]
+		for _, field := range retired {
+			if _, has := c[field]; has {
+				t.Fatalf("landing %s candidate exposes retired field %q: %v", landing, field, c)
+			}
+		}
+		if hops := nodeAccessStrings(t, c["hops"], "candidate.hops"); len(hops) != 1 || hops[0] != landing {
+			t.Fatalf("landing %s candidate is not the direct path: %v", landing, c)
+		}
+		if c["latency_ms"] == nil || c["checked_at"] == nil {
+			t.Fatalf("landing %s candidate missing the sweep-measured sample: %v", landing, c)
 		}
 	}
 
-	// Beyond the retired 180/300s tier TTL, sweep direct samples are still not
-	// marked stale by age.
+	// Path samples never expire by age: the sweep direct sample is still the
+	// effective latency after another ten minutes.
 	clock.Advance(10 * time.Minute)
 	for _, landing := range landings {
 		view := e.doOK(http.MethodGet, "/api/v1/nodes/"+landing+"/access", nil, nil, http.StatusOK)
+		if view["stale"] != false {
+			t.Fatalf("landing %s view marked stale by age after 20m: %v", landing, view)
+		}
 		direct := mustMap(t, view["direct"], "access.direct")
-		if direct["stale"] != false || direct["source"] != "sweep" {
-			t.Fatalf("landing %s sweep direct expired by age after 20m: %v", landing, direct)
+		if direct["latency_ms"] == nil || direct["checked_at"] == nil {
+			t.Fatalf("landing %s sweep direct decayed by age after 20m: %v", landing, direct)
 		}
 	}
 
@@ -231,8 +234,8 @@ func TestNodeSweepDirectCandidateReuseEndToEnd(t *testing.T) {
 		}
 		view := e.doOK(http.MethodGet, "/api/v1/nodes/"+landing+"/access", nil, nil, http.StatusOK)
 		direct := mustMap(t, view["direct"], "access.direct")
-		if direct["source"] != "active" || direct["stale"] != false || direct["latency_ms"] == nil {
-			t.Fatalf("landing %s direct after manual measure = %v, want active fresh sample", landing, direct)
+		if view["stale"] != false || direct["latency_ms"] == nil || direct["checked_at"] == nil {
+			t.Fatalf("landing %s direct after manual measure = %v, want a refreshed path sample", landing, direct)
 		}
 		if view["paths_updated_at"] != stampBefore {
 			t.Fatalf("manual measure changed paths_updated_at for %s: %v -> %v", landing, stampBefore, view["paths_updated_at"])

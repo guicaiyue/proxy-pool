@@ -25,7 +25,7 @@ func TestNodeAccessLandingCreateReadAndPathsTimestamp(t *testing.T) {
 		t.Fatalf("new landing paths_updated_at = %v", created.PathsUpdatedAt)
 	}
 	at := time.Date(2026, 12, 19, 3, 4, 5, 0, time.UTC)
-	paths := []domain.NodeAccessPath{naTestPath(landing, "nk_a"), naTestPath(landing)}
+	paths := []domain.NodeAccessPath{sampleOf(naTestPath(landing, "nk_a"), 75, at)}
 	changed, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, paths, &at)
 	if err != nil || !changed {
 		t.Fatalf("ReplaceNodeAccessPaths with time changed=%v err=%v", changed, err)
@@ -120,14 +120,18 @@ func TestReplaceNodeAccessPathsValidation(t *testing.T) {
 		t.Fatalf("paths after rejected replace = %+v, %v", list, err)
 	}
 
-	// Direct [landing] path is valid.
+	// Direct [landing] path is valid and becomes the single active path.
 	direct := naTestPath(landing)
-	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{valid, direct}, nil); err != nil {
+	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{direct}, nil); err != nil {
 		t.Fatalf("direct landing path: %v", err)
 	}
 	list, err = st.ListNodeAccessPaths(ctx, landing)
-	if err != nil || len(list) != 2 || list[0].Tag != direct.Tag || list[1].Tag != valid.Tag {
+	if err != nil || len(list) != 1 || list[0].Tag != direct.Tag {
 		t.Fatalf("paths with direct = %+v, %v", list, err)
+	}
+	// A landing holds at most one active path.
+	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{valid, direct}, nil); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("two active paths err = %v, want ErrInvalid", err)
 	}
 }
 

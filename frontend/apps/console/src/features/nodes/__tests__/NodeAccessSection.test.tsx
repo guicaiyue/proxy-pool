@@ -15,7 +15,6 @@ import { useNodeRealtime } from '../realtime';
 type NodeAccessView = components['schemas']['NodeAccessView'];
 type NodeAccessPath = components['schemas']['NodeAccessPath'];
 type NodeAccessCandidate = components['schemas']['NodeAccessCandidate'];
-type NodeAccessHealth = NodeAccessCandidate['health'];
 type Problem = components['schemas']['Problem'];
 type Operation = components['schemas']['Operation'];
 
@@ -61,72 +60,16 @@ function makeNode(overrides: Partial<NodeRow> = {}): NodeRow {
     last_seen_at: CHECKED,
     revision: 'rev-1',
     health: {
-      state: 'healthy',
       latency_ms: 120,
       checked_at: CHECKED,
-      success_streak: 3,
       fail_streak: 0,
       last_error: '',
-      stale: false,
-      source: 'probe',
-      cooldown_until: null,
+      disabled_until: null,
     },
     profile: null,
     access: null,
     ...overrides,
   };
-}
-
-function healthFixture(overrides: Partial<NodeAccessHealth> = {}): NodeAccessHealth {
-  return {
-    state: 'healthy',
-    latency_ms: 40,
-    ewma_ms: 40,
-    p95_ms: 44,
-    jitter_ms: 2,
-    success_count: 5,
-    failure_count: 0,
-    consecutive_failures: 0,
-    sample_count: 5,
-    last_error: '',
-    checked_at: CHECKED,
-    stale: false,
-    source: 'probe',
-    updated_at: CHECKED,
-    recent_samples: [],
-    ...overrides,
-  };
-}
-
-function unmeasuredHealth(): NodeAccessHealth {
-  return healthFixture({
-    state: 'unknown',
-    latency_ms: null,
-    ewma_ms: 0,
-    p95_ms: 0,
-    jitter_ms: 0,
-    success_count: 0,
-    failure_count: 0,
-    consecutive_failures: 0,
-    sample_count: 0,
-    last_error: '',
-    checked_at: null,
-  });
-}
-
-function downHealth(): NodeAccessHealth {
-  return healthFixture({
-    state: 'down',
-    latency_ms: null,
-    ewma_ms: 0,
-    p95_ms: 0,
-    jitter_ms: 0,
-    success_count: 0,
-    failure_count: 3,
-    consecutive_failures: 3,
-    sample_count: 3,
-    last_error: 'dial timeout',
-  });
 }
 
 function pathFixture(overrides: Partial<NodeAccessPath> = {}): NodeAccessPath {
@@ -135,18 +78,9 @@ function pathFixture(overrides: Partial<NodeAccessPath> = {}): NodeAccessPath {
     hops: [TRANSIT, LANDING],
     prefix: [TRANSIT],
     direct: false,
-    scan_rank: 0,
     selected: false,
     latency_ms: 40,
-    ewma_ms: 40,
-    p95_ms: 44,
-    state: 'healthy',
-    sample_count: 5,
-    success_count: 5,
-    failure_count: 0,
-    stale: false,
     checked_at: CHECKED,
-    source: 'probe',
     ...overrides,
   };
 }
@@ -158,10 +92,6 @@ function directPath(overrides: Partial<NodeAccessPath> = {}): NodeAccessPath {
     prefix: [],
     direct: true,
     latency_ms: 280,
-    ewma_ms: 280,
-    p95_ms: 300,
-    sample_count: 4,
-    success_count: 4,
     ...overrides,
   });
 }
@@ -175,37 +105,23 @@ function candidateFixture(
     prefix: [TRANSIT],
     active: true,
     selected: false,
-    scan_rank: 0,
-    health: healthFixture(),
+    latency_ms: 40,
+    checked_at: CHECKED,
     ...overrides,
   };
 }
 
+/**
+ * The contract materializes at most one active path per landing; the list is
+ * still rendered as a list so an older payload with more rows degrades safely.
+ */
 function candidatesFixture(): NodeAccessCandidate[] {
   return [
     candidateFixture({
-      tag: 'n:nk_landing',
-      hops: [LANDING],
-      prefix: [],
-      health: healthFixture({
-        latency_ms: 280,
-        ewma_ms: 280,
-        p95_ms: 300,
-        sample_count: 4,
-        success_count: 4,
-      }),
-    }),
-    candidateFixture({
       tag: 'p:nk_transit/nk_landing',
       selected: true,
-      scan_rank: 1,
-      health: healthFixture(),
-    }),
-    candidateFixture({
-      tag: 'p:nk_spare/nk_landing',
-      hops: ['nk_spare', LANDING],
-      prefix: ['nk_spare'],
-      health: unmeasuredHealth(),
+      latency_ms: 40,
+      checked_at: CHECKED,
     }),
   ];
 }
@@ -313,10 +229,7 @@ afterEach(() => {
 
 describe('NodeAccessSection', () => {
   it('shows the optimized path, both latencies, measurement times and gain', async () => {
-    installAccess(viewFixture({
-      current: pathFixture({ selected: true, ewma_ms: 37 }),
-      direct: directPath({ ewma_ms: 270 }),
-    }));
+    installAccess(viewFixture());
     const { container } = renderSection();
 
     expect(
@@ -356,46 +269,33 @@ describe('NodeAccessSection', () => {
     const transitRow = candidateRow(container, 'p:nk_transit/nk_landing');
     expect(transitRow).toHaveAttribute('data-selected', 'true');
     expect(within(transitRow).getByText('当前选中')).toBeInTheDocument();
-    expect(within(transitRow).getByText('比选第 1 名')).toBeInTheDocument();
-    expect(within(transitRow).getByText('健康')).toBeInTheDocument();
-    expect(within(transitRow).getByText('EWMA 40 ms · P95 44 ms')).toBeInTheDocument();
-    expect(within(transitRow).getByText('100%')).toBeInTheDocument();
+    // The active path is a flat single row: latest latency + check time only.
+    expect(within(transitRow).getByText('40 ms')).toBeInTheDocument();
     expect(within(transitRow).getByText('测量时间：')).toBeInTheDocument();
     expect(within(transitRow).getByText(formatTimestamp(CHECKED))).toBeInTheDocument();
-
-    const directRow = candidateRow(container, 'n:nk_landing');
-    expect(directRow).toHaveAttribute('data-selected', 'false');
-    expect(within(directRow).queryByText('当前选中')).not.toBeInTheDocument();
-    expect(within(directRow).getByText('EWMA 280 ms · P95 300 ms')).toBeInTheDocument();
-
-    // An unmeasured candidate reads 未测 everywhere, never 0 ms.
-    const spareRow = candidateRow(container, 'p:nk_spare/nk_landing');
-    expect(within(spareRow).queryByText(/比选第/)).not.toBeInTheDocument();
-    expect(within(spareRow).getAllByText('未测')).toHaveLength(3);
-    expect(within(spareRow).getByText('未知')).toBeInTheDocument();
-    expect(within(spareRow).queryByText(/0 ms/)).not.toBeInTheDocument();
+    // No removed candidate-health sub-structure is rendered any more.
+    expect(within(transitRow).queryByText(/EWMA/)).not.toBeInTheDocument();
+    expect(within(transitRow).queryByText(/P95/)).not.toBeInTheDocument();
+    expect(within(transitRow).queryByText(/成功率/)).not.toBeInTheDocument();
+    expect(container.querySelectorAll('[data-access-candidate]')).toHaveLength(1);
   });
 
-  it('does not use historical EWMA when the latest path latency is invalid', async () => {
+  it('never substitutes a historical value when the latest path latency is invalid', async () => {
     installAccess(viewFixture({
-      current: pathFixture({ selected: true, latency_ms: null, ewma_ms: 40 }),
-      direct: directPath({ latency_ms: 0, ewma_ms: 280 }),
+      current: pathFixture({ selected: true, latency_ms: null }),
+      direct: directPath({ latency_ms: 0 }),
     }));
     renderSection();
 
     expect(await screen.findByTestId('node-access-current-latency')).toHaveTextContent('未测');
     expect(screen.getByTestId('node-access-direct-latency')).toHaveTextContent('未测');
-    expect(screen.getByText('EWMA 40 ms · P95 44 ms')).toBeInTheDocument();
+    expect(document.body).not.toHaveTextContent(/EWMA|P95/);
   });
 
   it('shows direct state without comparable data as 暂无可比数据', async () => {
     const direct = directPath({
       selected: true,
       latency_ms: 180,
-      ewma_ms: 180,
-      p95_ms: 200,
-      sample_count: 3,
-      success_count: 3,
     });
     installAccess(
       viewFixture({
@@ -412,17 +312,7 @@ describe('NodeAccessSection', () => {
             hops: [LANDING],
             prefix: [],
             selected: true,
-            health: healthFixture({
-              latency_ms: 180,
-              ewma_ms: 180,
-              p95_ms: 200,
-              sample_count: 3,
-              success_count: 3,
-            }),
-          }),
-          candidateFixture({
-            tag: 'p:nk_transit/nk_landing',
-            health: unmeasuredHealth(),
+            latency_ms: 180,
           }),
         ],
       }),
@@ -438,8 +328,8 @@ describe('NodeAccessSection', () => {
     expect(screen.getByTestId('node-access-current-latency')).toHaveTextContent('180 ms');
     expect(screen.getByTestId('node-access-gain')).toHaveTextContent('暂无可比数据');
 
-    const unmeasured = candidateRow(container, 'p:nk_transit/nk_landing');
-    expect(within(unmeasured).getAllByText('未测')).toHaveLength(3);
+    const active = candidateRow(container, 'n:nk_landing');
+    expect(within(active).getByText('180 ms')).toBeInTheDocument();
     // Exact "0 ms" would mean an unmeasured path was rendered as zero; a
     // measured "180 ms" legitimately contains the substring "0 ms".
     expect(screen.queryByText(/^0 ms$/)).not.toBeInTheDocument();
@@ -450,10 +340,6 @@ describe('NodeAccessSection', () => {
     const direct = directPath({
       selected: true,
       latency_ms: 140,
-      ewma_ms: 140,
-      p95_ms: 150,
-      sample_count: 5,
-      success_count: 5,
     });
     installAccess(
       viewFixture({
@@ -470,15 +356,8 @@ describe('NodeAccessSection', () => {
             hops: [LANDING],
             prefix: [],
             selected: true,
-            health: healthFixture({
-              latency_ms: 140,
-              ewma_ms: 140,
-              p95_ms: 150,
-              sample_count: 5,
-              success_count: 5,
-            }),
+            latency_ms: 140,
           }),
-          candidateFixture({ tag: 'p:nk_transit/nk_landing' }),
         ],
       }),
     );
@@ -490,19 +369,16 @@ describe('NodeAccessSection', () => {
     expect(screen.getByTestId('node-access-gain')).not.toHaveTextContent('节省');
   });
 
-  it('never derives the current latency from the fastest candidate', async () => {
-    // The selected path is 200 ms while another candidate measured 10 ms: the
-    // displayed current latency and the gain must follow the server's choice.
+  it('never derives the current latency from the direct baseline', async () => {
+    // The selected transit path is 200 ms while the direct baseline measured
+    // 10 ms: the displayed current latency and the gain follow the server's
+    // current selection, never another path's number.
     const current = pathFixture({
       tag: 'p:nk_slow/nk_landing',
       hops: ['nk_slow', LANDING],
       prefix: ['nk_slow'],
       selected: true,
       latency_ms: 200,
-      ewma_ms: 200,
-      p95_ms: 230,
-      sample_count: 4,
-      success_count: 4,
     });
     installAccess(
       viewFixture({
@@ -510,6 +386,7 @@ describe('NodeAccessSection', () => {
         reason_code: 'primary_retained',
         detail: '当前经 nk_slow 的中转仍可用，保留该路径',
         current,
+        direct: directPath({ latency_ms: 10 }),
         gain_ms: null,
         gain_percent: null,
         candidates: [
@@ -518,25 +395,7 @@ describe('NodeAccessSection', () => {
             hops: ['nk_slow', LANDING],
             prefix: ['nk_slow'],
             selected: true,
-            health: healthFixture({
-              latency_ms: 200,
-              ewma_ms: 200,
-              p95_ms: 230,
-              sample_count: 4,
-              success_count: 4,
-            }),
-          }),
-          candidateFixture({
-            tag: 'p:nk_fast/nk_landing',
-            hops: ['nk_fast', LANDING],
-            prefix: ['nk_fast'],
-            health: healthFixture({
-              latency_ms: 10,
-              ewma_ms: 10,
-              p95_ms: 12,
-              sample_count: 4,
-              success_count: 4,
-            }),
+            latency_ms: 200,
           }),
         ],
       }),
@@ -554,10 +413,7 @@ describe('NodeAccessSection', () => {
       'data-selected',
       'true',
     );
-    expect(candidateRow(container, 'p:nk_fast/nk_landing')).toHaveAttribute(
-      'data-selected',
-      'false',
-    );
+    expect(container.querySelectorAll('[data-access-candidate]')).toHaveLength(1);
   });
 
   it('shows unmeasured with no candidates without inventing data', async () => {
@@ -589,7 +445,7 @@ describe('NodeAccessSection', () => {
     expect(screen.getByTestId('node-access-direct-latency')).toHaveTextContent('未测');
     expect(screen.getByTestId('node-access-current-latency')).toHaveTextContent('未测');
     expect(screen.getByTestId('node-access-gain')).toHaveTextContent('暂无可比数据');
-    expect(screen.getByText('暂无候选路径。')).toBeInTheDocument();
+    expect(screen.getByText('暂无当前活动路径。')).toBeInTheDocument();
     expect(screen.getByText('未纳入自动优化')).toBeInTheDocument();
     expect(screen.getByText('尚未刷新')).toBeInTheDocument();
     expect(document.body).not.toHaveTextContent('0 ms');
@@ -598,13 +454,7 @@ describe('NodeAccessSection', () => {
 
   it('shows an unavailable landing with the direct path marked 直连不可用', async () => {
     const direct = directPath({
-      state: 'down',
       latency_ms: null,
-      ewma_ms: 0,
-      p95_ms: 0,
-      sample_count: 3,
-      success_count: 0,
-      failure_count: 3,
     });
     installAccess(
       viewFixture({
@@ -616,18 +466,7 @@ describe('NodeAccessSection', () => {
         gain_ms: null,
         gain_percent: null,
         measured_at: null,
-        candidates: [
-          candidateFixture({
-            tag: 'n:nk_landing',
-            hops: [LANDING],
-            prefix: [],
-            health: downHealth(),
-          }),
-          candidateFixture({
-            tag: 'p:nk_transit/nk_landing',
-            health: unmeasuredHealth(),
-          }),
-        ],
+        candidates: [],
       }),
     );
     renderSection();
@@ -686,7 +525,8 @@ describe('NodeAccessSection', () => {
         candidates: [
           candidateFixture({
             tag: 'p:nk_transit/nk_landing',
-            health: unmeasuredHealth(),
+            latency_ms: null,
+            checked_at: null,
           }),
         ],
       }),
@@ -702,7 +542,8 @@ describe('NodeAccessSection', () => {
     );
     expect(screen.getByTestId('node-access-gain')).toHaveTextContent('暂无可比数据');
     const row = candidateRow(container, 'p:nk_transit/nk_landing');
-    expect(within(row).getAllByText('未测')).toHaveLength(3);
+    // Flat single path: latency and check time both read 未测.
+    expect(within(row).getAllByText('未测')).toHaveLength(2);
     expect(document.body).not.toHaveTextContent('0 ms');
   });
 
@@ -768,7 +609,7 @@ describe('NodeAccessSection freshness and waiting details', () => {
     expect(screen.getByText('已纳入自动优化')).toBeInTheDocument();
     expect(screen.getByTestId('node-access-current-path')).toHaveTextContent('直连落地');
     expect(screen.getByTestId('node-access-transit-best')).toHaveTextContent(
-      '35 ms（已测 2 条中转候选）',
+      '35 ms（本轮已测 2 条中转路径）',
     );
     expect(screen.getByTestId('node-access-transit-best').parentElement).toHaveTextContent(
       '仅信息展示，不构成收益或准入',
@@ -799,7 +640,7 @@ describe('NodeAccessSection freshness and waiting details', () => {
 
     expect(
       await screen.findByTestId('node-access-transit-best'),
-    ).toHaveTextContent('25 ms（已测 1 条中转候选）');
+    ).toHaveTextContent('25 ms（本轮已测 1 条中转路径）');
     expect(screen.getByTestId('node-access-gain')).toHaveTextContent('暂无可比数据');
     expect(screen.getByTestId('node-access-gain')).not.toHaveTextContent('节省');
     expect(screen.getByTestId('node-access-gain')).not.toHaveTextContent('25 ms');
@@ -819,7 +660,7 @@ describe('NodeAccessSection reason_code labels', () => {
     ['no_usable_path', '暂无可用路径'],
     ['pending_engine', '引擎构建中，候选出站尚未就绪'],
     ['no_candidates', '尚未生成可用的自动优化候选路径'],
-    ['cap_exceeded', '正式中继发布名额已满，当前仅使用直连，路径比选不受影响'],
+    ['cap_exceeded', '正式中继发布名额已满（上限 2048 个落地），当前仅使用直连，路径比选不受影响'],
     ['disabled', '节点已停用，不参与自动路径优化'],
     ['no_source', '节点没有可用来源或配置无效，不参与自动路径比选'],
   ];
@@ -1047,7 +888,7 @@ describe('node access realtime invalidation', () => {
     });
 
     // A health change refreshes only that node's access view.
-    send(sseEvent('node.health_changed', { node_key: OTHER, state: 'down', latency_ms: null }));
+    send(sseEvent('node.health_changed', { node_key: OTHER, latency_ms: null, fail_streak: 2 }));
     await waitFor(() => expect(gets[OTHER]).toBe(3));
     expect(gets[LANDING]).toBe(3);
 

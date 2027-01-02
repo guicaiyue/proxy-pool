@@ -188,7 +188,7 @@ func TestSweepSkipsFreshCompleteProfile(t *testing.T) {
 	store.addNode("nk_a", false)
 	oldProfile := completeSweepProfile(start.Add(-30 * time.Minute))
 	setSweepProfile(store, "nk_a", oldProfile)
-	store.setHealth("nk_a", domain.Health{State: domain.HealthDown, FailStreak: 3})
+	store.setHealth("nk_a", domain.Health{FailStreak: 3})
 	store.setQuality(domain.NodeQualityState{
 		NodeKey: "nk_a", Tier: domain.NodeTierT3, QualityScore: 10,
 		LastTierChangeAt: &start, Reason: "health_down", UpdatedAt: start,
@@ -237,7 +237,7 @@ func TestSweepSkipsFreshCompleteProfile(t *testing.T) {
 	if ev := sweepEvents(store, domain.EventNodeHealthChanged); len(ev) != 1 {
 		t.Fatalf("health_changed events = %d, want 1", len(ev))
 	}
-	if h := store.health["nk_a"]; h.State != domain.HealthHealthy || h.SuccessStreak != 1 {
+	if h := store.health["nk_a"]; h.StateAt(clock.Now()) != domain.HealthHealthy || h.FailStreak != 0 {
 		t.Fatalf("health after skipped-profile sweep = %+v", h)
 	}
 	q, ok := store.qualityOf("nk_a")
@@ -660,7 +660,7 @@ func TestSweepRecoveryShortTimeoutFallsBackToFull(t *testing.T) {
 		store := newTierTestStore()
 		store.settings.ProbeTimeoutMS = 3000
 		store.addNode("nk_slow", false)
-		store.setHealth("nk_slow", domain.Health{State: domain.HealthDown, FailStreak: 3})
+		store.setHealth("nk_slow", domain.Health{FailStreak: 3})
 		store.setQuality(domain.NodeQualityState{
 			NodeKey: "nk_slow", Tier: domain.NodeTierT3, QualityScore: 10,
 			LastTierChangeAt: &start, Reason: "health_down", UpdatedAt: start,
@@ -671,7 +671,10 @@ func TestSweepRecoveryShortTimeoutFallsBackToFull(t *testing.T) {
 			t.Fatal(err)
 		}
 		for i := 0; i < nodeSweepRecoveryFullEvery; i++ {
-			if _, err := a.Probes.Sweep(context.Background()); err != nil {
+			// Explicit keys keep the node in the round while it is inside its
+			// disabled_until window; a default sweep would leave it to ladder
+			// recovery.
+			if _, err := a.Probes.Sweep(context.Background(), "nk_slow"); err != nil {
 				t.Fatalf("Sweep %d: %v", i+1, err)
 			}
 		}
@@ -688,7 +691,7 @@ func TestSweepRecoveryShortTimeoutFallsBackToFull(t *testing.T) {
 		store.mu.Lock()
 		h := store.health["nk_slow"]
 		store.mu.Unlock()
-		if h.State != domain.HealthHealthy {
+		if h.StateAt(clock.Now()) != domain.HealthHealthy {
 			t.Fatalf("health after full-timeout recovery = %+v, want healthy", h)
 		}
 		logEntry := requireSweepLog(t, store)
@@ -705,13 +708,14 @@ func TestSweepRecoveryShortTimeoutFallsBackToFull(t *testing.T) {
 		store.settings.ProbeTimeoutMS = 3000
 		store.addNode("nk_lat", false)
 		latency := int64(2500)
-		store.setHealth("nk_lat", domain.Health{State: domain.HealthDown, FailStreak: 3, LatencyMS: &latency})
+		until := start.Add(time.Hour)
+		store.setHealth("nk_lat", domain.Health{FailStreak: 3, LatencyMS: &latency, DisabledUntil: &until})
 		prober := &timeoutRecordingProber{failBelow: 3000}
 		a, err := New(Deps{Clock: clock, Store: store, Prober: prober, Engine: &fakeEngine{}})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := a.Probes.Sweep(context.Background()); err != nil {
+		if _, err := a.Probes.Sweep(context.Background(), "nk_lat"); err != nil {
 			t.Fatalf("Sweep: %v", err)
 		}
 		got := prober.recorded()

@@ -222,22 +222,13 @@ func TestNodeAccessMeasureExistingAtCap(t *testing.T) {
 	// Simulated samples make the winner deterministic; the engine, storage,
 	// HTTP import and port decisions are real. The clock never advances.
 	poolRelayKey := domain.NodeKey(keys["local-001"])
-	// The manual measure above hit the real local SOCKS (1ms), which admitted
-	// L into the <400ms relay pool. Feed two distinct-time slow direct samples
-	// so the normal pool retirement rule evicts L before simulated scans run.
+	// Slow the pinned landing's current direct path to 700ms so the comparison
+	// threshold triggers relay optimization. The new relay pool is ordered by
+	// measured latency only (no 400ms admission or bad-sample retirement).
+	slow := int64(700)
 	for i := 0; i < 2; i++ {
-		pinnedHealth, err := stack.store.GetNodeAccessPathHealth(ctx, domain.NodeKey(keyPinned))
-		if err != nil {
-			t.Fatal(err)
-		}
-		for tag, v := range pinnedHealth {
-			ms := int64(700)
-			v.LatencyMS, v.EWMAms, v.State, v.Stale = &ms, 700, domain.HealthHealthy, false
-			v.CheckedAt = &[]time.Time{clock.Now()}[0]
-			pinnedHealth[tag] = v
-		}
-		if err := stack.store.SetNodeAccessPathHealthBatch(ctx, domain.NodeKey(keyPinned), pinnedHealth); err != nil {
-			t.Fatal(err)
+		if ok, err := stack.store.SetNodeAccessPathSample(ctx, domain.NodeKey(keyPinned), domain.NodeOutboundTag(domain.NodeKey(keyPinned)), &slow, clock.Now()); err != nil || !ok {
+			t.Fatalf("slow pinned path sample: ok=%v err=%v", ok, err)
 		}
 		if _, err := stack.app.NodeAccess.Reconcile(ctx); err != nil {
 			t.Fatal(err)
@@ -288,7 +279,10 @@ func TestNodeAccessMeasureExistingAtCap(t *testing.T) {
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		v, err := stack.app.NodeAccess.View(ctx, added)
-		if err == nil && v.ReasonCode == app.NodeAccessReasonCapExceeded && v.PathsUpdatedAt != nil && v.Current != nil && v.Current.Direct && v.TransitBestMS != nil && *v.TransitBestMS == 35 {
+		// At capacity the comparison still runs (one winning transit candidate is
+		// visible) but production publishes only the direct path: the view waits
+		// on capacity instead of reporting the transit best as current.
+		if err == nil && v.WaitingReason == app.NodeAccessWaitCapacity && v.PathsUpdatedAt != nil && v.Current != nil && v.Current.Direct && len(v.Candidates) == 1 && v.Candidates[0].LatencyMS != nil && *v.Candidates[0].LatencyMS == 35 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -305,7 +299,10 @@ func TestNodeAccessMeasureExistingAtCap(t *testing.T) {
 		t.Fatalf("unpublished relay admitted: %+v", d)
 	}
 	eff := stack.mgr.RoutingView().Effective
-	if !eff[domain.NodeKey(keyPinned)].Transit || eff[added].Transit || eff[added].LatencyMS == nil || *eff[added].LatencyMS != 700 {
+	// The pinned landing keeps its published relay path; the over-capacity
+	// landing publishes only its direct path, whose effective latency comes
+	// from a path sample only (none is committed for a capped landing).
+	if !eff[domain.NodeKey(keyPinned)].Transit || eff[added].Transit || eff[added].LatencyMS != nil || eff[added].LatencyFresh {
 		t.Fatalf("unexpected effective paths: %+v", eff)
 	}
 }

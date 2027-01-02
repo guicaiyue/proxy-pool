@@ -2,16 +2,12 @@ package app
 
 import (
 	"encoding/json"
-	"math"
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
-
-const nodeAccessEWMAAlpha = 0.3
 
 // Account bindings can retain a node after its last source disappears. Do
 // not use such nodes as automatic landings or shared relays.
@@ -86,78 +82,4 @@ func nodeAccessHopsForEvent(hops []domain.NodeKey) []string {
 		out = append(out, string(h))
 	}
 	return out
-}
-
-// applyNodeAccessPathProbe folds one end-to-end probe outcome into a candidate
-// path's rolling health snapshot.
-func applyNodeAccessPathProbe(old domain.NodeAccessPathHealth, outcome ProbeOutcome, at time.Time, policy domain.ProbePolicy) domain.NodeAccessPathHealth {
-	h := old
-	if h.State == "" {
-		h.State = domain.HealthUnknown
-	}
-	h.CheckedAt = &at
-	h.UpdatedAt = at
-	h.Stale = false
-	h.Source = "active"
-	sample := domain.NodeAccessPathSample{At: at, OK: outcome.OK}
-	if outcome.OK {
-		lat := outcome.LatencyMS
-		sample.LatencyMS = lat
-		if h.SampleCount > 0 && h.EWMAms > 0 {
-			if old.LatencyMS != nil {
-				delta := math.Abs(float64(lat - *old.LatencyMS))
-				h.JitterMS = nodeAccessEWMAAlpha*delta + (1-nodeAccessEWMAAlpha)*h.JitterMS
-			}
-			h.EWMAms = nodeAccessEWMAAlpha*float64(lat) + (1-nodeAccessEWMAAlpha)*h.EWMAms
-		} else {
-			h.EWMAms = float64(lat)
-			h.JitterMS = 0
-		}
-		h.LatencyMS = &lat
-		h.SuccessCount++
-		h.ConsecutiveFailures = 0
-		h.State = domain.HealthHealthy
-		h.LastError = ""
-		h.CooldownUntil = nil
-		h.SampleCount++
-		h.RecentSamples = domain.AppendNodeAccessPathSample(h.RecentSamples, sample)
-		h.P95ms = domain.CandidateP95MS(h.RecentSamples)
-		return h
-	}
-	h.RecentSamples = domain.AppendNodeAccessPathSample(h.RecentSamples, sample)
-	h.P95ms = domain.CandidateP95MS(h.RecentSamples)
-	h.LatencyMS = nil
-	h.FailureCount++
-	h.ConsecutiveFailures++
-	h.LastError = outcome.Error
-	h.SampleCount++
-	if h.ConsecutiveFailures >= policy.DownAfter {
-		h.State = domain.HealthDown
-		base := domain.DefaultProbePolicy()
-		until := at.Add(domain.NextCooldown(h.ConsecutiveFailures, policy.DownAfter, base.CooldownBase, base.CooldownMax))
-		h.CooldownUntil = &until
-	} else {
-		h.State = domain.HealthDegraded
-		h.CooldownUntil = nil
-	}
-	return h
-}
-
-// applyNodeAccessCandidateSample folds one end-to-end probe sample and applies
-// the shared candidate cooldown rule used by candidate probe rounds and sweep
-// sample reuse. source labels who produced the sample (active vs sweep).
-func applyNodeAccessCandidateSample(old domain.NodeAccessPathHealth, outcome ProbeOutcome, at time.Time, policy domain.ProbePolicy, tierInterval, staleAfter time.Duration, source string) domain.NodeAccessPathHealth {
-	next := applyNodeAccessPathProbe(old, outcome, at, policy)
-	if !outcome.OK && next.ConsecutiveFailures > 0 {
-		if cd := domain.NodeAccessCandidateCooldown(tierInterval, next.ConsecutiveFailures, staleAfter); cd > 0 {
-			until := at.Add(cd)
-			if next.CooldownUntil == nil || until.Before(*next.CooldownUntil) {
-				next.CooldownUntil = &until
-			}
-		}
-	}
-	if source != "" {
-		next.Source = source
-	}
-	return next
 }

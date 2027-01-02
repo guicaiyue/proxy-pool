@@ -133,11 +133,10 @@ func seedFailoverNode(t *testing.T, st *store.Store, key, exitIP, country string
 	}
 	if _, err := st.UpdateNodeHealth(ctx, domain.NodeKey(key), func(h *domain.Health) error {
 		v := latencyMS
-		h.State = domain.HealthHealthy
 		h.LatencyMS = &v
 		h.CheckedAt = &now
-		h.Stale = false
-		h.Source = "e2e"
+		h.FailStreak = 0
+		h.DisabledUntil = nil
 		return nil
 	}); err != nil {
 		t.Fatalf("UpdateNodeHealth(%s): %v", key, err)
@@ -149,6 +148,42 @@ func seedFailoverNode(t *testing.T, st *store.Store, key, exitIP, country string
 	}
 }
 
+// syncFailoverPathSamples copies each seeded node health latency onto the
+// landing's direct path sample and republishes the policy. The simplified
+// model carries the effective path latency on the path row only; node health
+// latency no longer feeds a managed landing's effective path, so admission and
+// failover decisions (which gate on the effective path sample) need it here.
+func syncFailoverPathSamples(t *testing.T, stack *e2eStack, keys ...string) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := stack.app.NodeAccess.Reconcile(ctx); err != nil {
+		t.Fatalf("NodeAccess.Reconcile for path samples: %v", err)
+	}
+	health, err := stack.store.GetHealthIndex(ctx)
+	if err != nil {
+		t.Fatalf("GetHealthIndex: %v", err)
+	}
+	now := time.Now().UTC()
+	for _, key := range keys {
+		k := domain.NodeKey(key)
+		h, ok := health[k]
+		if !ok || h.LatencyMS == nil {
+			continue
+		}
+		sampled, err := stack.store.SetNodeAccessPathSample(ctx, k, domain.NodeOutboundTag(k), h.LatencyMS, now)
+		if err != nil {
+			t.Fatalf("SetNodeAccessPathSample(%s): %v", key, err)
+		}
+		if !sampled {
+			t.Fatalf("landing %s has no direct path row for its sample", key)
+		}
+	}
+	if err := stack.app.Catalog.PublishPolicy(ctx); err != nil {
+		t.Fatalf("Catalog.PublishPolicy after path samples: %v", err)
+	}
+	stack.env.waitEngineReady("")
+}
+
 // setFailoverNodeLatency rewrites one node's health latency and republishes
 // the catalog and service index, so admission and failover decisions observe
 // the change. Tests create a qualified binding first and then degrade its
@@ -156,6 +191,7 @@ func seedFailoverNode(t *testing.T, st *store.Store, key, exitIP, country string
 func setFailoverNodeLatency(t *testing.T, stack *e2eStack, key, exitIP, country string, latencyMS int64) {
 	t.Helper()
 	seedFailoverNode(t, stack.store, key, exitIP, country, latencyMS)
+	syncFailoverPathSamples(t, stack, key)
 	if err := stack.app.Catalog.Refresh(context.Background()); err != nil {
 		t.Fatalf("Catalog.Refresh after latency change: %v", err)
 	}
@@ -287,6 +323,7 @@ func TestFailoverE2EServiceGateAndReconcile(t *testing.T) {
 	}
 	e.waitEngineReady("")
 	stack.app.Failover.RefreshServices(ctx)
+	syncFailoverPathSamples(t, stack, bad, good, alt)
 
 	entryID := createFailoverEntry(t, e, "e2e-failover-svc",
 		map[string]any{"max_latency_ms": 300, "required_services": []string{"openai"}},
@@ -360,9 +397,10 @@ func TestFailoverE2EServiceGateAndReconcile(t *testing.T) {
 	putFailoverReachability(t, stack.store, alt, "203.0.113.3", "sg", now, "openai")
 	if _, err := stack.store.UpdateNodeHealth(ctx, domain.NodeKey(bad), func(h *domain.Health) error {
 		v := int64(80)
-		h.State = domain.HealthHealthy
 		h.LatencyMS = &v
 		h.CheckedAt = &now
+		h.FailStreak = 0
+		h.DisabledUntil = nil
 		return nil
 	}); err != nil {
 		t.Fatalf("UpdateNodeHealth bad: %v", err)
@@ -426,6 +464,7 @@ func TestFailoverE2ESpreadRankingAndIsolation(t *testing.T) {
 	}
 	e.waitEngineReady("")
 	stack.app.Failover.RefreshServices(ctx)
+	syncFailoverPathSamples(t, stack, bad, c1, c2, c3, c4)
 	exitByNode := map[string]string{bad: "203.0.113.9", c1: "203.0.113.10", c2: "203.0.113.10", c3: "203.0.113.11", c4: "203.0.113.12"}
 
 	spreadID := createFailoverEntry(t, e, "e2e-failover-spread",
@@ -573,6 +612,7 @@ func TestFailoverE2ERankingsAndCountryOrder(t *testing.T) {
 	}
 	e.waitEngineReady("")
 	stack.app.Failover.RefreshServices(ctx)
+	syncFailoverPathSamples(t, stack, bad, jp, tw, us)
 
 	// country: same current country first (jp), then country_order (tw, us).
 	countryID := createFailoverEntry(t, e, "e2e-failover-country",
@@ -645,6 +685,7 @@ func TestFailoverE2ERestartKeepsBinding(t *testing.T) {
 	}
 	e.waitEngineReady("")
 	stack.app.Failover.RefreshServices(ctx)
+	syncFailoverPathSamples(t, stack, bad, good)
 
 	entryID := createFailoverEntry(t, e, "e2e-failover-restart",
 		map[string]any{"max_latency_ms": 300},

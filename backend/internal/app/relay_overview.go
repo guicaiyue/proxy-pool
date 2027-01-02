@@ -72,15 +72,7 @@ func (a *App) Relays(ctx context.Context) (RelayOverview, error) {
 		if !ok {
 			health = node.Health
 		}
-		// Pool admission and retention evaluate the member's current best-path
-		// health (landing aggregate health), so the overview shows the same
-		// latency/state that keeps the member in the pool.
-		if l, lerr := a.store.GetNodeAccessLanding(ctx, key); lerr == nil && (l.Health.CheckedAt != nil || l.Health.LatencyMS != nil || l.Health.State == domain.HealthHealthy || l.Health.State == domain.HealthDown || l.Health.State == domain.HealthDegraded) {
-			health = l.Health
-		}
-		if health.State != "" {
-			item.State = health.State
-		}
+		item.State = health.StateAt(a.clock.Now())
 		item.LatencyMS = health.LatencyMS
 		result.Items = append(result.Items, item)
 	}

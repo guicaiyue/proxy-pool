@@ -7,9 +7,6 @@ import (
 )
 
 const (
-	// NodeAccessCandidateLimit is the fixed number of paths materialized per
-	// landing: one direct path plus up to three transit relay chains.
-	NodeAccessCandidateLimit = 4
 	// NodeAccessMaxHops is the maximum persisted path length (including the
 	// landing hop): [L], [R, L], or a two-relay chain [R1, R2, L].
 	NodeAccessMaxHops = 3
@@ -27,7 +24,6 @@ type NodeAccessLanding struct {
 	Revision       string           `json:"revision"`
 	CreatedAt      time.Time        `json:"created_at"`
 	UpdatedAt      time.Time        `json:"updated_at"`
-	Health         Health           `json:"health"`
 	Paths          []NodeAccessPath `json:"paths"`
 }
 

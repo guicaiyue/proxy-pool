@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,7 +13,7 @@ import (
 )
 
 // sweepDirectStore wraps memStore with ListNodes/UpdateNodeHealth so Sweep can
-// run against memStore, plus counters and error injection on path writes.
+// run against memStore, plus counters and error injection on path sample writes.
 type sweepDirectStore struct {
 	*memStore
 	sweepNodes []domain.Node
@@ -23,10 +22,10 @@ type sweepDirectStore struct {
 	listAllPathsN atomic.Int32
 	listPathsN    atomic.Int32
 	getLandingN   atomic.Int32
-	batchWriteN   atomic.Int32
+	sampleWriteN  atomic.Int32
 
-	injMu   sync.Mutex
-	batchEr error
+	injMu     sync.Mutex
+	sampleErr error
 }
 
 func (s *sweepDirectStore) ListNodes(_ context.Context, _ NodeFilter, _ Page) ([]domain.Node, string, error) {
@@ -70,7 +69,7 @@ func (s *sweepDirectStore) UpdateNodeHealth(_ context.Context, key domain.NodeKe
 	defer s.mu.Unlock()
 	h, ok := s.health[key]
 	if !ok {
-		h = domain.Health{State: domain.HealthUnknown}
+		h = domain.Health{}
 	}
 	if err := mutate(&h); err != nil {
 		return domain.Health{}, err
@@ -106,21 +105,21 @@ func (s *sweepDirectStore) GetNodeAccessLanding(ctx context.Context, landing dom
 	return s.memStore.GetNodeAccessLanding(ctx, landing)
 }
 
-func (s *sweepDirectStore) setBatchErr(err error) {
+func (s *sweepDirectStore) setSampleErr(err error) {
 	s.injMu.Lock()
-	s.batchEr = err
+	s.sampleErr = err
 	s.injMu.Unlock()
 }
 
-func (s *sweepDirectStore) SetNodeAccessPathHealthBatch(ctx context.Context, landing domain.NodeKey, health map[string]domain.NodeAccessPathHealth) error {
-	s.batchWriteN.Add(1)
+func (s *sweepDirectStore) SetNodeAccessPathSample(ctx context.Context, landing domain.NodeKey, tag string, latencyMS *int64, checkedAt time.Time) (bool, error) {
+	s.sampleWriteN.Add(1)
 	s.injMu.Lock()
-	err := s.batchEr
+	err := s.sampleErr
 	s.injMu.Unlock()
 	if err != nil {
-		return err
+		return false, err
 	}
-	return s.memStore.SetNodeAccessPathHealthBatch(ctx, landing, health)
+	return s.memStore.SetNodeAccessPathSample(ctx, landing, tag, latencyMS, checkedAt)
 }
 
 type sweepDirectProberScript struct {
@@ -171,11 +170,8 @@ func (p *sweepDirectProber) Probe(_ context.Context, target ProbeTarget, opts Pr
 }
 
 type sweepDirectChain struct {
-	landing    domain.NodeKey
-	paths      []domain.NodeAccessPath
-	direct     domain.NodeAccessPath
-	relayTags  []string
-	relayCands []domain.NodeAccessPath
+	landing domain.NodeKey
+	direct  domain.NodeAccessPath
 }
 
 type sweepDirectFixture struct {
@@ -185,6 +181,7 @@ type sweepDirectFixture struct {
 	clock  *fixedClock
 	u1     string
 	u2     string
+	bus    *captureBus
 	chains []sweepDirectChain
 }
 
@@ -211,17 +208,19 @@ func newSweepDirectFixture(t *testing.T, count int, engine EngineRuntime, bus Ev
 	pauseNodeAccessWake(a)
 	pauseFailoverWake(a)
 
-	f := &sweepDirectFixture{store: store, prober: prober, app: a, clock: clock, u1: base.settings.ProbeLatencyURLs[0], u2: base.settings.ProbeLatencyURLs[1]}
+	var cb *captureBus
+	if b, ok := bus.(*captureBus); ok {
+		cb = b
+	}
+	f := &sweepDirectFixture{store: store, prober: prober, app: a, clock: clock, u1: base.settings.ProbeLatencyURLs[0], u2: base.settings.ProbeLatencyURLs[1], bus: cb}
 	for i := 0; i < count; i++ {
 		landing := domain.NodeKey(fmt.Sprintf("nk_landing_%d", i))
 		r1 := domain.NodeKey(fmt.Sprintf("nk_relay_%d_a", i))
-		r2 := domain.NodeKey(fmt.Sprintf("nk_relay_%d_b", i))
-		r3 := domain.NodeKey(fmt.Sprintf("nk_relay_%d_c", i))
-		for j, key := range []domain.NodeKey{landing, r1, r2, r3} {
+		for j, key := range []domain.NodeKey{landing, r1} {
 			base.configs = append(base.configs, domain.NodeConfig{
-				Key: key, Name: string(key), Protocol: "socks5", Server: "127.0.0.1", Port: 20000 + i*10 + j,
+				Key: key, Name: string(key), Protocol: "socks5", Server: "127.0.0.1", Port: 20000 + i*10 + j, SourceIDs: []int64{1},
 			})
-			base.health[key] = domain.Health{State: domain.HealthHealthy}
+			base.health[key] = domain.Health{LatencyMS: int64Ptr(90)}
 		}
 		base.quality[landing] = domain.NodeQualityState{NodeKey: landing, Tier: domain.NodeTierNormal}
 		store.sweepNodes = append(store.sweepNodes, domain.Node{
@@ -230,55 +229,37 @@ func newSweepDirectFixture(t *testing.T, count int, engine EngineRuntime, bus Ev
 				Sources: []domain.SourceRef{{SourceID: 1, Present: true}},
 			},
 		})
-		hopsList := [][]domain.NodeKey{
-			{landing},
-			{r1, landing},
-			{r2, landing},
-			{r3, landing},
-		}
-		paths := make([]domain.NodeAccessPath, 0, len(hopsList))
-		for _, hops := range hopsList {
-			paths = append(paths, testPath(landing, hops...))
-		}
+		// The model keeps one active path per landing; the sweep fixture starts
+		// every landing on its direct path.
+		paths := []domain.NodeAccessPath{testPath(landing, landing)}
 		if _, err := base.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: landing}, start, func(domain.NodeAccessLanding) []domain.NodeAccessPath {
 			return paths
 		}); err != nil {
 			t.Fatalf("CreateNodeAccessLandingWithPaths %d: %v", i, err)
 		}
-		listed, err := base.ListNodeAccessPaths(ctx, landing)
-		if err != nil || len(listed) != 4 {
-			t.Fatalf("listed paths %d: %v len=%d", i, err, len(listed))
-		}
-		sd := sweepDirectChain{landing: landing, paths: listed, direct: listed[0]}
-		for _, c := range listed[1:] {
-			sd.relayCands = append(sd.relayCands, c)
-			sd.relayTags = append(sd.relayTags, c.Tag)
-		}
-		if sd.direct.Tag != "n:"+string(landing) {
-			t.Fatalf("direct path tag = %q, want literal n:%s", sd.direct.Tag, landing)
-		}
-		f.chains = append(f.chains, sd)
+		f.chains = append(f.chains, sweepDirectChain{landing: landing, direct: paths[0]})
 	}
 	return f
 }
 
-func (f *sweepDirectFixture) directHealth(t *testing.T, chainIdx int) (domain.NodeAccessPathHealth, bool) {
+// directSample returns the current direct path row of one landing.
+func (f *sweepDirectFixture) directSample(t *testing.T, chainIdx int) (domain.NodeAccessPath, bool) {
 	t.Helper()
-	idx, err := f.store.GetNodeAccessPathHealth(context.Background(), f.chains[chainIdx].landing)
+	paths, err := f.store.memStore.ListNodeAccessPaths(context.Background(), f.chains[chainIdx].landing)
 	if err != nil {
-		if errors.Is(err, domain.ErrNotFound) {
-			return domain.NodeAccessPathHealth{}, false
-		}
-		t.Fatalf("GetNodeAccessPathHealth: %v", err)
+		t.Fatalf("ListNodeAccessPaths: %v", err)
 	}
-	h, ok := idx[f.chains[chainIdx].direct.Tag]
-	return h, ok
+	if len(paths) != 1 || paths[0].Tag != f.chains[chainIdx].direct.Tag {
+		return domain.NodeAccessPath{}, false
+	}
+	return paths[0], true
 }
 
-func (f *sweepDirectFixture) setDirectHealth(t *testing.T, chainIdx int, h domain.NodeAccessPathHealth) {
+func (f *sweepDirectFixture) setDirectSample(t *testing.T, chainIdx int, latencyMS *int64, checkedAt time.Time) {
 	t.Helper()
-	if err := f.store.SetNodeAccessPathHealth(context.Background(), f.chains[chainIdx].landing, f.chains[chainIdx].direct.Tag, h); err != nil {
-		t.Fatalf("SetNodeAccessPathHealth: %v", err)
+	landing := f.chains[chainIdx].landing
+	if ok, err := f.store.memStore.SetNodeAccessPathSample(context.Background(), landing, f.chains[chainIdx].direct.Tag, latencyMS, checkedAt); err != nil || !ok {
+		t.Fatalf("seed direct sample %s = %v, %v", landing, ok, err)
 	}
 }
 
@@ -324,46 +305,37 @@ func TestNodeSweepSampleForDirectCandidateTable(t *testing.T) {
 	}
 }
 
-func TestLateSweepPreservesNewerScanSample(t *testing.T) {
+// TestLateSweepPreservesNewerPathSample: a sweep heartbeat with an older
+// outcome timestamp must not overwrite a newer path sample (e.g. from a scan).
+func TestLateSweepPreservesNewerPathSample(t *testing.T) {
 	f := newSweepDirectFixture(t, 1, nil, nil)
 	key := f.chains[0].landing
 	at, ms := f.clock.now, int64(35)
-	prev := domain.NodeAccessPathHealth{State: domain.HealthHealthy, CheckedAt: &at, LatencyMS: &ms,
-		SampleCount: 1, SuccessCount: 1, Source: domain.RelayScanSource}
-	f.setDirectHealth(t, 0, prev)
+	// Seed a newer path sample (e.g. from a relay scan) before the late sweep.
+	if ok, err := f.store.memStore.SetNodeAccessPathSample(context.Background(), key, f.chains[0].direct.Tag, &ms, at); err != nil || !ok {
+		t.Fatalf("seed path sample = %v, %v", ok, err)
+	}
 	f.prober.byNode[key] = sweepDirectProberScript{out: ProbeOutcome{
 		OK: true, LatencyMS: 700, LatencyTargetIndex: 1, LatencyURL: f.u1, At: at.Add(-time.Second),
 	}}
 	if result, err := f.app.Probes.Sweep(context.Background(), key); err != nil || !result.Applied {
 		t.Fatalf("Sweep = %+v, %v", result, err)
 	}
-	if got, ok := f.directHealth(t, 0); !ok || !reflect.DeepEqual(got, prev) || f.store.batchWriteN.Load() != 0 {
-		t.Fatalf("late sweep overwrote comparison: %+v", got)
+	got, ok := f.directSample(t, 0)
+	if !ok || got.LatencyMS == nil || *got.LatencyMS != 35 || got.CheckedAt == nil || !got.CheckedAt.Equal(at) || f.store.sampleWriteN.Load() != 0 {
+		t.Fatalf("late sweep overwrote the newer path sample: %+v writes=%d", got, f.store.sampleWriteN.Load())
 	}
 }
 
-func TestSweepSuccessRecordsDirectCandidateSample(t *testing.T) {
+// TestSweepSuccessWritesDirectPathSample: a comparable heartbeat success on a
+// direct current path refreshes that path's sample while other landings' paths
+// and the retired per-path health batch are untouched.
+func TestSweepSuccessWritesDirectPathSample(t *testing.T) {
 	ctx := context.Background()
 	f := newSweepDirectFixture(t, 1, nil, nil)
 	idx := 0
-	lat0 := int64(200)
-	prev := domain.NodeAccessPathHealth{
-		State: domain.HealthHealthy, LatencyMS: &lat0, EWMAms: 200, JitterMS: 5,
-		SampleCount: 2, SuccessCount: 2, Source: "active",
-	}
-	f.setDirectHealth(t, idx, prev)
-	// Every relay path gets a pre-existing health row that must not change.
-	relayPrev := map[string]domain.NodeAccessPathHealth{}
-	for i, relay := range f.chains[idx].relayCands {
-		h := domain.NodeAccessPathHealth{
-			State: domain.HealthHealthy, SampleCount: 3 + i, SuccessCount: 3 + i,
-			EWMAms: float64(300 + i*10), Source: "active",
-		}
-		relayPrev[relay.Tag] = h
-		if err := f.store.SetNodeAccessPathHealth(ctx, f.chains[idx].landing, relay.Tag, h); err != nil {
-			t.Fatal(err)
-		}
-	}
+	prevMS := int64(200)
+	f.setDirectSample(t, idx, &prevMS, f.clock.now.Add(-time.Hour))
 	outAt := f.clock.now.Add(-time.Second)
 	f.prober.byNode[f.chains[idx].landing] = sweepDirectProberScript{out: ProbeOutcome{
 		OK: true, LatencyMS: 140, LatencyTargetIndex: 1, LatencyURL: f.u1, At: outAt,
@@ -373,84 +345,81 @@ func TestSweepSuccessRecordsDirectCandidateSample(t *testing.T) {
 	if err != nil || !res.Applied || res.Suspect {
 		t.Fatalf("Sweep result=%+v err=%v", res, err)
 	}
-	got, ok := f.directHealth(t, idx)
-	if !ok {
-		t.Fatal("direct path health row missing after sweep")
+	got, ok := f.directSample(t, idx)
+	if !ok || got.LatencyMS == nil || *got.LatencyMS != 140 || got.CheckedAt == nil || !got.CheckedAt.Equal(outAt) {
+		t.Fatalf("sweep success path sample = %+v, want 140ms at %v", got, outAt)
 	}
 	if wantTag := "n:" + string(f.chains[idx].landing); f.chains[idx].direct.Tag != wantTag {
 		t.Fatalf("direct path tag = %q, want %q", f.chains[idx].direct.Tag, wantTag)
 	}
-	tierInterval := domain.NodeAccessTierInterval(domain.NodeAccessSchedulingTier(domain.NodeTierNormal))
-	staleAfter := domain.NodeAccessCandidateSampleTTL(domain.NodeTierNormal)
-	expected := applyNodeAccessCandidateSample(prev, f.prober.byNode[f.chains[idx].landing].out, outAt, probePolicy(f.store.settings), tierInterval, staleAfter, "sweep")
-	if !reflect.DeepEqual(got, expected) {
-		t.Fatalf("direct health mismatch:\n got=%+v\nwant=%+v", got, expected)
+	if writes := f.store.sampleWriteN.Load(); writes != 1 {
+		t.Fatalf("path sample writes = %d, want 1 (single direct current path)", writes)
 	}
-	if got.SampleCount != 3 || got.SuccessCount != 3 {
-		t.Fatalf("SampleCount/SuccessCount = %d/%d, want 3/3", got.SampleCount, got.SuccessCount)
+	if h := f.store.health[f.chains[idx].landing]; h.LatencyMS == nil || *h.LatencyMS != 140 || h.CheckedAt == nil || h.FailStreak != 0 {
+		t.Fatalf("node health after sweep = %+v, want heartbeat success 140ms", h)
 	}
-	if got.Source != "sweep" {
-		t.Fatalf("direct Source = %q, want sweep", got.Source)
-	}
-	if got.CheckedAt == nil || !got.CheckedAt.Equal(outAt) {
-		t.Fatalf("CheckedAt = %v, want outcome.At %v", got.CheckedAt, outAt)
-	}
-	// Relay path health is byte-for-byte unchanged (no key mixing across paths).
-	idxMap, _ := f.store.GetNodeAccessPathHealth(ctx, f.chains[idx].landing)
-	for _, relay := range f.chains[idx].relayCands {
-		if gotRelay := idxMap[relay.Tag]; !reflect.DeepEqual(gotRelay, relayPrev[relay.Tag]) {
-			t.Fatalf("relay path %s health changed by sweep: got=%+v want=%+v", relay.Tag, gotRelay, relayPrev[relay.Tag])
+	if f.bus != nil {
+		for _, evt := range f.bus.snapshot() {
+			if evt.Type == domain.EventNodeAccessMeasured {
+				t.Fatalf("retired node.access_measured event emitted: %+v", evt)
+			}
 		}
 	}
 }
 
-func TestSweepFailureCooldownAndShortTimeoutRules(t *testing.T) {
-	t.Run("full_timeout_failure_records_and_cools_down", func(t *testing.T) {
-		ctx := context.Background()
-		f := newSweepDirectFixture(t, 1, nil, nil)
-		outAt := f.clock.now.Add(-time.Millisecond)
-		f.prober.byNode[f.chains[0].landing] = sweepDirectProberScript{out: ProbeOutcome{
-			OK: false, Error: "i/o timeout", LatencyTargetIndex: 0, At: outAt,
-		}}
-		res, err := f.app.Probes.Sweep(ctx, f.chains[0].landing)
-		if err != nil || res.Suspect {
-			t.Fatalf("Sweep result=%+v err=%v (total=1 below min sample, must not be suspect)", res, err)
-		}
-		h, ok := f.directHealth(t, 0)
-		if !ok || h.SampleCount != 1 || h.FailureCount != 1 || h.SuccessCount != 0 || h.Source != "sweep" {
-			t.Fatalf("direct failure sample not recorded: %+v ok=%v", h, ok)
-		}
-		staleAfter := domain.NodeAccessCandidateSampleTTL(domain.NodeTierNormal)
-		tierInterval := domain.NodeAccessTierInterval(domain.NodeTierNormal)
-		cd := domain.NodeAccessCandidateCooldown(tierInterval, 1, staleAfter)
-		if cd <= 0 || h.CooldownUntil == nil || !h.CooldownUntil.Equal(outAt.Add(cd)) {
-			t.Fatalf("CooldownUntil = %v, want %v", h.CooldownUntil, outAt.Add(cd))
-		}
-	})
-
-	t.Run("short_timeout_recovery_failure_ignored", func(t *testing.T) {
-		ctx := context.Background()
-		f := newSweepDirectFixture(t, 1, nil, nil)
-		f.store.mu.Lock()
-		f.store.health[f.chains[0].landing] = domain.Health{State: domain.HealthDown, FailStreak: 4}
-		f.store.mu.Unlock()
-		prev := domain.NodeAccessPathHealth{State: domain.HealthHealthy, SampleCount: 5, SuccessCount: 5, EWMAms: 90, Source: "active"}
-		f.setDirectHealth(t, 0, prev)
-		f.prober.byNode[f.chains[0].landing] = sweepDirectProberScript{out: ProbeOutcome{
-			OK: false, Error: "context deadline exceeded", At: f.clock.now,
-		}}
-		res, err := f.app.Probes.Sweep(ctx, f.chains[0].landing)
-		if err != nil || res.Suspect || !res.Applied {
-			t.Fatalf("Sweep result=%+v err=%v", res, err)
-		}
-		got, _ := f.directHealth(t, 0)
-		if !reflect.DeepEqual(got, prev) {
-			t.Fatalf("short-timeout failure changed direct health: got=%+v want=%+v", got, prev)
-		}
-	})
+// TestSweepFailureRefreshesCheckedAtAndNodeHealth: a full-timeout failure is
+// comparable evidence: it keeps the direct latency but advances checked_at and
+// records the node failure streak; the path stays active.
+func TestSweepFailureRefreshesCheckedAtAndNodeHealth(t *testing.T) {
+	ctx := context.Background()
+	f := newSweepDirectFixture(t, 1, nil, nil)
+	outAt := f.clock.now.Add(-time.Millisecond)
+	prevMS := int64(200)
+	f.setDirectSample(t, 0, &prevMS, f.clock.now.Add(-time.Hour))
+	f.prober.byNode[f.chains[0].landing] = sweepDirectProberScript{out: ProbeOutcome{
+		OK: false, Error: "i/o timeout", LatencyTargetIndex: 0, At: outAt,
+	}}
+	res, err := f.app.Probes.Sweep(ctx, f.chains[0].landing)
+	if err != nil || res.Suspect {
+		t.Fatalf("Sweep result=%+v err=%v (total=1 below min sample, must not be suspect)", res, err)
+	}
+	got, ok := f.directSample(t, 0)
+	if !ok || got.LatencyMS == nil || *got.LatencyMS != 200 || got.CheckedAt == nil || !got.CheckedAt.Equal(outAt) {
+		t.Fatalf("failure sample = %+v, want latency kept at 200ms and checked_at advanced to %v", got, outAt)
+	}
+	h := f.store.health[f.chains[0].landing]
+	if h.FailStreak != 1 || h.CheckedAt == nil || !h.CheckedAt.Equal(outAt) || h.LastError != "i/o timeout" {
+		t.Fatalf("node health after failure sweep = %+v", h)
+	}
 }
 
-func TestSweepUnusableSamplesLeaveDirectCandidateUntouched(t *testing.T) {
+func TestSweepShortTimeoutRecoveryFailureIgnored(t *testing.T) {
+	ctx := context.Background()
+	f := newSweepDirectFixture(t, 1, nil, nil)
+	until := f.clock.now.Add(time.Hour)
+	f.store.mu.Lock()
+	f.store.health[f.chains[0].landing] = domain.Health{FailStreak: 4, DisabledUntil: &until}
+	f.store.mu.Unlock()
+	prevMS := int64(90)
+	prevAt := f.clock.now.Add(-time.Hour)
+	f.setDirectSample(t, 0, &prevMS, prevAt)
+	f.prober.byNode[f.chains[0].landing] = sweepDirectProberScript{out: ProbeOutcome{
+		OK: false, Error: "context deadline exceeded", At: f.clock.now,
+	}}
+	res, err := f.app.Probes.Sweep(ctx, f.chains[0].landing)
+	if err != nil || res.Suspect || !res.Applied {
+		t.Fatalf("Sweep result=%+v err=%v", res, err)
+	}
+	got, _ := f.directSample(t, 0)
+	if got.LatencyMS == nil || *got.LatencyMS != 90 || got.CheckedAt == nil || !got.CheckedAt.Equal(prevAt) || f.store.sampleWriteN.Load() != 0 {
+		t.Fatalf("short-timeout recovery failure changed the direct sample: %+v writes=%d", got, f.store.sampleWriteN.Load())
+	}
+}
+
+// TestSweepUnusableSamplesLeaveDirectPathUntouched: fallback-target success,
+// prober errors, infrastructure failures and short-timeout recovery failures
+// are not comparable samples, so the stored direct sample stays unchanged.
+func TestSweepUnusableSamplesLeaveDirectPathUntouched(t *testing.T) {
 	cases := []struct {
 		name   string
 		mutate func(f *sweepDirectFixture)
@@ -471,8 +440,9 @@ func TestSweepUnusableSamplesLeaveDirectCandidateUntouched(t *testing.T) {
 			}}
 		}},
 		{"short_timeout_recovery_failure", func(f *sweepDirectFixture) {
+			until := f.clock.now.Add(time.Hour)
 			f.store.mu.Lock()
-			f.store.health[f.chains[0].landing] = domain.Health{State: domain.HealthDown, FailStreak: 3}
+			f.store.health[f.chains[0].landing] = domain.Health{FailStreak: 3, DisabledUntil: &until}
 			f.store.mu.Unlock()
 			f.prober.byNode[f.chains[0].landing] = sweepDirectProberScript{out: ProbeOutcome{
 				OK: false, Error: "i/o timeout",
@@ -483,29 +453,17 @@ func TestSweepUnusableSamplesLeaveDirectCandidateUntouched(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			f := newSweepDirectFixture(t, 1, nil, nil)
-			before := map[string]domain.NodeAccessPathHealth{}
-			for _, c := range f.chains[0].paths {
-				before[c.Tag] = domain.NodeAccessPathHealth{State: domain.HealthHealthy, SampleCount: 2, SuccessCount: 2, Source: "active"}
-				if err := f.store.SetNodeAccessPathHealth(ctx, f.chains[0].landing, c.Tag, before[c.Tag]); err != nil {
-					t.Fatal(err)
-				}
-			}
-			afterBefore := f.chains[0].paths
-			f.store.batchWriteN.Store(0)
+			beforeMS := int64(100)
+			beforeAt := f.clock.now.Add(-time.Hour)
+			f.setDirectSample(t, 0, &beforeMS, beforeAt)
+			f.store.sampleWriteN.Store(0)
 			tc.mutate(f)
 			if _, err := f.app.Probes.Sweep(ctx, f.chains[0].landing); err != nil {
 				t.Fatalf("Sweep: %v", err)
 			}
-			idxMap, _ := f.store.GetNodeAccessPathHealth(ctx, f.chains[0].landing)
-			for _, c := range afterBefore {
-				got, ok := idxMap[c.Tag]
-				if c.Tag == f.chains[0].direct.Tag {
-					// Fallback/infra/error probes may skip the write entirely; in every
-					// case the stored direct health must be byte-for-byte unchanged.
-					if f.store.batchWriteN.Load() != 0 || !reflect.DeepEqual(got, before[c.Tag]) || !ok {
-						t.Fatalf("direct health changed on unusable sweep sample: got=%+v want=%+v batchWrites=%d", got, before[c.Tag], f.store.batchWriteN.Load())
-					}
-				}
+			got, ok := f.directSample(t, 0)
+			if !ok || got.LatencyMS == nil || *got.LatencyMS != 100 || got.CheckedAt == nil || !got.CheckedAt.Equal(beforeAt) || f.store.sampleWriteN.Load() != 0 {
+				t.Fatalf("direct sample changed on unusable sweep sample: got=%+v writes=%d", got, f.store.sampleWriteN.Load())
 			}
 			nodeHealth := f.store.health[f.chains[0].landing]
 			if nodeHealth.CheckedAt == nil {
@@ -516,14 +474,20 @@ func TestSweepUnusableSamplesLeaveDirectCandidateUntouched(t *testing.T) {
 	}
 }
 
-func TestSweepSuspectRoundDoesNotTouchDirectCandidates(t *testing.T) {
+// TestSweepSuspectRoundDoesNotTouchDirectPaths: a suspect round is not applied:
+// no path sample writes and no node health or path sample changes.
+func TestSweepSuspectRoundDoesNotTouchDirectPaths(t *testing.T) {
 	f := newSweepDirectFixture(t, 6, nil, nil)
 	for i := range f.chains {
-		prev := domain.NodeAccessPathHealth{State: domain.HealthHealthy, SampleCount: 1, SuccessCount: 1, Source: "active"}
-		f.setDirectHealth(t, i, prev)
+		beforeMS := int64(100)
+		beforeAt := f.clock.now.Add(-time.Hour)
+		f.setDirectSample(t, i, &beforeMS, beforeAt)
+		f.store.mu.Lock()
+		f.store.health[f.chains[i].landing] = domain.Health{}
+		f.store.mu.Unlock()
 		f.prober.byNode[f.chains[i].landing] = sweepDirectProberScript{out: ProbeOutcome{OK: false, Error: "i/o timeout"}}
 	}
-	f.store.batchWriteN.Store(0)
+	f.store.sampleWriteN.Store(0)
 	res, err := f.app.Probes.Sweep(context.Background())
 	if err != nil {
 		t.Fatalf("Sweep: %v", err)
@@ -531,98 +495,50 @@ func TestSweepSuspectRoundDoesNotTouchDirectCandidates(t *testing.T) {
 	if !res.Suspect || res.Applied {
 		t.Fatalf("expected suspect unapplied sweep, got %+v", res)
 	}
-	if f.store.batchWriteN.Load() != 0 {
-		t.Fatalf("suspect round issued %d path batch writes, want 0", f.store.batchWriteN.Load())
+	if f.store.sampleWriteN.Load() != 0 {
+		t.Fatalf("suspect round issued %d path sample writes, want 0", f.store.sampleWriteN.Load())
 	}
 	for i := range f.chains {
-		h, ok := f.directHealth(t, i)
-		if !ok || h.SampleCount != 1 || h.FailureCount != 0 || h.Source != "active" {
-			t.Fatalf("landing %d direct health changed on suspect sweep: %+v", i, h)
+		got, ok := f.directSample(t, i)
+		if !ok || got.LatencyMS == nil || *got.LatencyMS != 100 {
+			t.Fatalf("landing %d direct sample changed on suspect sweep: %+v", i, got)
+		}
+		if h := f.store.health[f.chains[i].landing]; h.CheckedAt != nil || h.FailStreak != 0 {
+			t.Fatalf("landing %d node health changed on suspect sweep: %+v", i, h)
 		}
 	}
 }
 
-func TestProbeNodeRecordsDirectCandidateSampleAndSkipsErrors(t *testing.T) {
+// TestSweepTransitCurrentPathNotOverwritten: a landing whose single current
+// path is a relay transit keeps that path's own measurement; only a direct
+// current path receives the node heartbeat sample.
+func TestSweepTransitCurrentPathNotOverwritten(t *testing.T) {
+	ctx := context.Background()
 	f := newSweepDirectFixture(t, 1, nil, nil)
 	landing := f.chains[0].landing
-	_, err := f.app.Probes.ProbeNode(context.Background(), landing)
-	if err != nil {
-		t.Fatalf("ProbeNode success: %v", err)
+	relay := domain.NodeKey("nk_relay_0_a")
+	transit := memSamplePath(testPath(landing, relay, landing), 55, f.clock.now.Add(-time.Hour))
+	replaceProbeLandingPaths(t, f.store.memStore, landing, []domain.NodeAccessPath{transit}, &f.clock.now)
+	outAt := f.clock.now.Add(-time.Second)
+	f.prober.byNode[landing] = sweepDirectProberScript{out: ProbeOutcome{
+		OK: true, LatencyMS: 140, LatencyTargetIndex: 1, LatencyURL: f.u1, At: outAt,
+	}}
+	if _, err := f.app.Probes.Sweep(ctx, landing); err != nil {
+		t.Fatal(err)
 	}
-	h, ok := f.directHealth(t, 0)
-	if !ok || h.SampleCount != 1 || h.SuccessCount != 1 || h.Source != "sweep" {
-		t.Fatalf("ProbeNode did not record sweep sample on direct: %+v", h)
+	got := mustListNodeAccessPaths(t, f.store.memStore, landing)
+	if len(got) != 1 || got[0].Tag != transit.Tag || got[0].LatencyMS == nil || *got[0].LatencyMS != 55 || got[0].CheckedAt == nil || !got[0].CheckedAt.Equal(transit.CheckedAt.UTC()) {
+		t.Fatalf("transit current path changed by sweep: %+v", got)
 	}
-
-	// A probe-level error (errs[i] != nil) neither updates node health nor path health.
-	f2 := newSweepDirectFixture(t, 1, nil, nil)
-	f2.prober.byNode[f2.chains[0].landing] = sweepDirectProberScript{err: errors.New("invalid probe URL")}
-	if _, err := f2.app.Probes.ProbeNode(context.Background(), f2.chains[0].landing); err == nil {
-		t.Fatal("ProbeNode with prober error must return error")
+	if writes := f.store.sampleWriteN.Load(); writes != 0 {
+		t.Fatalf("path sample writes = %d, want 0 for a transit current path", writes)
 	}
-	if _, ok := f2.directHealth(t, 0); ok {
-		t.Fatal("ProbeNode prober error wrote a direct path sample")
+	if h := f.store.health[landing]; h.LatencyMS == nil || *h.LatencyMS != 140 {
+		t.Fatalf("node health not updated by heartbeat 140ms: %+v", h)
 	}
 }
 
-func TestSweepDirectReuseSkipsIneligibleLandingsAndPaths(t *testing.T) {
-	t.Run("deleted_landing_and_missing_direct_path", func(t *testing.T) {
-		ctx := context.Background()
-		f := newSweepDirectFixture(t, 2, nil, nil)
-		// Delete landing 0 entirely and give landing 1 only relay paths so no
-		// active direct path remains.
-		l0, err := f.store.GetNodeAccessLanding(ctx, f.chains[0].landing)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := f.store.DeleteNodeAccessLanding(ctx, f.chains[0].landing, l0.Revision); err != nil {
-			t.Fatal(err)
-		}
-		stamp := f.clock.now
-		replaceProbeLandingPaths(t, f.store.memStore, f.chains[1].landing, f.chains[1].relayCands, &stamp)
-		res, err := f.app.Probes.Sweep(ctx)
-		if err != nil || !res.Applied {
-			t.Fatalf("Sweep must succeed: %+v %v", res, err)
-		}
-		for i := range f.chains {
-			if h, ok := f.directHealth(t, i); ok || f.store.batchWriteN.Load() != 0 {
-				t.Fatalf("ineligible landing wrote path health: %+v ok=%v", h, ok)
-			}
-		}
-	})
-
-	t.Run("no_direct_path_or_inactive_direct", func(t *testing.T) {
-		ctx := context.Background()
-		f := newSweepDirectFixture(t, 2, nil, nil)
-		// Landing 0: replace stored paths with relays only (no direct path).
-		relaysOnly := append([]domain.NodeAccessPath(nil), f.chains[0].relayCands...)
-		stamp := f.clock.now
-		replaceProbeLandingPaths(t, f.store.memStore, f.chains[0].landing, relaysOnly, &stamp)
-		// Landing 1: mark its direct path inactive in the store rows.
-		f.store.chainMu.Lock()
-		for i := range f.store.paths[f.chains[1].landing] {
-			if len(f.store.paths[f.chains[1].landing][i].Hops) == 1 {
-				f.store.paths[f.chains[1].landing][i].Active = false
-			}
-		}
-		f.store.chainMu.Unlock()
-
-		res, err := f.app.Probes.Sweep(ctx)
-		if err != nil || !res.Applied {
-			t.Fatalf("Sweep must succeed: %+v %v", res, err)
-		}
-		if f.store.batchWriteN.Load() != 0 {
-			t.Fatalf("landings without an active direct path received batch writes: %d", f.store.batchWriteN.Load())
-		}
-		for i := range f.chains {
-			if _, ok := f.directHealth(t, i); ok {
-				t.Fatalf("landing %d direct path received health", i)
-			}
-		}
-	})
-}
-
-func TestSweepDirectCandidateWriteFailuresAreNonFatal(t *testing.T) {
+func TestSweepPathSampleWriteFailuresAreNonFatal(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		err  error
@@ -633,14 +549,14 @@ func TestSweepDirectCandidateWriteFailuresAreNonFatal(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSweepDirectFixture(t, 2, nil, nil)
-			f.store.setBatchErr(tc.err)
+			f.store.setSampleErr(tc.err)
 			res, err := f.app.Probes.Sweep(context.Background())
 			if err != nil || !res.Applied || res.Succeeded != 2 {
-				t.Fatalf("Sweep failed because path write failed: res=%+v err=%v", res, err)
+				t.Fatalf("Sweep failed because path sample write failed: res=%+v err=%v", res, err)
 			}
 			for _, ch := range f.chains {
 				h, ok := f.store.health[ch.landing]
-				if !ok || h.State != domain.HealthHealthy || h.SuccessStreak != 1 {
+				if !ok || h.CheckedAt == nil || h.LatencyMS == nil || *h.LatencyMS != 120 || h.FailStreak != 0 {
 					t.Fatalf("node health not persisted for %s: %+v ok=%v", ch.landing, h, ok)
 				}
 			}
@@ -648,117 +564,19 @@ func TestSweepDirectCandidateWriteFailuresAreNonFatal(t *testing.T) {
 	}
 }
 
-func TestSweepDirectCandidateCooldownClearedBySweepSuccess(t *testing.T) {
-	f := newSweepDirectFixture(t, 1, nil, nil)
-	now := f.clock.now
-	coolUntil := now.Add(10 * time.Minute)
-	f.setDirectHealth(t, 0, domain.NodeAccessPathHealth{
-		State: domain.HealthDown, ConsecutiveFailures: 4, FailureCount: 4, SampleCount: 4,
-		CooldownUntil: &coolUntil, LastError: "timeout", Source: "active",
-	})
-	f.prober.byNode[f.chains[0].landing] = sweepDirectProberScript{out: ProbeOutcome{
-		OK: true, LatencyMS: 90, LatencyTargetIndex: 1, LatencyURL: f.u1, At: now,
-	}}
-	if _, err := f.app.Probes.Sweep(context.Background(), f.chains[0].landing); err != nil {
-		t.Fatal(err)
-	}
-	h, ok := f.directHealth(t, 0)
-	if !ok || h.CooldownUntil != nil || h.ConsecutiveFailures != 0 || h.State != domain.HealthHealthy || h.Source != "sweep" {
-		t.Fatalf("sweep success did not clear direct cooldown: %+v", h)
-	}
-}
-
-func TestSweepDownLandingDirectEvidenceInvariants(t *testing.T) {
-	ctx := context.Background()
-	f := newSweepDirectFixture(t, 2, nil, nil)
-	routes := make(map[domain.NodeKey]domain.NodeRoute)
-	for _, route := range nodeRoutesFromConfigs(f.store.configs) {
-		routes[route.Key] = route
-	}
-	lookup := func(key domain.NodeKey) (domain.NodeRoute, bool) {
-		r, ok := routes[key]
-		return r, ok
-	}
-	now := f.clock.now
-	staleAfter := domain.NodeAccessCandidateSampleTTL(domain.NodeTierNormal)
-
-	// Landing 0 gets a fresh sweep success on direct; landing 1 gets a fresh
-	// full-timeout sweep failure on direct.
-	f.prober.byNode[f.chains[0].landing] = sweepDirectProberScript{out: ProbeOutcome{
-		OK: true, LatencyMS: 80, LatencyTargetIndex: 1, LatencyURL: f.u1, At: now,
-	}}
-	f.prober.byNode[f.chains[1].landing] = sweepDirectProberScript{out: ProbeOutcome{
-		OK: false, Error: "i/o timeout", At: now,
-	}}
-	// Pre-seed landing 1 direct with 2 consecutive failures so this sweep
-	// failure is the 3rd (state -> down).
-	chain1 := f.chains[1]
-	prevChecked := now.Add(-time.Hour)
-	if err := f.store.SetNodeAccessPathHealth(ctx, chain1.landing, chain1.direct.Tag, domain.NodeAccessPathHealth{
-		State: domain.HealthDegraded, ConsecutiveFailures: 2, FailureCount: 2, SampleCount: 2, CheckedAt: &prevChecked, Source: "active",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	// Transit paths carry independent fresh end-to-end success samples.
-	relayBefore := map[string]domain.NodeAccessPathHealth{}
-	for _, ch := range f.chains {
-		for _, rc := range ch.relayCands {
-			lat := int64(120)
-			if err := f.store.SetNodeAccessPathHealth(ctx, ch.landing, rc.Tag, domain.NodeAccessPathHealth{
-				State: domain.HealthHealthy, SuccessCount: 2, SampleCount: 2, LatencyMS: &lat, EWMAms: 120,
-				CheckedAt: &now, Source: "active",
-			}); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	if _, err := f.app.Probes.Sweep(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	nodeDown := domain.HealthIndex{f.chains[0].landing: {State: domain.HealthDown}, f.chains[1].landing: {State: domain.HealthDown}}
-
-	for _, rc := range f.chains[1].relayCands {
-		relayBefore[rc.Tag] = pathHealthForTest(f.store.memStore, f.chains[1].landing, rc.Tag)
-	}
-	if _, err := f.app.Probes.Sweep(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	// C1: fresh sweep success on direct is genuine end-to-end success evidence even with node health down.
-	c0 := f.chains[0]
-	d0, _ := f.directHealth(t, 0)
-	if !domain.NodeAccessCandidateUsableLookup(c0.direct.Hops, c0.landing, d0, true, lookup, nodeDown, now, staleAfter) {
-		t.Fatal("fresh sweep success sample on direct must prove landing reachable when node health is down")
-	}
-
-	// C1: sweep failure on direct only affects direct; transit paths with fresh success stay usable.
-	c1 := f.chains[1]
-	d1, _ := f.directHealth(t, 1)
-	if d1.State != domain.HealthDown {
-		t.Fatalf("expected 3rd failure to mark direct path down, got %+v", d1)
-	}
-	for _, rc := range c1.relayCands {
-		rh := pathHealthForTest(f.store.memStore, c1.landing, rc.Tag)
-		if !reflect.DeepEqual(rh, relayBefore[rc.Tag]) {
-			t.Fatalf("relay path health changed by sweep on direct: got=%+v want=%+v", rh, relayBefore[rc.Tag])
-		}
-		if !domain.NodeAccessCandidateUsableLookup(rc.Hops, c1.landing, rh, true, lookup, nodeDown, now, staleAfter) {
-			t.Fatal("sweep failure on direct made transit-reachable landing path unusable")
-		}
-	}
-}
-
-func TestSweepMultiLandingPushAndReadsAreBounded(t *testing.T) {
-	run := func(n int) (int32, int32, int32, int32, int32, int, int) {
-		engine := &updatingPushEngine{basePushEngine: &basePushEngine{}}
+// TestSweepMultiLandingWritesAndReadsAreBounded: per-sweep reads do not scale
+// with the landing count, and each eligible direct current path gets exactly
+// one sample write.
+func TestSweepMultiLandingWritesAndReadsAreBounded(t *testing.T) {
+	run := func(n int) (int32, int32, int32, int32, int32, int) {
+		engine := &basePushEngine{}
 		bus := &captureBus{}
 		f := newSweepDirectFixture(t, n, engine, bus)
 		f.store.listLandingsN.Store(0)
 		f.store.listAllPathsN.Store(0)
 		f.store.listPathsN.Store(0)
 		f.store.getLandingN.Store(0)
-		f.store.batchWriteN.Store(0)
+		f.store.sampleWriteN.Store(0)
 		res, err := f.app.Probes.Sweep(context.Background())
 		if err != nil || !res.Applied || res.Succeeded != n {
 			t.Fatalf("Sweep N=%d: %+v %v", n, res, err)
@@ -770,46 +588,40 @@ func TestSweepMultiLandingPushAndReadsAreBounded(t *testing.T) {
 			}
 		}
 		engine.mu.Lock()
-		updates := len(engine.updates)
+		evals := len(engine.evaluated)
 		engine.mu.Unlock()
+		// The retired event must not be emitted at all.
+		if measuredEvents != 0 {
+			t.Fatalf("node.access_measured events = %d, want 0", measuredEvents)
+		}
 		return f.store.listLandingsN.Load(), f.store.listAllPathsN.Load(), f.store.listPathsN.Load(),
-			f.store.getLandingN.Load(), f.store.batchWriteN.Load(), updates, measuredEvents
+			f.store.getLandingN.Load(), f.store.sampleWriteN.Load(), evals
 	}
-	lc1, la1, lp1, gl1, bw1, upd1, ev1 := run(3)
-	lc2, la2, lp2, gl2, bw2, upd2, ev2 := run(40)
+	lc1, la1, lp1, gl1, bw1, ev1 := run(3)
+	lc2, la2, lp2, gl2, bw2, ev2 := run(40)
 	if lc1 != lc2 || la1 != la2 {
 		t.Fatalf("ListNodeAccessLandings/ListAllNodeAccessPaths scaled with landing count: N=3 (%d,%d) N=40 (%d,%d)", lc1, la1, lc2, la2)
 	}
-	// Only PushHealth reads the landing list. Paths are read for direct reuse,
-	// incremental publication and the policy health snapshot.
-	if lc1 != 1 || la1 != 3 {
-		t.Fatalf("unexpected ListNodeAccessLandings/ListAllNodeAccessPaths calls per sweep: got (%d,%d), want (1,3)", lc1, la1)
+	if la1 > 2 {
+		t.Fatalf("ListAllNodeAccessPaths calls per sweep = %d, want at most 2 (direct samples + policy)", la1)
+	}
+	if lc1 > 3 {
+		t.Fatalf("ListNodeAccessLandings calls per sweep = %d, want at most 3 (policy build + selection evaluations)", lc1)
 	}
 	if lp1 != 0 || lp2 != 0 {
 		t.Fatalf("ListNodeAccessPaths called per landing: %d / %d (sweep uses ListAllNodeAccessPaths)", lp1, lp2)
 	}
 	if gl1 != 0 || gl2 != 0 {
-		t.Fatalf("GetNodeAccessLanding called per landing during sweep push: %d / %d", gl1, gl2)
+		t.Fatalf("GetNodeAccessLanding called per landing during sweep: %d / %d", gl1, gl2)
 	}
-	// Exactly one guarded batch write per eligible landing, no more.
 	if bw1 != 3 || bw2 != 40 {
-		t.Fatalf("path batch writes = %d / %d, want one per eligible landing (3/40)", bw1, bw2)
+		t.Fatalf("path sample writes = %d / %d, want one per eligible direct landing (3/40)", bw1, bw2)
 	}
-	if upd1 != 1 || upd2 != 1 {
-		t.Fatalf("UpdatePathHealth calls = %d / %d, want exactly 1 per sweep", upd1, upd2)
+	// Selections are evaluated once by the sweep's policy publish and once by
+	// the final PushHealth, never per extra path.
+	if ev1 != 2*3 || ev2 != 2*40 {
+		t.Fatalf("selection evaluations = %d / %d, want 2 per landing (6/80)", ev1, ev2)
 	}
-	if ev1 != 3 || ev2 != 40 {
-		t.Fatalf("node.access_measured events = %d / %d, want one per affected landing", ev1, ev2)
-	}
-}
-
-type currentPathEngine struct {
-	*fakeEngine
-	tag string
-}
-
-func (e *currentPathEngine) CurrentNodeAccessPath(domain.NodeKey) (string, bool) {
-	return e.tag, true
 }
 
 func tagsOf(targets []ProbeTarget) []string {
@@ -818,78 +630,4 @@ func tagsOf(targets []ProbeTarget) []string {
 		out = append(out, t.Tag)
 	}
 	return out
-}
-
-func pathHealthForTest(store *memStore, landing domain.NodeKey, tag string) domain.NodeAccessPathHealth {
-	store.chainMu.RLock()
-	defer store.chainMu.RUnlock()
-	return store.pathHealth[landing][tag]
-}
-
-func TestPushNodeAccessPathHealthBatchSemantics(t *testing.T) {
-	ctx := context.Background()
-	now := time.Date(2026, 12, 30, 5, 0, 0, 0, time.UTC)
-	store := newMemStore()
-	engine := &updatingPushEngine{basePushEngine: &basePushEngine{}}
-	bus := &captureBus{}
-	a, err := New(Deps{Clock: &fixedClock{now: now}, Store: store, Engine: engine, Bus: bus})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pauseNodeAccessWake(a)
-	pauseFailoverWake(a)
-	cat := a.Catalog
-	// Ensure catalog uses the same store/engine/bus.
-	landingA := domain.NodeKey("nk_pa")
-	landingB := domain.NodeKey("nk_pb")
-	createLanding := func(landing domain.NodeKey, relay domain.NodeKey) []domain.NodeAccessPath {
-		paths := []domain.NodeAccessPath{testPath(landing, landing), testPath(landing, relay, landing)}
-		if _, err := store.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: landing}, now, func(domain.NodeAccessLanding) []domain.NodeAccessPath {
-			return paths
-		}); err != nil {
-			t.Fatalf("CreateNodeAccessLandingWithPaths %s: %v", landing, err)
-		}
-		return paths
-	}
-	candsA := createLanding(landingA, "nk_r1")
-	candsB := createLanding(landingB, "nk_r2")
-
-	engine.mu.Lock()
-	engine.updates = nil
-	engine.evaluated = nil
-	engine.mu.Unlock()
-	countingStore := &sweepDirectStore{memStore: store}
-	cat.store = countingStore
-	defer func() { cat.store = store }()
-
-	if err := cat.PushNodeAccessPathHealthBatch(ctx, []domain.NodeKey{landingA, landingB, landingA}); err != nil {
-		t.Fatalf("PushNodeAccessPathHealthBatch: %v", err)
-	}
-	engine.mu.Lock()
-	updates := append([]domain.PathHealthIndex(nil), engine.updates...)
-	evaluated := append([]domain.NodeKey(nil), engine.evaluated...)
-	engine.mu.Unlock()
-	if len(updates) != 1 || len(updates[0]) != 4 {
-		t.Fatalf("expected 1 UpdatePathHealth call with 4 merged paths, got %d calls %+v", len(updates), updates)
-	}
-	for _, c := range append(append([]domain.NodeAccessPath(nil), candsA...), candsB...) {
-		if _, ok := updates[0][c.Tag]; !ok {
-			t.Fatalf("merged path health missing path %s", c.Tag)
-		}
-	}
-	if !reflect.DeepEqual(evaluated, []domain.NodeKey{landingA, landingB}) {
-		t.Fatalf("evaluated landing keys = %v, want [%s %s]", evaluated, landingA, landingB)
-	}
-	measured := 0
-	for _, evt := range bus.snapshot() {
-		if evt.Type == domain.EventNodeAccessMeasured {
-			measured++
-		}
-	}
-	if measured != 2 {
-		t.Fatalf("node.access_measured events = %d, want 2 (deduped landings)", measured)
-	}
-	if countingStore.getLandingN.Load() != 0 || countingStore.listLandingsN.Load() != 0 {
-		t.Fatalf("batch push did per-landing GetNodeAccessLanding/ListNodeAccessLandings: get=%d list=%d", countingStore.getLandingN.Load(), countingStore.listLandingsN.Load())
-	}
 }

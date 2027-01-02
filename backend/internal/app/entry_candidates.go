@@ -32,11 +32,6 @@ type candidateView struct {
 	generation uint64
 }
 
-// healthSampleTTL bounds how old a direct health latency may be before it is
-// treated as unknown for the effective-path latency gate. It mirrors the
-// runtime's default health sample TTL.
-const healthSampleTTL = 15 * time.Minute
-
 // Effective path type labels shared by the node list, port candidate drawer
 // and account picker. "unknown" means no effective path state is known yet;
 // a known but unusable path still reports its shape (direct or transit).
@@ -208,7 +203,7 @@ func (s *EntryService) Candidates(ctx context.Context, id int64) (EntryCandidate
 			IPFamily:    domain.IPFamilyOf(route.ExitIP),
 			LatencyMS:   ep.LatencyMS,
 			PathType:    effectivePathType(ep),
-			HealthState: h.State,
+			HealthState: h.StateAt(now),
 			CheckedAt:   ep.CheckedAt,
 			ExitIP:      route.ExitIP,
 			ExitCountry: route.ExitCountry,
@@ -235,7 +230,7 @@ func (s *EntryService) Candidates(ctx context.Context, id int64) (EntryCandidate
 	// MissingOutbound keeps its old meaning for random/sticky: nodes that pass
 	// the filter and health checks but have no outbound in the active engine.
 	if view.outboundsChecked {
-		base := domain.SelectCandidatesWithReachability(view.routes, view.health, view.quality, entry.Filter, view.reachable)
+		base := domain.SelectCandidatesWithReachability(view.routes, view.health, view.quality, entry.Filter, now, view.reachable)
 		for _, key := range base {
 			if view.outbounds[key] {
 				continue
@@ -421,7 +416,7 @@ func effectiveFromState(routes []domain.NodeRoute, health domain.HealthIndex, ou
 			continue
 		}
 		h := health[route.Key]
-		usable := h.State.Usable() || reachable[route.Key]
+		usable := h.UsableAt(now)
 		if outboundsChecked && !outbounds[route.Key] {
 			ep.Known = true
 			ep.Usable = false
@@ -438,16 +433,10 @@ func effectiveFromState(routes []domain.NodeRoute, health domain.HealthIndex, ou
 			ep.Usable = usable
 		}
 		if h.LatencyMS != nil {
-			// Legacy runtimes publish no effective path and may carry a latency
-			// without a checked_at; keep their old reading so existing views do
-			// not suddenly lose a measured node.
-			fresh := !h.Stale && (h.CheckedAt == nil || now.Sub(*h.CheckedAt) <= healthSampleTTL)
-			if fresh {
-				v := *h.LatencyMS
-				ep.LatencyMS = &v
-				ep.LatencyFresh = true
-				ep.CheckedAt = h.CheckedAt
-			}
+			v := *h.LatencyMS
+			ep.LatencyMS = &v
+			ep.LatencyFresh = true
+			ep.CheckedAt = h.CheckedAt
 		}
 		out[route.Key] = ep
 	}

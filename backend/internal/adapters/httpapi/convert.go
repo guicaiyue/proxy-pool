@@ -22,20 +22,12 @@ const maxBodyBytes = 1 << 20
 // ---- domain -> API models ----
 
 func healthToGen(h domain.Health) gen.Health {
-	state := gen.HealthState(h.State)
-	if state == "" || !state.Valid() {
-		state = gen.HealthStateUnknown
-	}
 	return gen.Health{
-		State:         state,
 		LatencyMs:     h.LatencyMS,
 		CheckedAt:     h.CheckedAt,
-		SuccessStreak: h.SuccessStreak,
 		FailStreak:    h.FailStreak,
 		LastError:     h.LastError,
-		Stale:         h.Stale,
-		Source:        h.Source,
-		CooldownUntil: h.CooldownUntil,
+		DisabledUntil: h.DisabledUntil,
 	}
 }
 
@@ -682,9 +674,7 @@ func accountTargetToGen(t *domain.AccountTarget) *gen.AccountTarget {
 }
 
 // nodeAccessLandingToGen renders one node-access landing row of the snapshot:
-// the fixed landing node, the selected hops view, the path-refresh time and the
-// landing's own health. Materialized paths are intentionally not part of the
-// snapshot.
+// landing node key, selected hops view, path-refresh time and revision.
 func nodeAccessLandingToGen(l domain.NodeAccessLanding) gen.NodeAccessLanding {
 	hops := make([]string, 0, len(l.Hops))
 	for _, h := range l.Hops {
@@ -695,45 +685,6 @@ func nodeAccessLandingToGen(l domain.NodeAccessLanding) gen.NodeAccessLanding {
 		Hops:           hops,
 		PathsUpdatedAt: l.PathsUpdatedAt,
 		Revision:       l.Revision,
-		Health:         healthToGen(l.Health),
-	}
-}
-
-// nodeAccessPathHealthToGen maps one path's rolling health snapshot, keeping
-// the recent sample window the P95/score inputs depend on.
-func nodeAccessPathHealthToGen(h domain.NodeAccessPathHealth) gen.NodeAccessPathHealth {
-	state := gen.HealthState(h.State)
-	if state == "" || !state.Valid() {
-		state = gen.HealthStateUnknown
-	}
-	var recentSamples *[]gen.NodeAccessPathSample
-	if len(h.RecentSamples) > 0 {
-		samples := make([]gen.NodeAccessPathSample, 0, len(h.RecentSamples))
-		for _, s := range h.RecentSamples {
-			samples = append(samples, gen.NodeAccessPathSample{
-				At:        s.At,
-				LatencyMs: s.LatencyMS,
-				Ok:        s.OK,
-			})
-		}
-		recentSamples = &samples
-	}
-	return gen.NodeAccessPathHealth{
-		State:               state,
-		LatencyMs:           h.LatencyMS,
-		EwmaMs:              float32(h.EWMAms),
-		P95Ms:               float32(h.P95ms),
-		JitterMs:            float32(h.JitterMS),
-		SuccessCount:        h.SuccessCount,
-		FailureCount:        h.FailureCount,
-		ConsecutiveFailures: h.ConsecutiveFailures,
-		SampleCount:         h.SampleCount,
-		LastError:           h.LastError,
-		CheckedAt:           h.CheckedAt,
-		Stale:               h.Stale,
-		Source:              h.Source,
-		UpdatedAt:           h.UpdatedAt,
-		RecentSamples:       recentSamples,
 	}
 }
 
@@ -760,36 +711,15 @@ func nodeAccessTag(tag string, hops []domain.NodeKey) string {
 
 func nodeAccessPathToGen(p app.NodeAccessPath) gen.NodeAccessPath {
 	out := gen.NodeAccessPath{
-		Tag:      nodeAccessTag(p.Tag, p.Hops),
-		Hops:     nodeKeySlice(p.Hops),
-		Prefix:   nodeKeySlice(p.Prefix),
-		Direct:   p.Direct,
-		ScanRank: p.ScanRank,
+		Tag:       nodeAccessTag(p.Tag, p.Hops),
+		Hops:      nodeKeySlice(p.Hops),
+		Prefix:    nodeKeySlice(p.Prefix),
+		Direct:    p.Direct,
+		LatencyMs: p.LatencyMS,
+		CheckedAt: p.CheckedAt,
 	}
 	selected := p.Selected
 	out.Selected = &selected
-	out.LatencyMs = p.LatencyMS
-	if p.EWMAms != nil {
-		v := float32(*p.EWMAms)
-		out.EwmaMs = &v
-	}
-	if p.P95ms != nil {
-		v := float32(*p.P95ms)
-		out.P95Ms = &v
-	}
-	state := p.State
-	out.State = &state
-	sampleCount := p.SampleCount
-	out.SampleCount = &sampleCount
-	successCount := p.SuccessCount
-	out.SuccessCount = &successCount
-	failureCount := p.FailureCount
-	out.FailureCount = &failureCount
-	stale := p.Stale
-	out.Stale = &stale
-	out.CheckedAt = p.CheckedAt
-	source := p.Source
-	out.Source = &source
 	return out
 }
 
@@ -837,13 +767,13 @@ func nodeAccessToGen(v app.NodeAccessView) gen.NodeAccessView {
 	}
 	for _, c := range v.Candidates {
 		out.Candidates = append(out.Candidates, gen.NodeAccessCandidate{
-			Tag:      nodeAccessTag(c.Tag, c.Hops),
-			Hops:     nodeKeySlice(c.Hops),
-			Prefix:   nodeKeySlice(c.Prefix),
-			Active:   c.Active,
-			ScanRank: c.ScanRank,
-			Selected: c.Selected,
-			Health:   nodeAccessPathHealthToGen(c.Health),
+			Tag:       nodeAccessTag(c.Tag, c.Hops),
+			Hops:      nodeKeySlice(c.Hops),
+			Prefix:    nodeKeySlice(c.Prefix),
+			Active:    c.Active,
+			Selected:  c.Selected,
+			LatencyMs: c.LatencyMS,
+			CheckedAt: c.CheckedAt,
 		})
 	}
 	return out
@@ -996,8 +926,8 @@ func settingsToGen(s domain.Settings) gen.Settings {
 		ProbeIpUrl:                ipURLs[0],
 		ProbeIpUrls:               ipURLs,
 		ProbeTimeoutMs:            s.ProbeTimeoutMS,
+		NodeProbeLadderS:          append([]int(nil), s.NodeProbeLadderS...),
 		ProbeConcurrency:          s.ProbeConcurrency,
-		ProbeDownAfter:            s.ProbeDownAfter,
 		ProbeRoundSuspectRatio:    float32(s.ProbeRoundSuspectRatio),
 		EngineDrainTimeoutS:       s.EngineDrainTimeoutS,
 		DefaultSourceUserAgent:    s.DefaultSourceUserAgent,
@@ -1317,8 +1247,8 @@ func settingsPatchToMap(in gen.SettingsPatch) map[string]any {
 	if in.ProbeConcurrency != nil {
 		m["probe_concurrency"] = *in.ProbeConcurrency
 	}
-	if in.ProbeDownAfter != nil {
-		m["probe_down_after"] = *in.ProbeDownAfter
+	if in.NodeProbeLadderS != nil {
+		m["node_probe_ladder_s"] = append([]int{}, (*in.NodeProbeLadderS)...)
 	}
 	if in.ProbeRoundSuspectRatio != nil {
 		m["probe_round_suspect_ratio"] = float64(*in.ProbeRoundSuspectRatio)

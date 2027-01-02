@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"context"
-	"strings"
 	"testing"
 	"time"
 
@@ -68,12 +67,11 @@ func TestNodeAccessOrdinaryModesUseManagedPath(t *testing.T) {
 	managedDirect := testPath(l, l)
 
 	p := nodeAccessPolicy(l, []domain.NodeAccessPath{managedVia, managedDirect})
-	pathHealth := domain.PathHealthIndex{
+	m, b, _ := setupNodeAccessRuntime(t, p, Options{})
+	testSetPathSamples(m, map[string]pathSample{
 		managedVia.Tag:    candidateHealth(40),
 		managedDirect.Tag: candidateHealth(280),
-	}
-	m, b, _ := setupNodeAccessRuntime(t, p, Options{})
-	m.SetPathHealth(pathHealth)
+	})
 	if !b.lastEngine().HasTag("p:nk_a/nk_l") {
 		t.Fatalf("managed candidate outbound not built without an explicit reference")
 	}
@@ -142,21 +140,43 @@ func TestNodeAccessDirectFallbackWithoutLandingRow(t *testing.T) {
 	}
 }
 
-// TestNodeAccessTransitRecoveryWhenDirectProbeFails: the direct node probe
-// marks the landing down, but a fresh end-to-end transit path sample proves it
-// reachable. Ordinary modes still select the landing and dial transit; without
-// such a sample the landing is unavailable and an explicit error is returned.
-func TestNodeAccessTransitRecoveryWhenDirectProbeFails(t *testing.T) {
+// TestNodeAccessLandingDownBlocksEveryMode: a landing node inside its
+// disabled_until window gates every path (including a measured transit chain),
+// so every ordinary mode fails with its explicit error; once the window clears,
+// the measured transit path serves every mode.
+func TestNodeAccessLandingDownBlocksEveryMode(t *testing.T) {
+	base := time.Unix(2000, 0).UTC()
+	clock := &nodeAccessClock{now: base}
 	l := domain.NodeKey("nk_l")
 	via := testPath(l, "nk_a", l)
 	direct := testPath(l, l)
 	p := nodeAccessPolicy(l, []domain.NodeAccessPath{via, direct})
+	m, b, _ := setupNodeAccessRuntime(t, p, Options{Now: clock.Now})
+	testSetPathSamples(m, map[string]pathSample{via.Tag: freshSampleAt(40, base), direct.Tag: freshSampleAt(280, base)})
+	m.SetHealth(domain.HealthIndex{l: downHealth(base)})
+	for _, tc := range []struct {
+		name     string
+		entryID  int64
+		username string
+		wantCode string
+	}{
+		{"node-target account", 2, "alice", app.CodeTargetUnavailable},
+		{"anonymous strategy", 3, "", app.CodeNoAvailableNode},
+		{"account without target (sticky)", 4, "bob", app.CodeNoAvailableNode},
+	} {
+		if conn, route, err := m.DialWithRoute(context.Background(), tc.entryID, tc.username, "tcp", "example.test", 443); err == nil {
+			_ = conn.Close()
+			t.Fatalf("%s routed %+v while the landing is down", tc.name, route)
+		} else if codeOf(err) != tc.wantCode {
+			t.Fatalf("%s error code = %q (%v), want %q", tc.name, codeOf(err), err, tc.wantCode)
+		}
+	}
+	if calls := b.lastEngine().callsCopy(); len(calls) != 0 {
+		t.Fatalf("down landing dialed outbounds: %+v", calls)
+	}
 
-	m, b, _ := setupNodeAccessRuntime(t, p, Options{})
-	down := domain.HealthIndex{l: {State: domain.HealthDown}}
-	m.SetHealth(down)
-	m.SetPathHealth(domain.PathHealthIndex{via.Tag: candidateHealth(40), direct.Tag: {State: domain.HealthDown, FailureCount: 3, ConsecutiveFailures: 3}})
-
+	// The window passes: the stored transit sample serves every mode.
+	clock.Advance(time.Hour + time.Second)
 	for _, tc := range []struct {
 		name     string
 		entryID  int64
@@ -179,31 +199,15 @@ func TestNodeAccessTransitRecoveryWhenDirectProbeFails(t *testing.T) {
 			t.Fatalf("%s recovery dialed %s, want %s", tc.name, got, "p:nk_a/nk_l")
 		}
 	}
-
-	// Without any fresh path sample the landing has no usable path: an
-	// explicit error, never a different landing.
-	m2, _, _ := setupNodeAccessRuntime(t, p, Options{})
-	m2.SetHealth(down)
-	m2.SetPathHealth(domain.PathHealthIndex{})
-	if _, _, err := m2.DialWithRoute(context.Background(), 2, "alice", "tcp", "example.test", 443); err == nil {
-		t.Fatalf("specify survived with no usable path")
-	} else if codeOf(err) != app.CodeTargetUnavailable {
-		t.Fatalf("specify error code = %q (%v), want target_unavailable", codeOf(err), err)
-	}
-	if _, _, err := m2.DialWithRoute(context.Background(), 3, "", "tcp", "example.test", 443); err == nil {
-		t.Fatalf("random survived with no usable path")
-	} else if codeOf(err) != app.CodeNoAvailableNode {
-		t.Fatalf("random error code = %q (%v), want no_available_node", codeOf(err), err)
-	}
 }
 
-// TestNodeAccessPendingBuildFallsBackDirect: when a transit candidate's
+// TestNodeAccessPendingBuildDoesNotDialUnbuiltTransit: when the desired path's
 // dedicated outbound is not in the active generation yet (engine rebuild
-// pending), that transit candidate is not ready and must never be dialed. A
-// direct candidate whose shared n:<landing> node outbound IS already in the old
-// generation is ready and is selected as the managed direct path, which dials
-// the exact same n:<landing> tag as a plain direct fallback.
-func TestNodeAccessPendingBuildFallsBackDirect(t *testing.T) {
+// pending), the landing has no usable path: the runtime must never dial the
+// unbuilt p: tag and must not fall back to another candidate — the pending
+// observation is missing evidence, not a confirmed failure. The node outbounds
+// themselves stay ready.
+func TestNodeAccessPendingBuildDoesNotDialUnbuiltTransit(t *testing.T) {
 	l := domain.NodeKey("nk_l")
 	via := testPath(l, "nk_a", l)
 	direct := testPath(l, l)
@@ -216,27 +220,16 @@ func TestNodeAccessPendingBuildFallsBackDirect(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.SetPolicy(p)
-	m.SetPathHealth(domain.PathHealthIndex{via.Tag: candidateHealth(40), direct.Tag: candidateHealth(280)})
+	testSetPathSamples(m, map[string]pathSample{via.Tag: candidateHealth(40), direct.Tag: candidateHealth(280)})
 
-	conn, route, err := m.DialWithRoute(context.Background(), 3, "", "tcp", "example.test", 443)
-	if err != nil {
-		t.Fatalf("direct fallback during pending build: %v", err)
+	if conn, route, err := m.DialWithRoute(context.Background(), 3, "", "tcp", "example.test", 443); err == nil {
+		_ = conn.Close()
+		t.Fatalf("pending dial succeeded with route %+v, want no available node while the desired path is unbuilt", route)
+	} else if codeOf(err) != app.CodeNoAvailableNode {
+		t.Fatalf("pending dial error code = %q (%v), want no_available_node", codeOf(err), err)
 	}
-	_ = conn.Close()
-	if route.NodeKey != l || !route.Managed || route.Tag != "n:nk_l" || route.Tag != domain.PathTerminalTag(direct.Hops) {
-		t.Fatalf("pending route = %+v, want managed direct candidate %s with landing fixed", route, direct.Tag)
-	}
-	if route.Tag == domain.PathTerminalTag(via.Hops) {
-		t.Fatalf("pending route selected unbuilt transit candidate: %+v", route)
-	}
-	calls := b.lastEngine().callsCopy()
-	if got := calls[len(calls)-1].Tag; got != NodeTag(l) {
-		t.Fatalf("dialed %s, want shared direct node outbound %s", got, NodeTag(l))
-	}
-	for _, call := range calls {
-		if strings.HasPrefix(call.Tag, "p:") {
-			t.Fatalf("engine dialed dedicated candidate tag %q before it was built", call.Tag)
-		}
+	for _, call := range b.lastEngine().callsCopy() {
+		t.Fatalf("engine dialed before the desired path was built: %+v", call)
 	}
 	view := m.NodeAccessRuntimeView(l)
 	if view.CandidateReady[via.Tag] {
@@ -262,11 +255,8 @@ func TestNodeAccessNodeOnlyGenerationDownLandingDoesNotUseDirectCandidate(t *tes
 		t.Fatal(err)
 	}
 	m.SetPolicy(p)
-	m.SetHealth(domain.HealthIndex{l: {State: domain.HealthDown}})
-	m.SetPathHealth(domain.PathHealthIndex{
-		via.Tag:    candidateHealth(40),
-		direct.Tag: {State: domain.HealthDown, FailureCount: 3, ConsecutiveFailures: 3},
-	})
+	m.SetHealth(domain.HealthIndex{l: downHealth(time.Now())})
+	testSetPathSamples(m, map[string]pathSample{via.Tag: candidateHealth(40)})
 
 	if _, _, err := m.DialWithRoute(context.Background(), 3, "", "tcp", "example.test", 443); err == nil {
 		t.Fatal("DialWithRoute succeeded with down landing and no fresh direct candidate sample")
@@ -295,7 +285,7 @@ func TestNodeAccessNodeOnlyGenerationMissingLandingTagNotReady(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.SetPolicy(p)
-	m.SetPathHealth(domain.PathHealthIndex{
+	testSetPathSamples(m, map[string]pathSample{
 		via.Tag:    candidateHealth(40),
 		direct.Tag: candidateHealth(100),
 	})
@@ -326,7 +316,7 @@ func TestNodeAccessLandingDemandAndRuntimeView(t *testing.T) {
 
 	now := time.Unix(5000, 0).UTC()
 	m, _, _ := setupNodeAccessRuntime(t, p, Options{Now: func() time.Time { return now }})
-	m.SetPathHealth(domain.PathHealthIndex{via.Tag: freshSampleAt(40, now), direct.Tag: freshSampleAt(280, now)})
+	testSetPathSamples(m, map[string]pathSample{via.Tag: freshSampleAt(40, now), direct.Tag: freshSampleAt(280, now)})
 
 	// A random decision records the landing and selects the managed path.
 	conn, route, err := m.DialWithRoute(context.Background(), 3, "", "tcp", "example.test", 443)
@@ -369,7 +359,7 @@ func TestNodeAccessDialNodeAccessUsesEffectivePath(t *testing.T) {
 	p := nodeAccessPolicy(l, []domain.NodeAccessPath{via, direct})
 
 	m, b, _ := setupNodeAccessRuntime(t, p, Options{})
-	m.SetPathHealth(domain.PathHealthIndex{via.Tag: candidateHealth(40), direct.Tag: candidateHealth(280)})
+	testSetPathSamples(m, map[string]pathSample{via.Tag: candidateHealth(40), direct.Tag: candidateHealth(280)})
 	conn, err := m.DialNodeAccess(context.Background(), l, "tcp", "example.test", 443)
 	if err != nil {
 		t.Fatal(err)
@@ -406,7 +396,7 @@ func TestNodeAccessTransitRemovedFallsBackToDirect(t *testing.T) {
 	withBoth := nodeAccessPolicy(l, []domain.NodeAccessPath{via, direct})
 
 	m, _, eng := setupNodeAccessRuntime(t, withBoth, Options{})
-	m.SetPathHealth(domain.PathHealthIndex{via.Tag: candidateHealth(40), direct.Tag: candidateHealth(280)})
+	testSetPathSamples(m, map[string]pathSample{via.Tag: candidateHealth(40), direct.Tag: candidateHealth(280)})
 	conn, route, err := m.DialWithRoute(context.Background(), 3, "", "tcp", "example.test", 443)
 	if err != nil {
 		t.Fatal(err)
@@ -432,9 +422,8 @@ func TestNodeAccessTransitRemovedFallsBackToDirect(t *testing.T) {
 		t.Fatalf("after transit removal dialed %s, want direct candidate terminal n:nk_l", got)
 	}
 
-	// Direct path measured down and node health down: no usable path remains.
-	m.SetHealth(domain.HealthIndex{l: {State: domain.HealthDown}})
-	m.SetPathHealth(domain.PathHealthIndex{direct.Tag: {State: domain.HealthDown, FailureCount: 3, ConsecutiveFailures: 3}})
+	// The landing node inside its disabled_until window: no usable path remains.
+	m.SetHealth(domain.HealthIndex{l: downHealth(time.Now())})
 	if _, _, err := m.DialWithRoute(context.Background(), 2, "alice", "tcp", "example.test", 443); err == nil {
 		t.Fatalf("specify routed with no usable path after transit removal")
 	} else if codeOf(err) != app.CodeTargetUnavailable {
@@ -447,19 +436,18 @@ func TestNodeAccessTransitRemovedFallsBackToDirect(t *testing.T) {
 	}
 }
 
-// TestNodeAccessTagHealthIndexDrivesSelectionAndDialTag is the tag-keyed
-// path-health gate: the path-health index is keyed by the content tag
-// ("n:<L>" / "p:<R>/<L>"), selection reads it by Tag, and both the runtime
-// view and the actual dial use that exact literal tag. Seeding the best fresh
-// sample under a relay tag that is not the fastest-tagged path (p:nk_r2/nk_l
-// with four paths) catches any hash-vs-tag mixed-key regression.
-func TestNodeAccessTagHealthIndexDrivesSelectionAndDialTag(t *testing.T) {
+// TestNodeAccessTagSampleDrivesSelectionAndDialTag is the tag-keyed path
+// sample gate: the path sample lives on the policy path row keyed by content
+// tag ("n:<L>" / "p:<R>/<L>"), selection reads it by Tag, and both the runtime
+// view and the actual dial use that exact literal tag. The best sample sits on
+// a relay tag that is not the fastest-tagged path (p:nk_r2/nk_l among four
+// paths), catching any hash-vs-tag mixed-key regression.
+func TestNodeAccessTagSampleDrivesSelectionAndDialTag(t *testing.T) {
 	l := domain.NodeKey("nk_l")
 	direct := testPath(l, l)
 	via1 := testPath(l, "nk_r1", l)
 	via2 := testPath(l, "nk_r2", l)
 	via3 := testPath(l, "nk_r3", l)
-	via2.ScanRank, via1.ScanRank, via3.ScanRank, direct.ScanRank = 1, 2, 3, 4
 	wantTag := "p:nk_r2/nk_l"
 	if via2.Tag != wantTag {
 		t.Fatalf("fixture tag = %q, want %q", via2.Tag, wantTag)
@@ -491,13 +479,12 @@ func TestNodeAccessTagHealthIndexDrivesSelectionAndDialTag(t *testing.T) {
 		testNode(l, "socks", "127.0.0.4", 1083),
 	}
 	m, b := setupNodeAccessManager(t, p, nodes, Options{})
-	// Health is keyed by content tag. via2 is the fastest fresh healthy path;
-	// direct and via1 are slower and via3 is unknown/unmeasured.
-	m.SetPathHealth(domain.PathHealthIndex{
+	// Samples are keyed by content tag. via2 is the fastest measured path;
+	// direct and via1 are slower and via3 has no sample (unmeasured, last).
+	testSetPathSamples(m, map[string]pathSample{
 		direct.Tag: candidateHealth(200),
 		via1.Tag:   candidateHealth(150),
 		via2.Tag:   candidateHealth(30),
-		via3.Tag:   {State: domain.HealthUnknown},
 	})
 
 	view := m.NodeAccessRuntimeView(l)

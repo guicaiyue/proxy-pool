@@ -47,8 +47,8 @@ func TestNodeAccessTransitAdmissionAndRevocation(t *testing.T) {
 	st.configs = []domain.NodeConfig{cfg, relay}
 	lat := int64(300)
 	lat1 := int64(90)
-	st.health["nk_0"] = domain.Health{State: domain.HealthHealthy, LatencyMS: &lat, CheckedAt: &now}
-	st.health["nk_1"] = domain.Health{State: domain.HealthHealthy, LatencyMS: &lat1, CheckedAt: &now}
+	st.health["nk_0"] = domain.Health{LatencyMS: &lat, CheckedAt: &now}
+	st.health["nk_1"] = domain.Health{LatencyMS: &lat1, CheckedAt: &now}
 	rt.view = RoutingView{
 		Loaded: true, Health: st.health, Outbounds: map[domain.NodeKey]bool{"nk_0": true, "nk_1": true},
 		Nodes: nodeRoutesFromConfigs(st.configs),
@@ -77,7 +77,8 @@ func TestNodeAccessTransitAdmissionAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.ReplaceNodeAccessPaths(ctx, "nk_0", l.Revision, measuredTestPaths("nk_0", "nk_1"), &now); err != nil {
+	transit := memSamplePath(testPath("nk_0", "nk_1", "nk_0"), 70, now)
+	if _, err := st.ReplaceNodeAccessPaths(ctx, "nk_0", l.Revision, []domain.NodeAccessPath{transit}, &now); err != nil {
 		t.Fatal(err)
 	}
 	cands, err := st.ListNodeAccessPaths(ctx, "nk_0")
@@ -95,8 +96,8 @@ func TestNodeAccessTransitAdmissionAndRevocation(t *testing.T) {
 		t.Fatalf("landing paths have no transit path: %+v", cands)
 	}
 	v70 := int64(70)
-	if err := st.SetNodeAccessPathHealth(ctx, "nk_0", transitTag, domain.NodeAccessPathHealth{State: domain.HealthHealthy, LatencyMS: &v70, SuccessCount: 2, SampleCount: 2, CheckedAt: &now}); err != nil {
-		t.Fatal(err)
+	if ok, err := st.SetNodeAccessPathSample(ctx, "nk_0", transitTag, &v70, now); err != nil || !ok {
+		t.Fatalf("SetNodeAccessPathSample = %v, %v", ok, err)
 	}
 	rt.view.Effective["nk_0"] = schedulerTransitObs(70, now, transitTag)
 	if got := pool(); len(got) != 1 || got[0].LatencyMS == nil || *got[0].LatencyMS != 70 || got[0].PathType != "transit" {

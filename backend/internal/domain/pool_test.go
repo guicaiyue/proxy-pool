@@ -23,7 +23,7 @@ func poolNode(key NodeKey, ip, country string, ms int64, score float64) LandingO
 		Key:    key,
 		Name:   string(key),
 		Route:  NodeRoute{Key: key, Protocol: "vless", Country: country, ExitIP: ip},
-		Health: Health{State: HealthHealthy, LatencyMS: &healthLat},
+		Health: Health{LatencyMS: &healthLat},
 		Tier:   NodeTierHigh,
 		// QualityKnown/QualityScore model a fresh quality evaluation.
 		QualityKnown: true,
@@ -224,7 +224,6 @@ func TestPoolExamplesParity(t *testing.T) {
 	t.Run("unusable current with violating candidates is unavailable", func(t *testing.T) {
 		failed := old
 		failed.Path.Usable = false
-		failed.Health.State = HealthDown
 		fr := a
 		fr.Route.Country = "fr"
 		t3 := b
@@ -341,7 +340,7 @@ func TestEvaluateBindingRetentionMatrix(t *testing.T) {
 		},
 		{
 			name:       "direct health down but managed path usable keeps",
-			mutate:     func(o *LandingObservation, _ *Filter) { o.Health = Health{State: HealthDown} },
+			mutate:     func(o *LandingObservation, _ *Filter) { o.Health = Health{FailStreak: 1} },
 			wantStatus: FailoverStatusKeep,
 			wantRanked: true,
 		},
@@ -714,7 +713,7 @@ func TestPoolAdmission(t *testing.T) {
 		{name: "valid", want: true},
 		{
 			name:   "direct health down but managed path usable",
-			mutate: func(o *LandingObservation, _ *Filter) { o.Health = Health{State: HealthDown} },
+			mutate: func(o *LandingObservation, _ *Filter) { o.Health = Health{FailStreak: 1} },
 			want:   true,
 		},
 		{
@@ -1316,12 +1315,12 @@ func TestSelectEntryCandidatesUsesEffectivePath(t *testing.T) {
 	health := HealthIndex{
 		// Direct health says down with a stale 900 ms sample; the usable managed
 		// path at 200 ms must win.
-		"n_fast": {State: HealthDown, LatencyMS: int64Ptr(900)},
+		"n_fast": {LatencyMS: int64Ptr(900)},
 		// Direct health is fast, but the effective path is 600 ms.
-		"n_slow":               {State: HealthHealthy, LatencyMS: int64Ptr(100)},
-		"n_stale_latency":      {State: HealthHealthy, LatencyMS: int64Ptr(100)},
-		"n_unusable":           {State: HealthHealthy, LatencyMS: int64Ptr(100)},
-		"n_extra_service_fail": {State: HealthHealthy, LatencyMS: int64Ptr(100)},
+		"n_slow":               {LatencyMS: int64Ptr(100)},
+		"n_stale_latency":      {LatencyMS: int64Ptr(100)},
+		"n_unusable":           {LatencyMS: int64Ptr(100)},
+		"n_extra_service_fail": {LatencyMS: int64Ptr(100)},
 	}
 	effectivePath := func(ms int64, fresh bool) EffectivePathObservation {
 		return EffectivePathObservation{

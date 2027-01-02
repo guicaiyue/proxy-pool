@@ -14,19 +14,13 @@ func TestListAllNodeAccessPathsMatchesPerLandingList(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 30, 1, 2, 3, 0, time.UTC)
 
-	// Landing 1: several active paths with partial health coverage.
+	// Landing 1: one active relay path carrying its latest sample.
 	l1 := domain.NodeKey("l1")
-	batchNodeAccessLanding(t, st, l1, "nk_a", "nk_b")
+	_, l1Paths := batchNodeAccessLanding(t, st, l1, "nk_a")
 	lat := int64(42)
-	relayATag := domain.PathTerminalTag([]domain.NodeKey{"nk_a", l1})
-	if err := st.SetNodeAccessPathHealth(ctx, l1, relayATag, domain.NodeAccessPathHealth{
-		State: domain.HealthHealthy, LatencyMS: &lat, EWMAms: 42, P95ms: 50, JitterMS: 2,
-		SuccessCount: 7, SampleCount: 8, CheckedAt: &now, Source: "probe", UpdatedAt: now,
-		RecentSamples: []domain.NodeAccessPathSample{{At: now, LatencyMS: 42, OK: true}},
-	}); err != nil {
-		t.Fatal(err)
+	if ok, err := st.SetNodeAccessPathSample(ctx, l1, l1Paths[0].Tag, &lat, now); err != nil || !ok {
+		t.Fatalf("SetNodeAccessPathSample l1: %v %v", ok, err)
 	}
-	// l1Paths[1] and l1Paths[2] intentionally have no health rows.
 
 	// Landing 2: no paths at all -> omitted from the batch map.
 	l2 := domain.NodeKey("l2")
@@ -34,17 +28,16 @@ func TestListAllNodeAccessPathsMatchesPerLandingList(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Landing 3: active path plus an inactive path that still has a retained
-	// health row (must appear in neither ListNodeAccessPaths nor the batch map).
+	// Landing 3: active direct path plus a soft-inactive relay path that keeps
+	// its retained sample (must appear in neither ListNodeAccessPaths nor the
+	// batch map).
 	l3 := domain.NodeKey("l3")
 	_, l3Paths := batchNodeAccessLanding(t, st, l3, "nk_old")
-	oldTag := l3Paths[1].Tag
-	if err := st.SetNodeAccessPathHealth(ctx, l3, oldTag, domain.NodeAccessPathHealth{
-		State: domain.HealthHealthy, UpdatedAt: now,
-	}); err != nil {
-		t.Fatal(err)
+	oldTag := l3Paths[0].Tag
+	if ok, err := st.SetNodeAccessPathSample(ctx, l3, oldTag, &lat, now); err != nil || !ok {
+		t.Fatalf("SetNodeAccessPathSample l3: %v %v", ok, err)
 	}
-	if _, err := st.ReplaceNodeAccessPaths(ctx, l3, "1", []domain.NodeAccessPath{l3Paths[0]}, nil); err != nil {
+	if _, err := st.ReplaceNodeAccessPaths(ctx, l3, "1", []domain.NodeAccessPath{naTestPath(l3)}, nil); err != nil {
 		t.Fatalf("soft-disable l3 relay path: %v", err)
 	}
 
@@ -55,7 +48,7 @@ func TestListAllNodeAccessPathsMatchesPerLandingList(t *testing.T) {
 		t.Fatalf("disable all l4 paths: %v", err)
 	}
 
-	// Landing 5: active paths without any health rows (default unknown).
+	// Landing 5: active path without any sample (latency nil).
 	l5 := domain.NodeKey("l5")
 	batchNodeAccessLanding(t, st, l5, "nk_c")
 
@@ -67,8 +60,14 @@ func TestListAllNodeAccessPathsMatchesPerLandingList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListAllNodeAccessPaths: %v", err)
 	}
-	if counter.n != 2 {
-		t.Fatalf("ListAllNodeAccessPaths issued %d SQL queries, want fixed 2", counter.n)
+	if counter.n != 1 {
+		t.Fatalf("ListAllNodeAccessPaths issued %d SQL queries, want fixed 1", counter.n)
+	}
+	if len(all[l1]) != 1 || all[l1][0].LatencyMS == nil || *all[l1][0].LatencyMS != lat || all[l1][0].CheckedAt == nil || !all[l1][0].CheckedAt.Equal(now) {
+		t.Fatalf("batch l1 path sample = %+v", all[l1])
+	}
+	if len(all[l5]) != 1 || all[l5][0].LatencyMS != nil {
+		t.Fatalf("batch l5 unmeasured path = %+v", all[l5])
 	}
 	for _, l := range landings {
 		want, err := st.ListNodeAccessPaths(ctx, l)

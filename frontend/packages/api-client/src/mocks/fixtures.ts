@@ -48,6 +48,35 @@ export const nodeAccessFixture: components['schemas']['NodeAccessView'] = {
   transit_measured: 0,
 };
 
+/**
+ * Default control-plane settings. Pages that only need a settings-derived
+ * decoration (e.g. the node probe ladder) read this without overriding it.
+ */
+export const settingsFixture: components['schemas']['Settings'] = {
+  revision: 'set-mock-1',
+  probe_latency_url: 'https://www.gstatic.com/generate_204',
+  probe_latency_urls: ['https://www.gstatic.com/generate_204'],
+  probe_ip_url: 'https://api.ipify.org?format=json',
+  probe_ip_urls: ['https://api.ipify.org?format=json'],
+  probe_timeout_ms: 8000,
+  probe_concurrency: 16,
+  node_probe_ladder_s: [5, 20, 60, 600, 3600],
+  probe_round_suspect_ratio: 0.8,
+  engine_drain_timeout_s: 30,
+  default_source_user_agent: 'proxy-pool/mock',
+  default_source_timeout_ms: 20000,
+  default_source_max_bytes: 4194304,
+  default_source_suspect_ratio: 0.6,
+  dns_servers: [],
+  dns_strategy: 'prefer_ipv4',
+  dns_disable_cache: false,
+  dns_timeout_ms: 3000,
+  probe_geo_url: '',
+  probe_geo_fallback_url: '',
+  probe_geo_ttl_s: 21600,
+  log_level: 'info',
+};
+
 export const entryCandidateServiceFixture: components['schemas']['EntryCandidateService'] =
   {
     service: 'openai',
@@ -160,6 +189,7 @@ export const nodeAccessMeasureOperationFixture: components['schemas']['Operation
 export const fixtures = {
   session: sessionFixture,
   problem: problemFixture,
+  settings: settingsFixture,
   nodeAccess: nodeAccessFixture,
   nodeAccessMeasureOperation: nodeAccessMeasureOperationFixture,
   entryCandidate: entryCandidateFixture,

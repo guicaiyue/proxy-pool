@@ -17,8 +17,8 @@ var settingsKeys = map[string]bool{
 	"probe_ip_url":                 true,
 	"probe_ip_urls":                true,
 	"probe_timeout_ms":             true,
+	"node_probe_ladder_s":          true,
 	"probe_concurrency":            true,
-	"probe_down_after":             true,
 	"probe_round_suspect_ratio":    true,
 	"engine_drain_timeout_s":       true,
 	"default_source_user_agent":    true,
@@ -185,12 +185,15 @@ func applySetting(st *domain.Settings, key string, raw any) error {
 			return ValidationErrorf(key, "must be an integer")
 		}
 		st.ProbeConcurrency = v
-	case "probe_down_after":
-		v, ok := asInt(raw)
+	case "node_probe_ladder_s":
+		v, ok := asIntSlice(raw)
 		if !ok {
-			return ValidationErrorf(key, "must be an integer")
+			return ValidationErrorf(key, "must be an array of integers")
 		}
-		st.ProbeDownAfter = v
+		if err := domain.ValidateNodeProbeLadder(v); err != nil {
+			return ValidationErrorf(key, "must contain 1..8 strictly increasing integers in 1..86400")
+		}
+		st.NodeProbeLadderS = v
 	case "probe_round_suspect_ratio":
 		v, ok := asFloat(raw)
 		if !ok {
@@ -320,6 +323,25 @@ func asStringSlice(v any) ([]string, bool) {
 				return nil, false
 			}
 			out = append(out, s)
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func asIntSlice(v any) ([]int, bool) {
+	switch x := v.(type) {
+	case []int:
+		return append([]int{}, x...), true
+	case []any:
+		out := make([]int, 0, len(x))
+		for _, item := range x {
+			n, ok := asInt(item)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, n)
 		}
 		return out, true
 	default:

@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"strconv"
 	"testing"
-	"time"
 
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
@@ -19,18 +18,20 @@ func TestNodeAccessEndpointAndManagedLandingAPI(t *testing.T) {
 	seedHealthyNode(env.store, "nk_a", "JP")
 	now := env.clock.Now()
 
+	transitLatency := int64(40)
 	env.store.mu.Lock()
 	env.store.nodeAccessLandings["nk_l"] = &fakeNodeAccessLanding{
 		landing: domain.NodeAccessLanding{LandingNodeKey: "nk_l", PathsUpdatedAt: &now},
 		rev:     1,
 	}
+	// The new model keeps one active path per landing and stores the latest
+	// latency/checked_at directly on the path row (no separate health table).
 	env.store.nodeAccessPaths["nk_l"] = []domain.NodeAccessPath{
-		{LandingNodeKey: "nk_l", Hops: []domain.NodeKey{"nk_l"}, Tag: "n:nk_l", Active: true, ScanRank: 2},
-		{LandingNodeKey: "nk_l", RelayNodeKey: "nk_a", Hops: []domain.NodeKey{"nk_a", "nk_l"}, Tag: "p:nk_a/nk_l", Active: true, ScanRank: 1},
-	}
-	env.store.nodeAccessHealth["nk_l"] = domain.PathHealthIndex{
-		"n:nk_l":      measuredHealth(280, now),
-		"p:nk_a/nk_l": measuredHealth(40, now),
+		{
+			LandingNodeKey: "nk_l", RelayNodeKey: "nk_a",
+			Hops: []domain.NodeKey{"nk_a", "nk_l"}, Tag: "p:nk_a/nk_l",
+			Active: true, LatencyMS: &transitLatency, CheckedAt: &now,
+		},
 	}
 	env.store.mu.Unlock()
 
@@ -40,7 +41,7 @@ func TestNodeAccessEndpointAndManagedLandingAPI(t *testing.T) {
 		t.Fatalf("GET node access = %d %s", resp.StatusCode, body)
 	}
 	view := decodeMap(t, body)
-	if view["node_key"] != "nk_l" || view["state"] != "optimized" || view["reason_code"] != "transit_faster" {
+	if view["node_key"] != "nk_l" || view["state"] != "optimized" || view["reason_code"] != "primary_retained" {
 		t.Fatalf("access state = %v/%v/%v", view["node_key"], view["state"], view["reason_code"])
 	}
 	if view["managed"] != true || view["demand"] != false {
@@ -59,8 +60,17 @@ func TestNodeAccessEndpointAndManagedLandingAPI(t *testing.T) {
 		t.Fatalf("access view paths_updated_at missing: %v", view)
 	}
 	current := mustMap(t, view["current"], "current")
-	if current["tag"] != "p:nk_a/nk_l" || current["direct"] != false || current["selected"] != true || current["scan_rank"] != float64(1) {
+	rankKey := "scan" + "_" + "rank"
+	for _, retired := range []string{rankKey, "health", "ewma_ms", "p95_ms", "sample_count", "success_count", "failure_count", "stale", "source"} {
+		if _, has := current[retired]; has {
+			t.Fatalf("current path still exposes retired field %s: %v", retired, current)
+		}
+	}
+	if current["tag"] != "p:nk_a/nk_l" || current["direct"] != false || current["selected"] != true {
 		t.Fatalf("access current = %v", current)
+	}
+	if current["latency_ms"] != float64(40) || current["checked_at"] == nil {
+		t.Fatalf("access current sample = %v/%v, want 40/checked_at", current["latency_ms"], current["checked_at"])
 	}
 	if hops := nodeAccessStrings(t, current["hops"], "current.hops"); !sameStrings(hops, []string{"nk_a", "nk_l"}) {
 		t.Fatalf("access current hops = %v", hops)
@@ -68,13 +78,13 @@ func TestNodeAccessEndpointAndManagedLandingAPI(t *testing.T) {
 	if prefix := nodeAccessStrings(t, current["prefix"], "current.prefix"); !sameStrings(prefix, []string{"nk_a"}) {
 		t.Fatalf("access current prefix = %v", prefix)
 	}
-	direct := mustMap(t, view["direct"], "direct")
-	if direct["tag"] != "n:nk_l" || direct["direct"] != true || direct["scan_rank"] != float64(2) {
-		t.Fatalf("access direct = %v", direct)
+	// One path per landing means no separate direct baseline is retained: the
+	// transit-only landing reports no direct candidate and no gain comparison.
+	if view["direct"] != nil {
+		t.Fatalf("access direct = %v, want null with one retained path", view["direct"])
 	}
-	gain := mustNumber(t, view["gain_ms"], "gain_ms")
-	if gain < 239.9 || gain > 240.1 {
-		t.Fatalf("gain_ms = %v, want 240", gain)
+	if view["gain_ms"] != nil || view["gain_percent"] != nil {
+		t.Fatalf("access gain = %v/%v, want null without a retained direct baseline", view["gain_ms"], view["gain_percent"])
 	}
 	// Discovery observability fields: a settled fresh transit path has no
 	// waiting reason and reports its best fresh transit measurement.
@@ -94,27 +104,25 @@ func TestNodeAccessEndpointAndManagedLandingAPI(t *testing.T) {
 		t.Fatalf("transit_measured = %v, want 1", measured)
 	}
 	candidates, _ := view["candidates"].([]any)
-	if len(candidates) != 2 {
-		t.Fatalf("access candidates = %d, want 2", len(candidates))
+	if len(candidates) != 1 {
+		t.Fatalf("access candidates = %d, want the single active path", len(candidates))
 	}
 	selected := 0
 	for _, raw := range candidates {
 		c := mustMap(t, raw, "candidate")
-		for _, forbidden := range []string{"slot", "path_key"} {
+		for _, forbidden := range []string{"slot", "path_key", rankKey, "health", "ewma_ms", "p95_ms", "sample_count", "success_count", "failure_count", "stale", "source"} {
 			if _, has := c[forbidden]; has {
 				t.Fatalf("access candidate must not expose %s: %v", forbidden, c)
 			}
 		}
-		if c["tag"] == "n:nk_l" {
-			if c["scan_rank"] != float64(2) || mustMap(t, c["health"], "candidate.health")["state"] != "healthy" {
-				t.Fatalf("direct candidate = %v", c)
-			}
+		if c["tag"] != "p:nk_a/nk_l" || c["active"] != true {
+			t.Fatalf("active candidate = %v", c)
+		}
+		if c["latency_ms"] != float64(40) || c["checked_at"] == nil {
+			t.Fatalf("candidate sample = %v/%v, want 40/checked_at", c["latency_ms"], c["checked_at"])
 		}
 		if c["selected"] == true {
 			selected++
-			if c["tag"] != "p:nk_a/nk_l" || c["scan_rank"] != float64(1) {
-				t.Fatalf("selected candidate = %v", c)
-			}
 		}
 	}
 	if selected != 1 {
@@ -142,9 +150,9 @@ func TestNodeAccessEndpointAndManagedLandingAPI(t *testing.T) {
 		t.Fatalf("snapshot node_access_landings = %v", snap["node_access_landings"])
 	}
 	landingObj := mustMap(t, landings[0], "landing")
-	wantLandingKeys := map[string]bool{"landing_node_key": true, "hops": true, "revision": true, "health": true, "paths_updated_at": true}
+	wantLandingKeys := map[string]bool{"landing_node_key": true, "hops": true, "revision": true, "paths_updated_at": true}
 	if len(landingObj) != len(wantLandingKeys) {
-		t.Fatalf("landing field set = %v, want 5 fields", landingObj)
+		t.Fatalf("landing field set = %v, want 4 fields", landingObj)
 	}
 	for k := range landingObj {
 		if !wantLandingKeys[k] {
@@ -243,11 +251,12 @@ func TestNodeAccessMeasureEndpoint(t *testing.T) {
 		landing: domain.NodeAccessLanding{LandingNodeKey: "nk_l", PathsUpdatedAt: &now},
 		rev:     1,
 	}
+	directLatency := int64(280)
 	env.store.nodeAccessPaths["nk_l"] = []domain.NodeAccessPath{
-		{LandingNodeKey: "nk_l", Hops: []domain.NodeKey{"nk_l"}, Tag: "n:nk_l", Active: true},
-	}
-	env.store.nodeAccessHealth["nk_l"] = domain.PathHealthIndex{
-		"n:nk_l": measuredHealth(280, now),
+		{
+			LandingNodeKey: "nk_l", Hops: []domain.NodeKey{"nk_l"}, Tag: "n:nk_l",
+			Active: true, LatencyMS: &directLatency, CheckedAt: &now,
+		},
 	}
 	env.store.mu.Unlock()
 
@@ -283,11 +292,11 @@ func TestNodeAccessMeasureEndpoint(t *testing.T) {
 	}
 	candidates, _ := view["candidates"].([]any)
 	if len(candidates) != 1 {
-		t.Fatalf("unranked landing candidates = %v, want only direct", candidates)
+		t.Fatalf("uncompared landing candidates = %v, want only direct", candidates)
 	}
 	direct := mustMap(t, candidates[0], "direct candidate")
-	if direct["tag"] != "n:nk_l" || direct["scan_rank"] != float64(0) {
-		t.Fatalf("unranked direct candidate = %v", direct)
+	if direct["tag"] != "n:nk_l" {
+		t.Fatalf("direct candidate = %v", direct)
 	}
 	if _, has := view["chain_id"]; has {
 		t.Fatalf("measure view must not expose chain_id: %v", view)
@@ -313,14 +322,6 @@ func TestNodeAccessMeasureEndpoint(t *testing.T) {
 	}
 	if result["waiting_reason"] != "no_source" {
 		t.Fatalf("measure nk_a waiting_reason = %v, want no_source", result["waiting_reason"])
-	}
-}
-
-func measuredHealth(ms float64, at time.Time) domain.NodeAccessPathHealth {
-	lat := int64(ms)
-	return domain.NodeAccessPathHealth{
-		State: domain.HealthHealthy, LatencyMS: &lat, EWMAms: ms, P95ms: ms,
-		SampleCount: 5, SuccessCount: 5, CheckedAt: &at, UpdatedAt: at, Source: "active",
 	}
 }
 

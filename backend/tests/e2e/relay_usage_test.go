@@ -37,7 +37,7 @@ func TestRelayUsageExcludesEntrySOCKSSelfProbe(t *testing.T) {
 	defer func() { _ = listener.Close(ctx) }()
 	row := domain.Entry{ID: 1, Enabled: true, ListenHost: "127.0.0.1", Port: freePort(t), Strategy: domain.StrategyRotate, Filter: domain.Filter{Countries: []string{"JP"}}}
 	hops := []domain.NodeKey{"nk_relay", "nk_landing"}
-	via := domain.NodeAccessPath{LandingNodeKey: hops[1], RelayNodeKey: hops[0], Active: true, ScanRank: 1, Hops: hops, Tag: domain.PathTerminalTag(hops)}
+	via := domain.NodeAccessPath{LandingNodeKey: hops[1], RelayNodeKey: hops[0], Active: true, Hops: hops, Tag: domain.PathTerminalTag(hops)}
 	policy := domain.PolicySnapshot{
 		Entries:            []domain.Entry{row},
 		Nodes:              []domain.NodeRoute{{Key: hops[0], Protocol: "socks", Country: "KR"}, {Key: hops[1], Protocol: "socks", Country: "JP"}},
@@ -50,9 +50,10 @@ func TestRelayUsageExcludesEntrySOCKSSelfProbe(t *testing.T) {
 	if _, err := m.Apply(ctx, spec); err != nil {
 		t.Fatal(err)
 	}
-	m.SetPolicy(policy)
 	ms, now := int64(30), time.Now().UTC()
-	m.SetPathHealth(domain.PathHealthIndex{via.Tag: {State: domain.HealthHealthy, SuccessCount: 1, LatencyMS: &ms, CheckedAt: &now}})
+	via.LatencyMS, via.CheckedAt = &ms, &now
+	policy.NodeAccessLandings[0].Paths = []domain.NodeAccessPath{via}
+	m.SetPolicy(policy)
 	if _, err := listener.Sync(ctx, []domain.Entry{row}); err != nil {
 		t.Fatal(err)
 	}

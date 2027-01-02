@@ -32,7 +32,7 @@ func newBatchCandidateFixture(t *testing.T) (*batchCandidateCountStore, *App, do
 	clock := &fixedClock{now: time.Date(2026, 12, 30, 2, 0, 0, 0, time.UTC)}
 	base.settings.ProbeConcurrency = 1
 	base.configs = nodeTestConfigs()
-	base.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
+	base.health["nk_l"] = domain.Health{LatencyMS: int64Ptr(80)}
 	// One unmeasured landing with only a direct path and four already compared.
 	unmeasured, err := base.CreateRelayLanding(ctx, "nk_l", testPath("nk_l", "nk_l"))
 	if err != nil {
@@ -40,7 +40,7 @@ func newBatchCandidateFixture(t *testing.T) (*batchCandidateCountStore, *App, do
 	}
 	for _, key := range []domain.NodeKey{"nk_a", "nk_b", "nk_c", "nk_d"} {
 		if _, err := base.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: key}, clock.now, func(l domain.NodeAccessLanding) []domain.NodeAccessPath {
-			return measuredTestPaths(l.LandingNodeKey, "nk_l", "nk_a", "nk_b", "nk_c")
+			return []domain.NodeAccessPath{memSamplePath(testPath(l.LandingNodeKey, l.LandingNodeKey), 80, clock.now)}
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -104,7 +104,7 @@ func TestManagedCandidatesBatchReadKeepsDirectOnlyLandings(t *testing.T) {
 		}
 		if l.LandingNodeKey == unmeasured.LandingNodeKey {
 			foundUnmeasured = true
-			if len(l.Paths) != 1 || l.Paths[0].Tag != "n:nk_l" || l.Paths[0].ScanRank != 0 {
+			if len(l.Paths) != 1 || l.Paths[0].Tag != "n:nk_l" {
 				t.Fatalf("unmeasured policy landing paths = %+v, want only unranked direct", l.Paths)
 			}
 		}

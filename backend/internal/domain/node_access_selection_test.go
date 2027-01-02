@@ -2,7 +2,6 @@ package domain
 
 import (
 	"errors"
-	"reflect"
 	"testing"
 	"time"
 )
@@ -132,186 +131,46 @@ func TestNodeTier(t *testing.T) {
 	}
 }
 
-func TestNodeAccessCandidateLookupMatchesSlice(t *testing.T) {
-	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
-	freshAt := now.Add(-10 * time.Second)
-	staleAt := now.Add(-30 * time.Minute)
-	lat := int64(80)
-	fresh := NodeAccessPathHealth{State: HealthHealthy, EWMAms: 80, LatencyMS: &lat, SuccessCount: 3, SampleCount: 3, CheckedAt: &freshAt}
-	stale := fresh
-	stale.CheckedAt = &staleAt
-	down := fresh
-	down.State = HealthDown
-
-	baseRoutes := []NodeRoute{
-		{Key: "nk_land", Protocol: "socks"},
-		{Key: "nk_r1", Protocol: "socks"},
-		{Key: "nk_r2", Protocol: "socks"},
-	}
+func TestSelectNodeAccessCandidateLookupMatchesSlice(t *testing.T) {
+	now := time.Now()
+	lat10, lat50 := int64(10), int64(50)
 	cands := []NodeAccessPath{
-		testPath("nk_land", "nk_land"),
-		testPath("nk_land", "nk_r1", "nk_land"),
-		testPath("nk_land", "nk_r2", "nk_land"),
+		{LandingNodeKey: "L", Hops: []NodeKey{"R1", "L"}, Tag: "p:R1/L", Active: true, LatencyMS: &lat50},
+		{LandingNodeKey: "L", Hops: []NodeKey{"R2", "L"}, Tag: "p:R2/L", Active: true, LatencyMS: &lat10},
 	}
-	directTag, via1Tag, via2Tag := cands[0].Tag, cands[1].Tag, cands[2].Tag
-
-	cases := []struct {
-		name       string
-		landing    NodeKey
-		hops       []NodeKey
-		routes     []NodeRoute
-		nodeHealth HealthIndex
-		candHealth NodeAccessPathHealth
-		hasCand    bool
-		wantUsable bool
-		cands      []NodeAccessPath
-		pathHealth PathHealthIndex
-		current    NodeAccessSelection
-		limitMS    int64
-		staleAfter time.Duration
-	}{
-		{
-			name: "healthy direct", landing: "nk_land", hops: []NodeKey{"nk_land"}, routes: baseRoutes,
-			candHealth: fresh, hasCand: true, wantUsable: true, cands: cands,
-			pathHealth: PathHealthIndex{directTag: fresh, via1Tag: fresh}, staleAfter: time.Minute,
-		},
-		{
-			name: "landing missing", landing: "nk_missing", hops: []NodeKey{"nk_missing"}, routes: baseRoutes,
-			candHealth: fresh, hasCand: true, cands: cands, pathHealth: PathHealthIndex{directTag: fresh}, staleAfter: time.Minute,
-		},
-		{
-			name:    "landing disabled",
-			landing: "nk_land", hops: []NodeKey{"nk_land"},
-			routes:     []NodeRoute{{Key: "nk_land", Disabled: true}, {Key: "nk_r1"}},
-			candHealth: fresh, hasCand: true, cands: cands, pathHealth: PathHealthIndex{directTag: fresh}, staleAfter: time.Minute,
-		},
-		{
-			name: "landing blank", landing: "  ", hops: []NodeKey{"  "}, routes: baseRoutes,
-			candHealth: fresh, hasCand: true, cands: cands, staleAfter: time.Minute,
-		},
-		{
-			name: "transit hop missing", landing: "nk_land", hops: []NodeKey{"nk_absent", "nk_land"}, routes: baseRoutes,
-			nodeHealth: HealthIndex{"nk_land": {State: HealthDown}}, candHealth: fresh, hasCand: true,
-			cands: cands, pathHealth: PathHealthIndex{via1Tag: fresh, via2Tag: fresh}, staleAfter: time.Minute,
-		},
-		{
-			name: "transit hop disabled", landing: "nk_land", hops: []NodeKey{"nk_r1", "nk_land"},
-			routes:     []NodeRoute{{Key: "nk_land"}, {Key: "nk_r1", Disabled: true}, {Key: "nk_r2"}},
-			nodeHealth: HealthIndex{"nk_land": {State: HealthDown}}, candHealth: fresh, hasCand: true,
-			cands: cands, pathHealth: PathHealthIndex{via1Tag: fresh, via2Tag: fresh}, staleAfter: time.Minute,
-		},
-		{
-			name: "transit HealthUnknown usable with down landing and fresh sample", landing: "nk_land", hops: []NodeKey{"nk_r1", "nk_land"}, routes: baseRoutes,
-			nodeHealth: HealthIndex{"nk_land": {State: HealthDown}, "nk_r1": {State: HealthUnknown}}, candHealth: fresh, hasCand: true, wantUsable: true,
-			cands: cands, pathHealth: PathHealthIndex{via1Tag: fresh}, staleAfter: time.Minute,
-		},
-		{
-			name: "transit HealthDown unusable", landing: "nk_land", hops: []NodeKey{"nk_r1", "nk_land"}, routes: baseRoutes,
-			nodeHealth: HealthIndex{"nk_land": {State: HealthDown}, "nk_r1": {State: HealthDown}}, candHealth: fresh, hasCand: true,
-			cands: cands, pathHealth: PathHealthIndex{via1Tag: fresh, via2Tag: fresh}, staleAfter: time.Minute,
-		},
-		{
-			name: "landing down with stale sample", landing: "nk_land", hops: []NodeKey{"nk_r1", "nk_land"}, routes: baseRoutes,
-			nodeHealth: HealthIndex{"nk_land": {State: HealthDown}}, candHealth: stale, hasCand: true,
-			cands: cands, pathHealth: PathHealthIndex{via1Tag: stale}, staleAfter: time.Minute,
-		},
-		{
-			name: "candidate HealthDown", landing: "nk_land", hops: []NodeKey{"nk_r1", "nk_land"}, routes: baseRoutes,
-			nodeHealth: HealthIndex{"nk_land": {State: HealthDown}}, candHealth: down, hasCand: true,
-			cands: cands, pathHealth: PathHealthIndex{via1Tag: down}, staleAfter: time.Minute,
-		},
-		{
-			name: "same comparison keeps current candidate", landing: "nk_land", hops: []NodeKey{"nk_r2", "nk_land"}, routes: baseRoutes,
-			candHealth: fresh, hasCand: true, wantUsable: true, cands: cands,
-			pathHealth: PathHealthIndex{directTag: fresh, via1Tag: {State: HealthHealthy, EWMAms: 10, SuccessCount: 2, CheckedAt: &freshAt}, via2Tag: {State: HealthHealthy, EWMAms: 40, SuccessCount: 2, CheckedAt: &freshAt}},
-			current:    NodeAccessSelection{Tag: directTag}, limitMS: 50, staleAfter: time.Minute,
-		},
-		{
-			name: "duplicate route key first disabled wins", landing: "nk_land", hops: []NodeKey{"nk_land"},
-			routes:     []NodeRoute{{Key: "nk_land", Disabled: true}, {Key: "nk_land", Disabled: false}},
-			candHealth: fresh, hasCand: true, cands: cands, pathHealth: PathHealthIndex{directTag: fresh}, staleAfter: time.Minute,
-		},
+	routes := []NodeRoute{{Key: "L"}, {Key: "R1"}, {Key: "R2"}}
+	for _, current := range []NodeAccessSelection{{}, {Tag: "p:R1/L"}} {
+		a, oka := SelectNodeAccessCandidate(cands, routes, nil, "L", current, now, 0)
+		b, okb := SelectNodeAccessCandidateLookup(cands, linearNodeRouteLookup(routes), nil, "L", current, now, 0)
+		if oka != okb || a.Tag != b.Tag {
+			t.Fatalf("lookup mismatch: %+v/%v vs %+v/%v", a, oka, b, okb)
+		}
 	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			// Build a non-slice lookup (map keeping the first route per key).
-			m := make(map[NodeKey]NodeRoute, len(tc.routes))
-			for _, r := range tc.routes {
-				if _, exists := m[r.Key]; !exists {
-					m[r.Key] = r
-				}
-			}
-			lookup := func(key NodeKey) (NodeRoute, bool) {
-				r, ok := m[key]
-				return r, ok
-			}
-			gotU := NodeAccessCandidateUsableLookup(tc.hops, tc.landing, tc.candHealth, tc.hasCand, lookup, tc.nodeHealth, now, tc.staleAfter)
-			if gotU != tc.wantUsable {
-				t.Errorf("NodeAccessCandidateUsableLookup = %v, want %v", gotU, tc.wantUsable)
-			}
-			wantSel, wantOK := SelectNodeAccessCandidate(tc.cands, tc.pathHealth, tc.routes, tc.nodeHealth, tc.landing, tc.current, now, tc.limitMS, tc.staleAfter)
-			gotSel, gotOK := SelectNodeAccessCandidateLookup(tc.cands, tc.pathHealth, lookup, tc.nodeHealth, tc.landing, tc.current, now, tc.limitMS, tc.staleAfter)
-			if gotOK != wantOK || !reflect.DeepEqual(gotSel, wantSel) {
-				t.Errorf("SelectNodeAccessCandidateLookup = (%+v, %v), slice version = (%+v, %v)", gotSel, gotOK, wantSel, wantOK)
-			}
-		})
+	// Sticky current within limit is retained even when another path is faster.
+	cur, ok := SelectNodeAccessCandidate(cands, routes, nil, "L", NodeAccessSelection{Tag: "p:R1/L"}, now, 100)
+	if !ok || cur.Tag != "p:R1/L" {
+		t.Fatalf("sticky = %+v %v, want p:R1/L", cur, ok)
+	}
+	// Sticky exceeding limit switches to fastest.
+	cur, ok = SelectNodeAccessCandidate(cands, routes, nil, "L", NodeAccessSelection{Tag: "p:R1/L"}, now, 20)
+	if !ok || cur.Tag != "p:R2/L" {
+		t.Fatalf("limit switch = %+v %v, want p:R2/L", cur, ok)
 	}
 }
 
-// TestSelectNodeAccessCandidateTieBreakByTagIndependentOfOrder pins the
-// deterministic tie-break: on equal scan ranks the
-// lexicographically smallest content tag wins, regardless of candidate order.
 func TestSelectNodeAccessCandidateTieBreakByTagIndependentOfOrder(t *testing.T) {
-	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
-	routes := []NodeRoute{{Key: "nk_land"}, {Key: "nk_a"}, {Key: "nk_b"}}
-	health := HealthIndex{
-		"nk_land": {State: HealthHealthy},
-		"nk_a":    {State: HealthHealthy},
-		"nk_b":    {State: HealthHealthy},
-	}
-	equal := healthySample(100, now)
-	viaA := testPath("nk_land", "nk_a", "nk_land")
-	viaB := testPath("nk_land", "nk_b", "nk_land")
-	direct := testPath("nk_land", "nk_land")
-	viaA.ScanRank, viaB.ScanRank, direct.ScanRank = 1, 1, 1
-	healthIndex := PathHealthIndex{viaA.Tag: equal, viaB.Tag: equal, direct.Tag: equal}
-
-	// The direct tag "n:..." sorts before every "p:..." relay tag.
-	const wantAll = "n:nk_land"
-	orders := [][]NodeAccessPath{
-		{viaB, direct, viaA},
-		{viaA, viaB, direct},
-		{direct, viaA, viaB},
-		{viaA, direct, viaB},
-	}
-	for i, order := range orders {
-		chosen, ok := SelectNodeAccessCandidate(order, healthIndex, routes, health, "nk_land", NodeAccessSelection{}, now, 0, 0)
-		if !ok {
-			t.Fatalf("order %d: no selection", i)
-		}
-		if chosen.Tag != wantAll {
-			t.Fatalf("order %d: chosen tag = %q, want lexicographically smallest %q", i, chosen.Tag, wantAll)
-		}
-	}
-
-	// Relay-only tie-break: "p:nk_a/nk_land" sorts before "p:nk_b/nk_land"
-	// whatever the input order is.
-	const wantRelay = "p:nk_a/nk_land"
-	for i, order := range [][]NodeAccessPath{{viaB, viaA}, {viaA, viaB}} {
-		chosen, ok := SelectNodeAccessCandidate(order, healthIndex, routes, health, "nk_land", NodeAccessSelection{}, now, 0, 0)
-		if !ok {
-			t.Fatalf("relay order %d: no selection", i)
-		}
-		if chosen.Tag != wantRelay {
-			t.Fatalf("relay order %d: chosen tag = %q, want %q", i, chosen.Tag, wantRelay)
-		}
+	now := time.Now()
+	lat := int64(40)
+	a := NodeAccessPath{LandingNodeKey: "L", Hops: []NodeKey{"A", "L"}, Tag: "p:A/L", Active: true, LatencyMS: &lat}
+	b := NodeAccessPath{LandingNodeKey: "L", Hops: []NodeKey{"B", "L"}, Tag: "p:B/L", Active: true, LatencyMS: &lat}
+	routes := []NodeRoute{{Key: "L"}, {Key: "A"}, {Key: "B"}}
+	got1, ok1 := SelectNodeAccessCandidate([]NodeAccessPath{a, b}, routes, nil, "L", NodeAccessSelection{}, now, 0)
+	got2, ok2 := SelectNodeAccessCandidate([]NodeAccessPath{b, a}, routes, nil, "L", NodeAccessSelection{}, now, 0)
+	if !ok1 || !ok2 || got1.Tag != a.Tag || got2.Tag != a.Tag {
+		t.Fatalf("tie break = %+v/%v, %+v/%v", got1, ok1, got2, ok2)
 	}
 }
 
-// TestPolicySnapshotNodeAccessLandingByKey covers the new landing lookup on the
-// control-plane snapshot: landings are keyed by their landing node key, and an
-// empty key never resolves.
 func TestPolicySnapshotNodeAccessLandingByKey(t *testing.T) {
 	landing := NodeAccessLanding{
 		LandingNodeKey: "nk_land",

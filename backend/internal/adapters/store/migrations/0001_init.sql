@@ -162,17 +162,13 @@ CREATE INDEX idx_account_failover_switches_entry
     ON account_failover_switches (entry_id, id DESC);
 
 CREATE TABLE target_health (
-    target_kind    TEXT NOT NULL CHECK (target_kind IN ('node', 'landing')),
+    target_kind    TEXT NOT NULL CHECK (target_kind = 'node'),
     target_id      TEXT NOT NULL,
-    state          TEXT NOT NULL DEFAULT 'unknown' CHECK (state IN ('unknown', 'healthy', 'degraded', 'down')),
     latency_ms     INTEGER,
     checked_at     TEXT,
-    success_streak INTEGER NOT NULL DEFAULT 0,
     fail_streak    INTEGER NOT NULL DEFAULT 0,
     last_error     TEXT NOT NULL DEFAULT '',
-    stale          INTEGER NOT NULL DEFAULT 0 CHECK (stale IN (0, 1)),
-    source         TEXT NOT NULL DEFAULT '',
-    cooldown_until TEXT,
+    disabled_until TEXT,
     updated_at     TEXT NOT NULL,
     PRIMARY KEY (target_kind, target_id)
 );
@@ -236,37 +232,18 @@ CREATE TABLE node_access_paths (
     hops             TEXT NOT NULL DEFAULT '[]',
     tag              TEXT NOT NULL,
     active           INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    latency_ms       INTEGER,
+    checked_at       TEXT,
     created_at       TEXT NOT NULL,
     updated_at       TEXT NOT NULL,
-    scan_rank        INTEGER NOT NULL DEFAULT 0 CHECK (scan_rank BETWEEN 0 AND 4),
     PRIMARY KEY (landing_node_key, tag)
 );
 CREATE INDEX idx_node_access_paths_landing_active
     ON node_access_paths (landing_node_key, active);
 CREATE INDEX idx_node_access_paths_relay
     ON node_access_paths (relay_node_key);
-
-CREATE TABLE node_access_path_health (
-    landing_node_key    TEXT NOT NULL REFERENCES node_access_landings(landing_node_key) ON DELETE CASCADE,
-    tag                 TEXT NOT NULL,
-    state               TEXT NOT NULL DEFAULT 'unknown' CHECK (state IN ('unknown', 'healthy', 'degraded', 'down')),
-    latency_ms          INTEGER,
-    ewma_ms             REAL NOT NULL DEFAULT 0,
-    p95_ms              REAL NOT NULL DEFAULT 0,
-    jitter_ms           REAL NOT NULL DEFAULT 0,
-    success_count       INTEGER NOT NULL DEFAULT 0,
-    failure_count       INTEGER NOT NULL DEFAULT 0,
-    consecutive_failures INTEGER NOT NULL DEFAULT 0,
-    sample_count        INTEGER NOT NULL DEFAULT 0,
-    last_error          TEXT NOT NULL DEFAULT '',
-    checked_at          TEXT,
-    stale               INTEGER NOT NULL DEFAULT 0 CHECK (stale IN (0, 1)),
-    source              TEXT NOT NULL DEFAULT '',
-    cooldown_until      TEXT,
-    updated_at          TEXT NOT NULL,
-    recent_samples      TEXT NOT NULL DEFAULT '[]',
-    PRIMARY KEY (landing_node_key, tag)
-);
+CREATE UNIQUE INDEX idx_node_access_paths_one_active
+    ON node_access_paths (landing_node_key) WHERE active = 1;
 
 CREATE TABLE operations (
     id              TEXT PRIMARY KEY,

@@ -35,7 +35,7 @@ func mixedPriorityDiscoveryFixture(t *testing.T, count, slow int) (*memStore, *n
 			ms = 90
 		}
 		at := clock.now
-		st.health[key] = domain.Health{State: domain.HealthHealthy, LatencyMS: &ms, CheckedAt: &at}
+		st.health[key] = domain.Health{LatencyMS: &ms, CheckedAt: &at}
 		rt.view.Outbounds[key] = true
 		rt.view.Effective[key] = domain.EffectivePathObservation{Known: true, Usable: true, LatencyFresh: true, LatencyMS: &ms, CheckedAt: &at}
 	}
@@ -43,11 +43,11 @@ func mixedPriorityDiscoveryFixture(t *testing.T, count, slow int) (*memStore, *n
 	return st, rt, a, clock
 }
 
-// setDiscoveryTransitSamples writes a fresh transit sample to every materialized
-// path of every landing. Direct paths keep the seeded direct baseline; transit
-// paths use transitByLanding when present, otherwise 500ms (over every port
-// limit used by these tests), and the effective observation is switched to
-// transit only for the explicitly improved landings.
+// setDiscoveryTransitSamples writes a fresh sample to every landing's single
+// current path. A landing named in transitByLanding gets a one-hop transit path
+// with a sample from transitByLanding (500ms when absent) and, when also in
+// improved, the runtime effective observation is switched to that transit tag.
+// Other landings keep their current path and only refresh its sample.
 func setDiscoveryTransitSamples(t *testing.T, st *memStore, rt *nodeAccessRoutingEngine, now time.Time, transitByLanding map[domain.NodeKey]int64, improved map[domain.NodeKey]bool, relays ...domain.NodeKey) {
 	t.Helper()
 	if len(relays) == 0 {
@@ -60,43 +60,45 @@ func setDiscoveryTransitSamples(t *testing.T, st *memStore, rt *nodeAccessRoutin
 	}
 	for _, l := range landings {
 		landing := l.LandingNodeKey
-		paths, err := st.ListNodeAccessPaths(ctx, landing)
-		if err != nil {
-			t.Fatal(err)
-		}
 		directMS, haveDirect := int64(0), false
 		if h, ok := st.health[landing]; ok && h.LatencyMS != nil {
 			directMS, haveDirect = *h.LatencyMS, true
 		}
-		// This helper supplies already-compared fixture paths explicitly; reconcile
-		// itself creates only an unranked direct path.
-		if _, tested := transitByLanding[landing]; tested && l.PathsUpdatedAt == nil {
-			paths = measuredTestPaths(landing, relays...)
-			if improved[landing] && len(paths) > 1 {
-				paths[0].ScanRank, paths[1].ScanRank = paths[1].ScanRank, paths[0].ScanRank
+		ms := directMS
+		if !haveDirect {
+			ms = 500
+		}
+		if _, tested := transitByLanding[landing]; tested {
+			transitMS := int64(500)
+			if v, ok := transitByLanding[landing]; ok {
+				transitMS = v
 			}
-			if _, err := st.ReplaceNodeAccessPaths(ctx, landing, l.Revision, paths, &now); err != nil {
+			relay := relays[0]
+			if relay == landing {
+				relay = relays[1]
+			}
+			if relay == landing {
+				t.Fatalf("no non-self relay available for landing %s in %v", landing, relays)
+			}
+			cand := testPath(landing, relay, landing)
+			path := memSamplePath(cand, transitMS, now)
+			if _, err := st.ReplaceNodeAccessPaths(ctx, landing, l.Revision, []domain.NodeAccessPath{path}, &now); err != nil {
 				t.Fatal(err)
 			}
+			if improved[landing] {
+				v := transitMS
+				rt.view.Effective[landing] = domain.EffectivePathObservation{Known: true, Usable: true, Managed: true, Transit: true, LatencyFresh: true, LatencyMS: &v, CheckedAt: &now, Tag: path.Tag}
+			}
+			continue
+		}
+		paths, err := st.ListNodeAccessPaths(ctx, landing)
+		if err != nil {
+			t.Fatal(err)
 		}
 		for _, cand := range paths {
-			ms := directMS
-			if !haveDirect {
-				ms = 500
-			}
-			if len(cand.Hops) > 1 {
-				ms = 500
-				if v, ok := transitByLanding[landing]; ok {
-					ms = v
-				}
-				if improved[landing] {
-					v := ms
-					rt.view.Effective[landing] = domain.EffectivePathObservation{Known: true, Usable: true, Managed: true, Transit: true, LatencyFresh: true, LatencyMS: &v, CheckedAt: &now, Tag: cand.Tag}
-				}
-			}
 			latency := ms
-			if err := st.SetNodeAccessPathHealth(ctx, landing, cand.Tag, domain.NodeAccessPathHealth{State: domain.HealthHealthy, LatencyMS: &latency, SuccessCount: 2, SampleCount: 2, CheckedAt: &now}); err != nil {
-				t.Fatal(err)
+			if ok, err := st.SetNodeAccessPathSample(ctx, landing, cand.Tag, &latency, now); err != nil || !ok {
+				t.Fatalf("SetNodeAccessPathSample %s/%s = %v, %v", landing, cand.Tag, ok, err)
 			}
 		}
 	}
@@ -112,7 +114,7 @@ func TestNodeAccessServiceRetestContinuesAfterPathPasses(t *testing.T) {
 	fx := newFailoverFixture(t, entry, nil, func(view *RoutingView, _ *failoverTestStore) {
 		at := view.Effective["nk_c"].CheckedAt
 		ms := int64(300)
-		view.Health["nk_c"] = domain.Health{State: domain.HealthHealthy, LatencyMS: &ms, CheckedAt: at}
+		view.Health["nk_c"] = domain.Health{LatencyMS: &ms, CheckedAt: at}
 		view.Effective["nk_c"] = domain.EffectivePathObservation{Known: true, Usable: true, LatencyMS: &ms, LatencyFresh: true, CheckedAt: at}
 		view.Services = domain.ServiceIndex{}
 	})
@@ -130,7 +132,7 @@ func TestNodeAccessServiceRetestContinuesAfterPathPasses(t *testing.T) {
 	}
 
 	ms := int64(65)
-	fx.engine.view.Health["nk_c"] = domain.Health{State: domain.HealthHealthy, LatencyMS: &ms, CheckedAt: &fx.clock.now}
+	fx.engine.view.Health["nk_c"] = domain.Health{LatencyMS: &ms, CheckedAt: &fx.clock.now}
 	fx.engine.view.Effective["nk_c"] = domain.EffectivePathObservation{Known: true, Usable: true, LatencyMS: &ms, LatencyFresh: true, CheckedAt: &fx.clock.now}
 	if err := fx.svc.RetestOnce(ctx); err != nil {
 		t.Fatal(err)
@@ -188,7 +190,7 @@ func TestNodeAccessProbeOutcomeJoinedZeroSampleIsNotReused(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
-	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
+	store.health["nk_l"] = domain.Health{}
 	landing := nodeProbeTestLanding(t, store)
 	clock := &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}
 	prober := &joinedZeroSampleProber{started: make(chan struct{}), release: make(chan struct{})}

@@ -16,43 +16,51 @@ type fixedClock struct{ now time.Time }
 
 func (c *fixedClock) Now() time.Time { return c.now }
 
-// measuredTestPaths seeds persistent scan ranks from an explicit fixture order.
+// measuredTestPaths returns direct plus relay path fixtures in fixture order.
 func measuredTestPaths(landing domain.NodeKey, relays ...domain.NodeKey) []domain.NodeAccessPath {
-	paths := relayPaths(landing, relays)
-	for i := range paths {
-		paths[i].ScanRank = i + 1
-	}
-	return paths
+	return relayPaths(landing, relays)
 }
 
 // memStore embeds Store so tests only implement the methods they exercise.
 type memStore struct {
 	Store
-	mu         sync.Mutex
-	chainMu    sync.RWMutex
-	settings   domain.Settings
-	entries    []domain.Entry
-	accounts   map[int64][]domain.Account
-	landings   []domain.NodeAccessLanding
-	paths      map[domain.NodeKey][]domain.NodeAccessPath
-	pathHealth map[domain.NodeKey]domain.PathHealthIndex
-	zones      []domain.Zone
-	configs    []domain.NodeConfig
-	health     domain.HealthIndex
-	quality    map[domain.NodeKey]domain.NodeQualityState
-	events     []domain.Event
-	logs       []domain.LogEntry
+	mu       sync.Mutex
+	chainMu  sync.RWMutex
+	settings domain.Settings
+	entries  []domain.Entry
+	accounts map[int64][]domain.Account
+	landings []domain.NodeAccessLanding
+	paths    map[domain.NodeKey][]domain.NodeAccessPath
+	zones    []domain.Zone
+	configs  []domain.NodeConfig
+	health   domain.HealthIndex
+	quality  map[domain.NodeKey]domain.NodeQualityState
+	events   []domain.Event
+	logs     []domain.LogEntry
 }
 
 func newMemStore() *memStore {
 	return &memStore{
-		settings:   domain.DefaultSettings(),
-		accounts:   map[int64][]domain.Account{},
-		health:     domain.HealthIndex{},
-		quality:    map[domain.NodeKey]domain.NodeQualityState{},
-		paths:      map[domain.NodeKey][]domain.NodeAccessPath{},
-		pathHealth: map[domain.NodeKey]domain.PathHealthIndex{},
+		settings: domain.DefaultSettings(),
+		accounts: map[int64][]domain.Account{},
+		health:   domain.HealthIndex{},
+		quality:  map[domain.NodeKey]domain.NodeQualityState{},
+		paths:    map[domain.NodeKey][]domain.NodeAccessPath{},
 	}
+}
+
+// memDisabledHealth returns a node health snapshot inside a disabled_until
+// window: the new model stores only the disable deadline, never a state label.
+func memDisabledHealth(now time.Time) domain.Health {
+	until := now.Add(time.Hour)
+	return domain.Health{FailStreak: 2, DisabledUntil: &until}
+}
+
+// memSamplePath returns a copy of path carrying the given measured sample.
+func memSamplePath(p domain.NodeAccessPath, latencyMS int64, at time.Time) domain.NodeAccessPath {
+	p.LatencyMS = &latencyMS
+	p.CheckedAt = &at
+	return p
 }
 
 func (s *memStore) ListEntries(ctx context.Context) ([]domain.Entry, error) {
@@ -159,25 +167,11 @@ func (s *memStore) CreateRelayLanding(_ context.Context, key domain.NodeKey, dir
 	return landing, err
 }
 
-func (s *memStore) CommitRelayScan(_ context.Context, landing domain.NodeAccessLanding, health domain.PathHealthIndex, aggregate domain.Health, at time.Time) (bool, error) {
+func (s *memStore) CommitRelayScan(_ context.Context, landing domain.NodeAccessLanding, at time.Time) (bool, error) {
 	key := landing.LandingNodeKey
 	paths, err := normalizeMemPaths(key, landing.Paths)
-	if err != nil || len(paths) > domain.NodeAccessCandidateLimit {
-		return false, domain.ErrInvalid
-	}
-	normalized := make(domain.PathHealthIndex, len(paths))
-	for _, p := range paths {
-		h, ok := health[p.Tag]
-		if !ok {
-			return false, domain.ErrInvalid
-		}
-		normalized[p.Tag], err = normalizeMemHealth(h)
-		if err != nil {
-			return false, err
-		}
-	}
-	if _, ok := normalized[domain.PathTerminalTag([]domain.NodeKey{key})]; !ok {
-		return false, domain.ErrInvalid
+	if err != nil {
+		return false, err
 	}
 	s.chainMu.Lock()
 	defer s.chainMu.Unlock()
@@ -191,21 +185,28 @@ func (s *memStore) CommitRelayScan(_ context.Context, landing domain.NodeAccessL
 	if current.Revision != landing.Revision || !current.CreatedAt.Equal(landing.CreatedAt) || !sameRefresh {
 		return false, &domain.PreconditionError{Revision: current.Revision}
 	}
+	oldRefresh := fmtMemTime(current.PathsUpdatedAt)
 	changed, err := s.replaceMemPathsLocked(key, paths, &at)
 	if err != nil {
 		return false, err
 	}
-	if s.pathHealth[key] == nil {
-		s.pathHealth[key] = make(domain.PathHealthIndex)
-	}
-	for tag, h := range normalized {
-		s.pathHealth[key][tag] = h
-	}
-	current.Health = aggregate
+	changed = changed || oldRefresh != fmtMemTime(&at)
 	return changed, nil
 }
 
+// fmtMemTime formats a timestamp the way the SQLite store serializes it so
+// comparisons between in-memory and stored timestamps match.
+func fmtMemTime(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return t.UTC().Format("2006-01-02T15:04:05.000000000Z")
+}
+
 func normalizeMemPaths(landing domain.NodeKey, paths []domain.NodeAccessPath) ([]domain.NodeAccessPath, error) {
+	if len(paths) > 1 {
+		return nil, domain.ErrInvalid
+	}
 	out := make([]domain.NodeAccessPath, len(paths))
 	seen := map[string]bool{}
 	for i, p := range paths {
@@ -245,7 +246,7 @@ func (s *memStore) replaceMemPathsLocked(landing domain.NodeKey, normalized []do
 	changed := len(oldActive) != len(newActive)
 	if !changed {
 		for _, p := range normalized {
-			if !oldActive[p.Tag] || existing[posByTag[p.Tag]].ScanRank != p.ScanRank {
+			if !oldActive[p.Tag] {
 				changed = true
 				break
 			}
@@ -349,18 +350,6 @@ func (s *memStore) DeleteNodeAccessLanding(ctx context.Context, landing domain.N
 	}
 	s.landings = append(s.landings[:idx], s.landings[idx+1:]...)
 	delete(s.paths, landing)
-	delete(s.pathHealth, landing)
-	return nil
-}
-
-func (s *memStore) SetNodeAccessLandingHealth(ctx context.Context, landing domain.NodeKey, health domain.Health) error {
-	s.chainMu.Lock()
-	defer s.chainMu.Unlock()
-	idx := s.landingIndexLocked(landing)
-	if idx < 0 {
-		return domain.ErrNotFound
-	}
-	s.landings[idx].Health = health
 	return nil
 }
 
@@ -384,12 +373,7 @@ func (s *memStore) listActivePathsLocked(landing domain.NodeKey) []domain.NodeAc
 		if !p.Active {
 			continue
 		}
-		p = cloneMemPath(p)
-		p.Health = domain.NodeAccessPathHealth{State: domain.HealthUnknown}
-		if h, ok := s.pathHealth[landing][p.Tag]; ok {
-			p.Health = h
-		}
-		out = append(out, p)
+		out = append(out, cloneMemPath(p))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Tag < out[j].Tag })
 	return out
@@ -416,108 +400,33 @@ func (s *memStore) ListAllNodeAccessPaths(ctx context.Context) (map[domain.NodeK
 	return out, nil
 }
 
-func (s *memStore) GetNodeAccessPathHealth(ctx context.Context, landing domain.NodeKey) (domain.PathHealthIndex, error) {
-	s.chainMu.RLock()
-	defer s.chainMu.RUnlock()
-	if s.landingIndexLocked(landing) < 0 {
-		return nil, domain.ErrNotFound
-	}
-	out := domain.PathHealthIndex{}
-	for _, p := range s.paths[landing] {
-		if !p.Active {
-			continue
-		}
-		if h, ok := s.pathHealth[landing][p.Tag]; ok {
-			out[p.Tag] = h
-		}
-	}
-	return out, nil
-}
-
-func normalizeMemHealth(h domain.NodeAccessPathHealth) (domain.NodeAccessPathHealth, error) {
-	if h.State == "" {
-		h.State = domain.HealthUnknown
-	}
-	if !h.State.Valid() {
-		return domain.NodeAccessPathHealth{}, domain.ErrInvalid
-	}
-	return h, nil
-}
-
-func (s *memStore) activeTagLocked(landing domain.NodeKey, tag string) (domain.NodeAccessPath, bool) {
-	for _, p := range s.paths[landing] {
-		if p.Active && p.Tag == tag {
-			return p, true
-		}
-	}
-	return domain.NodeAccessPath{}, false
-}
-
-func (s *memStore) SetNodeAccessPathHealth(ctx context.Context, landing domain.NodeKey, tag string, health domain.NodeAccessPathHealth) error {
-	if tag == "" {
-		return domain.ErrInvalid
-	}
-	nh, err := normalizeMemHealth(health)
-	if err != nil {
-		return err
+// SetNodeAccessPathSample refreshes latency_ms/checked_at of the active path
+// without changing the active tag set or paths_updated_at.
+func (s *memStore) SetNodeAccessPathSample(ctx context.Context, landing domain.NodeKey, tag string, latencyMS *int64, checkedAt time.Time) (bool, error) {
+	if landing == "" || tag == "" || checkedAt.IsZero() {
+		return false, domain.ErrInvalid
 	}
 	s.chainMu.Lock()
 	defer s.chainMu.Unlock()
 	if s.landingIndexLocked(landing) < 0 {
-		return domain.ErrNotFound
+		return false, nil
 	}
-	p, ok := s.activeTagLocked(landing, tag)
-	if !ok {
-		return domain.ErrNotFound
-	}
-	if domain.PathTerminalTag(p.Hops) != tag {
-		return domain.ErrInvalid
-	}
-	if s.pathHealth[landing] == nil {
-		s.pathHealth[landing] = domain.PathHealthIndex{}
-	}
-	s.pathHealth[landing][tag] = nh
-	return nil
-}
-
-func (s *memStore) SetNodeAccessPathHealthBatch(ctx context.Context, landing domain.NodeKey, health map[string]domain.NodeAccessPathHealth) error {
-	if landing == "" {
-		return domain.ErrInvalid
-	}
-	normalized := make(map[string]domain.NodeAccessPathHealth, len(health))
-	for tag, h := range health {
-		nh, err := normalizeMemHealth(h)
-		if err != nil {
-			return err
-		}
-		normalized[tag] = nh
-	}
-	s.chainMu.Lock()
-	defer s.chainMu.Unlock()
-	if s.landingIndexLocked(landing) < 0 {
-		return domain.ErrNotFound
-	}
-	tags := make([]string, 0, len(normalized))
-	for tag := range normalized {
-		tags = append(tags, tag)
-	}
-	sort.Strings(tags)
-	for _, tag := range tags {
-		p, ok := s.activeTagLocked(landing, tag)
-		if !ok {
-			return domain.ErrNotFound
-		}
-		if domain.PathTerminalTag(p.Hops) != tag {
-			return domain.ErrInvalid
+	paths := s.paths[landing]
+	for i := range paths {
+		if paths[i].Active && paths[i].Tag == tag {
+			if latencyMS != nil {
+				v := *latencyMS
+				paths[i].LatencyMS = &v
+			} else {
+				paths[i].LatencyMS = nil
+			}
+			at := checkedAt
+			paths[i].CheckedAt = &at
+			s.paths[landing] = paths
+			return true, nil
 		}
 	}
-	if s.pathHealth[landing] == nil {
-		s.pathHealth[landing] = domain.PathHealthIndex{}
-	}
-	for _, tag := range tags {
-		s.pathHealth[landing][tag] = normalized[tag]
-	}
-	return nil
+	return false, nil
 }
 
 func (s *memStore) ListZones(ctx context.Context) ([]domain.Zone, error) {
@@ -543,10 +452,13 @@ func (s *memStore) GetNode(ctx context.Context, key domain.NodeKey) (domain.Node
 	if err != nil {
 		return domain.Node{}, err
 	}
+	s.mu.Lock()
+	h := s.health[key]
+	s.mu.Unlock()
 	return domain.Node{NodeBase: domain.NodeBase{
 		Key: cfg.Key, Name: cfg.Name, Protocol: cfg.Protocol, Server: cfg.Server,
 		Port: cfg.Port, Country: cfg.Country, Disabled: cfg.Disabled,
-	}}, nil
+	}, Health: h}, nil
 }
 func (s *memStore) GetNodeQualityState(ctx context.Context, key domain.NodeKey) (domain.NodeQualityState, bool, error) {
 	s.mu.Lock()
@@ -903,7 +815,7 @@ func TestCatalogRevisionStableAndPolicyOnly(t *testing.T) {
 		t.Fatalf("routes = %+v", s1.Nodes)
 	}
 	// Health changes never affect the policy revision.
-	store.health["nk_a"] = domain.Health{State: domain.HealthDown}
+	store.health["nk_a"] = memDisabledHealth(time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC))
 	s2, err := a.Catalog.BuildPolicy(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -965,7 +877,7 @@ func TestEngineReconcileSkipsUnchangedHash(t *testing.T) {
 		t.Fatalf("hash changed on policy-only edit")
 	}
 	// Health changes never reach Apply.
-	store.health["nk_a"] = domain.Health{State: domain.HealthDown}
+	store.health["nk_a"] = memDisabledHealth(time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC))
 	if _, err := a.EngineService.Reconcile(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -1031,12 +943,16 @@ func TestSettingsPatchValidation(t *testing.T) {
 	if _, err := a.Settings.Patch(ctx, "rev_1", map[string]any{"probe_concurrency": 0}); err == nil {
 		t.Fatal("invalid value accepted")
 	}
-	got, err := a.Settings.Patch(ctx, "rev_1", map[string]any{"log_level": "debug", "probe_down_after": 5})
+	got, err := a.Settings.Patch(ctx, "rev_1", map[string]any{"log_level": "debug", "node_probe_ladder_s": []int{5, 20}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.LogLevel != "debug" || got.ProbeDownAfter != 5 {
+	if got.LogLevel != "debug" || len(got.NodeProbeLadderS) != 2 || got.NodeProbeLadderS[0] != 5 || got.NodeProbeLadderS[1] != 20 {
 		t.Fatalf("patch not applied: %+v", got)
+	}
+	// The retired probe_down_after key is rejected instead of silently ignored.
+	if _, err := a.Settings.Patch(ctx, "rev_1", map[string]any{"probe_down_after": 5}); err == nil {
+		t.Fatal("retired probe_down_after key accepted")
 	}
 }
 

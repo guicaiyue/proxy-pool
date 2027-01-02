@@ -29,4 +29,4 @@ paths:
 ## 关键变更
 
 - 步骤 3d：`BuildSpec` 从遍历 `Policy.Chains` 改为遍历 `Policy.NodeAccessLandings`（排序后取 active 且 `ValidateNodeAccessPath` 通过的路径），删除链 `Mode`/`Enabled`/`Managed` 过滤与 `path_key`/`slot` 出站身份概念。
-- 双中转链与周期模型：用户明确「串两个中转节点」，`NodeAccessMaxHops` 从 2 扩到 3（`[R1,X,L]`），每落地预留出站从 4 涨到 8，使正式中继发布预算默认上限从 1024 变为 512；中转链前缀取池成员当前最优路径 hops。sing-box 出站 detour 链与 drain 机制本身无需改动，但 `ValidateNodeAccessPath` 与 runtime 候选 tag 白名单必须同步放开 `case 3`。
+- 双中转链与周期模型（历史记录，后续已被简化取代）：用户明确「串两个中转节点」，`NodeAccessMaxHops` 从 2 扩到 3（`[R1,X,L]`）；当时每落地预留 8 个出站槽、正式发布上限 512。**当前模型每落地只保留 1 条 active 路径、最多预留 2 个专用出站槽，`NodeAccessMaxLandings = 4096/(3-1) = 2048`**；中转链前缀仍取池成员当前路径 hops。sing-box 出站 detour 链与 drain 机制本身无需改动，但 `ValidateNodeAccessPath` 与 runtime 候选 tag 白名单必须同步放开 `case 3`。

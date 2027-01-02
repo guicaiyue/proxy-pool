@@ -200,7 +200,7 @@ func TestSetPolicyAndHealthNeverRebuild(t *testing.T) {
 		t.Fatalf("builds = %d", b.buildCount())
 	}
 	m.SetPolicy(basePolicy())
-	m.SetHealth(domain.HealthIndex{"nk_a": {State: domain.HealthDown}})
+	m.SetHealth(domain.HealthIndex{"nk_a": downHealth(time.Now())})
 	if b.buildCount() != 1 {
 		t.Fatalf("policy/health change rebuilt engine: %d", b.buildCount())
 	}
@@ -219,10 +219,10 @@ func TestSetPolicyAndHealthNeverRebuild(t *testing.T) {
 		}
 	}
 	// HealthIndex is copied on Set: mutating the caller map later has no effect.
-	h := domain.HealthIndex{"nk_a": {State: domain.HealthDown}}
+	h := domain.HealthIndex{"nk_a": downHealth(time.Now())}
 	m.SetHealth(h)
-	h["nk_a"] = domain.Health{State: domain.HealthHealthy}
-	if m.Health()["nk_a"].State != domain.HealthDown {
+	h["nk_a"] = domain.Health{}
+	if m.Health()["nk_a"].StateAt(time.Now()) != domain.HealthDown {
 		t.Fatal("health snapshot not isolated from caller mutation")
 	}
 }
@@ -403,7 +403,7 @@ func TestRoutingStickyHRW(t *testing.T) {
 		}
 	}
 	wantSecond, _ := domain.StickyPick(9, "alice", second)
-	m.SetHealth(domain.HealthIndex{wantNode: {State: domain.HealthDown}})
+	m.SetHealth(domain.HealthIndex{wantNode: downHealth(time.Now())})
 	d2, err := m.Decide(9, "alice")
 	if err != nil {
 		t.Fatal(err)
@@ -421,19 +421,21 @@ func TestRoutingStickyHRW(t *testing.T) {
 	}
 
 	// All candidates down -> no_available_node.
+	down := downHealth(time.Now())
 	m.SetHealth(domain.HealthIndex{
-		"nk_a": {State: domain.HealthDown},
-		"nk_b": {State: domain.HealthDown},
-		"nk_c": {State: domain.HealthDown},
+		"nk_a": down,
+		"nk_b": down,
+		"nk_c": down,
 	})
 	if _, err := m.Decide(9, "alice"); codeOf(err) != app.CodeNoAvailableNode {
 		t.Fatalf("all down err code = %q (%v)", codeOf(err), err)
 	}
-	// unknown / stale / degraded remain usable.
+	// Unknown and degraded (single failure) health remain usable; only the
+	// disabled_until window takes a node out of routing.
 	m.SetHealth(domain.HealthIndex{
-		"nk_a": {State: domain.HealthHealthy, Stale: true},
-		"nk_b": {State: domain.HealthDegraded},
-		"nk_c": {State: domain.HealthUnknown},
+		"nk_a": {},
+		"nk_b": {FailStreak: 1},
+		"nk_c": {},
 	})
 	if _, err := m.Decide(9, "alice"); err != nil {
 		t.Fatalf("usable health states rejected: %v", err)
@@ -486,7 +488,7 @@ func TestRoutingSpecify(t *testing.T) {
 		t.Fatalf("disabled account code = %q", codeOf(err))
 	}
 	// Target down -> target_unavailable, no fallback.
-	m.SetHealth(domain.HealthIndex{"nk_b": {State: domain.HealthDown}})
+	m.SetHealth(domain.HealthIndex{"nk_b": downHealth(time.Now())})
 	if _, err := m.Decide(3, "tonode"); codeOf(err) != app.CodeTargetUnavailable {
 		t.Fatalf("down target code = %q", codeOf(err))
 	}
@@ -538,7 +540,7 @@ func TestDialRoutesAndTracksLoad(t *testing.T) {
 	}
 
 	// DialNode bypasses routing and dials the tagged node even when down.
-	m.SetHealth(domain.HealthIndex{"nk_b": {State: domain.HealthDown}})
+	m.SetHealth(domain.HealthIndex{"nk_b": downHealth(time.Now())})
 	eng.setDialErr(nil)
 	c2, err := m.DialNode(context.Background(), "nk_b", "tcp", "y.example", 80)
 	if err != nil {

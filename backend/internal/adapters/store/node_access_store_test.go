@@ -2,10 +2,9 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
-	"reflect"
-	"strings"
 	"testing"
 	"time"
 
@@ -21,100 +20,56 @@ func TestNodeAccessLandingPathsAndHealth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateNodeAccessLanding: %v", err)
 	}
-	if created.LandingNodeKey != landing || created.Revision != "1" || created.Health.State != domain.HealthUnknown || created.PathsUpdatedAt != nil {
+	if created.LandingNodeKey != landing || created.Revision != "1" || created.PathsUpdatedAt != nil {
 		t.Fatalf("new landing defaults = %+v", created)
 	}
 	if len(created.Hops) != 0 {
 		t.Fatalf("new landing hops = %v, want empty", created.Hops)
 	}
 
+	// The landing holds one active path and its latest latency/checked_at.
+	checked := time.Date(2026, 12, 19, 1, 2, 3, 0, time.UTC)
+	lat := int64(123)
 	direct := naTestPath(landing)
-	relayA := naTestPath(landing, "nk_a")
-	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{direct, relayA}, nil); err != nil {
+	direct.LatencyMS = &lat
+	direct.CheckedAt = &checked
+	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{direct}, nil); err != nil {
 		t.Fatalf("ReplaceNodeAccessPaths: %v", err)
 	}
 	list, err := st.ListNodeAccessPaths(ctx, landing)
 	if err != nil {
 		t.Fatalf("ListNodeAccessPaths: %v", err)
 	}
-	if len(list) != 2 || list[0].Tag != direct.Tag || list[1].Tag != relayA.Tag {
+	if len(list) != 1 || list[0].Tag != direct.Tag || !list[0].Active {
 		t.Fatalf("path list = %+v", list)
 	}
-	if list[0].Health.State != domain.HealthUnknown || !list[0].Active {
-		t.Fatalf("new path = %+v", list[0])
+	if list[0].LatencyMS == nil || *list[0].LatencyMS != lat || list[0].CheckedAt == nil || !list[0].CheckedAt.Equal(checked) {
+		t.Fatalf("path sample = %+v", list[0])
 	}
 
-	checked := time.Date(2026, 12, 19, 1, 2, 3, 0, time.UTC)
-	updatedAt := checked.Add(time.Second)
-	lat := int64(123)
-	healthA := domain.NodeAccessPathHealth{
-		State: domain.HealthHealthy, LatencyMS: &lat, EWMAms: 120.5, P95ms: 150.5,
-		JitterMS: 12.5, SuccessCount: 8, FailureCount: 1, ConsecutiveFailures: 0,
-		SampleCount: 9, LastError: "", CheckedAt: &checked, Stale: false,
-		Source: "probe", UpdatedAt: updatedAt,
-	}
-	if err := st.SetNodeAccessPathHealth(ctx, landing, direct.Tag, healthA); err != nil {
-		t.Fatalf("SetNodeAccessPathHealth: %v", err)
-	}
-	healthB := domain.NodeAccessPathHealth{
-		State: domain.HealthDegraded, EWMAms: 250, P95ms: 300, SuccessCount: 1, FailureCount: 2,
-		ConsecutiveFailures: 2, SampleCount: 3, LastError: "timeout", Source: "probe", UpdatedAt: updatedAt,
-	}
-	if err := st.SetNodeAccessPathHealth(ctx, landing, relayA.Tag, healthB); err != nil {
-		t.Fatalf("SetNodeAccessPathHealth relay: %v", err)
-	}
-	idx, err := st.GetNodeAccessPathHealth(ctx, landing)
-	if err != nil {
-		t.Fatalf("GetNodeAccessPathHealth: %v", err)
-	}
-	if got := idx[direct.Tag]; !reflect.DeepEqual(got, healthA) {
-		t.Fatalf("health direct = %+v, want %+v", got, healthA)
-	}
-	if got := idx[relayA.Tag]; !reflect.DeepEqual(got, healthB) {
-		t.Fatalf("health relay = %+v, want %+v", got, healthB)
-	}
-
-	// Replace: direct stays, relayA is soft-disabled, relayC is new. Health
-	// for direct must survive; relayA's health is retained for a later re-add
-	// but is not returned while relayA is inactive.
-	relayC := naTestPath(landing, "nk_c")
-	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{direct, relayC}, nil); err != nil {
+	// Switch: the relay becomes the single active path; direct is soft-disabled
+	// and keeps its stored sample in SQL, hidden from readers.
+	relayA := naTestPath(landing, "nk_a")
+	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{relayA}, nil); err != nil {
 		t.Fatalf("ReplaceNodeAccessPaths second: %v", err)
 	}
 	list, err = st.ListNodeAccessPaths(ctx, landing)
 	if err != nil {
 		t.Fatalf("ListNodeAccessPaths second: %v", err)
 	}
-	if len(list) != 2 || list[0].Tag != direct.Tag || list[1].Tag != relayC.Tag {
-		t.Fatalf("path list after replace = %+v", list)
+	if len(list) != 1 || list[0].Tag != relayA.Tag || list[0].LatencyMS != nil {
+		t.Fatalf("path list after replace = %+v, want unmeasured relay only", list)
 	}
-	if !reflect.DeepEqual(list[0].Health, healthA) {
-		t.Fatalf("health not preserved for direct: %+v", list[0].Health)
-	}
-	idx, err = st.GetNodeAccessPathHealth(ctx, landing)
-	if err != nil {
-		t.Fatalf("GetNodeAccessPathHealth second: %v", err)
-	}
-	if _, ok := idx[relayA.Tag]; ok {
-		t.Fatalf("removed relay path still returned")
-	}
-	if _, ok := idx[relayC.Tag]; ok {
-		t.Fatalf("unmeasured relay path returned health")
+	var softActive int
+	var softLat sql.NullInt64
+	if err := st.writeDB.QueryRowContext(ctx, `SELECT active, latency_ms FROM node_access_paths WHERE landing_node_key = ? AND tag = ?`, string(landing), direct.Tag).Scan(&softActive, &softLat); err != nil || softActive != 0 || !softLat.Valid || softLat.Int64 != lat {
+		t.Fatalf("soft-disabled direct row = active %d latency %v err=%v; want 0/%d", softActive, softLat, err, lat)
 	}
 
-	// Re-adding relayA preserves its old health snapshot.
-	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{direct, relayC, relayA}, nil); err != nil {
-		t.Fatalf("ReplaceNodeAccessPaths re-add: %v", err)
+	// Invalid path sets: at most one active path, valid tag/hops, existing landing.
+	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{direct, relayA}, nil); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("two active paths err = %v", err)
 	}
-	idx, err = st.GetNodeAccessPathHealth(ctx, landing)
-	if err != nil {
-		t.Fatalf("GetNodeAccessPathHealth re-add: %v", err)
-	}
-	if got := idx[relayA.Tag]; !reflect.DeepEqual(got, healthB) {
-		t.Fatalf("re-added health = %+v, want %+v", got, healthB)
-	}
-
-	// Invalid path sets.
 	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{direct, direct}, nil); !errors.Is(err, domain.ErrInvalid) {
 		t.Fatalf("duplicate tag err = %v", err)
 	}
@@ -132,32 +87,26 @@ func TestNodeAccessLandingPathsAndHealth(t *testing.T) {
 	if _, err := st.ReplaceNodeAccessPaths(ctx, "nk_missing", created.Revision, nil, nil); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("missing landing replace err = %v", err)
 	}
-	if err := st.SetNodeAccessPathHealth(ctx, landing, "p:missing/nk_b", healthA); !errors.Is(err, domain.ErrNotFound) {
-		t.Fatalf("missing path health err = %v", err)
-	}
-	if _, err := st.GetNodeAccessPathHealth(ctx, "nk_missing"); !errors.Is(err, domain.ErrNotFound) {
-		t.Fatalf("missing landing health err = %v", err)
-	}
 
-	// Deleting the landing cascades paths and path health.
+	// Deleting the landing cascades its path rows.
 	if err := st.DeleteNodeAccessLanding(ctx, landing, created.Revision); err != nil {
 		t.Fatalf("DeleteNodeAccessLanding: %v", err)
 	}
-	for _, table := range []string{"node_access_paths", "node_access_path_health"} {
-		var rows int
-		if err := st.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table+` WHERE landing_node_key = ?`, string(landing)).Scan(&rows); err != nil {
-			t.Fatal(err)
-		}
-		if rows != 0 {
-			t.Fatalf("%s cascade left %d rows", table, rows)
-		}
+	var rows int
+	if err := st.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM node_access_paths WHERE landing_node_key = ?`, string(landing)).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 0 {
+		t.Fatalf("node_access_paths cascade left %d rows", rows)
 	}
 	if _, err := st.ListNodeAccessPaths(ctx, landing); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("list paths after delete err = %v", err)
 	}
 }
 
-func TestNodeAccessPathHealthRecentSamplesPersistenceAndTruncation(t *testing.T) {
+// TestNodeAccessPathSamplePersistence pins that the path sample survives a
+// store restart and is stored in the path row's latency_ms/checked_at columns.
+func TestNodeAccessPathSamplePersistence(t *testing.T) {
 	st, _ := openTestStore(t)
 	ctx := context.Background()
 	landing := domain.NodeKey("nk_b")
@@ -170,74 +119,33 @@ func TestNodeAccessPathHealthRecentSamplesPersistenceAndTruncation(t *testing.T)
 		t.Fatalf("ReplaceNodeAccessPaths: %v", err)
 	}
 
-	base := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
-	samples := make([]domain.NodeAccessPathSample, 0, 25)
-	for i := 0; i < 25; i++ {
-		samples = append(samples, domain.NodeAccessPathSample{
-			At:        base.Add(time.Duration(i) * time.Second),
-			LatencyMS: int64(50 + i),
-			OK:        i%3 != 0,
-		})
+	checked := time.Date(2026, 12, 19, 1, 2, 3, 0, time.UTC)
+	lat := int64(75)
+	if ok, err := st.SetNodeAccessPathSample(ctx, landing, path.Tag, &lat, checked); err != nil || !ok {
+		t.Fatalf("SetNodeAccessPathSample = %v, %v", ok, err)
 	}
-	health := domain.NodeAccessPathHealth{
-		State: domain.HealthHealthy, EWMAms: 60, P95ms: 70,
-		SuccessCount: 17, FailureCount: 8, SampleCount: 25,
-		Source: "active", UpdatedAt: base.Add(25 * time.Second),
-		RecentSamples: samples,
+	var storedLat sql.NullInt64
+	var storedChecked sql.NullString
+	if err := st.writeDB.QueryRowContext(ctx, `SELECT latency_ms, checked_at FROM node_access_paths WHERE landing_node_key = ? AND tag = ?`,
+		string(landing), path.Tag).Scan(&storedLat, &storedChecked); err != nil || !storedLat.Valid || storedLat.Int64 != lat || !storedChecked.Valid || storedChecked.String != fmtTime(checked) {
+		t.Fatalf("stored sample = %v/%v err=%v; want %d/%s", storedLat, storedChecked, err, lat, fmtTime(checked))
 	}
-	if err := st.SetNodeAccessPathHealth(ctx, landing, path.Tag, health); err != nil {
-		t.Fatalf("SetNodeAccessPathHealth: %v", err)
+
+	dir := st.dir
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
 	}
-	want := samples[len(samples)-domain.NodeAccessPathSampleWindow:]
-	idx, err := st.GetNodeAccessPathHealth(ctx, landing)
+	st, err = Open(dir)
 	if err != nil {
-		t.Fatalf("GetNodeAccessPathHealth: %v", err)
+		t.Fatal(err)
 	}
-	if got := idx[path.Tag]; !sameNodeAccessSamples(got.RecentSamples, want) {
-		t.Fatalf("recent samples = %+v, want last 20 of %+v", got.RecentSamples, samples)
-	}
+	defer func() { _ = st.Close() }()
 	list, err := st.ListNodeAccessPaths(ctx, landing)
-	if err != nil || len(list) != 1 || !sameNodeAccessSamples(list[0].Health.RecentSamples, want) {
-		t.Fatalf("ListNodeAccessPaths recent samples = %+v, %v", list, err)
+	if err != nil || len(list) != 1 || list[0].Tag != path.Tag {
+		t.Fatalf("paths after restart = %+v, %v", list, err)
 	}
-
-	var raw string
-	if err := st.writeDB.QueryRowContext(ctx,
-		`SELECT recent_samples FROM node_access_path_health WHERE landing_node_key = ? AND tag = ?`,
-		string(landing), path.Tag).Scan(&raw); err != nil {
-		t.Fatal(err)
-	}
-	var decoded []domain.NodeAccessPathSample
-	if err := json.Unmarshal([]byte(raw), &decoded); err != nil || len(decoded) != 20 {
-		t.Fatalf("stored recent_samples = %q err=%v", raw, err)
-	}
-
-	// Empty samples persist as an empty JSON array and read back as empty.
-	health.RecentSamples = nil
-	if err := st.SetNodeAccessPathHealth(ctx, landing, path.Tag, health); err != nil {
-		t.Fatalf("SetNodeAccessPathHealth empty: %v", err)
-	}
-	idx, err = st.GetNodeAccessPathHealth(ctx, landing)
-	if err != nil {
-		t.Fatalf("GetNodeAccessPathHealth empty: %v", err)
-	}
-	if got := idx[path.Tag]; len(got.RecentSamples) != 0 {
-		t.Fatalf("cleared recent samples = %+v", got.RecentSamples)
-	}
-	if err := st.writeDB.QueryRowContext(ctx,
-		`SELECT recent_samples FROM node_access_path_health WHERE landing_node_key = ? AND tag = ?`,
-		string(landing), path.Tag).Scan(&raw); err != nil || raw != "[]" {
-		t.Fatalf("stored empty recent_samples = %q, %v", raw, err)
-	}
-
-	// Malformed persisted JSON must surface an explicit error.
-	if _, err := st.writeDB.ExecContext(ctx,
-		`UPDATE node_access_path_health SET recent_samples = 'not-json' WHERE landing_node_key = ? AND tag = ?`,
-		string(landing), path.Tag); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.GetNodeAccessPathHealth(ctx, landing); err == nil || !strings.Contains(err.Error(), "recent_samples") {
-		t.Fatalf("malformed recent_samples err = %v, want error naming recent_samples", err)
+	if list[0].LatencyMS == nil || *list[0].LatencyMS != lat || list[0].CheckedAt == nil || !list[0].CheckedAt.Equal(checked) {
+		t.Fatalf("sample after restart = %+v", list[0])
 	}
 }
 

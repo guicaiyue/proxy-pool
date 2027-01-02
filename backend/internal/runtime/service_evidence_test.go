@@ -35,8 +35,8 @@ func TestServiceEvidenceRevalidatedForRandomStickyAndSpecify(t *testing.T) {
 	}
 	m, _ := setupNodeAccessManager(t, policy, failoverNodeConfigs(), Options{Now: clock.Now})
 	m.SetHealth(domain.HealthIndex{
-		"nk_a": {State: domain.HealthHealthy},
-		"nk_b": {State: domain.HealthHealthy},
+		"nk_a": {},
+		"nk_b": {},
 	})
 	pass := domain.ServiceIndex{
 		"nk_a": {CheckedAt: base, ExitIP: "203.0.113.1", ExitCountry: "jp", Fresh: true,

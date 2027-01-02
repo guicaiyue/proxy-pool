@@ -25,6 +25,26 @@ func naTestPath(landing domain.NodeKey, relays ...domain.NodeKey) domain.NodeAcc
 	}
 }
 
+// batchNodeAccessLanding creates one landing and its single active path: the
+// direct baseline, or the [R, L] path when a relay is given.
+func batchNodeAccessLanding(t *testing.T, st *Store, landing domain.NodeKey, relay ...domain.NodeKey) (domain.NodeAccessLanding, []domain.NodeAccessPath) {
+	t.Helper()
+	ctx := context.Background()
+	created, err := st.CreateNodeAccessLanding(ctx, domain.NodeAccessLanding{LandingNodeKey: landing})
+	if err != nil {
+		t.Fatalf("CreateNodeAccessLanding %s: %v", landing, err)
+	}
+	path := naTestPath(landing)
+	if len(relay) > 0 {
+		path = naTestPath(landing, relay[0])
+	}
+	paths := []domain.NodeAccessPath{path}
+	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, paths, nil); err != nil {
+		t.Fatalf("ReplaceNodeAccessPaths %s: %v", landing, err)
+	}
+	return created, paths
+}
+
 func naTableColumns(t *testing.T, st *Store, table string) []string {
 	t.Helper()
 	rows, err := st.writeDB.Query(`PRAGMA table_info(` + table + `)`)
@@ -55,29 +75,35 @@ func TestNodeAccessTableExactColumnSets(t *testing.T) {
 	if got := naTableColumns(t, st, "node_access_landings"); !reflect.DeepEqual(got, wantLandings) {
 		t.Fatalf("node_access_landings columns = %v, want %v", got, wantLandings)
 	}
-	wantPaths := []string{"landing_node_key", "relay_node_key", "hops", "tag", "active", "created_at", "updated_at", "scan_rank"}
+	// Path latency is now carried by the path row itself.
+	wantPaths := []string{
+		"landing_node_key", "relay_node_key", "hops", "tag", "active",
+		"latency_ms", "checked_at", "created_at", "updated_at",
+	}
 	gotPaths := naTableColumns(t, st, "node_access_paths")
 	if !reflect.DeepEqual(gotPaths, wantPaths) {
 		t.Fatalf("node_access_paths columns = %v, want %v", gotPaths, wantPaths)
 	}
-	for _, forbidden := range []string{"id", "slot", "chain_id", "path_key"} {
+	for _, forbidden := range []string{"id", "slot", "chain_id", "path_key", "scan_rank"} {
 		for _, c := range gotPaths {
 			if c == forbidden {
 				t.Fatalf("node_access_paths has forbidden column %s", forbidden)
 			}
 		}
 	}
-	wantHealth := []string{
-		"landing_node_key", "tag", "state", "latency_ms", "ewma_ms", "p95_ms", "jitter_ms",
-		"success_count", "failure_count", "consecutive_failures", "sample_count", "last_error",
-		"checked_at", "stale", "source", "cooldown_until", "updated_at", "recent_samples",
+	// target_health is node-only with disabled_until replacing cooldown_until.
+	wantTargetHealth := []string{
+		"target_kind", "target_id", "latency_ms", "checked_at", "fail_streak",
+		"last_error", "disabled_until", "updated_at",
 	}
-	if got := naTableColumns(t, st, "node_access_path_health"); !reflect.DeepEqual(got, wantHealth) || len(wantHealth) != 18 {
-		t.Fatalf("node_access_path_health columns = %v, want %v (18 cols)", got, wantHealth)
+	gotTargetHealth := naTableColumns(t, st, "target_health")
+	if !reflect.DeepEqual(gotTargetHealth, wantTargetHealth) {
+		t.Fatalf("target_health columns = %v, want %v", gotTargetHealth, wantTargetHealth)
 	}
 
-	// Legacy chain tables do not exist in the baseline schema.
-	for _, legacy := range []string{"chains", "chain_candidates", "chain_candidate_health"} {
+	// The retired path-health table and legacy chain tables do not exist in the
+	// baseline schema.
+	for _, legacy := range []string{"node_access_path_health", "chains", "chain_candidates", "chain_candidate_health"} {
 		var n int
 		if err := st.writeDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, legacy).Scan(&n); err != nil || n != 0 {
 			t.Fatalf("legacy table %s present: %d, %v", legacy, n, err)
@@ -94,7 +120,7 @@ func TestCreateNodeAccessLanding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateNodeAccessLanding: %v", err)
 	}
-	if created.LandingNodeKey != landing || created.Revision != "1" || created.Health.State != domain.HealthUnknown ||
+	if created.LandingNodeKey != landing || created.Revision != "1" ||
 		created.PathsUpdatedAt != nil || created.Hops == nil || len(created.Hops) != 0 {
 		t.Fatalf("created landing = %+v", created)
 	}
@@ -124,54 +150,50 @@ func TestCreateNodeAccessLanding(t *testing.T) {
 	}
 }
 
-// Seed the path-table layout for storage tests without simulating a scan.
-func seedPathRows(ctx context.Context, st *Store, key domain.NodeKey, at time.Time, relays ...domain.NodeKey) (domain.NodeAccessLanding, error) {
+// seedPathRows creates a landing with one active path: the direct [L] baseline
+// or, when a relay is given, the [R, L] path that replaces it. The new model
+// stores at most one active path per landing.
+func seedPathRows(ctx context.Context, st *Store, key domain.NodeKey, at time.Time, relay domain.NodeKey) (domain.NodeAccessLanding, error) {
 	l, err := st.CreateRelayLanding(ctx, key, naTestPath(key))
 	if err != nil {
 		return l, err
 	}
-	paths := []domain.NodeAccessPath{naTestPath(key)}
-	for _, relay := range relays {
-		paths = append(paths, naTestPath(key, relay))
+	if relay == "" {
+		return st.GetNodeAccessLanding(ctx, key)
 	}
-	if _, err := st.ReplaceNodeAccessPaths(ctx, key, l.Revision, paths, &at); err != nil {
+	if _, err := st.ReplaceNodeAccessPaths(ctx, key, l.Revision, []domain.NodeAccessPath{naTestPath(key, relay)}, &at); err != nil {
 		return l, err
 	}
 	return st.GetNodeAccessLanding(ctx, key)
 }
 
-func TestReplaceNodeAccessPathsSoftDeactivateReactivateAndRevision(t *testing.T) {
+func TestReplaceNodeAccessPathsSingleActiveAndRevision(t *testing.T) {
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 	landing := domain.NodeKey("nk_l")
-	l0 := domain.NodeKey("nk_l")
 	t0 := time.Date(2026, 12, 22, 3, 0, 0, 0, time.UTC)
-	c, err := seedPathRows(ctx, st, landing, t0, "r1", "r2", "r3")
-	if err != nil || c.LandingNodeKey != l0 {
-		t.Fatalf("create landing: %+v %v", c, err)
+	c, err := seedPathRows(ctx, st, landing, t0, "r2")
+	if err != nil || c.LandingNodeKey != landing || c.PathsUpdatedAt == nil || !c.PathsUpdatedAt.Equal(t0) {
+		t.Fatalf("seed landing: %+v %v", c, err)
 	}
 	rev := c.Revision
 	directTag := domain.PathTerminalTag([]domain.NodeKey{landing})
 	r2Tag := domain.PathTerminalTag([]domain.NodeKey{"r2", landing})
 
+	// Record a sample on the active relay path. Latency lives on the path row.
 	checked := t0.Add(time.Minute)
-	lat := int64(222)
-	healthR2 := domain.NodeAccessPathHealth{
-		State: domain.HealthHealthy, LatencyMS: &lat, EWMAms: 210, P95ms: 230,
-		SuccessCount: 10, SampleCount: 10, CheckedAt: &checked, Source: "probe", UpdatedAt: checked,
-		RecentSamples: []domain.NodeAccessPathSample{{At: checked, LatencyMS: lat, OK: true}},
-	}
-	if err := st.SetNodeAccessPathHealth(ctx, landing, r2Tag, healthR2); err != nil {
-		t.Fatal(err)
-	}
-	healthDirect := domain.NodeAccessPathHealth{State: domain.HealthHealthy, EWMAms: 60, SampleCount: 4, UpdatedAt: checked}
-	if err := st.SetNodeAccessPathHealth(ctx, landing, directTag, healthDirect); err != nil {
-		t.Fatal(err)
+	relayLatency := int64(222)
+	if ok, err := st.SetNodeAccessPathSample(ctx, landing, r2Tag, &relayLatency, checked); err != nil || !ok {
+		t.Fatalf("SetNodeAccessPathSample r2 = %t, %v", ok, err)
 	}
 
-	// Replace: drop r2 (soft active=0), keep direct+r1+r3, add r4.
+	// Replace: switch the single active path to the direct baseline. r2 is
+	// soft-disabled (active=0) and keeps its stored sample in SQL; readers hide it.
 	t1 := t0.Add(time.Hour)
-	in := []domain.NodeAccessPath{naTestPath(landing), naTestPath(landing, "r1"), naTestPath(landing, "r3"), naTestPath(landing, "r4")}
+	directLatency := int64(60)
+	in := []domain.NodeAccessPath{naTestPath(landing)}
+	in[0].LatencyMS = &directLatency
+	in[0].CheckedAt = &checked
 	changed, err := st.ReplaceNodeAccessPaths(ctx, landing, rev, in, &t1)
 	if err != nil || !changed {
 		t.Fatalf("replace changed=%v err=%v", changed, err)
@@ -181,70 +203,55 @@ func TestReplaceNodeAccessPathsSoftDeactivateReactivateAndRevision(t *testing.T)
 		t.Fatalf("landing after replace revision/paths_updated_at = %q/%v, %v", after.Revision, after.PathsUpdatedAt, err)
 	}
 	active, err := st.ListNodeAccessPaths(ctx, landing)
-	if err != nil || len(active) != 4 {
-		t.Fatalf("active paths after replace = %d, %v", len(active), err)
+	if err != nil || len(active) != 1 {
+		t.Fatalf("active paths after replace = %d, %v; want one active path", len(active), err)
 	}
-	for _, p := range active {
-		if p.Tag == r2Tag || !p.Active {
-			t.Fatalf("removed r2 still active or inactive leaked: %+v", p)
-		}
+	if active[0].Tag != directTag || !active[0].Active {
+		t.Fatalf("active path = %+v, want direct %s", active[0], directTag)
 	}
-	// Soft row kept in SQL, health kept in SQL, but hidden from readers.
-	var activeFlag int
-	if err := st.writeDB.QueryRowContext(ctx, `SELECT active FROM node_access_paths WHERE landing_node_key=? AND tag=?`, string(landing), r2Tag).Scan(&activeFlag); err != nil || activeFlag != 0 {
-		t.Fatalf("r2 row active flag = %d, %v; want 0", activeFlag, err)
-	}
-	var keptEWMA float64
-	if err := st.writeDB.QueryRowContext(ctx, `SELECT ewma_ms FROM node_access_path_health WHERE landing_node_key=? AND tag=?`, string(landing), r2Tag).Scan(&keptEWMA); err != nil || keptEWMA != 210 {
-		t.Fatalf("r2 health row not retained in SQL: ewma=%v err=%v", keptEWMA, err)
-	}
-	// GetNodeAccessPathHealth returns rows that HAVE health (inner join, like old
-	// GetChainCandidateHealth); default unknown is attached on List paths instead.
-	idx, err := st.GetNodeAccessPathHealth(ctx, landing)
-	if err != nil || len(idx) != 1 {
-		t.Fatalf("GetNodeAccessPathHealth len = %d, %v; want 1 (only direct has health among active)", len(idx), err)
-	}
-	if _, ok := idx[r2Tag]; ok {
-		t.Fatalf("inactive r2 health returned by GetNodeAccessPathHealth")
-	}
-	if _, ok := idx[directTag]; !ok {
-		t.Fatalf("direct tag missing from health map keys")
+	if active[0].LatencyMS == nil || *active[0].LatencyMS != directLatency || active[0].CheckedAt == nil || !active[0].CheckedAt.Equal(checked) {
+		t.Fatalf("direct path sample = %+v", active[0])
 	}
 
-	// Re-add r2 -> active=1 and historical health becomes visible again.
+	// Soft row kept in SQL with its retained sample, but hidden from readers.
+	var activeFlag int
+	var keptLatency sql.NullInt64
+	var keptChecked sql.NullString
+	if err := st.writeDB.QueryRowContext(ctx, `SELECT active, latency_ms, checked_at FROM node_access_paths WHERE landing_node_key=? AND tag=?`, string(landing), r2Tag).Scan(&activeFlag, &keptLatency, &keptChecked); err != nil ||
+		activeFlag != 0 || !keptLatency.Valid || keptLatency.Int64 != relayLatency || !keptChecked.Valid || keptChecked.String != fmtTime(checked) {
+		t.Fatalf("soft-disabled r2 row = active %d latency %v checked %v err=%v; want 0/%d/%s", activeFlag, keptLatency, keptChecked, err, relayLatency, fmtTime(checked))
+	}
+
+	// Re-add r2 with a fresh sample: the soft row is reactivated in place and
+	// the supplied latency/checked_at are persisted.
 	t2 := t1.Add(time.Hour)
-	inReadd := append(in, naTestPath(landing, "r2"))
-	changed, err = st.ReplaceNodeAccessPaths(ctx, landing, rev, inReadd, &t2)
+	readdLatency := int64(180)
+	readdChecked := t2.Add(time.Minute)
+	readd := naTestPath(landing, "r2")
+	readd.LatencyMS = &readdLatency
+	readd.CheckedAt = &readdChecked
+	changed, err = st.ReplaceNodeAccessPaths(ctx, landing, rev, []domain.NodeAccessPath{readd}, &t2)
 	if err != nil || !changed {
 		t.Fatalf("re-add r2 changed=%v err=%v", changed, err)
 	}
 	afterReadd, err := st.ListNodeAccessPaths(ctx, landing)
-	if err != nil || len(afterReadd) != 5 {
-		t.Fatalf("after re-add active len = %d, %v", len(afterReadd), err)
+	if err != nil || len(afterReadd) != 1 || afterReadd[0].Tag != r2Tag || !afterReadd[0].Active {
+		t.Fatalf("after re-add active = %+v, %v", afterReadd, err)
 	}
-	foundR2 := false
-	for _, p := range afterReadd {
-		if p.Tag == r2Tag {
-			foundR2 = true
-			if !sameNodeAccessSamples(p.Health.RecentSamples, healthR2.RecentSamples) || p.Health.EWMAms != healthR2.EWMAms {
-				t.Fatalf("re-added r2 health not restored: %+v, want %+v", p.Health, healthR2)
-			}
-		}
-	}
-	if !foundR2 {
-		t.Fatal("re-added r2 missing from active list")
+	if afterReadd[0].LatencyMS == nil || *afterReadd[0].LatencyMS != readdLatency || afterReadd[0].CheckedAt == nil || !afterReadd[0].CheckedAt.Equal(readdChecked) {
+		t.Fatalf("re-added r2 sample = %+v", afterReadd[0])
 	}
 
 	// Same active tag set with a new refreshedAt -> changed=false, timestamp still stamped.
 	t3 := t2.Add(time.Hour)
-	changed, err = st.ReplaceNodeAccessPaths(ctx, landing, rev, inReadd, &t3)
+	changed, err = st.ReplaceNodeAccessPaths(ctx, landing, rev, []domain.NodeAccessPath{readd}, &t3)
 	if err != nil || changed {
 		t.Fatalf("same-set replace changed=%v, err=%v; want changed=false", changed, err)
 	}
 	// nil refreshedAt -> timestamp unchanged even when set changes.
-	changed, err = st.ReplaceNodeAccessPaths(ctx, landing, rev, inReadd[:1], nil)
+	changed, err = st.ReplaceNodeAccessPaths(ctx, landing, rev, []domain.NodeAccessPath{naTestPath(landing)}, nil)
 	if err != nil || !changed {
-		t.Fatalf("nil-time clear changed=%v err=%v", changed, err)
+		t.Fatalf("nil-time switch changed=%v err=%v", changed, err)
 	}
 	afterNil, _ := st.GetNodeAccessLanding(ctx, landing)
 	if afterNil.PathsUpdatedAt == nil || !afterNil.PathsUpdatedAt.Equal(t3) {
@@ -255,16 +262,22 @@ func TestReplaceNodeAccessPathsSoftDeactivateReactivateAndRevision(t *testing.T)
 	}
 
 	// Guards: stale revision, invalid inputs, non-existent landing.
-	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, "999", inReadd, nil); !errors.Is(err, domain.ErrPrecondition) {
+	in = []domain.NodeAccessPath{naTestPath(landing)}
+	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, "999", in, nil); !errors.Is(err, domain.ErrPrecondition) {
 		t.Fatalf("stale revision err = %v, want ErrPrecondition", err)
 	}
 	var pre *domain.PreconditionError
-	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, "999", inReadd, nil); !errors.As(err, &pre) || pre.Revision != rev {
+	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, "999", in, nil); !errors.As(err, &pre) || pre.Revision != rev {
 		t.Fatalf("PreconditionError type/revision = %v (%v)", pre, err)
 	}
 	zeroTime := time.Time{}
-	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, rev, inReadd, &zeroTime); !errors.Is(err, domain.ErrInvalid) {
+	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, rev, in, &zeroTime); !errors.Is(err, domain.ErrInvalid) {
 		t.Fatalf("zero refreshedAt err = %v, want ErrInvalid", err)
+	}
+	// A landing holds at most one active path.
+	twoPaths := []domain.NodeAccessPath{naTestPath(landing), naTestPath(landing, "r1")}
+	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, rev, twoPaths, nil); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("two active paths err = %v, want ErrInvalid", err)
 	}
 	dupTags := []domain.NodeAccessPath{naTestPath(landing), naTestPath(landing)}
 	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, rev, dupTags, nil); !errors.Is(err, domain.ErrInvalid) {
@@ -302,7 +315,7 @@ func TestReplaceNodeAccessPathsTimestampFailureRollsBack(t *testing.T) {
 	st, _ := openTestStore(t)
 	landing := domain.NodeKey("nk_stamp")
 	now := time.Date(2026, 12, 22, 4, 0, 0, 0, time.UTC)
-	created, err := seedPathRows(ctx, st, landing, now, "r1")
+	created, err := seedPathRows(ctx, st, landing, now, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,19 +340,18 @@ func TestReplaceNodeAccessPathsTimestampFailureRollsBack(t *testing.T) {
 
 	t1 := now.Add(time.Hour)
 	a := naTestPath(landing)
+	latA := int64(90)
+	checkedA := now.Add(time.Minute)
+	a.LatencyMS = &latA
+	a.CheckedAt = &checkedA
 	b := naTestPath(landing, "r1")
-	healthA := domain.NodeAccessPathHealth{State: domain.HealthHealthy, EWMAms: 90, SampleCount: 1, UpdatedAt: now}
-	if err := st.SetNodeAccessPathHealth(ctx, landing, a.Tag, healthA); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{a, b}, &t1); err != nil {
+	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{a}, &t1); err != nil {
 		t.Fatal(err)
 	}
 	if got := stampCount(); got != 1 {
 		t.Fatalf("stamp count after baseline = %d, want 1", got)
 	}
 	beforePaths, _ := st.ListNodeAccessPaths(ctx, landing)
-	beforeHealth, _ := st.GetNodeAccessPathHealth(ctx, landing)
 
 	if _, err := st.writeDB.Exec(`CREATE TRIGGER fail_na_stamp BEFORE UPDATE OF paths_updated_at ON node_access_landings
 		BEGIN SELECT RAISE(ABORT, 'na stamp failure'); END`); err != nil {
@@ -347,27 +359,29 @@ func TestReplaceNodeAccessPathsTimestampFailureRollsBack(t *testing.T) {
 	}
 	c := naTestPath(landing, "r2")
 	t2 := now.Add(2 * time.Hour)
-	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{a, c}, &t2); err == nil || !strings.Contains(err.Error(), "na stamp failure") {
+	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{c}, &t2); err == nil || !strings.Contains(err.Error(), "na stamp failure") {
 		t.Fatalf("expected stamp failure, got %v", err)
 	}
 	if got := stampCount(); got != 1 {
 		t.Fatalf("stamp count after aborted replace = %d, want 1", got)
 	}
 	afterPaths, _ := st.ListNodeAccessPaths(ctx, landing)
-	afterHealth, _ := st.GetNodeAccessPathHealth(ctx, landing)
 	afterLanding, err := st.GetNodeAccessLanding(ctx, landing)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(beforePaths, afterPaths) || !reflect.DeepEqual(beforeHealth, afterHealth) {
-		t.Fatalf("paths/health escaped rolled-back replacement")
+	if !reflect.DeepEqual(beforePaths, afterPaths) {
+		t.Fatalf("paths escaped rolled-back replacement: before=%+v after=%+v", beforePaths, afterPaths)
 	}
 	if afterLanding.PathsUpdatedAt == nil || !afterLanding.PathsUpdatedAt.Equal(t1) || afterLanding.Revision != created.Revision {
 		t.Fatalf("landing timestamp/revision changed after aborted replace: %+v", afterLanding)
 	}
-	var bActive int
-	if err := st.writeDB.QueryRow(`SELECT active FROM node_access_paths WHERE landing_node_key=? AND tag=?`, string(landing), b.Tag).Scan(&bActive); err != nil || bActive != 1 {
-		t.Fatalf("b active flag after aborted replace = %d, %v; want 1", bActive, err)
+	var aActive int
+	if err := st.writeDB.QueryRow(`SELECT active FROM node_access_paths WHERE landing_node_key=? AND tag=?`, string(landing), a.Tag).Scan(&aActive); err != nil || aActive != 1 {
+		t.Fatalf("a active flag after aborted replace = %d, %v; want 1", aActive, err)
+	}
+	if len(afterPaths) != 1 || afterPaths[0].Tag != a.Tag || afterPaths[0].LatencyMS == nil || *afterPaths[0].LatencyMS != latA {
+		t.Fatalf("active path/sample after aborted replace = %+v", afterPaths)
 	}
 
 	// refreshedAt=nil skips the paths_updated_at write and succeeds even with trigger installed.
@@ -377,23 +391,20 @@ func TestReplaceNodeAccessPathsTimestampFailureRollsBack(t *testing.T) {
 	if got := stampCount(); got != 1 {
 		t.Fatalf("stamp count after nil refreshedAt = %d, want 1", got)
 	}
-	// Reset and retry with timestamp succeeds.
-	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{a, b}, nil); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := st.writeDB.Exec(`DROP TRIGGER fail_na_stamp`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{a, c}, &t2); err != nil {
+	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{c}, &t2); err != nil {
 		t.Fatalf("retry after dropping trigger: %v", err)
 	}
 	finalLanding, _ := st.GetNodeAccessLanding(ctx, landing)
 	if finalLanding.PathsUpdatedAt == nil || !finalLanding.PathsUpdatedAt.Equal(t2) || stampCount() != 2 {
 		t.Fatalf("retry stamp = %v count=%d", finalLanding.PathsUpdatedAt, stampCount())
 	}
+	_ = b
 }
 
-func TestNodeAccessPathHealthSingleAndBatchGuards(t *testing.T) {
+func TestSetNodeAccessPathSampleGuards(t *testing.T) {
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 	landing := domain.NodeKey("nk_h")
@@ -403,110 +414,78 @@ func TestNodeAccessPathHealthSingleAndBatchGuards(t *testing.T) {
 	}
 	direct := naTestPath(landing)
 	relay1 := naTestPath(landing, "r1")
-	inactive := naTestPath(landing, "old")
-	// Add then remove an extra path so it is soft inactive with retained health.
-	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{direct, relay1, inactive}, nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.SetNodeAccessPathHealth(ctx, landing, inactive.Tag, domain.NodeAccessPathHealth{State: domain.HealthDown, SampleCount: 2, UpdatedAt: time.Now().UTC()}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{direct, relay1}, nil); err != nil {
+	// Switch the single active path to direct so relay1 is soft-inactive.
+	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{direct}, nil); err != nil {
 		t.Fatal(err)
 	}
 
-	// Single write guards.
-	if err := st.SetNodeAccessPathHealth(ctx, landing, "", domain.NodeAccessPathHealth{}); !errors.Is(err, domain.ErrInvalid) {
-		t.Fatalf("empty tag err = %v", err)
+	checked := time.Date(2026, 12, 22, 5, 2, 0, 0, time.UTC)
+	lat := int64(88)
+
+	// Argument guards.
+	if _, err := st.SetNodeAccessPathSample(ctx, "", direct.Tag, &lat, checked); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("empty landing err = %v, want ErrInvalid", err)
 	}
-	if err := st.SetNodeAccessPathHealth(ctx, landing, direct.Tag, domain.NodeAccessPathHealth{State: "bogus"}); !errors.Is(err, domain.ErrInvalid) {
-		t.Fatalf("invalid state err = %v, want ErrInvalid", err)
+	if _, err := st.SetNodeAccessPathSample(ctx, landing, "   ", &lat, checked); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("blank tag err = %v, want ErrInvalid", err)
 	}
-	if err := st.SetNodeAccessPathHealth(ctx, landing, inactive.Tag, domain.NodeAccessPathHealth{State: domain.HealthHealthy}); !errors.Is(err, domain.ErrNotFound) {
-		t.Fatalf("inactive path health err = %v, want ErrNotFound", err)
-	}
-	if err := st.SetNodeAccessPathHealth(ctx, "missing_l", direct.Tag, domain.NodeAccessPathHealth{}); !errors.Is(err, domain.ErrNotFound) {
-		t.Fatalf("missing landing single health err = %v, want ErrNotFound", err)
-	}
-	if err := st.SetNodeAccessPathHealth(ctx, landing, "p:unknown/nk_h", domain.NodeAccessPathHealth{}); !errors.Is(err, domain.ErrNotFound) {
-		t.Fatalf("unknown tag health err = %v, want ErrNotFound", err)
+	if _, err := st.SetNodeAccessPathSample(ctx, landing, direct.Tag, &lat, time.Time{}); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("zero checkedAt err = %v, want ErrInvalid", err)
 	}
 
-	// Normalization: empty state -> unknown, nil samples stored as '[]', UpdatedAt filled.
-	if err := st.SetNodeAccessPathHealth(ctx, landing, direct.Tag, domain.NodeAccessPathHealth{}); err != nil {
-		t.Fatal(err)
-	}
-	idx, err := st.GetNodeAccessPathHealth(ctx, landing)
-	if err != nil || idx[direct.Tag].State != domain.HealthUnknown || idx[direct.Tag].UpdatedAt.IsZero() {
-		t.Fatalf("normalized single health = %+v, %v", idx[direct.Tag], err)
-	}
-	var rawRecent string
-	if err := st.writeDB.QueryRow(`SELECT recent_samples FROM node_access_path_health WHERE landing_node_key=? AND tag=?`, string(landing), direct.Tag).Scan(&rawRecent); err != nil || rawRecent != "[]" {
-		t.Fatalf("stored empty recent_samples = %q, %v; want []", rawRecent, err)
-	}
-
-	// Batch: valid write for both active tags.
-	h1 := domain.NodeAccessPathHealth{State: domain.HealthHealthy, EWMAms: 50, SampleCount: 5, UpdatedAt: time.Now().UTC()}
-	h2 := domain.NodeAccessPathHealth{State: domain.HealthDegraded, EWMAms: 80, SampleCount: 5, UpdatedAt: time.Now().UTC()}
-	if err := st.SetNodeAccessPathHealthBatch(ctx, landing, map[string]domain.NodeAccessPathHealth{direct.Tag: h1, relay1.Tag: h2}); err != nil {
-		t.Fatalf("valid batch: %v", err)
-	}
-
-	// Batch atomicity: mixed valid + invalid/unknown/inactive tag writes NOTHING.
-	updatedH1 := domain.NodeAccessPathHealth{State: domain.HealthDown, EWMAms: 999, SampleCount: 99}
-	cases := []struct {
-		name string
-		m    map[string]domain.NodeAccessPathHealth
-		want error
+	// Only an active path of an existing landing matches; everything else is a
+	// no-op reported as false, never an error and never a silent write.
+	for _, tc := range []struct {
+		name    string
+		landing domain.NodeKey
+		tag     string
 	}{
-		{"unknown tag", map[string]domain.NodeAccessPathHealth{direct.Tag: updatedH1, "p:nope/nk_h": h2}, domain.ErrNotFound},
-		{"inactive tag", map[string]domain.NodeAccessPathHealth{direct.Tag: updatedH1, inactive.Tag: h2}, domain.ErrNotFound},
-		{"invalid state", map[string]domain.NodeAccessPathHealth{direct.Tag: updatedH1, relay1.Tag: {State: "bad"}}, domain.ErrInvalid},
-	}
-	for _, tc := range cases {
-		if err := st.SetNodeAccessPathHealthBatch(ctx, landing, tc.m); !errors.Is(err, tc.want) {
-			t.Fatalf("%s: err = %v, want %v", tc.name, err, tc.want)
-		}
-		gotIdx, err := st.GetNodeAccessPathHealth(ctx, landing)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if gotIdx[direct.Tag].EWMAms != 50 || gotIdx[relay1.Tag].EWMAms != 80 {
-			t.Fatalf("%s: partial batch write leaked: %+v", tc.name, gotIdx)
+		{"inactive path", landing, relay1.Tag},
+		{"unknown tag", landing, "p:unknown/nk_h"},
+		{"missing landing", "missing_l", direct.Tag},
+	} {
+		if ok, err := st.SetNodeAccessPathSample(ctx, tc.landing, tc.tag, &lat, checked); err != nil || ok {
+			t.Fatalf("%s: sample = %t, %v; want false, nil", tc.name, ok, err)
 		}
 	}
 
-	// In-tx caller case: even inside a caller-owned transaction a failed batch guard
-	// does not write its valid rows (guard checks run before any upsert).
-	_ = st.Tx(ctx, func(tx *Store) error {
-		err := tx.SetNodeAccessPathHealthBatch(ctx, landing, map[string]domain.NodeAccessPathHealth{direct.Tag: updatedH1, "p:nope/nk_h": h2})
-		if !errors.Is(err, domain.ErrNotFound) {
-			t.Fatalf("tx batch err = %v", err)
-		}
-		txIdx, err := tx.GetNodeAccessPathHealth(ctx, landing)
-		if err != nil || txIdx[direct.Tag].EWMAms != 50 {
-			t.Fatalf("tx batch partial write visible inside tx: %+v, %v", txIdx, err)
-		}
-		return errors.New("rollback tx test")
-	})
+	// A successful sample updates latency_ms/checked_at without advancing
+	// paths_updated_at or changing the active tag set.
+	before, err := st.GetNodeAccessLanding(ctx, landing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := st.SetNodeAccessPathSample(ctx, landing, direct.Tag, &lat, checked); err != nil || !ok {
+		t.Fatalf("active direct sample = %t, %v", ok, err)
+	}
+	after, err := st.GetNodeAccessLanding(ctx, landing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmtTimePtr(before.PathsUpdatedAt) != fmtTimePtr(after.PathsUpdatedAt) {
+		t.Fatalf("sample advanced paths_updated_at: %v -> %v", before.PathsUpdatedAt, after.PathsUpdatedAt)
+	}
+	list, err := st.ListNodeAccessPaths(ctx, landing)
+	if err != nil || len(list) != 1 || list[0].Tag != direct.Tag {
+		t.Fatalf("active paths after sample = %+v, %v", list, err)
+	}
+	if list[0].LatencyMS == nil || *list[0].LatencyMS != lat || list[0].CheckedAt == nil || !list[0].CheckedAt.Equal(checked) {
+		t.Fatalf("path sample = %+v", list[0])
+	}
+	// The soft-inactive relay row kept its (empty) sample and stays inactive.
+	var activeFlag int
+	var relayLatency sql.NullInt64
+	if err := st.writeDB.QueryRowContext(ctx, `SELECT active, latency_ms FROM node_access_paths WHERE landing_node_key=? AND tag=?`, string(landing), relay1.Tag).Scan(&activeFlag, &relayLatency); err != nil || activeFlag != 0 || relayLatency.Valid {
+		t.Fatalf("inactive relay row = active %d latency %v err=%v; want 0/nil", activeFlag, relayLatency, err)
+	}
 
-	// Empty map and missing landing rules.
-	if err := st.SetNodeAccessPathHealthBatch(ctx, landing, map[string]domain.NodeAccessPathHealth{}); err != nil {
-		t.Fatalf("empty map on existing landing err = %v", err)
+	// A nil latency clears the stored sample (unmeasured), keeping the row.
+	if ok, err := st.SetNodeAccessPathSample(ctx, landing, direct.Tag, nil, checked); err != nil || !ok {
+		t.Fatalf("clear sample = %t, %v", ok, err)
 	}
-	if err := st.SetNodeAccessPathHealthBatch(ctx, landing, nil); err != nil {
-		t.Fatalf("nil map on existing landing err = %v", err)
-	}
-	if err := st.SetNodeAccessPathHealthBatch(ctx, "missing_l", nil); !errors.Is(err, domain.ErrNotFound) {
-		t.Fatalf("empty map on missing landing err = %v, want ErrNotFound", err)
-	}
-	if err := st.SetNodeAccessPathHealthBatch(ctx, "", map[string]domain.NodeAccessPathHealth{direct.Tag: h1}); !errors.Is(err, domain.ErrInvalid) {
-		t.Fatalf("empty landing batch err = %v, want ErrInvalid", err)
-	}
-	var healthRowCount int
-	if err := st.writeDB.QueryRow(`SELECT COUNT(*) FROM node_access_path_health WHERE landing_node_key=?`, string(landing)).Scan(&healthRowCount); err != nil || healthRowCount != 3 {
-		// direct, relay1, plus retained health row of inactive path
-		t.Fatalf("path health row count = %d, %v; want 3 (2 active + 1 retained inactive)", healthRowCount, err)
+	list, err = st.ListNodeAccessPaths(ctx, landing)
+	if err != nil || len(list) != 1 || list[0].LatencyMS != nil || list[0].CheckedAt == nil {
+		t.Fatalf("cleared sample = %+v, %v", list, err)
 	}
 }
 
@@ -535,37 +514,25 @@ func TestListAllNodeAccessPathsFixedTwoSQL(t *testing.T) {
 	st, _ := openTestStore(t)
 	now := time.Date(2026, 12, 22, 6, 0, 0, 0, time.UTC)
 
-	mkLanding := func(key domain.NodeKey, relays ...domain.NodeKey) {
+	mkLanding := func(key domain.NodeKey, relay domain.NodeKey) {
 		t.Helper()
-		_, err := seedPathRows(ctx, st, key, now, relays...)
-		if err != nil {
+		if _, err := seedPathRows(ctx, st, key, now, relay); err != nil {
 			t.Fatal(err)
 		}
 	}
-	mkLanding("l1", "r1", "r2")
-	if err := st.SetNodeAccessPathHealth(ctx, "l1", domain.PathTerminalTag([]domain.NodeKey{"l1"}), domain.NodeAccessPathHealth{
-		State: domain.HealthHealthy, EWMAms: 33, SampleCount: 3, UpdatedAt: now,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	mkLanding("l1", "r1")
 	// Landing with zero paths and landing with only inactive paths are omitted from map.
 	if _, err := st.CreateNodeAccessLanding(ctx, domain.NodeAccessLanding{LandingNodeKey: "empty_l"}); err != nil {
 		t.Fatal(err)
 	}
 	mkLanding("inactive_l", "r9")
-	inactiveTag := domain.PathTerminalTag([]domain.NodeKey{"r9", "inactive_l"})
 	if _, err := st.ReplaceNodeAccessPaths(ctx, "inactive_l", "1", nil, &now); err != nil {
-		t.Fatal(err)
-	}
-	// Give the inactive path a health row via SQL to verify JOIN p.active=1 filters it out.
-	if _, err := st.writeDB.Exec(`INSERT INTO node_access_path_health (landing_node_key, tag, state, updated_at) VALUES ('inactive_l', ?, 'down', ?)`,
-		inactiveTag, fmtTime(now)); err != nil {
 		t.Fatal(err)
 	}
 
 	for _, extra := range []int{0, 5} {
 		for i := 0; i < extra; i++ {
-			mkLanding(domain.NodeKey("l_extra_" + strings.Repeat("x", i+1)))
+			mkLanding(domain.NodeKey("l_extra_"+strings.Repeat("x", i+1)), "")
 		}
 		counter := &countingDBTX{inner: st.r}
 		st.r = counter
@@ -574,8 +541,8 @@ func TestListAllNodeAccessPathsFixedTwoSQL(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if counter.n != 2 {
-			t.Fatalf("ListAllNodeAccessPaths issued %d SQL queries, want fixed 2", counter.n)
+		if counter.n != 1 {
+			t.Fatalf("ListAllNodeAccessPaths issued %d SQL queries, want fixed 1", counter.n)
 		}
 		if _, ok := all["empty_l"]; ok {
 			t.Fatal("landing with zero paths present in batch map")
@@ -595,102 +562,59 @@ func TestListAllNodeAccessPathsFixedTwoSQL(t *testing.T) {
 	}
 }
 
-func TestSetNodeAccessLandingHealthAndDeleteLandingIsolation(t *testing.T) {
+func TestDeleteNodeAccessLandingIsolation(t *testing.T) {
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 	landing := domain.NodeKey("nk_iso")
 	now := time.Date(2026, 12, 22, 7, 0, 0, 0, time.UTC)
 	checked := now.Add(-time.Minute)
 
-	if _, err := st.writeDB.Exec(`INSERT INTO target_health (target_kind, target_id, state, latency_ms, checked_at, updated_at)
-		VALUES ('node', ?, 'healthy', 77, ?, ?)`, string(landing), fmtTime(checked), fmtTime(now)); err != nil {
+	// Node health lives in target_health with target_kind='node' only; landing
+	// rows never attach a health row.
+	if _, err := st.writeDB.Exec(`INSERT INTO target_health (target_kind, target_id, latency_ms, checked_at, fail_streak, last_error, disabled_until, updated_at)
+		VALUES ('node', ?, 77, ?, 0, '', NULL, ?)`, string(landing), fmtTime(checked), fmtTime(now)); err != nil {
 		t.Fatal(err)
 	}
 
-	l, err := st.CreateNodeAccessLanding(ctx, domain.NodeAccessLanding{LandingNodeKey: landing})
-	if err != nil {
+	if _, err := st.CreateNodeAccessLanding(ctx, domain.NodeAccessLanding{LandingNodeKey: landing}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := seedPathRows(ctx, st, "nk_cascade", now, "r1"); err != nil {
 		t.Fatal(err)
 	}
-	_ = l
 
-	// Missing landing SetNodeAccessLandingHealth -> ErrNotFound, writes nothing.
-	if err := st.SetNodeAccessLandingHealth(ctx, "no_landing", domain.Health{State: domain.HealthHealthy}); !errors.Is(err, domain.ErrNotFound) {
-		t.Fatalf("SetNodeAccessLandingHealth missing err = %v", err)
-	}
-
-	h := domain.Health{State: domain.HealthDegraded, LatencyMS: ptrInt64(456), CheckedAt: &checked, FailStreak: 2, Source: "probe"}
-	if err := st.SetNodeAccessLandingHealth(ctx, landing, h); err != nil {
-		t.Fatalf("SetNodeAccessLandingHealth: %v", err)
-	}
-	// Direct SQL verification of target_kind='landing' and no accidental 'node' overwrite.
-	var gotKindState string
-	var gotLat int
-	if err := st.writeDB.QueryRow(`SELECT state, latency_ms FROM target_health WHERE target_kind = 'landing' AND target_id = ?`, string(landing)).Scan(&gotKindState, &gotLat); err != nil || gotKindState != "degraded" || gotLat != 456 {
-		t.Fatalf("target_health('landing') row = %s/%d, %v", gotKindState, gotLat, err)
-	}
-	var nodeLat int
-	if err := st.writeDB.QueryRow(`SELECT latency_ms FROM target_health WHERE target_kind = 'node' AND target_id = ?`, string(landing)).Scan(&nodeLat); err != nil || nodeLat != 77 {
-		t.Fatalf("target_health('node') was modified: lat=%d err=%v", nodeLat, err)
-	}
-	gotL, err := st.GetNodeAccessLanding(ctx, landing)
-	if err != nil || gotL.Health.State != domain.HealthDegraded || gotL.Health.LatencyMS == nil || *gotL.Health.LatencyMS != 456 {
-		t.Fatalf("GetNodeAccessLanding health = %+v, %v", gotL.Health, err)
-	}
-	listL, err := st.ListNodeAccessLandings(ctx)
-	if err != nil || len(listL) != 2 || listL[0].LandingNodeKey != "nk_cascade" || listL[1].Health.LatencyMS == nil || *listL[1].Health.LatencyMS != 456 {
-		// ordered by landing_node_key: 'nk_cascade' < 'nk_iso'
-		t.Fatalf("ListNodeAccessLandings health attach/order = %+v, %v", listL, err)
-	}
-
-	// Cascade + explicit 'landing' health cleanup on nk_cascade (paths + health).
-	hc := domain.NodeAccessPathHealth{State: domain.HealthHealthy, EWMAms: 10, SampleCount: 1, UpdatedAt: now}
-	for _, p := range []string{"n:nk_cascade", "p:r1/nk_cascade"} {
-		if err := st.SetNodeAccessPathHealth(ctx, "nk_cascade", p, hc); err != nil {
-			t.Fatal(err)
-		}
-	}
+	// Cascade delete removes landing and path rows, never node health.
 	if err := st.DeleteNodeAccessLanding(ctx, "nk_cascade", "1"); err != nil {
 		t.Fatalf("DeleteNodeAccessLanding: %v", err)
 	}
-	for _, tbl := range []string{"node_access_landings", "node_access_paths", "node_access_path_health"} {
+	for _, tbl := range []string{"node_access_landings", "node_access_paths"} {
 		var n int
 		if err := st.writeDB.QueryRow(`SELECT COUNT(*) FROM ` + tbl + ` WHERE landing_node_key = 'nk_cascade'`).Scan(&n); err != nil || n != 0 {
 			t.Fatalf("%s cascade rows left = %d, %v", tbl, n, err)
 		}
 	}
-	// nk_cascade had no 'landing' target_health row; add one on nk_iso and test explicit delete + wrong rev.
-	if err := st.SetNodeAccessLandingHealth(ctx, landing, h); err != nil {
-		t.Fatal(err)
+	var nodeLat int
+	if err := st.writeDB.QueryRow(`SELECT latency_ms FROM target_health WHERE target_kind = 'node' AND target_id = ?`, string(landing)).Scan(&nodeLat); err != nil || nodeLat != 77 {
+		t.Fatalf("node target_health was modified: lat=%d err=%v", nodeLat, err)
 	}
+	// No landing-scoped target_health row is ever written.
+	var landingTHCount int
+	if err := st.writeDB.QueryRow(`SELECT COUNT(*) FROM target_health WHERE target_kind <> 'node'`).Scan(&landingTHCount); err != nil || landingTHCount != 0 {
+		t.Fatalf("non-node target_health rows = %d, %v; want 0", landingTHCount, err)
+	}
+
 	if err := st.DeleteNodeAccessLanding(ctx, landing, "99"); !errors.Is(err, domain.ErrPrecondition) {
 		t.Fatalf("DeleteNodeAccessLanding wrong revision err = %v", err)
 	}
 	if err := st.DeleteNodeAccessLanding(ctx, landing, "1"); err != nil {
 		t.Fatalf("DeleteNodeAccessLanding nk_iso: %v", err)
 	}
-	var landingTHCount int
-	if err := st.writeDB.QueryRow(`SELECT COUNT(*) FROM target_health WHERE target_kind = 'landing' AND target_id = ?`, string(landing)).Scan(&landingTHCount); err != nil || landingTHCount != 0 {
-		t.Fatalf("explicit target_health('landing') delete failed: count=%d err=%v", landingTHCount, err)
+	// Node target_health survives landing deletion untouched.
+	if err := st.writeDB.QueryRow(`SELECT latency_ms FROM target_health WHERE target_kind = 'node' AND target_id = ?`, string(landing)).Scan(&nodeLat); err != nil || nodeLat != 77 {
+		t.Fatalf("node target_health deleted with landing: lat=%d err=%v", nodeLat, err)
 	}
 
 	if err := st.DeleteNodeAccessLanding(ctx, landing, "1"); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("delete missing landing err = %v, want ErrNotFound", err)
 	}
-}
-
-func ptrInt64(v int64) *int64 { return &v }
-
-func sameNodeAccessSamples(a, b []domain.NodeAccessPathSample) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if !a[i].At.Equal(b[i].At) || a[i].LatencyMS != b[i].LatencyMS || a[i].OK != b[i].OK {
-			return false
-		}
-	}
-	return true
 }

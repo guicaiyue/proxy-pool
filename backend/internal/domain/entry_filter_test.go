@@ -1,6 +1,9 @@
 package domain
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestIPFamilyOf(t *testing.T) {
 	cases := []struct {
@@ -23,56 +26,56 @@ func TestIPFamilyOf(t *testing.T) {
 
 func TestFilterCountryFallsBackToMeasuredExitCountry(t *testing.T) {
 	f := Filter{Countries: []string{"hk"}}
-	if !f.Matches(NodeRoute{Key: "a", Country: "HK"}, Health{}, 0) {
+	if !f.Matches(NodeRoute{Key: "a", Country: "HK"}, Health{}, 0, time.Now()) {
 		t.Fatal("configured country did not match")
 	}
-	if !f.Matches(NodeRoute{Key: "b", ExitCountry: "hk"}, Health{}, 0) {
+	if !f.Matches(NodeRoute{Key: "b", ExitCountry: "hk"}, Health{}, 0, time.Now()) {
 		t.Fatal("measured exit country did not match")
 	}
-	if f.Matches(NodeRoute{Key: "c"}, Health{}, 0) {
+	if f.Matches(NodeRoute{Key: "c"}, Health{}, 0, time.Now()) {
 		t.Fatal("node without any country matched a country allow list")
 	}
 	// The configured country wins: a node labeled JP is not a US candidate
 	// even when its exit IP measures as US.
-	if f.Matches(NodeRoute{Key: "d", Country: "jp", ExitCountry: "us"}, Health{}, 0) {
+	if f.Matches(NodeRoute{Key: "d", Country: "jp", ExitCountry: "us"}, Health{}, 0, time.Now()) {
 		t.Fatal("exit country overrode the configured country")
 	}
 }
 
 func TestFilterExcludeCountriesRemovesMatchesOnly(t *testing.T) {
 	f := Filter{ExcludeCountries: []string{"hk", "sg"}}
-	if f.Matches(NodeRoute{Key: "a", ExitCountry: "HK"}, Health{}, 0) {
+	if f.Matches(NodeRoute{Key: "a", ExitCountry: "HK"}, Health{}, 0, time.Now()) {
 		t.Fatal("excluded exit country stayed a candidate")
 	}
-	if f.Matches(NodeRoute{Key: "b", Country: "sg"}, Health{}, 0) {
+	if f.Matches(NodeRoute{Key: "b", Country: "sg"}, Health{}, 0, time.Now()) {
 		t.Fatal("excluded configured country stayed a candidate")
 	}
-	if !f.Matches(NodeRoute{Key: "c", Country: "us"}, Health{}, 0) {
+	if !f.Matches(NodeRoute{Key: "c", Country: "us"}, Health{}, 0, time.Now()) {
 		t.Fatal("unlisted country was excluded")
 	}
 	// A node with no country at all is not a positive match, so it passes: the
 	// catch-all bucket must not silently drop unprofiled nodes.
-	if !f.Matches(NodeRoute{Key: "d"}, Health{}, 0) {
+	if !f.Matches(NodeRoute{Key: "d"}, Health{}, 0, time.Now()) {
 		t.Fatal("unknown-country node was excluded")
 	}
 }
 
 func TestFilterIPFamiliesGatesOnMeasuredExitIP(t *testing.T) {
 	f := Filter{IPFamilies: []string{IPFamilyV4}}
-	if !f.Matches(NodeRoute{Key: "v4", ExitIP: "1.2.3.4"}, Health{}, 0) {
+	if !f.Matches(NodeRoute{Key: "v4", ExitIP: "1.2.3.4"}, Health{}, 0, time.Now()) {
 		t.Fatal("v4 exit was excluded")
 	}
-	if f.Matches(NodeRoute{Key: "v6", ExitIP: "2001:db8::1"}, Health{}, 0) {
+	if f.Matches(NodeRoute{Key: "v6", ExitIP: "2001:db8::1"}, Health{}, 0, time.Now()) {
 		t.Fatal("v6 exit stayed a candidate under a v4-only gate")
 	}
-	if f.Matches(NodeRoute{Key: "unknown"}, Health{}, 0) {
+	if f.Matches(NodeRoute{Key: "unknown"}, Health{}, 0, time.Now()) {
 		t.Fatal("node without an exit IP stayed a candidate under a family gate")
 	}
-	if !f.Matches(NodeRoute{Key: "mapped", ExitIP: "::ffff:10.0.0.1"}, Health{}, 0) {
+	if !f.Matches(NodeRoute{Key: "mapped", ExitIP: "::ffff:10.0.0.1"}, Health{}, 0, time.Now()) {
 		t.Fatal("IPv4-mapped exit was not treated as v4")
 	}
 	both := Filter{IPFamilies: []string{IPFamilyV4, IPFamilyV6}}
-	if !both.Matches(NodeRoute{Key: "v6", ExitIP: "2001:db8::1"}, Health{}, 0) {
+	if !both.Matches(NodeRoute{Key: "v6", ExitIP: "2001:db8::1"}, Health{}, 0, time.Now()) {
 		t.Fatal("v6 exit excluded when both families are allowed")
 	}
 }
@@ -109,27 +112,27 @@ func TestFilterNormalizeCopiesNewAxes(t *testing.T) {
 // satisfies a tier gate.
 func TestFilterQualityTiersGate(t *testing.T) {
 	t1Only := Filter{QualityTiers: []NodeTier{NodeTierHigh}}
-	if !t1Only.Matches(NodeRoute{Key: "t1"}, Health{}, NodeTierHigh) {
+	if !t1Only.Matches(NodeRoute{Key: "t1"}, Health{}, NodeTierHigh, time.Now()) {
 		t.Fatal("T1 node excluded by a T1-only gate")
 	}
-	if t1Only.Matches(NodeRoute{Key: "t2"}, Health{}, NodeTierNormal) {
+	if t1Only.Matches(NodeRoute{Key: "t2"}, Health{}, NodeTierNormal, time.Now()) {
 		t.Fatal("T2 node stayed a candidate under a T1-only gate")
 	}
-	if t1Only.Matches(NodeRoute{Key: "unevaluated"}, Health{}, 0) {
+	if t1Only.Matches(NodeRoute{Key: "unevaluated"}, Health{}, 0, time.Now()) {
 		t.Fatal("unevaluated node stayed a candidate under a tier gate")
 	}
 	t1t2 := Filter{QualityTiers: []NodeTier{NodeTierHigh, NodeTierNormal}}
-	if !t1t2.Matches(NodeRoute{Key: "t2"}, Health{}, NodeTierNormal) {
+	if !t1t2.Matches(NodeRoute{Key: "t2"}, Health{}, NodeTierNormal, time.Now()) {
 		t.Fatal("T2 node excluded when T1 and T2 are allowed")
 	}
-	if t1t2.Matches(NodeRoute{Key: "t3"}, Health{}, NodeTierBad) {
+	if t1t2.Matches(NodeRoute{Key: "t3"}, Health{}, NodeTierBad, time.Now()) {
 		t.Fatal("T3 node stayed a candidate when only T1/T2 are allowed")
 	}
 	// Without a tier gate the tier argument is irrelevant.
-	if !(Filter{}).Matches(NodeRoute{Key: "t3"}, Health{}, NodeTierBad) {
+	if !(Filter{}).Matches(NodeRoute{Key: "t3"}, Health{}, NodeTierBad, time.Now()) {
 		t.Fatal("ungated filter rejected a node")
 	}
-	if !(Filter{}).Matches(NodeRoute{Key: "unevaluated"}, Health{}, 0) {
+	if !(Filter{}).Matches(NodeRoute{Key: "unevaluated"}, Health{}, 0, time.Now()) {
 		t.Fatal("ungated filter rejected an unevaluated node")
 	}
 }
@@ -139,23 +142,23 @@ func TestFilterQualityTiersGate(t *testing.T) {
 func TestSelectCandidatesQualityIndex(t *testing.T) {
 	routes := []NodeRoute{{Key: "nk_a"}, {Key: "nk_b"}, {Key: "nk_c"}}
 	health := HealthIndex{
-		"nk_a": {State: HealthHealthy, LatencyMS: int64Ptr(100)},
-		"nk_b": {State: HealthHealthy, LatencyMS: int64Ptr(100)},
-		"nk_c": {State: HealthHealthy, LatencyMS: int64Ptr(100)},
+		"nk_a": {LatencyMS: int64Ptr(100)},
+		"nk_b": {LatencyMS: int64Ptr(100)},
+		"nk_c": {LatencyMS: int64Ptr(100)},
 	}
 	quality := QualityIndex{"nk_a": NodeTierHigh, "nk_b": NodeTierNormal}
-	got := SelectCandidates(routes, health, quality, Filter{QualityTiers: []NodeTier{NodeTierHigh}})
+	got := SelectCandidates(routes, health, quality, Filter{QualityTiers: []NodeTier{NodeTierHigh}}, time.Now())
 	if len(got) != 1 || got[0] != "nk_a" {
 		t.Fatalf("T1 candidates = %v, want [nk_a]", got)
 	}
-	got = SelectCandidates(routes, health, quality, Filter{QualityTiers: []NodeTier{NodeTierHigh, NodeTierNormal}})
+	got = SelectCandidates(routes, health, quality, Filter{QualityTiers: []NodeTier{NodeTierHigh, NodeTierNormal}}, time.Now())
 	if len(got) != 2 || got[0] != "nk_a" || got[1] != "nk_b" {
 		t.Fatalf("T1+T2 candidates = %v, want [nk_a nk_b]", got)
 	}
-	if got := SelectCandidates(routes, health, nil, Filter{QualityTiers: []NodeTier{NodeTierHigh}}); len(got) != 0 {
+	if got := SelectCandidates(routes, health, nil, Filter{QualityTiers: []NodeTier{NodeTierHigh}}, time.Now()); len(got) != 0 {
 		t.Fatalf("nil quality index candidates = %v, want none", got)
 	}
-	if got := SelectCandidates(routes, health, quality, Filter{}); len(got) != 3 {
+	if got := SelectCandidates(routes, health, quality, Filter{}, time.Now()); len(got) != 3 {
 		t.Fatalf("ungated candidates = %v, want all three", got)
 	}
 }

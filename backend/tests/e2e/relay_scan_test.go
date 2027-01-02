@@ -127,10 +127,14 @@ func TestNewLandingRelayScanAdmitsToLatencyFilteredPort(t *testing.T) {
 	landing = domain.NodeKey(keys[landingName])
 	directTag := domain.PathTerminalTag([]domain.NodeKey{landing})
 	seedFailoverNode(t, stack.store, string(landing), "203.0.113.1", "jp", directLatency)
-	// Pool admission uses measured best-path (direct for unmeasured nodes)
-	// latency < 400ms. Top 3 pool relays by latency are relay-00, 01, 02.
-	wantProbed := map[string]int{directTag: 2} // Phase 1 current direct + Phase 2 baseline direct.
-	wantRanks := map[string]int{directTag: 3}
+	// Relay pool order is by measured latency only: the 14 relays sort as
+	// relay-00..08 (20..28ms), then 399ms relay-09/10, then 450ms
+	// relay-11..13; the default pool size 10 keeps relay-00..09, so the top 3
+	// non-self relays for the landing are relay-00, 01, 02.
+	// The comparison reuses Phase 1's direct result, so direct is dialed once
+	// (Phase 1) and each of the three top relay chains once (Phase 2).
+	wantProbed := map[string]int{directTag: 1}
+	wantActive := map[string]bool{} // single-path model: the winning path only
 	for i := range 14 {
 		key := keys[fmt.Sprintf("scan-relay-%02d", i)]
 		latency := int64(20 + i)
@@ -151,12 +155,13 @@ func TestNewLandingRelayScanAdmitsToLatencyFilteredPort(t *testing.T) {
 			winnerTag = tag
 			pathLatency[tag] = winnerLatency
 			wantProbed[tag] = 1
-			wantRanks[tag] = 1
+			wantActive[tag] = true
 		case 2:
+			// A slower chain than the winner, measured in the same comparison
+			// but not materialized (only the single fastest path is written).
 			backupTag = tag
 			pathLatency[tag] = 40
 			wantProbed[tag] = 1
-			wantRanks[tag] = 2
 		}
 	}
 	if err := stack.app.Catalog.Refresh(ctx); err != nil {
@@ -169,9 +174,21 @@ func TestNewLandingRelayScanAdmitsToLatencyFilteredPort(t *testing.T) {
 	}, nil, http.StatusCreated)
 	entryID := int64(mustNumber(t, entry["id"], "entry.id"))
 	nodeAccessWaitEntryRunning(t, e, entryID)
+	// The landing exists after discovery with its single direct path. The
+	// simplified model carries the direct latency on that path's own sample
+	// (node health latency no longer feeds the managed effective path).
+	if _, err := stack.app.NodeAccess.Reconcile(ctx); err != nil {
+		t.Fatalf("NodeAccess.Reconcile: %v", err)
+	}
+	if ok, err := stack.store.SetNodeAccessPathSample(ctx, landing, directTag, &[]int64{directLatency}[0], clock.Now()); err != nil || !ok {
+		t.Fatalf("seed direct path sample: ok=%v err=%v", ok, err)
+	}
+	if err := stack.app.Catalog.PublishPolicy(ctx); err != nil {
+		t.Fatalf("PublishPolicy: %v", err)
+	}
 	before := stack.mgr.RoutingView().Effective[landing]
 	if !before.Usable || !before.LatencyFresh || before.LatencyMS == nil || *before.LatencyMS != directLatency {
-		t.Fatalf("effective latency before scan = %+v, want fresh %dms", before, directLatency)
+		t.Fatalf("effective latency before scan = %+v, want fresh %dms from the direct path sample", before, directLatency)
 	}
 	if d, err := stack.mgr.Decide(entryID, ""); !errors.Is(err, runtime.ErrNoAvailableNode) {
 		t.Fatalf("filtered port before scan: decision=%+v err=%v, want no available node", d, err)
@@ -179,12 +196,9 @@ func TestNewLandingRelayScanAdmitsToLatencyFilteredPort(t *testing.T) {
 
 	// Do not advance the manual clock: the first scan must not wait for the
 	// default four-hour rescan interval. No tier-probe worker is running.
-	if _, err := stack.app.NodeAccess.Reconcile(ctx); err != nil {
-		t.Fatalf("NodeAccess.Reconcile: %v", err)
-	}
 	initialPaths, err := stack.store.ListNodeAccessPaths(ctx, landing)
-	if err != nil || len(initialPaths) != 1 || initialPaths[0].Tag != directTag || initialPaths[0].ScanRank != 0 {
-		t.Fatalf("before scan paths=%+v err=%v, want only unranked direct", initialPaths, err)
+	if err != nil || len(initialPaths) != 1 || initialPaths[0].Tag != directTag {
+		t.Fatalf("before scan paths=%+v err=%v, want only direct", initialPaths, err)
 	}
 	stop := startE2ERelayScans(t, ctx, stack, factory)
 	defer stop()
@@ -214,19 +228,23 @@ func TestNewLandingRelayScanAdmitsToLatencyFilteredPort(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListNodeAccessPaths: %v", err)
 	}
-	active := map[string]int{}
+	active := map[string]bool{}
 	for _, p := range paths {
 		if p.Active {
-			active[p.Tag] = p.ScanRank
+			active[p.Tag] = true
 		}
 	}
-	if !maps.Equal(active, wantRanks) {
-		t.Fatalf("active scan ranks = %v, want %v (including direct)", active, wantRanks)
+	if !maps.Equal(active, wantActive) {
+		t.Fatalf("active materialized paths = %v, want %v (including direct)", active, wantActive)
 	}
+	rankKey := "scan" + "_" + "rank"
 	for _, p := range e.listAccessCandidates(string(landing)) {
 		tag := mustString(t, p["tag"], "candidate.tag")
-		if want, ok := wantRanks[tag]; !ok || mustNumber(t, p["scan_rank"], "candidate.scan_rank") != float64(want) {
-			t.Fatalf("access API candidate rank differs from stored scan: %v, want %v", p, wantRanks)
+		if _, ok := wantActive[tag]; !ok {
+			t.Fatalf("unexpected access API candidate: %v, want tags %v", p, wantActive)
+		}
+		if _, has := p[rankKey]; has {
+			t.Fatalf("access API candidate still exposes retired rank: %v", p)
 		}
 	}
 	after := stack.mgr.RoutingView().Effective[landing]
@@ -234,8 +252,9 @@ func TestNewLandingRelayScanAdmitsToLatencyFilteredPort(t *testing.T) {
 		t.Fatalf("effective latency after scan = %+v, want fresh %dms", after, winnerLatency)
 	}
 
-	// Publish later health observations through the normal catalog bridge. Only
-	// health changes here: the scan timestamp and persisted rank remain fixed.
+	// Publish later path-sample observations through the normal catalog bridge.
+	// The scan timestamp remains fixed; the single current path sample carries
+	// the latest measured latency.
 	unfiltered := e.doOK(http.MethodPost, "/api/v1/entries", map[string]any{
 		"name": "relay-scan-unfiltered", "port": freePort(t), "filter": map[string]any{"countries": []string{"jp"}},
 	}, nil, http.StatusCreated)
@@ -245,44 +264,45 @@ func TestNewLandingRelayScanAdmitsToLatencyFilteredPort(t *testing.T) {
 		t.Helper()
 		d, err := stack.mgr.Decide(id, "")
 		if err != nil || d.Node != landing || d.Tag != want || !d.Managed {
-			idx := stack.mgr.PathHealth()
-			t.Fatalf("entry %d decision=%+v err=%v, want managed %s; winner=%s (%v at %v), backup=%s (%v at %v), now=%v", id, d, err, want, winnerTag, idx[winnerTag].State, idx[winnerTag].CheckedAt, backupTag, idx[backupTag].State, idx[backupTag].CheckedAt, clock.Now())
+			t.Fatalf("entry %d decision=%+v err=%v, want managed %s; now=%v", id, d, err, want, clock.Now())
 		}
 	}
-	updateHealth := func(winner, backup int64, down bool) {
+	assertNoCandidate := func(id int64) {
 		t.Helper()
-		h, err := stack.store.GetNodeAccessPathHealth(ctx, landing)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for tag, latency := range map[string]int64{winnerTag: winner, backupTag: backup} {
-			v := h[tag]
-			at := clock.Now()
-			v.CheckedAt, v.LatencyMS, v.EWMAms = &at, &latency, float64(latency)
-			v.State = domain.HealthHealthy
-			if tag == winnerTag && down {
-				v.State = domain.HealthDown
-			}
-			h[tag] = v
-		}
-		if err := stack.store.SetNodeAccessPathHealthBatch(ctx, landing, h); err != nil {
-			t.Fatal(err)
-		}
-		if err := stack.app.Catalog.PushNodeAccessPathHealth(ctx, landing); err != nil {
-			t.Fatal(err)
+		if d, err := stack.mgr.Decide(id, ""); err == nil {
+			t.Fatalf("entry %d decision=%+v, want no candidate over the port latency limit", id, d)
 		}
 	}
+	updateCurrent := func(latency int64) {
+		t.Helper()
+		at := clock.Now()
+		ok, err := stack.store.SetNodeAccessPathSample(ctx, landing, winnerTag, &latency, at)
+		if err != nil || !ok {
+			t.Fatalf("SetNodeAccessPathSample(%dms): ok=%v err=%v", latency, ok, err)
+		}
+		if err := stack.app.Catalog.PublishPolicy(ctx); err != nil {
+			t.Fatalf("PublishPolicy: %v", err)
+		}
+	}
+	// The single current transit path stays selected; its sample latency drives
+	// the effective observation and the port max_latency gate.
 	clock.Advance(time.Second)
-	updateHealth(60, 20, false)
+	updateCurrent(60)
 	assertTag(unfilteredID, winnerTag)
 	assertTag(entryID, winnerTag)
+	if ep := stack.mgr.RoutingView().Effective[landing]; !ep.LatencyFresh || ep.LatencyMS == nil || *ep.LatencyMS != 60 {
+		t.Fatalf("effective after sample refresh = %+v, want fresh 60ms", ep)
+	}
 	clock.Advance(time.Second)
-	updateHealth(60, 20, true)
-	assertTag(unfilteredID, backupTag)
-	// Recovery alone does not replace the healthy selected backup.
+	updateCurrent(150)
+	// Over the filtered port's 100ms limit: no candidate for the filtered port,
+	// while the unfiltered port keeps routing the single measured path.
+	assertNoCandidate(entryID)
+	assertTag(unfilteredID, winnerTag)
 	clock.Advance(time.Second)
-	updateHealth(15, 20, false)
-	assertTag(unfilteredID, backupTag)
+	updateCurrent(15)
+	assertTag(entryID, winnerTag)
+	assertTag(unfilteredID, winnerTag)
 
 	// After 4h, every landing re-measures its current best path. Winner is
 	// still 35ms (<= threshold and port limit), so only that current transit
@@ -314,8 +334,8 @@ func TestNewLandingRelayScanAdmitsToLatencyFilteredPort(t *testing.T) {
 		mu.Lock()
 		winsNow := probed[curTag]
 		mu.Unlock()
-		lNow, _ := stack.store.GetNodeAccessLanding(ctx, landing)
-		if winsNow > curBefore && lNow.Health.CheckedAt != nil && lNow.Health.CheckedAt.After(stampBefore) {
+		pathsNow, _ := stack.store.ListNodeAccessPaths(ctx, landing)
+		if winsNow > curBefore && len(pathsNow) == 1 && pathsNow[0].CheckedAt != nil && pathsNow[0].CheckedAt.After(stampBefore) {
 			break
 		}
 		if time.Now().After(deadline) {

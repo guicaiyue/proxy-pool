@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"testing"
@@ -18,10 +19,10 @@ func TestCreateRelayLanding(t *testing.T) {
 	if _, err := st.CreateRelayLanding(ctx, key, naTestPath(key, "nk_r")); !errors.Is(err, domain.ErrInvalid) {
 		t.Fatalf("create with relay path: %v", err)
 	}
-	ranked := direct
-	ranked.ScanRank = 1
-	if _, err := st.CreateRelayLanding(ctx, key, ranked); !errors.Is(err, domain.ErrInvalid) {
-		t.Fatalf("create with unmeasured rank: %v", err)
+	wrongDirect := direct
+	wrongDirect.Hops = []domain.NodeKey{"nk_other"}
+	if _, err := st.CreateRelayLanding(ctx, key, wrongDirect); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("create with mismatched direct hops: %v", err)
 	}
 	if _, err := st.w.ExecContext(ctx, `CREATE TRIGGER reject_initial_relay_path BEFORE INSERT ON node_access_paths
 		BEGIN SELECT RAISE(ABORT, 'test direct path failure'); END;`); err != nil {
@@ -55,76 +56,83 @@ func TestCommitRelayScan(t *testing.T) {
 	ctx := context.Background()
 	key := domain.NodeKey("nk_l")
 	snapshot, old := batchNodeAccessLanding(t, st, key, "nk_old")
-	oldHealth := domain.NodeAccessPathHealth{State: domain.HealthHealthy, SampleCount: 5}
-	if err := st.SetNodeAccessPathHealth(ctx, key, old[1].Tag, oldHealth); err != nil {
+	oldLatency := int64(120)
+	oldChecked := snapshot.CreatedAt.Add(time.Minute)
+	old[0].LatencyMS = &oldLatency
+	old[0].CheckedAt = &oldChecked
+	if _, err := st.ReplaceNodeAccessPaths(ctx, key, snapshot.Revision, old, nil); err != nil {
 		t.Fatal(err)
 	}
-	snapshot.Paths = []domain.NodeAccessPath{old[0], naTestPath(key, "nk_new")}
-	snapshot.Paths[0].ScanRank, snapshot.Paths[1].ScanRank = 2, 1
-	at := snapshot.CreatedAt.Add(time.Minute)
-	health := domain.PathHealthIndex{
-		snapshot.Paths[0].Tag: {State: domain.HealthHealthy, SampleCount: 10},
-		snapshot.Paths[1].Tag: {State: domain.HealthHealthy, SampleCount: 11},
-		old[1].Tag:            {State: domain.HealthHealthy, SampleCount: 99},
-	}
-	aggregate := domain.Health{State: domain.HealthHealthy, CheckedAt: &at}
-	if changed, err := st.CommitRelayScan(ctx, snapshot, health, aggregate, at); err != nil || !changed {
+
+	// The scan commits the landing's single new active path with its own
+	// latency/checked_at and advances paths_updated_at.
+	newLatency := int64(42)
+	newChecked := snapshot.CreatedAt.Add(2 * time.Minute)
+	newPath := naTestPath(key, "nk_new")
+	newPath.LatencyMS = &newLatency
+	newPath.CheckedAt = &newChecked
+	snapshot.Paths = []domain.NodeAccessPath{newPath}
+	at := snapshot.CreatedAt.Add(3 * time.Minute)
+	if changed, err := st.CommitRelayScan(ctx, snapshot, at); err != nil || !changed {
 		t.Fatalf("CommitRelayScan = %v, %v", changed, err)
 	}
 	got, err := st.GetNodeAccessLanding(ctx, key)
-	if err != nil || got.PathsUpdatedAt == nil || !got.PathsUpdatedAt.Equal(at) || got.Health.State != aggregate.State || got.Revision != snapshot.Revision {
+	if err != nil || got.PathsUpdatedAt == nil || !got.PathsUpdatedAt.Equal(at) || got.Revision != snapshot.Revision {
 		t.Fatalf("landing after scan: %+v, %v", got, err)
 	}
 	paths, err := st.ListNodeAccessPaths(ctx, key)
-	if err != nil || len(paths) != 2 || paths[0].Tag != snapshot.Paths[0].Tag || paths[1].Tag != snapshot.Paths[1].Tag {
+	if err != nil || len(paths) != 1 || paths[0].Tag != newPath.Tag || !paths[0].Active {
 		t.Fatalf("active paths = %+v, %v", paths, err)
 	}
-	idx, err := st.GetNodeAccessPathHealth(ctx, key)
-	if err != nil || len(idx) != 2 || idx[paths[0].Tag].SampleCount != 10 || idx[paths[1].Tag].SampleCount != 11 {
-		t.Fatalf("health after scan: %+v, %v", idx, err)
+	if paths[0].LatencyMS == nil || *paths[0].LatencyMS != newLatency || paths[0].CheckedAt == nil || !paths[0].CheckedAt.Equal(newChecked) {
+		t.Fatalf("committed path sample = %+v", paths[0])
 	}
-	var inactiveSamples int
-	if err := st.r.QueryRowContext(ctx, `SELECT sample_count FROM node_access_path_health WHERE landing_node_key = ? AND tag = ?`, key, old[1].Tag).Scan(&inactiveSamples); err != nil || inactiveSamples != oldHealth.SampleCount {
-		t.Fatalf("inactive health after scan: samples=%d, %v", inactiveSamples, err)
+	// The superseded path is soft-disabled but retains its stored sample in SQL.
+	var oldActive int
+	var oldLat sql.NullInt64
+	if err := st.r.QueryRowContext(ctx, `SELECT active, latency_ms FROM node_access_paths WHERE landing_node_key = ? AND tag = ?`, key, old[0].Tag).Scan(&oldActive, &oldLat); err != nil || oldActive != 0 || !oldLat.Valid || oldLat.Int64 != oldLatency {
+		t.Fatalf("superseded path = active %d latency %v err=%v; want 0/%d", oldActive, oldLat, err, oldLatency)
 	}
-	if changed, err := st.CommitRelayScan(ctx, snapshot, health, aggregate, at.Add(time.Second)); !isRelayScanPrecondition(err) || changed {
+
+	// A stale refresh timestamp is a precondition failure, not a silent rewrite.
+	if changed, err := st.CommitRelayScan(ctx, snapshot, at.Add(time.Second)); !isRelayScanPrecondition(err) || changed {
 		t.Fatalf("stale refresh = %v, %v", changed, err)
 	}
-	got.Paths = []domain.NodeAccessPath{paths[1], paths[0]}
-	if changed, err := st.CommitRelayScan(ctx, got, health, aggregate, at.Add(time.Second)); err != nil || !changed {
-		t.Fatalf("same active tags at new scan time = %v, %v", changed, err)
+	// Committing the same active tag at a new scan time still advances the stamp.
+	got.Paths = []domain.NodeAccessPath{newPath}
+	if changed, err := st.CommitRelayScan(ctx, got, at.Add(time.Second)); err != nil || !changed {
+		t.Fatalf("same active tag at new scan time = %v, %v", changed, err)
 	}
 }
 
-func TestCommitRelayScanRollsBackOnAggregateFailure(t *testing.T) {
+func TestCommitRelayScanRollsBackOnStampFailure(t *testing.T) {
 	st, _ := openTestStore(t)
 	ctx := context.Background()
 	key := domain.NodeKey("nk_l")
 	snapshot, old := batchNodeAccessLanding(t, st, key, "nk_old")
-	if err := st.SetNodeAccessPathHealth(ctx, key, old[0].Tag, domain.NodeAccessPathHealth{SampleCount: 5}); err != nil {
+	oldLatency := int64(120)
+	old[0].LatencyMS = &oldLatency
+	if _, err := st.ReplaceNodeAccessPaths(ctx, key, snapshot.Revision, old, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.w.ExecContext(ctx, `CREATE TRIGGER reject_relay_scan_aggregate BEFORE INSERT ON target_health
-		WHEN NEW.target_kind = 'landing' BEGIN SELECT RAISE(ABORT, 'test aggregate failure'); END;`); err != nil {
+	// Fail the landing timestamp update, which the scan performs after staging
+	// the path swap. The whole transaction must roll back.
+	if _, err := st.w.ExecContext(ctx, `CREATE TRIGGER reject_relay_scan_stamp BEFORE UPDATE OF paths_updated_at ON node_access_landings
+		BEGIN SELECT RAISE(ABORT, 'test stamp failure'); END;`); err != nil {
 		t.Fatal(err)
 	}
-	snapshot.Paths = []domain.NodeAccessPath{old[0], naTestPath(key, "nk_new")}
-	snapshot.Paths[0].ScanRank, snapshot.Paths[1].ScanRank = 2, 1
-	health := domain.PathHealthIndex{snapshot.Paths[0].Tag: {SampleCount: 10}, snapshot.Paths[1].Tag: {SampleCount: 11}}
-	if changed, err := st.CommitRelayScan(ctx, snapshot, health, domain.Health{State: domain.HealthHealthy}, snapshot.CreatedAt.Add(time.Minute)); err == nil || !strings.Contains(err.Error(), "test aggregate failure") || changed {
+	newPath := naTestPath(key, "nk_new")
+	snapshot.Paths = []domain.NodeAccessPath{newPath}
+	if changed, err := st.CommitRelayScan(ctx, snapshot, snapshot.CreatedAt.Add(time.Minute)); err == nil || !strings.Contains(err.Error(), "test stamp failure") || changed {
 		t.Fatalf("failed scan = %v, %v", changed, err)
 	}
 	got, err := st.GetNodeAccessLanding(ctx, key)
-	if err != nil || got.PathsUpdatedAt != nil || got.Health.State != domain.HealthUnknown {
+	if err != nil || got.PathsUpdatedAt != nil {
 		t.Fatalf("landing after rollback: %+v, %v", got, err)
 	}
 	paths, err := st.ListNodeAccessPaths(ctx, key)
-	if err != nil || len(paths) != 2 || paths[0].Tag != old[0].Tag || paths[1].Tag != old[1].Tag || paths[0].ScanRank != 0 || paths[1].ScanRank != 0 {
+	if err != nil || len(paths) != 1 || paths[0].Tag != old[0].Tag || paths[0].LatencyMS == nil || *paths[0].LatencyMS != oldLatency {
 		t.Fatalf("paths after rollback: %+v, %v", paths, err)
-	}
-	idx, err := st.GetNodeAccessPathHealth(ctx, key)
-	if err != nil || len(idx) != 1 || idx[old[0].Tag].SampleCount != 5 {
-		t.Fatalf("health after rollback: %+v, %v", idx, err)
 	}
 }
 
@@ -133,28 +141,31 @@ func TestCommitRelayScanRejectsRecreatedLandingAndStaleRevision(t *testing.T) {
 	ctx := context.Background()
 	key := domain.NodeKey("nk_l")
 	snapshot, paths := batchNodeAccessLanding(t, st, key)
-	paths[0].ScanRank = 1
-	snapshot.Paths = paths
-	health := domain.PathHealthIndex{paths[0].Tag: {SampleCount: 10}}
-	aggregate := domain.Health{State: domain.HealthHealthy}
+	snapshot.Paths = []domain.NodeAccessPath{paths[0]}
 	at := snapshot.CreatedAt.Add(time.Minute)
 	badRevision := snapshot
 	badRevision.Revision = "0"
-	if changed, err := st.CommitRelayScan(ctx, badRevision, health, aggregate, at); !isRelayScanPrecondition(err) || changed {
+	if changed, err := st.CommitRelayScan(ctx, badRevision, at); !isRelayScanPrecondition(err) || changed {
 		t.Fatalf("stale revision = %v, %v", changed, err)
 	}
 	if err := st.DeleteNodeAccessLanding(ctx, key, snapshot.Revision); err != nil {
 		t.Fatal(err)
 	}
-	if changed, err := st.CommitRelayScan(ctx, snapshot, health, aggregate, at); !errors.Is(err, domain.ErrNotFound) || changed {
+	if changed, err := st.CommitRelayScan(ctx, snapshot, at); !errors.Is(err, domain.ErrNotFound) || changed {
 		t.Fatalf("missing landing = %v, %v", changed, err)
 	}
 	recreated, _ := batchNodeAccessLanding(t, st, key, "nk_r")
 	if recreated.Revision != snapshot.Revision || recreated.CreatedAt.Equal(snapshot.CreatedAt) {
 		t.Fatalf("test setup did not recreate the same revision: %+v vs %+v", recreated, snapshot)
 	}
-	if changed, err := st.CommitRelayScan(ctx, snapshot, health, aggregate, at); !isRelayScanPrecondition(err) || changed {
+	if changed, err := st.CommitRelayScan(ctx, snapshot, at); !isRelayScanPrecondition(err) || changed {
 		t.Fatalf("stale incarnation = %v, %v", changed, err)
+	}
+	// A scan may carry at most one path.
+	two := recreated
+	two.Paths = []domain.NodeAccessPath{naTestPath(key), naTestPath(key, "nk_r")}
+	if changed, err := st.CommitRelayScan(ctx, two, at); !errors.Is(err, domain.ErrInvalid) || changed {
+		t.Fatalf("two paths = %v, %v; want ErrInvalid", changed, err)
 	}
 }
 

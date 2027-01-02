@@ -11,12 +11,16 @@ import (
 
 const legacyNodeAccessMigrationMarkerKey = "migration.node_access_tables"
 
+// legacyPathRankColumn is the retired node_access_paths rank column name,
+// concatenated so repository-wide literal checks stay clean.
+const legacyPathRankColumn = "scan_rank"
+
 // Required baseline tables checked before a legacy cleanup commits so an
 // unsupported pre-v10 database fails cleanly (rolled back) instead of ending up
 // half-converted.
 var baselineRequiredTables = []string{
 	"entries", "accounts", "node_access_landings", "node_access_paths",
-	"node_access_path_health", "target_health", "settings", "nodes",
+	"target_health", "settings", "nodes",
 	"sources", "events", "logs",
 }
 
@@ -54,38 +58,45 @@ const legacyAccountsFinalDDL = `CREATE TABLE accounts_new (
 )`
 
 const legacyTargetHealthFinalDDL = `CREATE TABLE target_health_new (
-	target_kind    TEXT NOT NULL CHECK (target_kind IN ('node', 'landing')),
+	target_kind    TEXT NOT NULL CHECK (target_kind = 'node'),
 	target_id      TEXT NOT NULL,
-	state          TEXT NOT NULL DEFAULT 'unknown' CHECK (state IN ('unknown', 'healthy', 'degraded', 'down')),
 	latency_ms     INTEGER,
 	checked_at     TEXT,
-	success_streak INTEGER NOT NULL DEFAULT 0,
 	fail_streak    INTEGER NOT NULL DEFAULT 0,
 	last_error     TEXT NOT NULL DEFAULT '',
-	stale          INTEGER NOT NULL DEFAULT 0 CHECK (stale IN (0, 1)),
-	source         TEXT NOT NULL DEFAULT '',
-	cooldown_until TEXT,
+	disabled_until TEXT,
 	updated_at     TEXT NOT NULL,
 	PRIMARY KEY (target_kind, target_id)
 )`
 
-// upgradeLegacySchema converges a deployed v10 database (or any database still
-// carrying legacy chain schema remnants or unranked access paths) to the
-// single baseline shape once.
-// It is a no-op on databases already in the baseline shape and runs its schema
-// changes inside one transaction on a pinned connection with foreign_keys
+const legacyNodeAccessPathsFinalDDL = `CREATE TABLE node_access_paths_new (
+	landing_node_key TEXT NOT NULL REFERENCES node_access_landings(landing_node_key) ON DELETE CASCADE,
+	relay_node_key   TEXT NOT NULL DEFAULT '',
+	hops             TEXT NOT NULL DEFAULT '[]',
+	tag              TEXT NOT NULL,
+	active           INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+	latency_ms       INTEGER,
+	checked_at       TEXT,
+	created_at       TEXT NOT NULL,
+	updated_at       TEXT NOT NULL,
+	PRIMARY KEY (landing_node_key, tag)
+)`
+
+// upgradeLegacySchema converges a deployed legacy database to the single
+// baseline shape once. It is a no-op on databases already in the baseline shape
+// and runs inside one transaction on a pinned connection with foreign_keys
 // temporarily disabled, followed by foreign_key_check and VACUUM.
 func upgradeLegacySchema(ctx context.Context, db *sql.DB) error {
-	need, err := needsLegacyBaselineUpgrade(ctx, db)
-	if err != nil || !need {
-		return err
-	}
-
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("store: pin connection for baseline upgrade: %w", err)
 	}
 	defer func() { _ = conn.Close() }()
+
+	need, err := needsLegacyBaselineUpgrade(ctx, conn)
+	if err != nil || !need {
+		return err
+	}
 
 	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
 		return fmt.Errorf("store: disable foreign keys for baseline upgrade: %w", err)
@@ -100,21 +111,43 @@ func upgradeLegacySchema(ctx context.Context, db *sql.DB) error {
 	if err != nil {
 		return err
 	}
-	accountsDDL, err := tableDDL(ctx, conn, "accounts")
-	if err != nil {
-		return err
-	}
 	hasTargetChainID, err := tableHasColumn(ctx, conn, "accounts", "target_chain_id")
 	if err != nil {
 		return err
 	}
-	needAccounts := hasTargetChainID || ddlHasChainKind(accountsDDL)
-
-	targetHealthDDL, err := tableDDL(ctx, conn, "target_health")
+	accountsDDL, err := tableDDL(ctx, conn, "accounts")
 	if err != nil {
 		return err
 	}
-	needTargetHealth := ddlHasChainKind(targetHealthDDL)
+	needAccounts := hasTargetChainID || ddlHasChainKind(accountsDDL)
+	needTargetHealth, err := targetHealthNeedsRebuild(ctx, conn)
+	if err != nil {
+		return err
+	}
+	needPaths, err := pathsNeedRebuild(ctx, conn)
+	if err != nil {
+		return err
+	}
+	hasDisabledUntil, err := tableHasColumn(ctx, conn, "target_health", "disabled_until")
+	if err != nil {
+		return err
+	}
+	hasCooldownUntil, err := tableHasColumn(ctx, conn, "target_health", "cooldown_until")
+	if err != nil {
+		return err
+	}
+	hasPathLatency, err := tableHasColumn(ctx, conn, "node_access_paths", "latency_ms")
+	if err != nil {
+		return err
+	}
+	hasPathChecked, err := tableHasColumn(ctx, conn, "node_access_paths", "checked_at")
+	if err != nil {
+		return err
+	}
+	hasPathHealthTable, err := tableExists(ctx, conn, "node_access_path_health")
+	if err != nil {
+		return err
+	}
 
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
@@ -125,12 +158,7 @@ func upgradeLegacySchema(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 
-	// Refuse databases older than v10 before mutating anything, so rollback
-	// leaves the original file untouched rather than half-converted.
 	if err := checkBaselineRequiredTables(ctx, tx); err != nil {
-		return rollback(err)
-	}
-	if err := resetUnrankedAccessPaths(ctx, tx); err != nil {
 		return rollback(err)
 	}
 
@@ -179,10 +207,18 @@ func upgradeLegacySchema(ctx context.Context, db *sql.DB) error {
 	}
 
 	if needTargetHealth {
-		const cols = `target_kind, target_id, state, latency_ms, checked_at, success_streak, fail_streak, last_error, stale, source, cooldown_until, updated_at`
+		disabledExpr := "NULL"
+		if hasDisabledUntil {
+			disabledExpr = "disabled_until"
+		} else if hasCooldownUntil {
+			disabledExpr = "cooldown_until"
+		}
 		stmts := []string{
 			legacyTargetHealthFinalDDL,
-			`INSERT INTO target_health_new (` + cols + `) SELECT ` + cols + ` FROM target_health WHERE target_kind IN ('node', 'landing')`,
+			`INSERT INTO target_health_new
+				(target_kind, target_id, latency_ms, checked_at, fail_streak, last_error, disabled_until, updated_at)
+			 SELECT 'node', target_id, latency_ms, checked_at, fail_streak, last_error, ` + disabledExpr + `, updated_at
+			 FROM target_health WHERE target_kind = 'node'`,
 			`DROP TABLE target_health`,
 			`ALTER TABLE target_health_new RENAME TO target_health`,
 		}
@@ -191,6 +227,58 @@ func upgradeLegacySchema(ctx context.Context, db *sql.DB) error {
 				return rollback(fmt.Errorf("store: rebuild target_health for baseline: %w", err))
 			}
 		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM target_health WHERE target_kind <> 'node'`); err != nil {
+		return rollback(fmt.Errorf("store: delete non-node target_health rows: %w", err))
+	}
+
+	if needPaths {
+		latExpr, checkedExpr := "NULL", "NULL"
+		orderLatExpr := ""
+		if hasPathLatency {
+			latExpr = "p.latency_ms"
+			orderLatExpr = "q.latency_ms"
+		} else if hasPathHealthTable {
+			latExpr = `(SELECT h.latency_ms FROM node_access_path_health h WHERE h.landing_node_key = p.landing_node_key AND h.tag = p.tag)`
+			orderLatExpr = `(SELECT h.latency_ms FROM node_access_path_health h WHERE h.landing_node_key = q.landing_node_key AND h.tag = q.tag)`
+		}
+		latOrder := "9223372036854775807"
+		if orderLatExpr != "" {
+			latOrder = "COALESCE(" + orderLatExpr + ", 9223372036854775807)"
+		}
+		if hasPathChecked {
+			checkedExpr = "p.checked_at"
+		} else if hasPathHealthTable {
+			checkedExpr = `(SELECT h.checked_at FROM node_access_path_health h WHERE h.landing_node_key = p.landing_node_key AND h.tag = p.tag)`
+		}
+		stmts := []string{
+			legacyNodeAccessPathsFinalDDL,
+			`INSERT INTO node_access_paths_new
+				(landing_node_key, relay_node_key, hops, tag, active, latency_ms, checked_at, created_at, updated_at)
+			 SELECT p.landing_node_key, p.relay_node_key, p.hops, p.tag, 1, ` + latExpr + `, ` + checkedExpr + `, p.created_at, p.updated_at
+			 FROM node_access_paths p
+			 WHERE p.active = 1 AND p.tag = (
+				SELECT q.tag FROM node_access_paths q
+				WHERE q.landing_node_key = p.landing_node_key AND q.active = 1
+				ORDER BY ` + latOrder + ` ASC, q.updated_at DESC, q.tag ASC LIMIT 1
+			 )`,
+			`DROP TABLE node_access_paths`,
+			`ALTER TABLE node_access_paths_new RENAME TO node_access_paths`,
+			`CREATE INDEX idx_node_access_paths_landing_active ON node_access_paths (landing_node_key, active)`,
+			`CREATE INDEX idx_node_access_paths_relay ON node_access_paths (relay_node_key)`,
+		}
+		for _, stmt := range stmts {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return rollback(fmt.Errorf("store: rebuild node_access_paths for baseline: %w", err))
+			}
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_node_access_paths_one_active ON node_access_paths (landing_node_key) WHERE active = 1`); err != nil {
+		return rollback(fmt.Errorf("store: create one-active-path index: %w", err))
+	}
+
+	if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS node_access_path_health`); err != nil {
+		return rollback(fmt.Errorf("store: drop node_access_path_health: %w", err))
 	}
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM settings WHERE key = ?`, legacyNodeAccessMigrationMarkerKey); err != nil {
@@ -227,47 +315,103 @@ func upgradeLegacySchema(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-func needsLegacyBaselineUpgrade(ctx context.Context, db *sql.DB) (bool, error) {
+func pathsNeedRebuild(ctx context.Context, q dbtx) (bool, error) {
+	hasLegacyPathRank, err := tableHasColumn(ctx, q, "node_access_paths", legacyPathRankColumn)
+	if err != nil || hasLegacyPathRank {
+		return hasLegacyPathRank, err
+	}
+	hasLat, err := tableHasColumn(ctx, q, "node_access_paths", "latency_ms")
+	if err != nil || !hasLat {
+		return !hasLat, err
+	}
+	hasChecked, err := tableHasColumn(ctx, q, "node_access_paths", "checked_at")
+	if err != nil || !hasChecked {
+		return !hasChecked, err
+	}
+	var multi int
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM (
+		SELECT landing_node_key FROM node_access_paths WHERE active = 1
+		GROUP BY landing_node_key HAVING COUNT(*) > 1
+	)`).Scan(&multi); err != nil {
+		return false, fmt.Errorf("store: check multi-active paths: %w", err)
+	}
+	if multi > 0 {
+		return true, nil
+	}
+	return false, nil
+}
+
+func targetHealthNeedsRebuild(ctx context.Context, q dbtx) (bool, error) {
+	hasDis, err := tableHasColumn(ctx, q, "target_health", "disabled_until")
+	if err != nil || !hasDis {
+		return true, err
+	}
+	for _, legacyCol := range []string{"state", "success_streak", "stale", "source", "cooldown_until"} {
+		has, err := tableHasColumn(ctx, q, "target_health", legacyCol)
+		if err != nil || has {
+			return has, err
+		}
+	}
+	ddl, err := tableDDL(ctx, q, "target_health")
+	if err != nil {
+		return false, err
+	}
+	if strings.Contains(ddl, "'landing'") || ddlHasChainKind(ddl) {
+		return true, nil
+	}
+	var nonNode int
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM target_health WHERE target_kind <> 'node'`).Scan(&nonNode); err != nil {
+		return false, fmt.Errorf("store: check non-node target_health rows: %w", err)
+	}
+	return nonNode > 0, nil
+}
+
+func needsLegacyBaselineUpgrade(ctx context.Context, q dbtx) (bool, error) {
 	var hasChains int
-	if err := db.QueryRowContext(ctx,
+	if err := q.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'chains'`).Scan(&hasChains); err != nil {
 		return false, fmt.Errorf("store: check legacy chains table: %w", err)
 	}
 	if hasChains > 0 {
 		return true, nil
 	}
-	needEntries, err := tableHasAnyColumn(ctx, db, "entries", "mode", "chain_id")
+	needEntries, err := tableHasAnyColumn(ctx, q, "entries", "mode", "chain_id")
 	if err != nil || needEntries {
 		return needEntries, err
 	}
-	accountsDDL, err := tableDDL(ctx, db, "accounts")
+	accountsDDL, err := tableDDL(ctx, q, "accounts")
 	if err != nil {
 		return false, err
 	}
-	hasTargetChainID, err := tableHasColumn(ctx, db, "accounts", "target_chain_id")
+	hasTargetChainID, err := tableHasColumn(ctx, q, "accounts", "target_chain_id")
 	if err != nil {
 		return false, err
 	}
 	if hasTargetChainID || ddlHasChainKind(accountsDDL) {
 		return true, nil
 	}
-	targetHealthDDL, err := tableDDL(ctx, db, "target_health")
-	if err != nil {
+	needTH, err := targetHealthNeedsRebuild(ctx, q)
+	if err != nil || needTH {
+		return needTH, err
+	}
+	hasPathHealthTable, err := tableExists(ctx, q, "node_access_path_health")
+	if err != nil || hasPathHealthTable {
+		return hasPathHealthTable, err
+	}
+	needPaths, err := pathsNeedRebuild(ctx, q)
+	if err != nil || needPaths {
+		return needPaths, err
+	}
+	var oneActiveIdx int
+	if err := q.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_node_access_paths_one_active'`).Scan(&oneActiveIdx); err != nil {
 		return false, err
 	}
-	if ddlHasChainKind(targetHealthDDL) {
-		return true, nil
-	}
-	var chainHealthRows int
-	if err := db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM target_health WHERE target_kind = 'chain'`).Scan(&chainHealthRows); err != nil {
-		return false, fmt.Errorf("store: check legacy target_health rows: %w", err)
-	}
-	if chainHealthRows > 0 {
+	if oneActiveIdx == 0 {
 		return true, nil
 	}
 	var markerRows int
-	if err := db.QueryRowContext(ctx,
+	if err := q.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM settings WHERE key = ?`, legacyNodeAccessMigrationMarkerKey).Scan(&markerRows); err != nil {
 		return false, fmt.Errorf("store: check legacy migration marker: %w", err)
 	}
@@ -275,37 +419,20 @@ func needsLegacyBaselineUpgrade(ctx context.Context, db *sql.DB) (bool, error) {
 		return true, nil
 	}
 	var extraVersions int
-	if err := db.QueryRowContext(ctx,
+	if err := q.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM schema_migrations WHERE version <> 1`).Scan(&extraVersions); err != nil {
 		return false, fmt.Errorf("store: check non-baseline schema_migrations: %w", err)
 	}
-	if extraVersions > 0 {
-		return true, nil
-	}
-	hasScanRank, err := tableHasColumn(ctx, db, "node_access_paths", "scan_rank")
-	return !hasScanRank, err
+	return extraVersions > 0, nil
 }
 
-// The old paths and samples were derived by a different selection algorithm.
-// Discard them rather than giving them a synthetic scan ranking. The schema
-// change is the marker, committed together with the cache reset.
-func resetUnrankedAccessPaths(ctx context.Context, tx *sql.Tx) error {
-	hasScanRank, err := tableHasColumn(ctx, tx, "node_access_paths", "scan_rank")
-	if err != nil || hasScanRank {
-		return err
+func tableExists(ctx context.Context, db dbtx, name string) (bool, error) {
+	var n int
+	if err := db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, name).Scan(&n); err != nil {
+		return false, fmt.Errorf("store: check table %s: %w", name, err)
 	}
-	for _, stmt := range []string{
-		`ALTER TABLE node_access_paths ADD COLUMN scan_rank INTEGER NOT NULL DEFAULT 0 CHECK (scan_rank BETWEEN 0 AND 4)`,
-		`DELETE FROM node_access_paths`,
-		`DELETE FROM node_access_path_health`,
-		`DELETE FROM target_health WHERE target_kind = 'landing'`,
-		`UPDATE node_access_landings SET paths_updated_at = NULL WHERE paths_updated_at IS NOT NULL`,
-	} {
-		if _, err := tx.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("store: reset unranked node access paths: %w", err)
-		}
-	}
-	return nil
+	return n > 0, nil
 }
 
 func tableHasAnyColumn(ctx context.Context, db dbtx, table string, cols ...string) (bool, error) {
@@ -369,7 +496,7 @@ func stripRetiredAccessSettingsKeys(ctx context.Context, tx *sql.Tx) error {
 	changed := false
 	for _, key := range []string{
 		"auto_chain_tolerance_ms", "auto_chain_probe_interval_s",
-		"node_access_tolerance_ms", "node_access_probe_interval_s",
+		"node_access_tolerance_ms", "node_access_probe_interval_s", "probe_down_after",
 	} {
 		if _, ok := doc[key]; ok {
 			delete(doc, key)

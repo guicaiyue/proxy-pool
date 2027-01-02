@@ -42,13 +42,6 @@ func NodeAccessSchedulingTier(tier NodeTier) NodeTier {
 	return NodeTierNormal
 }
 
-// NodeAccessCandidateSampleTTL is the freshness window for path samples when
-// the tier keepalive path is used (tests/manual). In production scan-only mode
-// the runtime uses PolicySnapshot.NodeAccessSampleTTL instead.
-func NodeAccessCandidateSampleTTL(tier NodeTier) time.Duration {
-	return 3 * NodeAccessTierInterval(tier)
-}
-
 // NodeAccessTierTick returns the scheduler job tick for a tier.
 // T3 and unknown/invalid tiers use the T2 tick.
 func NodeAccessTierTick(tier NodeTier) time.Duration {

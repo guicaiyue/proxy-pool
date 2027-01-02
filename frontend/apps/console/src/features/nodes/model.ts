@@ -8,6 +8,23 @@ import type {
   NodeStatusView,
   CatalogSnapshot,
 } from './api';
+import {
+  DEFAULT_NODE_PROBE_LADDER_S,
+  abnormalDisableText,
+  healthDisabledUntilMs,
+  healthStateAt,
+  normalizeProbeLadder,
+  probeLadderTier,
+} from '../../shared/health/health';
+
+export {
+  DEFAULT_NODE_PROBE_LADDER_S,
+  abnormalDisableText,
+  healthDisabledUntilMs,
+  healthStateAt,
+  normalizeProbeLadder,
+  probeLadderTier,
+};
 
 export type NetworkType =
   | 'residential'
@@ -196,15 +213,11 @@ export function purityLabel(label: string): string {
 
 export function emptyHealth(): Health {
   return {
-    state: 'unknown',
     latency_ms: null,
     checked_at: null,
-    success_streak: 0,
     fail_streak: 0,
     last_error: '',
-    stale: false,
-    source: '',
-    cooldown_until: null,
+    disabled_until: null,
   };
 }
 
@@ -334,7 +347,7 @@ export function filterNodes(nodes: NodeRow[], filters: NodeFilterState): NodeRow
     ) {
       return false;
     }
-    if (filters.health && node.health.state !== filters.health) return false;
+    if (filters.health && healthStateAt(node.health) !== filters.health) return false;
     if (filters.tier) {
       const tier = normalizeQualityTier(node.quality_tier);
       if (filters.tier === 'unknown') {
@@ -420,7 +433,8 @@ export function sortableLatency(node: NodeRow): number | null {
   const effective = effectiveLatency(node);
   if (effective !== null) return effective;
   if (node.access) return null;
-  if (node.health.state === 'unknown' || node.health.state === 'down') return null;
+  const state = healthStateAt(node.health);
+  if (state === 'unknown' || state === 'down') return null;
   const value = node.health.latency_ms;
   if (typeof value !== 'number' || !Number.isFinite(value)) return null;
   return value;
@@ -436,7 +450,9 @@ export function sortNodes(nodes: NodeRow[], sort: NodeSortState): NodeRow[] {
       case 'country':
         return compareText(nodeCountry(a), nodeCountry(b)) * factor || tieBreak(a, b);
       case 'health': {
-        const diff = HEALTH_SORT_RANK[a.health.state] - HEALTH_SORT_RANK[b.health.state];
+        const diff =
+          HEALTH_SORT_RANK[healthStateAt(a.health)] -
+          HEALTH_SORT_RANK[healthStateAt(b.health)];
         return diff * factor || tieBreak(a, b);
       }
       case 'latency':
@@ -518,9 +534,24 @@ export function patchStatusNodes(
 
 export function patchStatusHealth(
   prev: NodeStatusView | undefined,
-  patch: { node_key: string; state: HealthState; latency_ms?: number | null },
+  patch: {
+    node_key: string;
+    latency_ms?: number | null;
+    checked_at?: string | null;
+    fail_streak?: number;
+    disabled_until?: string | null;
+  },
 ): NodeStatusView | undefined {
   if (!prev) return prev;
+  const nextHealth = (health: Health): Health => ({
+    ...health,
+    ...(patch.latency_ms !== undefined ? { latency_ms: patch.latency_ms } : {}),
+    ...(patch.checked_at !== undefined ? { checked_at: patch.checked_at } : {}),
+    ...(patch.fail_streak !== undefined ? { fail_streak: patch.fail_streak } : {}),
+    ...(patch.disabled_until !== undefined
+      ? { disabled_until: patch.disabled_until }
+      : {}),
+  });
   const existing = prev.items.find((item) => item.node_key === patch.node_key);
   if (!existing) {
     return {
@@ -529,11 +560,7 @@ export function patchStatusHealth(
         ...prev.items,
         {
           node_key: patch.node_key,
-          health: {
-            ...emptyHealth(),
-            state: patch.state,
-            ...(patch.latency_ms !== undefined ? { latency_ms: patch.latency_ms } : {}),
-          },
+          health: nextHealth(emptyHealth()),
           profile: null,
         },
       ],
@@ -545,11 +572,7 @@ export function patchStatusHealth(
       if (item.node_key !== patch.node_key) return item;
       return {
         ...item,
-        health: {
-          ...item.health,
-          state: patch.state,
-          ...(patch.latency_ms !== undefined ? { latency_ms: patch.latency_ms } : {}),
-        },
+        health: nextHealth(item.health),
       };
     }),
   };

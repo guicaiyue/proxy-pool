@@ -127,7 +127,7 @@ func TestNodeAccessManualMeasureReusesFreshSample(t *testing.T) {
 		}
 	}
 	probedCount, reusedCount := 0, 0
-	lastSamples := 0
+	var lastChecked time.Time
 	for attempt := 1; attempt <= 20; attempt++ {
 		baseline := latencyHits.Load()
 		if attempt > 1 && attempt%2 == 1 {
@@ -163,15 +163,17 @@ func TestNodeAccessManualMeasureReusesFreshSample(t *testing.T) {
 		}
 		n := 0
 		samples := 0
+		var checked time.Time
 		for _, c := range after {
 			n++
 			if c.LandingNodeKey == landing {
-				h, err := stack.store.GetNodeAccessPathHealth(ctx, landing)
+				paths, err := stack.store.ListNodeAccessPaths(ctx, landing)
 				if err != nil {
 					t.Fatal(err)
 				}
-				for _, stat := range h {
-					samples += int(stat.SampleCount)
+				if len(paths) > 0 && paths[0].CheckedAt != nil {
+					samples = 1
+					checked = *paths[0].CheckedAt
 				}
 			}
 		}
@@ -180,10 +182,10 @@ func TestNodeAccessManualMeasureReusesFreshSample(t *testing.T) {
 			t.Error("reported probed=true but zero actual samples")
 		}
 		if attempt%2 == 1 {
-			if samples <= lastSamples {
-				t.Errorf("attempt %d fresh sample count=%d did not grow past %d", attempt, samples, lastSamples)
+			if samples == 0 || !checked.After(lastChecked) {
+				t.Errorf("attempt %d fresh sample checked_at=%v did not advance past %v", attempt, checked, lastChecked)
 			}
-			lastSamples = samples
+			lastChecked = checked
 		}
 	}
 	if probedCount != 10 || reusedCount != 10 {

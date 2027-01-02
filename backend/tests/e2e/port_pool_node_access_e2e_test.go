@@ -132,6 +132,9 @@ func TestPortPoolNodeAccessPathMeasurementKeepsBindingAndRoute(t *testing.T) {
 	}
 	e.waitEngineReady("")
 	stack.app.Failover.RefreshServices(ctx)
+	// The effective path latency comes from the path row sample only; seed
+	// each managed landing's direct path with its seeded health latency.
+	syncFailoverPathSamples(t, stack, keyA, keyL, keyM)
 
 	entryPort := freePort(t)
 	entry := e.doOK(http.MethodPost, "/api/v1/entries", map[string]any{
@@ -173,16 +176,17 @@ func TestPortPoolNodeAccessPathMeasurementKeepsBindingAndRoute(t *testing.T) {
 	}
 	e.waitEngineReady("")
 
-	// The chain exists but has no measured candidate yet. L is still the same
-	// direct path alice already uses; its fresh 300ms direct evidence must keep
-	// both the route and the binding alive (M at 450ms must not win).
+	// The landing keeps its direct path sample (300ms) so far; the managed
+	// candidate comparison has not run yet. L is still the same direct path
+	// alice already uses; its fresh 300ms path sample must keep both the route
+	// and the binding alive (M at 450ms must not win).
 	if err := stack.app.Failover.Reconcile(ctx); err != nil {
 		t.Fatalf("Failover.Reconcile before measurement: %v", err)
 	}
 	view := stack.mgr.RoutingView()
 	ep := view.Effective[domain.NodeKey(keyL)]
 	if !ep.Usable || !ep.LatencyFresh || ep.LatencyMS == nil || *ep.LatencyMS != 300 {
-		t.Fatalf("effective L before candidate sample = %+v, want usable fresh 300ms direct reuse", ep)
+		t.Fatalf("effective L before candidate comparison = %+v, want usable fresh 300ms direct path sample", ep)
 	}
 	decision, derr := stack.mgr.Decide(entryID, "alice")
 	if derr != nil || decision.Node != domain.NodeKey(keyL) {
@@ -217,9 +221,20 @@ func TestPortPoolNodeAccessPathMeasurementKeepsBindingAndRoute(t *testing.T) {
 	stop := startE2ERelayScans(t, ctx, stack)
 	waitE2ERelayOptimized(t, ctx, stack, keyL)
 	stop()
-	access := nodeAccessGet(t, e, keyL)
-	if !nodeAccessPathIs(access, keyA, keyL) {
-		t.Fatalf("managed path A→L did not become current after scan: %v", access)
+	// The commit publishes the new tag before the serving generation swaps, so a
+	// one-shot view right after the scan can report pending_engine. The invariant
+	// is that the path becomes current once the engine serves it, so poll.
+	var access map[string]any
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		access = nodeAccessGet(t, e, keyL)
+		if nodeAccessPathIs(access, keyA, keyL) {
+			break
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			t.Fatalf("managed path A→L did not become current after scan: %v", access)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if latencyHits.Load() == 0 {
 		t.Fatal("managed candidate probes never reached the local target")

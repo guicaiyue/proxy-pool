@@ -32,8 +32,6 @@ type statePushEngine struct {
 	mu               sync.Mutex
 	quality          domain.QualityIndex
 	qualityPushes    int
-	pathHealth       domain.PathHealthIndex
-	pathPushes       int
 	chainEvaluations int
 	policyPushes     int
 }
@@ -56,19 +54,6 @@ func (e *statePushEngine) qualityPushed() (domain.QualityIndex, int) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.quality, e.qualityPushes
-}
-
-func (e *statePushEngine) SetPathHealth(index domain.PathHealthIndex) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.pathHealth = index
-	e.pathPushes++
-}
-
-func (e *statePushEngine) pathPushed() int {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.pathPushes
 }
 
 func (e *statePushEngine) EvaluateNodeAccessSelection(domain.NodeKey) (NodeAccessSelectionTransition, bool) {
@@ -209,8 +194,9 @@ func TestQualityReadFailureKeepsOtherRuntimeStatePushes(t *testing.T) {
 	clock := newManualClock(start)
 	base := newTierTestStore()
 	base.addNode("nk_a", false)
-	base.setHealth("nk_a", domain.Health{State: domain.HealthHealthy, LatencyMS: latencyPtr(120)})
+	base.setHealth("nk_a", domain.Health{LatencyMS: latencyPtr(120)})
 	base.setQuality(domain.NodeQualityState{NodeKey: "nk_a", Tier: domain.NodeTierHigh, UpdatedAt: start})
+	base.landings = []domain.NodeAccessLanding{{LandingNodeKey: "nk_a", Revision: "1"}}
 	store := &qualityFailStore{tierTestStore: base}
 	store.setFailRead(errors.New("database is locked"))
 	engine := &statePushEngine{fakeEngine: &fakeEngine{}}
@@ -223,12 +209,12 @@ func TestQualityReadFailureKeepsOtherRuntimeStatePushes(t *testing.T) {
 	if err := a.Catalog.PushHealth(ctx); err == nil {
 		t.Fatal("PushHealth hid the quality-table failure")
 	}
-	// Health and path health still reached the runtime.
+	// Health and the node-access selection evaluation still ran.
 	if engine.setHealth == 0 {
 		t.Fatal("quality failure skipped the health push")
 	}
-	if engine.pathPushed() != 1 {
-		t.Fatalf("path health pushes = %d, want 1", engine.pathPushed())
+	if got := engine.chainEvaluationCount(); got != 1 {
+		t.Fatalf("node-access evaluations after PushHealth = %d, want 1", got)
 	}
 	// Nothing was published, so the runtime keeps whatever it had.
 	if _, pushes := engine.qualityPushed(); pushes != 0 {
@@ -374,10 +360,10 @@ func TestQualitySnapshotSurvivesReadFailure(t *testing.T) {
 	}
 }
 
-// TestProbeNodeKeepsPathHealthWhenQualityFails pins the single-node probe entry
+// TestProbeNodeKeepsHealthPushWhenQualityFails pins the single-node probe entry
 // point: the probe still applies health and the runtime-state push still updates
-// path health, so a broken quality table cannot silently freeze node-access routing.
-func TestProbeNodeKeepsPathHealthWhenQualityFails(t *testing.T) {
+// node health, so a broken quality table cannot silently freeze routing.
+func TestProbeNodeKeepsHealthPushWhenQualityFails(t *testing.T) {
 	start := time.Date(2026, 12, 24, 3, 0, 0, 0, time.UTC)
 	clock := newManualClock(start)
 	base := newTierTestStore()
@@ -396,11 +382,11 @@ func TestProbeNodeKeepsPathHealthWhenQualityFails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProbeNode: %v", err)
 	}
-	if health.State != domain.HealthHealthy {
+	if health.StateAt(clock.Now()) != domain.HealthHealthy {
 		t.Fatalf("health after probe = %+v, want healthy", health)
 	}
-	if engine.pathPushed() == 0 {
-		t.Fatal("quality failure skipped the path health push of a single-node probe")
+	if engine.setHealth == 0 {
+		t.Fatal("quality failure skipped the health push of a single-node probe")
 	}
 	if got := len(concernLogEntries(base, concernQuality)); got != 1 {
 		t.Fatalf("quality warnings after one probe = %d, want 1", got)
@@ -414,8 +400,8 @@ func TestProbeNodeKeepsPathHealthWhenQualityFails(t *testing.T) {
 	}
 }
 
-// TestSweepKeepsPathHealthWhenQualityFails pins the batch probe entry point.
-func TestSweepKeepsPathHealthWhenQualityFails(t *testing.T) {
+// TestSweepKeepsHealthPushWhenQualityFails pins the batch probe entry point.
+func TestSweepKeepsHealthPushWhenQualityFails(t *testing.T) {
 	start := time.Date(2026, 12, 24, 4, 0, 0, 0, time.UTC)
 	clock := newManualClock(start)
 	base := newTierTestStore()
@@ -441,12 +427,12 @@ func TestSweepKeepsPathHealthWhenQualityFails(t *testing.T) {
 		t.Fatalf("sweep result = %+v, want applied", result)
 	}
 	for _, key := range []domain.NodeKey{"nk_a", "nk_b"} {
-		if h := base.health[key]; h.State != domain.HealthHealthy {
+		if h := base.health[key]; h.StateAt(clock.Now()) != domain.HealthHealthy {
 			t.Fatalf("node %s health after sweep = %+v, want healthy", key, h)
 		}
 	}
-	if engine.pathPushed() == 0 {
-		t.Fatal("quality failure skipped the path health push of a sweep")
+	if engine.setHealth == 0 {
+		t.Fatal("quality failure skipped the health push of a sweep")
 	}
 	if got := len(concernLogEntries(base, concernQuality)); got != 1 {
 		t.Fatalf("quality warnings after one sweep = %d, want 1", got)
@@ -463,7 +449,7 @@ func TestRefreshRunsEveryStepWhenQualityFails(t *testing.T) {
 	clock := newManualClock(start)
 	base := newMemStore()
 	base.configs = []domain.NodeConfig{{Key: "nk_a", Name: "A", Protocol: "ss", Server: "a.example", Port: 443}}
-	base.health = domain.HealthIndex{"nk_a": {State: domain.HealthHealthy, LatencyMS: latencyPtr(100)}}
+	base.health = domain.HealthIndex{"nk_a": {LatencyMS: latencyPtr(100)}}
 	base.quality = map[domain.NodeKey]domain.NodeQualityState{
 		"nk_a": {NodeKey: "nk_a", Tier: domain.NodeTierHigh, UpdatedAt: start},
 	}
@@ -483,9 +469,6 @@ func TestRefreshRunsEveryStepWhenQualityFails(t *testing.T) {
 	}
 	if engine.setHealth == 0 {
 		t.Fatal("quality failure skipped the health push of a refresh")
-	}
-	if engine.pathPushed() != 1 {
-		t.Fatalf("path health pushes during refresh = %d, want 1", engine.pathPushed())
 	}
 	if engine.chainEvaluationCount() != 1 {
 		t.Fatalf("node-access evaluations during refresh = %d, want 1", engine.chainEvaluationCount())
@@ -984,7 +967,7 @@ func TestProbeNodeRetriesFailedExitPublish(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProbeNode must not fail for a policy publish error: %v", err)
 	}
-	if health.State != domain.HealthHealthy {
+	if health.StateAt(clock.Now()) != domain.HealthHealthy {
 		t.Fatalf("health after the probe = %+v, want healthy", health)
 	}
 	if got := engine.setPolicy; got != baseline {

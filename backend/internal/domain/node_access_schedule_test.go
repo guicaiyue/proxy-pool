@@ -348,9 +348,6 @@ func TestNodeAccessCandidateSampleTTLFollowsSchedule(t *testing.T) {
 		{"unknown tier falls back T2", NodeTier(0), NodeTierNormal, 900 * time.Second},
 	}
 	for _, tc := range cases {
-		if got := NodeAccessCandidateSampleTTL(tc.tier); got != tc.wantWindow {
-			t.Errorf("%s: TTL = %v, want %v", tc.name, got, tc.wantWindow)
-		}
 		if got := NodeAccessSchedulingTier(tc.tier); got != tc.wantTier {
 			t.Errorf("%s: scheduling tier = %v, want %v", tc.name, got, tc.wantTier)
 		}

@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/guicaiyue/proxy-pool/backend/internal/app"
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
@@ -30,8 +31,8 @@ func TestFailoverSystemEntryConsultsGateAndNotifier(t *testing.T) {
 	m, b := setupNodeAccessManager(t, p, failoverNodeConfigs(), Options{})
 	eng := b.lastEngine()
 	m.SetHealth(domain.HealthIndex{
-		"nk_a": {State: domain.HealthHealthy},
-		"nk_b": {State: domain.HealthHealthy},
+		"nk_a": {},
+		"nk_b": {},
 	})
 	m.SetAccountGates(map[domain.AccountGateKey]domain.AccountGate{
 		{EntryID: 8, Username: "alice"}: {Status: domain.AccountGateWait, Detail: "retesting"},
@@ -77,8 +78,8 @@ func TestTargetNodeFailureWithoutFailoverErrors(t *testing.T) {
 	m, b := setupNodeAccessManager(t, p, failoverNodeConfigs(), Options{})
 	eng := b.lastEngine()
 	m.SetHealth(domain.HealthIndex{
-		"nk_a": {State: domain.HealthDown},
-		"nk_b": {State: domain.HealthHealthy},
+		"nk_a": downHealth(time.Now()),
+		"nk_b": {},
 	})
 	notified := 0
 	m.SetAccountUnavailableNotifier(func(entryID int64, username string) bool {

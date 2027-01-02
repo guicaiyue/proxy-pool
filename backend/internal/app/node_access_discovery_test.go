@@ -15,7 +15,7 @@ func TestNodeAccessMeasureNowAndWake(t *testing.T) {
 		store := newMemStore()
 		store.configs = nodeTestConfigs()
 		for _, cfg := range store.configs {
-			store.health[cfg.Key] = domain.Health{State: domain.HealthHealthy}
+			store.health[cfg.Key] = domain.Health{LatencyMS: int64Ptr(80)}
 		}
 		prober := newNodeFakeProber()
 		a, clock := newNodeProbeApp(t, store, prober, &fakeEngine{})
@@ -96,7 +96,7 @@ func TestNodeAccessMeasureNowAndWake(t *testing.T) {
 				Port: 443, Country: "JP", SourceIDs: []int64{1},
 			})
 			lat := int64(100)
-			store.health[key] = domain.Health{State: domain.HealthHealthy, LatencyMS: &lat}
+			store.health[key] = domain.Health{LatencyMS: &lat}
 		}
 		a, _ := newNodeProbeApp(t, store, newNodeFakeProber(), &fakeEngine{})
 		// Discovery runs without a slot allocation, even over the publication limit.
@@ -153,7 +153,7 @@ func TestEntryCandidatesCountsPathTypesAndNegativeAdmission(t *testing.T) {
 	health := domain.HealthIndex{}
 	outbounds := map[domain.NodeKey]bool{}
 	for _, r := range routes {
-		health[r.Key] = domain.Health{State: domain.HealthHealthy}
+		health[r.Key] = domain.Health{}
 		outbounds[r.Key] = true
 	}
 	engine := &nodeAccessRoutingEngine{fakeEngine: &fakeEngine{}}
@@ -243,59 +243,57 @@ func TestEntryCandidatesCountsPathTypesAndNegativeAdmission(t *testing.T) {
 	}
 }
 
-// TestPushNodeAccessPathHealthManagedPublishesMeasuredEvent: a node chain's
-// probe round publishes node.access_measured (so candidate views and SSE
-// refresh without polling) and reports the landing and refresh time.
-func TestPushNodeAccessPathHealthManagedPublishesMeasuredEvent(t *testing.T) {
+// TestMeasureNowManagedWritesSampleAndView: a manual measure of a managed
+// landing probes its single current path, writes the path sample and node
+// target_health, and reports the updated optimized view. The retired
+// node.access_measured path-health event is never emitted.
+func TestMeasureNowManagedWritesSampleAndView(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
+	store.configs = nodeTestConfigs()
+	store.health["nk_l"] = domain.Health{}
+	store.health["nk_a"] = domain.Health{LatencyMS: int64Ptr(40)}
 	landing := domain.NodeKey("nk_l")
 	clock := &fixedClock{now: time.Date(2026, 12, 19, 3, 0, 0, 0, time.UTC)}
-	paths := []domain.NodeAccessPath{testPath(landing, "nk_a", landing)}
+	transit := testPath(landing, "nk_a", landing)
 	if _, err := store.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: landing}, clock.now, func(l domain.NodeAccessLanding) []domain.NodeAccessPath {
-		return paths
+		return []domain.NodeAccessPath{transit}
 	}); err != nil {
 		t.Fatalf("CreateNodeAccessLandingWithPaths: %v", err)
 	}
-	if err := store.SetNodeAccessPathHealthBatch(ctx, landing, map[string]domain.NodeAccessPathHealth{
-		paths[0].Tag: {State: domain.HealthHealthy, EWMAms: 80, Source: "probe"},
-	}); err != nil {
-		t.Fatalf("SetNodeAccessPathHealthBatch: %v", err)
-	}
 
-	engine := &updatingPushEngine{basePushEngine: &basePushEngine{
-		transitions: map[domain.NodeKey]NodeAccessSelectionTransition{},
-	}}
-	bus := &captureBus{}
-	a, err := New(Deps{Clock: clock, Store: store, Engine: engine, Bus: bus, NodeAccessMaxLandings: testNodeAccessMaxLandings})
+	prober := newNodeFakeProber()
+	prober.outcomes[transit.Tag] = ProbeOutcome{OK: true, LatencyMS: 80, At: clock.now}
+	a, probeClock := newNodeProbeApp(t, store, prober, &fakeEngine{})
+	probeClock.now = clock.now
+
+	res, err := a.NodeAccess.MeasureNow(ctx, landing)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("MeasureNow: %v", err)
 	}
-	pauseFailoverWake(a)
-	// The event assertions are about the synchronous push path; the wake is
-	// exercised by TestNodeAccessMeasureNowAndWake above, so keep this test
-	// deterministic.
-	a.Catalog.nodeAccess = nil
-
-	if err := a.Catalog.PushNodeAccessPathHealth(ctx, landing); err != nil {
-		t.Fatalf("PushNodeAccessPathHealth(managed): %v", err)
+	if !res.Probed || !res.Managed {
+		t.Fatalf("MeasureNow result = %+v, want managed and probed", res)
 	}
-	events := bus.snapshot()
-	if len(events) != 1 || events[0].Type != domain.EventNodeAccessMeasured {
-		t.Fatalf("managed push events = %+v, want one %s", events, domain.EventNodeAccessMeasured)
+	if got := tagsOf(prober.snapshotCalls()); !reflectStrings(got, []string{transit.Tag}) {
+		t.Fatalf("probe calls = %v, want the single current transit path", got)
 	}
-	evt := events[0]
-	if evt.Data["node_key"] != string(landing) {
-		t.Fatalf("measured event node_key = %+v, want %s", evt.Data, landing)
+	paths := mustListNodeAccessPaths(t, store, landing)
+	if len(paths) != 1 || paths[0].Tag != transit.Tag || paths[0].LatencyMS == nil || *paths[0].LatencyMS != 80 ||
+		paths[0].CheckedAt == nil || !paths[0].CheckedAt.Equal(clock.now) {
+		t.Fatalf("path sample after MeasureNow = %+v", paths)
 	}
-	for _, forbidden := range []string{"chain_id", "managed", "candidates_updated_at"} {
-		if _, has := evt.Data[forbidden]; has {
-			t.Fatalf("measured event must not carry %s: %+v", forbidden, evt.Data)
+	if h := store.health[landing]; h.LatencyMS == nil || *h.LatencyMS != 80 || h.FailStreak != 0 || h.CheckedAt == nil || !h.CheckedAt.Equal(clock.now) {
+		t.Fatalf("node health after MeasureNow = %+v", h)
+	}
+	if res.View.State != NodeAccessStateOptimized || res.View.ReasonCode != NodeAccessReasonPrimaryRetained {
+		t.Fatalf("view state/reason = %s/%s, want optimized/primary_retained", res.View.State, res.View.ReasonCode)
+	}
+	if res.View.Current == nil || res.View.Current.Tag != transit.Tag || res.View.TransitBestMS == nil || *res.View.TransitBestMS != 80 || res.View.TransitMeasured != 1 {
+		t.Fatalf("view after MeasureNow = %+v", res.View)
+	}
+	for _, e := range store.events {
+		if e.Type == domain.EventNodeAccessMeasured {
+			t.Fatalf("retired node.access_measured event emitted: %+v", e)
 		}
 	}
-	at, ok := evt.Data["measured_at"].(time.Time)
-	if !ok || !at.Equal(clock.now) {
-		t.Fatalf("measured_at = %v, want %v", evt.Data["measured_at"], clock.now)
-	}
-
 }

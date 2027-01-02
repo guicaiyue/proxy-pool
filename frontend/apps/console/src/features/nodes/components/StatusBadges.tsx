@@ -1,7 +1,10 @@
 import { Badge, cn, type BadgeTone } from '@proxy-pool/ui';
 import type { Health, HealthState } from '../api';
 import {
+  abnormalDisableText,
+  healthStateAt,
   healthLabel,
+  normalizeProbeLadder,
   networkTypeLabel,
   normalizeNetworkType,
   normalizeQualityTier,
@@ -19,24 +22,41 @@ const HEALTH_TONE: Record<HealthState, string> = {
   down: 'text-danger',
 };
 
-export function HealthBadge({ health }: { health: Health }) {
+export function HealthBadge({
+  health,
+  probeLadderS,
+  now,
+}: {
+  health: Health;
+  /** Settings ladder; the default ladder is used when omitted. */
+  probeLadderS?: readonly number[];
+  /** Test/SSR seam: evaluate the derived state at this timestamp. */
+  now?: number;
+}) {
+  const state = healthStateAt(health, now);
+  const disableText = abnormalDisableText(
+    health,
+    normalizeProbeLadder(probeLadderS),
+    now,
+  );
   return (
     <span className="inline-flex flex-wrap items-center gap-1">
       <span
         className={cn(
           'inline-flex items-center rounded-sm border border-border bg-surface-muted px-1.5 py-0.5 text-xs font-medium',
-          HEALTH_TONE[health.state],
+          HEALTH_TONE[state],
         )}
-        data-health={health.state}
+        data-health={state}
       >
-        {healthLabel(health.state)}
+        {healthLabel(state)}
       </span>
-      {health.stale ? (
+      {disableText ? (
         <span
+          data-health-disabled="true"
           className="inline-flex items-center rounded-sm border border-border px-1.5 py-0.5 text-xs font-medium text-warning"
-          title="健康数据来自过期探测，请结合最近测速时间判断"
+          title={`连续失败 ${health.fail_streak} 次，已按阶梯暂时禁用；恢复探测成功后自动解除`}
         >
-          数据过期
+          {disableText}
         </span>
       ) : null}
     </span>

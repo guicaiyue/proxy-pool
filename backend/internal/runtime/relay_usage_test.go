@@ -15,7 +15,7 @@ func TestRelayUsageCountsOnlySuccessfulBusinessDialsOnActualPath(t *testing.T) {
 	direct, via := testPath(landing, landing), testPath(landing, relay, landing)
 	policy := nodeAccessPolicy(landing, []domain.NodeAccessPath{via, direct})
 	m, builder, engine := setupNodeAccessRuntime(t, policy, Options{})
-	m.SetPathHealth(domain.PathHealthIndex{via.Tag: candidateHealth(40), direct.Tag: candidateHealth(280)})
+	testSetPathSamples(m, map[string]pathSample{via.Tag: candidateHealth(40), direct.Tag: candidateHealth(280)})
 	check := func(total, active int64) {
 		t.Helper()
 		got := m.RelayUsage([]domain.NodeKey{relay, landing})

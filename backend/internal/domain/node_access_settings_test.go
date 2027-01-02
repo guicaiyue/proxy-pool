@@ -3,7 +3,6 @@ package domain
 import (
 	"fmt"
 	"testing"
-	"time"
 )
 
 func TestPathHopTagNodeOutbound(t *testing.T) {
@@ -119,63 +118,17 @@ func TestPathTagsInjective(t *testing.T) {
 	}
 }
 
-func TestNodeAccessPathSampleWindowAndP95(t *testing.T) {
-	base := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
-
-	// Fewer than 5 successes never produce a p95.
-	var few []NodeAccessPathSample
-	for i := 0; i < 4; i++ {
-		few = append(few, NodeAccessPathSample{At: base.Add(time.Duration(i) * time.Second), LatencyMS: int64((i + 1) * 10), OK: true})
-	}
-	if got := CandidateP95MS(few); got != 0 {
-		t.Fatalf("p95 with 4 successes = %v, want 0", got)
-	}
-	// Failures do not count toward the successful sample requirement.
-	few = append(few, NodeAccessPathSample{At: base.Add(10 * time.Second), OK: false})
-	if got := CandidateP95MS(few); got != 0 {
-		t.Fatalf("p95 with 4 successes + 1 failure = %v, want 0", got)
-	}
-	// 5 successes: ceil(0.95*5) = 5th value.
-	few = append(few, NodeAccessPathSample{At: base.Add(11 * time.Second), LatencyMS: 50, OK: true})
-	if got := CandidateP95MS(few); got != 50 {
-		t.Fatalf("p95 with 5 successes = %v, want 50", got)
-	}
-
-	// 20 successes (unsorted 1..20): ceil(0.95*20) = 19th smallest = 19.
-	twenty := make([]NodeAccessPathSample, 0, 21)
-	for i := 20; i >= 1; i-- {
-		twenty = append(twenty, NodeAccessPathSample{At: base, LatencyMS: int64(i), OK: true})
-	}
-	twenty = append(twenty, NodeAccessPathSample{At: base, OK: false})
-	if got := CandidateP95MS(twenty); got != 19 {
-		t.Fatalf("nearest-rank p95 of 1..20 = %v, want 19", got)
-	}
-
-	// The window keeps the most recent 20 samples chronologically, including failures.
-	var win []NodeAccessPathSample
-	for i := 0; i < 25; i++ {
-		win = AppendNodeAccessPathSample(win, NodeAccessPathSample{
-			At:        base.Add(time.Duration(i) * time.Second),
-			LatencyMS: int64(i),
-			OK:        i%5 != 0,
-		})
-	}
-	if len(win) != NodeAccessPathSampleWindow {
-		t.Fatalf("sample window len = %d, want %d", len(win), NodeAccessPathSampleWindow)
-	}
-	if win[0].LatencyMS != 5 || win[len(win)-1].LatencyMS != 24 {
-		t.Fatalf("sample window bounds = %+v .. %+v", win[0], win[len(win)-1])
-	}
-	failed := 0
-	for i, s := range win {
-		if i > 0 && !s.At.After(win[i-1].At) {
-			t.Fatalf("samples not chronological at %d: %+v", i, s)
-		}
-		if !s.OK {
-			failed++
+func TestValidateNodeProbeLadder(t *testing.T) {
+	valid := [][]int{{5}, {5, 20, 60, 600, 3600}, {1, 86400}}
+	for _, l := range valid {
+		if err := ValidateNodeProbeLadder(l); err != nil {
+			t.Fatalf("valid %v rejected: %v", l, err)
 		}
 	}
-	if failed != 4 {
-		t.Fatalf("window failures = %d, want 4", failed)
+	bad := [][]int{nil, {}, {1, 1}, {5, 3}, {0, 2}, {1, 86401}, {1, 2, 3, 4, 5, 6, 7, 8, 9}}
+	for _, l := range bad {
+		if err := ValidateNodeProbeLadder(l); err == nil {
+			t.Fatalf("invalid %v accepted", l)
+		}
 	}
 }

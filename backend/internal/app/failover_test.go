@@ -211,9 +211,6 @@ func (s *failoverTestStore) ListNodeAccessPaths(context.Context, domain.NodeKey)
 func (s *failoverTestStore) ListAllNodeAccessPaths(context.Context) (map[domain.NodeKey][]domain.NodeAccessPath, error) {
 	return map[domain.NodeKey][]domain.NodeAccessPath{}, nil
 }
-func (s *failoverTestStore) GetNodeAccessPathHealth(context.Context, domain.NodeKey) (domain.PathHealthIndex, error) {
-	return domain.PathHealthIndex{}, nil
-}
 
 type failoverBus struct {
 	mu     sync.Mutex
@@ -336,9 +333,9 @@ func newFailoverFixture(t *testing.T, entry domain.Entry, accounts []domain.Acco
 		{Key: "nk_c", Protocol: "vless", Country: "SG", ExitIP: "203.0.113.3", ExitCountry: "SG", SourceIDs: []int64{1}},
 	}
 	health := domain.HealthIndex{
-		"nk_a": {State: domain.HealthHealthy, LatencyMS: int64Ptr(700), CheckedAt: &at},
-		"nk_b": {State: domain.HealthHealthy, LatencyMS: int64Ptr(120), CheckedAt: &at},
-		"nk_c": {State: domain.HealthHealthy, LatencyMS: int64Ptr(200), CheckedAt: &at},
+		"nk_a": {LatencyMS: int64Ptr(700), CheckedAt: &at},
+		"nk_b": {LatencyMS: int64Ptr(120), CheckedAt: &at},
+		"nk_c": {LatencyMS: int64Ptr(200), CheckedAt: &at},
 	}
 	store.health = health
 	store.quality = domain.QualityIndex{

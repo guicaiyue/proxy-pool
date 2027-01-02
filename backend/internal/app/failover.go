@@ -266,9 +266,6 @@ func (s *FailoverService) buildPoolSnapshot(ctx context.Context, entry domain.En
 			Observed: true,
 			Path:     view.effective[cfg.Key],
 		}
-		if obs.Health.State == "" {
-			obs.Health.State = domain.HealthUnknown
-		}
 		if qs, ok := qualityScores[cfg.Key]; ok && qualityReadOK {
 			if qs.Tier.Valid() {
 				obs.Tier = qs.Tier
@@ -444,7 +441,7 @@ func (s *FailoverService) previewEntry(ctx context.Context, entry domain.Entry, 
 			IPFamily:    domain.IPFamilyOf(obs.Route.ExitIP),
 			LatencyMS:   cand.LatencyMS,
 			PathType:    effectivePathType(obs.Path),
-			HealthState: obs.Health.State,
+			HealthState: obs.Health.StateAt(now),
 			CheckedAt:   obs.Path.CheckedAt,
 			ExitIP:      obs.Route.ExitIP,
 			ExitCountry: obs.Route.ExitCountry,
@@ -1504,7 +1501,7 @@ func snapshotDigest(snap poolSnapshot) string {
 		_, _ = fmt.Fprintf(h, "%s|%v|%v|%s|%s|%v|%v|%v|%v|%s|%d|%v|%s|%s|%s|%s|%s\n",
 			obs.Key, obs.Route.Disabled, obs.SourceMissing, obs.Route.ExitIP, obs.Route.EffectiveCountry(),
 			obs.OutboundKnown, obs.Outbound, obs.Path.Known, obs.Path.Usable, lat, obs.Tier, obs.QualityKnown, score,
-			obs.Health.State, latencyKey(obs.Health.LatencyMS), serviceEvidenceKey(obs), obs.Path.Tag)
+			obs.Health.DisabledUntil, latencyKey(obs.Health.LatencyMS), serviceEvidenceKey(obs), obs.Path.Tag)
 	}
 	occKeys := make([]string, 0, len(snap.occupancy))
 	for k := range snap.occupancy {

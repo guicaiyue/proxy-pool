@@ -36,15 +36,11 @@ const EMPTY_FILTER: Entry['filter'] = {
 };
 
 const HEALTH = {
-  state: 'healthy' as const,
   latency_ms: 30,
   checked_at: '2026-12-18T00:00:00Z',
-  success_streak: 2,
   fail_streak: 0,
   last_error: '',
-  stale: false,
-  source: 'probe',
-  cooldown_until: null,
+  disabled_until: null,
 };
 
 function makeEntry(overrides: Partial<Entry> = {}): Entry {

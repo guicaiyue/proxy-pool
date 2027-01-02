@@ -49,7 +49,7 @@ func runEffectivePathsBench(b *testing.B, n int) {
 		policy.Nodes = append(policy.Nodes, domain.NodeRoute{Key: key, Protocol: "socks", Country: "JP"})
 		nodeConfigs = append(nodeConfigs, testNode(key, "socks", fmt.Sprintf("127.0.0.%d", i%250+1), 10000+i))
 	}
-	pathHealth := domain.PathHealthIndex{}
+	sampledAt := time.Now().UTC()
 	for i := 0; i < n; i++ {
 		landing := policy.Nodes[i].Key
 		// Pick three shared transit relays that never equal this landing.
@@ -60,19 +60,16 @@ func runEffectivePathsBench(b *testing.B, n int) {
 				relays = append(relays, cand)
 			}
 		}
+		// Path latency lives on the path row in the new model.
+		direct := testPath(landing, landing)
+		via1 := testPath(landing, relays[0], landing)
+		via2 := testPath(landing, relays[1], landing)
+		via3 := testPath(landing, relays[2], landing)
 		paths := []domain.NodeAccessPath{
-			testPath(landing, landing),
-			testPath(landing, relays[0], landing),
-			testPath(landing, relays[1], landing),
-			testPath(landing, relays[2], landing),
-		}
-		for _, cand := range paths {
-			ewma := 80.0
-			if len(cand.Hops) == 1 {
-				ewma = 220.0
-			}
-			// Path health is keyed by the path's content tag.
-			pathHealth[cand.Tag] = candidateHealth(ewma)
+			sampledPath(direct, pathSample{latency: 220, at: sampledAt}),
+			sampledPath(via1, pathSample{latency: 80, at: sampledAt}),
+			sampledPath(via2, pathSample{latency: 80, at: sampledAt}),
+			sampledPath(via3, pathSample{latency: 80, at: sampledAt}),
 		}
 		policy.NodeAccessLandings = append(policy.NodeAccessLandings, domain.NodeAccessLanding{
 			LandingNodeKey: landing,
@@ -92,7 +89,6 @@ func runEffectivePathsBench(b *testing.B, n int) {
 		b.Fatalf("Apply: %v", err)
 	}
 	m.SetPolicy(policy)
-	m.SetPathHealth(pathHealth)
 
 	if got := m.EffectivePaths(); countManagedEffective(got) == 0 {
 		b.Fatal("benchmark fixture produced no managed effective paths")

@@ -66,8 +66,8 @@ func TestValidateNodeAccessHopsAndPath(t *testing.T) {
 }
 
 func TestNodeAccessLandingModel(t *testing.T) {
-	if NodeAccessCandidateLimit != 4 || NodeAccessMaxHops != 3 {
-		t.Fatalf("landing limits = %d/%d, want 4/3", NodeAccessCandidateLimit, NodeAccessMaxHops)
+	if NodeAccessMaxHops != 3 {
+		t.Fatalf("NodeAccessMaxHops = %d, want 3", NodeAccessMaxHops)
 	}
 	l := NodeAccessLanding{LandingNodeKey: "  nk_a  "}.Normalize()
 	if l.LandingNodeKey != "nk_a" || l.Hops == nil || l.Paths == nil || len(l.Hops) != 0 || len(l.Paths) != 0 {
@@ -94,23 +94,6 @@ func TestNodeAccessLandingModel(t *testing.T) {
 	}
 }
 
-func TestNodeAccessSamples(t *testing.T) {
-	base := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
-	samples := make([]NodeAccessPathSample, 0, 25)
-	for i := 0; i < 25; i++ {
-		samples = append(samples, NodeAccessPathSample{At: base.Add(time.Duration(i) * time.Second), LatencyMS: int64(100 + i), OK: true})
-	}
-	trimmed := TrimNodeAccessPathSamples(samples)
-	if len(trimmed) != NodeAccessPathSampleWindow || trimmed[0].LatencyMS != 105 {
-		t.Fatalf("TrimNodeAccessPathSamples = len %d first %+v", len(trimmed), trimmed)
-	}
-	appended := AppendNodeAccessPathSample(trimmed, NodeAccessPathSample{At: base.Add(30 * time.Second), LatencyMS: 200, OK: false})
-	if len(appended) != NodeAccessPathSampleWindow || appended[len(appended)-1].LatencyMS != 200 {
-		t.Fatalf("AppendNodeAccessPathSample len/last = %d / %+v", len(appended), appended[len(appended)-1])
-	}
-
-}
-
 func TestNodeAccessScheduleFunctions(t *testing.T) {
 	if NodeAccessTierInterval(NodeTierT1) != 60*time.Second ||
 		NodeAccessTierInterval(NodeTierT2) != 300*time.Second ||
@@ -123,11 +106,6 @@ func TestNodeAccessScheduleFunctions(t *testing.T) {
 		NodeAccessSchedulingTier(NodeTierBad) != NodeTierNormal ||
 		NodeAccessSchedulingTier(NodeTier(99)) != NodeTierNormal {
 		t.Fatal("NodeAccessSchedulingTier mapping mismatch")
-	}
-	if NodeAccessCandidateSampleTTL(NodeTierT1) != 180*time.Second ||
-		NodeAccessCandidateSampleTTL(NodeTierT2) != 900*time.Second ||
-		NodeAccessCandidateSampleTTL(NodeTierT3) != 900*time.Second {
-		t.Fatal("NodeAccessCandidateSampleTTL values mismatch")
 	}
 	if NodeAccessTierTick(NodeTierT1) != 10*time.Second || NodeAccessTierTick(NodeTierT3) != 10*time.Second {
 		t.Fatal("NodeAccessTierTick values mismatch")

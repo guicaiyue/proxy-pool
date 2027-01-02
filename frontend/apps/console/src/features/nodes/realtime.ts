@@ -26,13 +26,10 @@ function asNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
-function asHealthState(value: unknown): 'unknown' | 'healthy' | 'degraded' | 'down' | undefined {
-  return value === 'unknown' ||
-    value === 'healthy' ||
-    value === 'degraded' ||
-    value === 'down'
-    ? value
-    : undefined;
+/** `null` is an explicit clear (e.g. disabled_until cleared); undefined means absent. */
+function asNullableString(value: unknown): string | null | undefined {
+  if (value === null) return null;
+  return typeof value === 'string' ? value : undefined;
 }
 
 export interface ParsedNodeEvent {
@@ -86,17 +83,26 @@ export function useNodeRealtime(): void {
         }
         case 'node.health_changed': {
           const nodeKey = asString(payload.node_key);
-          const state = asHealthState(payload.state);
-          if (nodeKey && state) {
+          if (nodeKey) {
             const latency =
               payload.latency_ms === null
                 ? null
                 : asNumber(payload.latency_ms);
+            const failStreak = asNumber(payload.fail_streak);
+            const disabledUntil = Object.prototype.hasOwnProperty.call(
+              payload,
+              'disabled_until',
+            )
+              ? asNullableString(payload.disabled_until)
+              : undefined;
             queryClient.setQueryData<NodeStatusView>(nodeQueryKeys.status, (prev) =>
               patchStatusHealth(prev, {
                 node_key: nodeKey,
-                state,
                 ...(latency !== undefined ? { latency_ms: latency } : {}),
+                ...(failStreak !== undefined ? { fail_streak: failStreak } : {}),
+                ...(disabledUntil !== undefined
+                  ? { disabled_until: disabledUntil }
+                  : {}),
               }),
             );
             // The access view derives landing availability from node health,

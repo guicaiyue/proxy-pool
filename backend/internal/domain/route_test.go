@@ -2,6 +2,7 @@ package domain
 
 import (
 	"testing"
+	"time"
 
 	mrand "math/rand/v2"
 )
@@ -132,26 +133,27 @@ func TestSelectCandidates(t *testing.T) {
 		{Key: "nk_d", Protocol: "vless", Country: "JP", SourceIDs: []int64{1}},
 		{Key: "nk_e", Protocol: "vless", Country: "JP", SourceIDs: []int64{1}},
 	}
+	future := time.Now().Add(time.Minute)
 	health := HealthIndex{
-		"nk_a": {State: HealthUnknown},
-		"nk_b": {State: HealthHealthy, Stale: true},
-		"nk_d": {State: HealthDown},
-		"nk_e": {State: HealthDegraded},
+		"nk_a": {},
+		"nk_b": {LatencyMS: int64Ptr(10)},
+		"nk_d": {DisabledUntil: &future},
+		"nk_e": {LatencyMS: int64Ptr(20)},
 	}
-	got := SelectCandidates(routes, health, nil, Filter{Countries: []string{"jp"}, Protocols: []string{"VLESS"}})
+	got := SelectCandidates(routes, health, nil, Filter{Countries: []string{"jp"}, Protocols: []string{"VLESS"}}, time.Now())
 	want := []NodeKey{"nk_a", "nk_e"}
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Fatalf("SelectCandidates = %v, want %v", got, want)
 	}
-	got = SelectCandidates(routes, health, nil, Filter{SourceIDs: []int64{2}})
+	got = SelectCandidates(routes, health, nil, Filter{SourceIDs: []int64{2}}, time.Now())
 	if len(got) != 1 || got[0] != "nk_b" {
 		t.Fatalf("source filter = %v", got)
 	}
-	got = SelectCandidates(routes, health, nil, Filter{Tags: []string{"fast"}})
+	got = SelectCandidates(routes, health, nil, Filter{Tags: []string{"fast"}}, time.Now())
 	if len(got) != 1 || got[0] != "nk_a" {
 		t.Fatalf("tag filter = %v", got)
 	}
-	got = SelectCandidates(routes, health, nil, Filter{})
+	got = SelectCandidates(routes, health, nil, Filter{}, time.Now())
 	if len(got) != 3 || got[0] != "nk_a" || got[1] != "nk_b" || got[2] != "nk_e" {
 		t.Fatalf("empty filter = %v", got)
 	}

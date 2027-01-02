@@ -6,24 +6,17 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
 type relayOverviewTestStore struct {
 	Store
-	landingHealth map[domain.NodeKey]domain.Health
 }
 
 func (relayOverviewTestStore) GetNode(_ context.Context, key domain.NodeKey) (domain.Node, error) {
 	return domain.Node{NodeBase: domain.NodeBase{Key: key, Name: "Relay " + string(key), Country: "JP", Server: "private.example.test"}}, nil
-}
-
-func (s relayOverviewTestStore) GetNodeAccessLanding(_ context.Context, key domain.NodeKey) (domain.NodeAccessLanding, error) {
-	if h, ok := s.landingHealth[key]; ok {
-		return domain.NodeAccessLanding{LandingNodeKey: key, Health: h}, nil
-	}
-	return domain.NodeAccessLanding{}, domain.ErrNotFound
 }
 
 type relayOverviewTestEngine struct {
@@ -41,7 +34,7 @@ func TestRelayOverviewUsesMembersAndEffectivePathsOnly(t *testing.T) {
 	ms := int64(42)
 	e := relayOverviewTestEngine{view: RoutingView{
 		Loaded: true,
-		Health: domain.HealthIndex{"nk_a": {State: domain.HealthHealthy, LatencyMS: &ms}},
+		Health: domain.HealthIndex{"nk_a": {LatencyMS: &ms}},
 		Effective: map[domain.NodeKey]domain.EffectivePathObservation{
 			"nk_z":       {Known: true, Usable: true, Transit: true, Tag: "p:nk_a/nk_z"},
 			"nk_c":       {Known: true, Usable: true, Transit: true, Tag: "p:nk_a/nk_c"},
@@ -53,9 +46,9 @@ func TestRelayOverviewUsesMembersAndEffectivePathsOnly(t *testing.T) {
 		},
 	}}
 	access := &NodeAccessService{scans: &relayScanner{pool: relayPool{
-		slots: []relayPoolSlot{{key: "nk_b"}, {key: "nk_a"}},
+		keys: []domain.NodeKey{"nk_b", "nk_a"},
 	}}}
-	a := App{store: relayOverviewTestStore{}, engine: e, NodeAccess: access}
+	a := App{clock: &fixedClock{now: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)}, store: relayOverviewTestStore{}, engine: e, NodeAccess: access}
 	overview, err := a.Relays(context.Background())
 	if err != nil || len(overview.Items) != 2 {
 		t.Fatalf("overview=%+v err=%v", overview, err)

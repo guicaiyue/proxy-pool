@@ -8,6 +8,7 @@ import {
   problemFixture,
 } from '@proxy-pool/api-client/mocks';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { formatTime } from '../../../shared/format/format';
 import { streamManager, type SseEvent } from '../../../shared/realtime';
 import { server } from '../../../shared/test-utils/server';
 import type { NodeProfile } from '../model';
@@ -43,6 +44,8 @@ const FIRST_SEEN = '2026-12-18T04:00:00.000Z';
 const LAST_SEEN = '2026-12-18T05:00:00.000Z';
 const CHECKED = '2026-12-18T05:01:00.000Z';
 const UPDATED = '2026-12-18T05:02:00.000Z';
+/** Far-future abnormal-disable deadline so the derived state stays `down`. */
+const DISABLED_UNTIL = '2099-01-02T03:04:05.000Z';
 
 function makeBase(partial: Partial<NodeBase> & Pick<NodeBase, 'key' | 'name'>): NodeBase {
   return {
@@ -66,15 +69,11 @@ function makeBase(partial: Partial<NodeBase> & Pick<NodeBase, 'key' | 'name'>): 
 
 function makeHealth(overrides: Partial<Health> = {}): Health {
   return {
-    state: 'healthy',
     latency_ms: 120,
     checked_at: CHECKED,
-    success_streak: 3,
     fail_streak: 0,
     last_error: '',
-    stale: false,
-    source: 'probe',
-    cooldown_until: null,
+    disabled_until: null,
     ...overrides,
   };
 }
@@ -197,29 +196,23 @@ const londonBase = makeBase({
 
 const tokyoItem: NodeStatusItem = {
   node_key: 'nk_tokyo',
-  health: makeHealth({ state: 'healthy', latency_ms: 120 }),
+  health: makeHealth({ latency_ms: 120 }),
   profile: tokyoProfile,
 };
 const frankfurtItem: NodeStatusItem = {
   node_key: 'nk_frankfurt',
   health: makeHealth({
-    state: 'unknown',
     latency_ms: null,
     checked_at: null,
-    success_streak: 0,
     fail_streak: 0,
-    source: '',
   }),
   profile: null,
 };
 const singaporeItem: NodeStatusItem = {
   node_key: 'nk_singapore',
   health: makeHealth({
-    state: 'degraded',
     latency_ms: 480,
-    stale: true,
-    success_streak: 1,
-    fail_streak: 2,
+    fail_streak: 1,
     last_error: 'timeout',
   }),
   profile: singaporeProfile,
@@ -227,12 +220,10 @@ const singaporeItem: NodeStatusItem = {
 const londonItem: NodeStatusItem = {
   node_key: 'nk_london',
   health: makeHealth({
-    state: 'down',
     latency_ms: null,
-    success_streak: 0,
     fail_streak: 3,
     last_error: 'dial timeout',
-    cooldown_until: '2026-12-18T06:00:00.000Z',
+    disabled_until: DISABLED_UNTIL,
   }),
   profile: null,
 };
@@ -407,7 +398,7 @@ describe('NodesPage', () => {
     expect(calls.status).toBe(1);
   });
 
-  it('shows unknown nodes as 未测速 and stale nodes as 数据过期, never offline/failure', async () => {
+  it('shows unknown nodes as 未测速 and degraded nodes without stale labels, never offline/failure', async () => {
     installBaseHandlers();
     renderPage();
 
@@ -432,7 +423,9 @@ describe('NodesPage', () => {
     expect(singaporeRow).not.toBeNull();
     const singapore = within(singaporeRow as HTMLTableRowElement);
     expect(singapore.getByText('降级')).toBeInTheDocument();
-    expect(singapore.getByText('数据过期')).toBeInTheDocument();
+    // The contract no longer publishes a stale flag: a degraded node shows only
+    // its derived state plus the measured latency.
+    expect(singapore.queryByText('数据过期')).not.toBeInTheDocument();
     expect(singapore.getByText('480 ms')).toBeInTheDocument();
     expect(singapore.getByText('1.35, 103.82')).toBeInTheDocument();
     expect(singapore.getByText('机房')).toBeInTheDocument();
@@ -441,7 +434,12 @@ describe('NodesPage', () => {
 
     const londonRow = (await screen.findByText('London 01')).closest('tr');
     expect(londonRow).not.toBeNull();
-    expect(within(londonRow as HTMLTableRowElement).getByText('不可用')).toBeInTheDocument();
+    const london = within(londonRow as HTMLTableRowElement);
+    expect(london.getByText('不可用')).toBeInTheDocument();
+    // fail_streak 3 -> ladder tier 2 with the default [5,20,60,600,3600] ladder.
+    const notice = london.getByText(/异常禁用中，下次探测/);
+    expect(notice).toHaveTextContent(`下次探测 ${formatTime(DISABLED_UNTIL)}（第 2 档）`);
+    expect(notice).toHaveAttribute('data-health-disabled', 'true');
   });
 
   it('filters nodes by health and search text', async () => {
@@ -542,7 +540,7 @@ describe('NodesPage', () => {
         },
         {
           ...frankfurtItem,
-          health: makeHealth({ state: 'healthy', latency_ms: 50 }),
+          health: makeHealth({ latency_ms: 50 }),
           access: {
             path_type: 'direct',
             effective_latency_ms: 500,
@@ -554,7 +552,7 @@ describe('NodesPage', () => {
         },
         {
           ...singaporeItem,
-          health: makeHealth({ state: 'healthy', latency_ms: 100 }),
+          health: makeHealth({ latency_ms: 100 }),
           access: {
             path_type: 'direct',
             effective_latency_ms: null,
@@ -646,8 +644,8 @@ describe('NodesPage', () => {
         node_key: key,
         health: makeHealth(
           measured
-            ? { state: 'healthy', latency_ms: 100 + i }
-            : { state: 'unknown', latency_ms: null, checked_at: null },
+            ? { latency_ms: 100 + i }
+            : { latency_ms: null, checked_at: null },
         ),
         profile: null,
       });
@@ -917,7 +915,7 @@ describe('NodesPage', () => {
         item.node_key === 'nk_tokyo'
           ? {
               ...item,
-              health: { ...item.health, state: 'degraded', latency_ms: 333 },
+              health: { ...item.health, fail_streak: 1, latency_ms: 333 },
             }
           : item,
       ),
@@ -930,7 +928,13 @@ describe('NodesPage', () => {
           seq: 7,
           type: 'node.health_changed',
           at: CHECKED,
-          data: { node_key: 'nk_tokyo', state: 'degraded', latency_ms: 333 },
+          data: {
+            node_key: 'nk_tokyo',
+            state: 'degraded',
+            latency_ms: 333,
+            fail_streak: 1,
+            disabled_until: null,
+          },
         }),
       });
     });

@@ -47,14 +47,21 @@ func newNodeAccessEnv(t *testing.T) *testEnv {
 	return env
 }
 
+// httpapiTestNow is the fixed clock time newTestEnv and newNodeAccessEnv use.
+var httpapiTestNow = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+// seedHealthyNode registers a measured node outside any disabled_until window.
+// The new health model derives "healthy" from latency/checked_at instead of
+// storing a state label.
 func seedHealthyNode(store *fakeStore, key, country string) {
 	lat := int64(50)
+	at := httpapiTestNow
 	store.seedNode(domain.Node{
 		NodeBase: domain.NodeBase{
 			Key: domain.NodeKey(key), Name: key, Protocol: "vless", Server: key + ".example", Port: 443,
 			Country: country, Revision: "nd1",
 		},
-		Health: domain.Health{State: domain.HealthHealthy, LatencyMS: &lat},
+		Health: domain.Health{LatencyMS: &lat, CheckedAt: &at},
 	})
 }
 
@@ -89,7 +96,7 @@ func TestNodeQualityFieldsInHTTPResponse(t *testing.T) {
 	next := updated.Add(5 * time.Minute)
 	env.store.seedNode(domain.Node{
 		NodeBase:    domain.NodeBase{Key: "nk_q", Name: "q", Protocol: "vless", Server: "q.example", Port: 443, Revision: "nd1"},
-		Health:      domain.Health{State: domain.HealthHealthy},
+		Health:      domain.Health{},
 		QualityTier: &tier, QualityScore: &score, QualityReason: "stable high quality",
 		QualityUpdatedAt: &updated, NextProbeAt: &next,
 	})
@@ -108,7 +115,7 @@ func TestNodeQualityFieldsInHTTPResponse(t *testing.T) {
 	// Without quality state the optional fields are omitted, not zeroed.
 	env.store.seedNode(domain.Node{
 		NodeBase: domain.NodeBase{Key: "nk_plain", Name: "plain", Protocol: "vless", Server: "p.example", Port: 443, Revision: "nd1"},
-		Health:   domain.Health{State: domain.HealthUnknown},
+		Health:   domain.Health{},
 	})
 	resp, body = env.do(http.MethodGet, "/api/v1/nodes/nk_plain", nil, nil)
 	if resp.StatusCode != http.StatusOK {

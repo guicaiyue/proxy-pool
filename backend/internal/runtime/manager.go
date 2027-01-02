@@ -26,13 +26,11 @@ type Manager struct {
 	builder EngineBuilder
 	opts    Options
 
-	policy     atomic.Pointer[domain.PolicySnapshot]
-	policyIdx  atomic.Pointer[policyIndex]
-	health     atomic.Pointer[domain.HealthIndex]
-	quality    atomic.Pointer[domain.QualityIndex]
-	pathHealth atomic.Pointer[domain.PathHealthIndex]
-	pathMu     sync.Mutex
-	active     atomic.Pointer[EngineHandle]
+	policy    atomic.Pointer[domain.PolicySnapshot]
+	policyIdx atomic.Pointer[policyIndex]
+	health    atomic.Pointer[domain.HealthIndex]
+	quality   atomic.Pointer[domain.QualityIndex]
+	active    atomic.Pointer[EngineHandle]
 
 	// Published port-pool routing inputs. services and gates are immutable
 	// copies replaced wholesale on publish; obsGen counts every publication so
@@ -83,7 +81,6 @@ type Manager struct {
 }
 
 var _ app.EngineRuntime = (*Manager)(nil)
-var _ app.PathHealthUpdater = (*Manager)(nil)
 var _ app.RoutingViewSource = (*Manager)(nil)
 var _ app.ServiceIndexSetter = (*Manager)(nil)
 var _ app.AccountGateSetter = (*Manager)(nil)
@@ -115,14 +112,6 @@ func NewManager(builder EngineBuilder, opts Options) *Manager {
 // ---------------------------------------------------------------------------
 // Cheap atomic snapshots
 // ---------------------------------------------------------------------------
-
-func cloneHealthIndex(index domain.HealthIndex) domain.HealthIndex {
-	out := make(domain.HealthIndex, len(index))
-	for k, v := range index {
-		out[k] = v
-	}
-	return out
-}
 
 // SetPolicy atomically publishes the policy snapshot. It never triggers a box
 // rebuild.
@@ -238,15 +227,6 @@ func (m *Manager) SetHealthSampleTTL(d time.Duration) {
 	}
 }
 
-// healthSampleTTL returns the current direct-health latency freshness window.
-func (m *Manager) healthSampleTTL() time.Duration {
-	d := time.Duration(m.healthTTL.Load())
-	if d <= 0 {
-		return DefaultHealthSampleTTL
-	}
-	return d
-}
-
 // NodeOutbounds reports which node outbounds the active engine generation
 // actually contains. A node missing here cannot be dialed yet even when the
 // filter and health allow it (the engine is still building, a build failed, or
@@ -350,69 +330,15 @@ func (m *Manager) RoutingView() app.RoutingView {
 	}
 }
 
-// SetPathHealth atomically publishes node-access path measurements keyed by
-// path content tag. A concurrent keepalive can finish after the bulk store
-// read but before publication. Do not rewind its sample on a surviving tag;
-// omitted tags must still disappear when the full index is replaced.
-func (m *Manager) SetPathHealth(index domain.PathHealthIndex) {
-	cp := clonePathHealthIndex(index)
-	m.pathMu.Lock()
-	if cur := m.pathHealth.Load(); cur != nil {
-		for tag, next := range cp {
-			if prev := (*cur)[tag]; pathMeasurementOlder(next, prev) {
-				cp[tag] = prev
-			}
-		}
-	}
-	m.pathHealth.Store(&cp)
-	m.obsGen.Add(1)
-	m.pathMu.Unlock()
-}
-
-func pathMeasurementOlder(next, prev domain.NodeAccessPathHealth) bool {
-	return next.CheckedAt != nil && prev.CheckedAt != nil && next.CheckedAt.Before(*prev.CheckedAt)
-}
-
-// UpdatePathHealth merges the supplied path measurements into the current
-// index, preserving entries for other landings. It is atomic with respect to
-// concurrent updates and never triggers a box rebuild.
-func (m *Manager) UpdatePathHealth(index domain.PathHealthIndex) {
-	if len(index) == 0 {
-		return
-	}
-	m.pathMu.Lock()
-	defer m.pathMu.Unlock()
-	merged := domain.PathHealthIndex{}
-	if cur := m.pathHealth.Load(); cur != nil {
-		merged = clonePathHealthIndex(*cur)
-	}
+func cloneHealthIndex(index domain.HealthIndex) domain.HealthIndex {
+	out := make(domain.HealthIndex, len(index))
 	for k, v := range index {
-		if !pathMeasurementOlder(v, merged[k]) {
-			merged[k] = cloneNodeAccessPathHealth(v)
-		}
-	}
-	m.pathHealth.Store(&merged)
-	m.obsGen.Add(1)
-}
-
-// PathHealth returns a copy of the current candidate measurement index.
-func (m *Manager) PathHealth() domain.PathHealthIndex {
-	h := m.pathHealth.Load()
-	if h == nil {
-		return domain.PathHealthIndex{}
-	}
-	return clonePathHealthIndex(*h)
-}
-
-func clonePathHealthIndex(in domain.PathHealthIndex) domain.PathHealthIndex {
-	out := make(domain.PathHealthIndex, len(in))
-	for k, v := range in {
-		out[k] = cloneNodeAccessPathHealth(v)
+		out[k] = cloneHealth(v)
 	}
 	return out
 }
 
-func cloneNodeAccessPathHealth(in domain.NodeAccessPathHealth) domain.NodeAccessPathHealth {
+func cloneHealth(in domain.Health) domain.Health {
 	out := in
 	if in.LatencyMS != nil {
 		v := *in.LatencyMS
@@ -422,27 +348,9 @@ func cloneNodeAccessPathHealth(in domain.NodeAccessPathHealth) domain.NodeAccess
 		v := *in.CheckedAt
 		out.CheckedAt = &v
 	}
-	if in.CooldownUntil != nil {
-		v := *in.CooldownUntil
-		out.CooldownUntil = &v
-	}
-	out.RecentSamples = append([]domain.NodeAccessPathSample(nil), in.RecentSamples...)
-	return out
-}
-
-func cloneNodeAccessLandingHealth(in domain.Health) domain.Health {
-	out := in
-	if in.LatencyMS != nil {
-		v := *in.LatencyMS
-		out.LatencyMS = &v
-	}
-	if in.CheckedAt != nil {
-		v := *in.CheckedAt
-		out.CheckedAt = &v
-	}
-	if in.CooldownUntil != nil {
-		v := *in.CooldownUntil
-		out.CooldownUntil = &v
+	if in.DisabledUntil != nil {
+		v := *in.DisabledUntil
+		out.DisabledUntil = &v
 	}
 	return out
 }
@@ -477,13 +385,19 @@ func clonePolicySnapshot(in domain.PolicySnapshot) domain.PolicySnapshot {
 			v := *l.PathsUpdatedAt
 			cp.PathsUpdatedAt = &v
 		}
-		cp.Health = cloneNodeAccessLandingHealth(l.Health)
 		if l.Paths != nil {
 			cp.Paths = make([]domain.NodeAccessPath, len(l.Paths))
 			for j, p := range l.Paths {
 				pc := p
 				pc.Hops = append([]domain.NodeKey(nil), p.Hops...)
-				pc.Health = cloneNodeAccessPathHealth(p.Health)
+				if p.LatencyMS != nil {
+					v := *p.LatencyMS
+					pc.LatencyMS = &v
+				}
+				if p.CheckedAt != nil {
+					v := *p.CheckedAt
+					pc.CheckedAt = &v
+				}
 				cp.Paths[j] = pc
 			}
 		}
@@ -1338,10 +1252,8 @@ func (m *Manager) decideWithRetry(h *EngineHandle, entryID int64, username strin
 		}
 		pathUsable := false
 		if !gated {
-			pathUsable = m.nodeRouteUsable(p, health, target.NodeKey) || reach()[target.NodeKey]
-			if pathUsable && !tags.hasTag(NodeTag(target.NodeKey)) && !reach()[target.NodeKey] {
-				pathUsable = false
-			}
+			pathUsable = reach()[target.NodeKey] ||
+				(m.nodeRouteUsable(p, health, target.NodeKey, now) && tags.hasTag(NodeTag(target.NodeKey)))
 		}
 		serviceBlocked := false
 		if len(entry.Filter.RequiredServices) > 0 {
@@ -1425,18 +1337,12 @@ func findNodeRoute(routes []domain.NodeRoute, key domain.NodeKey) (domain.NodeRo
 	return domain.NodeRoute{}, false
 }
 
-func nodeRouteUsable(routes []domain.NodeRoute, health domain.HealthIndex, key domain.NodeKey) bool {
+func nodeRouteUsable(routes []domain.NodeRoute, health domain.HealthIndex, key domain.NodeKey, now time.Time) bool {
 	r, ok := findNodeRoute(routes, key)
-	if !ok || r.Disabled {
+	if !ok || r.Disabled || !health.UsableAt(key, now) {
 		return false
 	}
-	st := domain.HealthUnknown
-	if health != nil {
-		if v, ok := health[key]; ok && v.State != "" {
-			st = v.State
-		}
-	}
-	return st.Usable()
+	return true
 }
 
 func (m *Manager) randomPick(cands []domain.NodeKey) (domain.NodeKey, bool) {

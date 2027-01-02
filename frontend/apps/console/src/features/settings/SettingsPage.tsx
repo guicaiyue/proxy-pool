@@ -12,7 +12,14 @@ import {
 import { Banner, Button, INPUT_CLASS } from './ui';
 
 type SettingKey = Exclude<keyof Settings, 'revision'>;
-type ValueKind = 'string' | 'number' | 'select' | 'lines' | 'url-lines' | 'boolean';
+type ValueKind =
+  | 'string'
+  | 'number'
+  | 'select'
+  | 'lines'
+  | 'url-lines'
+  | 'number-list'
+  | 'boolean';
 
 type UrlListKey = 'probe_latency_urls' | 'probe_ip_urls';
 type UrlMirrorKey = 'probe_latency_url' | 'probe_ip_url';
@@ -28,6 +35,12 @@ const PROBE_URL_MIRRORS: Record<UrlListKey, UrlMirrorKey> = {
 
 /** 每组探测地址最多 8 项，与 OpenAPI 的 maxItems 保持一致。 */
 const MAX_PROBE_URLS = 8;
+
+/** 节点禁用探测阶梯：1–8 项、每档 1–86400 秒、严格递增（与 OpenAPI 一致）。 */
+const MIN_PROBE_LADDER = 1;
+const MAX_PROBE_LADDER = 8;
+const MIN_PROBE_LADDER_SECONDS = 1;
+const MAX_PROBE_LADDER_SECONDS = 86400;
 
 interface FieldDef {
   key: SettingKey;
@@ -85,10 +98,50 @@ function validateUrlLines(
   return { list };
 }
 
+/** 逗号分隔的整数列表；空项忽略，非数字/越界/非递增都报错。 */
+function validateProbeLadder(
+  label: string,
+  raw: string,
+): { list?: number[]; error?: string } {
+  const parts = raw
+    .split(',')
+    .map((part) => part.trim())
+    .filter((part) => part !== '');
+  if (parts.length < MIN_PROBE_LADDER) {
+    return { error: `${label} 至少需要 ${MIN_PROBE_LADDER} 档` };
+  }
+  if (parts.length > MAX_PROBE_LADDER) {
+    return { error: `${label} 最多 ${MAX_PROBE_LADDER} 档` };
+  }
+  const list: number[] = [];
+  for (let index = 0; index < parts.length; index += 1) {
+    const text = parts[index] ?? '';
+    if (!/^\d+$/.test(text)) {
+      return { error: `${label} 第 ${index + 1} 档必须是整数秒` };
+    }
+    const value = Number(text);
+    if (
+      !Number.isFinite(value) ||
+      value < MIN_PROBE_LADDER_SECONDS ||
+      value > MAX_PROBE_LADDER_SECONDS
+    ) {
+      return {
+        error: `${label} 第 ${index + 1} 档需在 ${MIN_PROBE_LADDER_SECONDS}–${MAX_PROBE_LADDER_SECONDS} 秒之间`,
+      };
+    }
+    const previous = list[index - 1];
+    if (previous !== undefined && value <= previous) {
+      return { error: `${label} 必须严格递增（第 ${index + 1} 档不大于上一档）` };
+    }
+    list.push(value);
+  }
+  return { list };
+}
+
 /** 回显/比较用的当前有效列表：优先列表字段，空列表时回落到单值镜像。 */
 function effectiveUrlList(settings: Settings, field: FieldDef): string[] {
   const current = settings[field.key];
-  if (Array.isArray(current) && current.length > 0) return current;
+  if (Array.isArray(current) && current.length > 0) return current as string[];
   const mirror = field.mirror ? settings[field.mirror] : undefined;
   const single = typeof mirror === 'string' ? mirror.trim() : '';
   return single === '' ? [] : [single];
@@ -136,12 +189,12 @@ const FIELDS: FieldDef[] = [
     min: 1,
   },
   {
-    key: 'probe_down_after',
-    label: '连续失败下线阈值',
-    kind: 'number',
+    key: 'node_probe_ladder_s',
+    label: '节点禁用探测阶梯（秒，逗号分隔）',
+    kind: 'number-list',
     group: '探测',
-    integer: true,
-    min: 1,
+    placeholder: '5,20,60,600,3600',
+    hint: '节点连续 2 次探测失败会被置为异常禁用并按该阶梯探测恢复：第 1 档为首次禁用时长，之后每次恢复探测失败顺延一档。1–8 档、每档 1–86400 秒、严格递增。',
   },
   {
     key: 'probe_round_suspect_ratio',
@@ -300,6 +353,7 @@ export function SettingsPage() {
     if (!settings) return '';
     const current = settings[field.key];
     if (Array.isArray(current)) {
+      if (field.kind === 'number-list') return current.join(', ');
       if (current.length > 0) return current.join('\n');
       // 旧响应可能只带单值镜像；列表为空时回落到单值字段。
       const mirror = field.mirror ? settings[field.mirror] : undefined;
@@ -353,6 +407,15 @@ export function SettingsPage() {
           return { error: checked.error ?? `${field.label} 校验失败` };
         }
         const originalList = effectiveUrlList(settings, field);
+        if (JSON.stringify(checked.list) !== JSON.stringify(originalList)) {
+          patch[field.key] = checked.list;
+        }
+      } else if (field.kind === 'number-list') {
+        const checked = validateProbeLadder(field.label, raw);
+        if (checked.error || !checked.list) {
+          return { error: checked.error ?? `${field.label} 校验失败` };
+        }
+        const originalList = Array.isArray(original) ? original : [];
         if (JSON.stringify(checked.list) !== JSON.stringify(originalList)) {
           patch[field.key] = checked.list;
         }
@@ -521,11 +584,16 @@ export function SettingsPage() {
                         <input
                           id={id}
                           type={field.kind === 'number' ? 'number' : 'text'}
-                          className={INPUT_CLASS}
+                          className={
+                            field.kind === 'number-list'
+                              ? `${INPUT_CLASS} font-mono`
+                              : INPUT_CLASS
+                          }
                           value={value}
                           min={field.min}
                           max={field.max}
                           step={field.step ?? (field.integer ? 1 : undefined)}
+                          placeholder={field.placeholder}
                           onChange={(event) =>
                             handleFieldChange(field.key, event.target.value)
                           }

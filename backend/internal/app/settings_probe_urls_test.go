@@ -172,7 +172,7 @@ func TestSettingsPatchProbeURLUnrelatedSettingKeepsLists(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed Patch: %v", err)
 	}
-	updated, err := a.Settings.Patch(ctx, seeded.Revision, map[string]any{"probe_down_after": 5, "log_level": "debug"})
+	updated, err := a.Settings.Patch(ctx, seeded.Revision, map[string]any{"node_probe_ladder_s": []int{5, 20}, "log_level": "debug"})
 	if err != nil {
 		t.Fatalf("Patch unrelated: %v", err)
 	}
@@ -181,7 +181,7 @@ func TestSettingsPatchProbeURLUnrelatedSettingKeepsLists(t *testing.T) {
 		updated.ProbeLatencyURL != seeded.ProbeLatencyURL || updated.ProbeIPURL != seeded.ProbeIPURL {
 		t.Fatalf("probe groups changed by an unrelated patch: %+v", updated)
 	}
-	if updated.ProbeDownAfter != 5 || updated.LogLevel != "debug" {
+	if !reflect.DeepEqual(updated.NodeProbeLadderS, []int{5, 20}) || updated.LogLevel != "debug" {
 		t.Fatalf("unrelated settings not applied: %+v", updated)
 	}
 }
@@ -508,7 +508,7 @@ func TestProbeNodeProfileFailureKeepsStoredProfileAndHeartbeatSuccess(t *testing
 	if !reflect.DeepEqual(opts.IPURLs, store.settings.ProbeIPURLs) {
 		t.Fatalf("node profile targets = %#v, want the ordered fallback list %#v", opts.IPURLs, store.settings.ProbeIPURLs)
 	}
-	if health.State != domain.HealthHealthy || health.LatencyMS == nil || *health.LatencyMS != 42 {
+	if health.StateAt(start) != domain.HealthHealthy || health.LatencyMS == nil || *health.LatencyMS != 42 {
 		t.Fatalf("health after profile failure = %+v", health)
 	}
 	store.mu.Lock()

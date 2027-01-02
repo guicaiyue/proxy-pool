@@ -1,6 +1,8 @@
 package runtime
 
 import (
+	"time"
+
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
@@ -117,24 +119,18 @@ func (m *Manager) findNodeRoute(p *domain.PolicySnapshot, key domain.NodeKey) (d
 	return p.Nodes[i], true
 }
 
-func (m *Manager) nodeRouteUsable(p *domain.PolicySnapshot, health domain.HealthIndex, key domain.NodeKey) bool {
+func (m *Manager) nodeRouteUsable(p *domain.PolicySnapshot, health domain.HealthIndex, key domain.NodeKey, now time.Time) bool {
 	if m.policyIndexFor(p) == nil {
 		if p == nil {
 			return false
 		}
-		return nodeRouteUsable(p.Nodes, health, key)
+		return nodeRouteUsable(p.Nodes, health, key, now)
 	}
 	r, ok := m.findNodeRoute(p, key)
-	if !ok || r.Disabled {
+	if !ok || r.Disabled || !health.UsableAt(key, now) {
 		return false
 	}
-	st := domain.HealthUnknown
-	if health != nil {
-		if v, ok := health[key]; ok && v.State != "" {
-			st = v.State
-		}
-	}
-	return st.Usable()
+	return true
 }
 
 func (m *Manager) nodeAccessLandingUsable(p *domain.PolicySnapshot, landing domain.NodeKey) bool {

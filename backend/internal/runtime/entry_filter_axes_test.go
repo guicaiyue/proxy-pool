@@ -18,10 +18,10 @@ func TestDecideHonoursCountryAndIPFamilyAxes(t *testing.T) {
 
 	fast := int64(100)
 	healthy := domain.HealthIndex{
-		"nk_v4_us":         {State: domain.HealthHealthy, LatencyMS: &fast},
-		"nk_v6_us":         {State: domain.HealthHealthy, LatencyMS: &fast},
-		"nk_v4_hk":         {State: domain.HealthHealthy, LatencyMS: &fast},
-		"nk_v4_unlabelled": {State: domain.HealthHealthy, LatencyMS: &fast},
+		"nk_v4_us":         {LatencyMS: &fast},
+		"nk_v6_us":         {LatencyMS: &fast},
+		"nk_v4_hk":         {LatencyMS: &fast},
+		"nk_v4_unlabelled": {LatencyMS: &fast},
 	}
 	routes := []domain.NodeRoute{
 		{Key: "nk_v4_us", ExitIP: "1.2.3.4", ExitCountry: "us"},
@@ -105,9 +105,9 @@ func TestDecideHonoursQualityTierAxis(t *testing.T) {
 	fast := int64(100)
 	checkedAt := time.Now()
 	healthy := domain.HealthIndex{
-		"nk_t1":          {State: domain.HealthHealthy, LatencyMS: &fast, CheckedAt: &checkedAt},
-		"nk_t2":          {State: domain.HealthHealthy, LatencyMS: &fast, CheckedAt: &checkedAt},
-		"nk_unevaluated": {State: domain.HealthHealthy, LatencyMS: &fast, CheckedAt: &checkedAt},
+		"nk_t1":          {LatencyMS: &fast, CheckedAt: &checkedAt},
+		"nk_t2":          {LatencyMS: &fast, CheckedAt: &checkedAt},
+		"nk_unevaluated": {LatencyMS: &fast, CheckedAt: &checkedAt},
 	}
 	limit := domain.SystemCategoryHighQualityMS
 	m.SetHealth(healthy)

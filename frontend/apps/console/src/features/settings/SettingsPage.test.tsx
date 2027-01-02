@@ -32,7 +32,7 @@ const baseSettings: Settings = {
   probe_ip_urls: ['https://api.ipify.org?format=json'],
   probe_timeout_ms: 8000,
   probe_concurrency: 16,
-  probe_down_after: 3,
+  node_probe_ladder_s: [5, 20, 60, 600, 3600],
   probe_round_suspect_ratio: 0.8,
   engine_drain_timeout_s: 30,
   default_source_user_agent: 'proxy-pool/1.0',
@@ -172,6 +172,56 @@ describe('SettingsPage', () => {
 
     expect(await screen.findByText('探测并发数 不能为空')).toBeInTheDocument();
     expect(patchCalls).toBe(0);
+  });
+
+  it('节点禁用探测阶梯按逗号分隔编辑，非法输入不发请求，合法输入按数组 PATCH', async () => {
+    const user = userEvent.setup();
+    let patchBody: unknown = null;
+    let patchCalls = 0;
+    server.use(
+      mockHttp.get('/api/v1/settings', ({ response }) => response(200).json(baseSettings)),
+      mockHttp.patch('/api/v1/settings', async ({ request, response }) => {
+        patchCalls += 1;
+        patchBody = await request.json();
+        return response(200).json({
+          ...baseSettings,
+          revision: 'set-rev-6',
+          node_probe_ladder_s: [5, 30, 120],
+        });
+      }),
+    );
+
+    renderWithClient(<SettingsPage />);
+    const ladderInput = (await screen.findByLabelText(
+      /节点禁用探测阶梯/,
+    )) as HTMLInputElement;
+    expect(ladderInput).toHaveValue('5, 20, 60, 600, 3600');
+    const save = screen.getByRole('button', { name: '保存更改' });
+
+    // 非整数 / 越界 / 不严格递增 / 超过 8 档：均在本地校验拦截。
+    const cases: Array<[string, string]> = [
+      ['5,abc', '节点禁用探测阶梯（秒，逗号分隔） 第 2 档必须是整数秒'],
+      ['0,20', '节点禁用探测阶梯（秒，逗号分隔） 第 1 档需在 1–86400 秒之间'],
+      ['20,20', '节点禁用探测阶梯（秒，逗号分隔） 必须严格递增（第 2 档不大于上一档）'],
+      [
+        '1,2,3,4,5,6,7,8,9',
+        '节点禁用探测阶梯（秒，逗号分隔） 最多 8 档',
+      ],
+    ];
+    for (const [raw, error] of cases) {
+      await user.clear(ladderInput);
+      await user.type(ladderInput, raw);
+      await user.click(save);
+      expect(await screen.findByText(error)).toBeInTheDocument();
+    }
+    expect(patchCalls).toBe(0);
+
+    await user.clear(ladderInput);
+    await user.type(ladderInput, '5, 30, 120');
+    await user.click(save);
+    expect(await screen.findByText(/设置已保存（revision set-rev-6）/)).toBeInTheDocument();
+    expect(patchBody).toEqual({ node_probe_ladder_s: [5, 30, 120] });
+    expect(ladderInput).toHaveValue('5, 30, 120');
   });
 
   it('可编辑 DNS 服务器列表与禁用缓存开关，并按数组/布尔 PATCH', async () => {

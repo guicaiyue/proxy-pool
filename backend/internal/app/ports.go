@@ -115,25 +115,20 @@ type Store interface {
 	// Creation publishes only the direct baseline. Only a completed comparison
 	// may publish ranked relays, their health and the scan time together.
 	CreateRelayLanding(context.Context, domain.NodeKey, domain.NodeAccessPath) (domain.NodeAccessLanding, error)
-	CommitRelayScan(context.Context, domain.NodeAccessLanding, domain.PathHealthIndex, domain.Health, time.Time) (bool, error)
+	CommitRelayScan(context.Context, domain.NodeAccessLanding, time.Time) (bool, error)
 	// ReplaceNodeAccessPaths atomically reconciles active paths for a landing
-	// guarded by expectRevision. Absent paths are soft-disabled (active=0)
-	// keeping their health rows; revision is not bumped. Returns whether the
-	// active tag set changed.
+	// guarded by expectRevision. At most one path may be supplied. Any other
+	// active tag is soft-disabled; revision is not bumped. Returns whether the
+	// active tag changed.
 	ReplaceNodeAccessPaths(ctx context.Context, landing domain.NodeKey, expectRevision string, paths []domain.NodeAccessPath, refreshedAt *time.Time) (bool, error)
 	DeleteNodeAccessLanding(ctx context.Context, landing domain.NodeKey, expectRevision string) error
-	SetNodeAccessLandingHealth(ctx context.Context, landing domain.NodeKey, health domain.Health) error
 	ListNodeAccessPaths(ctx context.Context, landing domain.NodeKey) ([]domain.NodeAccessPath, error)
 	// ListAllNodeAccessPaths returns active paths grouped by landing_node_key
-	// ordered by tag, with path health attached. Landings without active paths
-	// are absent from the map.
+	// ordered by tag. Landings without active paths are absent from the map.
 	ListAllNodeAccessPaths(ctx context.Context) (map[domain.NodeKey][]domain.NodeAccessPath, error)
-	GetNodeAccessPathHealth(ctx context.Context, landing domain.NodeKey) (domain.PathHealthIndex, error)
-	SetNodeAccessPathHealth(ctx context.Context, landing domain.NodeKey, tag string, health domain.NodeAccessPathHealth) error
-	// SetNodeAccessPathHealthBatch upserts path health for one landing in a
-	// single transaction after validating landing existence and every active
-	// tag; any guard failure rolls the whole batch back.
-	SetNodeAccessPathHealthBatch(ctx context.Context, landing domain.NodeKey, health map[string]domain.NodeAccessPathHealth) error
+	// SetNodeAccessPathSample refreshes latency_ms and checked_at of the active
+	// path without changing paths_updated_at or the active tag set.
+	SetNodeAccessPathSample(ctx context.Context, landing domain.NodeKey, tag string, latencyMS *int64, checkedAt time.Time) (bool, error)
 
 	// Node quality/tier state.
 	GetNodeQualityState(ctx context.Context, key domain.NodeKey) (domain.NodeQualityState, bool, error)
@@ -530,19 +525,6 @@ type EntryCandidates struct {
 // failures are retried automatically.
 type RequestReconciler interface {
 	RequestReconcile(spec domain.EngineSpec)
-}
-
-// PathHealthSetter is an optional runtime capability used to publish rolling
-// node-access path measurements without rebuilding the engine.
-type PathHealthSetter interface {
-	SetPathHealth(index domain.PathHealthIndex)
-}
-
-// PathHealthUpdater is an optional runtime capability used to merge candidate
-// measurements for a subset of paths into the current index keyed by path
-// content tag, without dropping other paths and without rebuilding the engine.
-type PathHealthUpdater interface {
-	UpdatePathHealth(index domain.PathHealthIndex)
 }
 
 // ListenerManager is implemented by internal/runtime or internal/entry. Sync

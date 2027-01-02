@@ -363,17 +363,17 @@ func TestIfMatchPreconditionAndETag(t *testing.T) {
 	}
 	settings := decodeMap(t, body)
 	srev := settings["revision"].(string)
-	resp, body = env.do(http.MethodPatch, "/api/v1/settings", map[string]any{"probe_down_after": 2}, map[string]string{"If-Match": `"wrong"`})
+	resp, body = env.do(http.MethodPatch, "/api/v1/settings", map[string]any{"probe_concurrency": 4}, map[string]string{"If-Match": `"wrong"`})
 	p = requireProblem(t, resp, body, http.StatusPreconditionFailed, "precondition_failed")
 	if p.Revision == nil || *p.Revision != srev {
 		t.Fatalf("settings problem revision = %v, want %q", p.Revision, srev)
 	}
-	resp, body = env.do(http.MethodPatch, "/api/v1/settings", map[string]any{"probe_down_after": 2}, map[string]string{"If-Match": `"` + srev + `"`})
+	resp, body = env.do(http.MethodPatch, "/api/v1/settings", map[string]any{"probe_concurrency": 4}, map[string]string{"If-Match": `"` + srev + `"`})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("patch settings: %d %s", resp.StatusCode, body)
 	}
 	patched := decodeMap(t, body)
-	if int(patched["probe_down_after"].(float64)) != 2 {
+	if int(patched["probe_concurrency"].(float64)) != 4 {
 		t.Fatalf("settings not updated: %v", patched)
 	}
 
@@ -619,7 +619,7 @@ func TestSnapshotNodeStatusAndNodes(t *testing.T) {
 			Sources:   []domain.SourceRef{{SourceID: 1, Present: true}},
 			Tags:      []string{"fast"}, FirstSeenAt: now, LastSeenAt: now, Revision: "nd1",
 		},
-		Health: domain.Health{State: domain.HealthHealthy, LatencyMS: ptrInt64(35), CheckedAt: &now, Source: "probe"},
+		Health: domain.Health{LatencyMS: ptrInt64(35), CheckedAt: &now},
 	})
 	env.store.mu.Lock()
 	env.store.profiles["nk_one"] = domain.NodeProfile{
@@ -678,8 +678,14 @@ func TestSnapshotNodeStatusAndNodes(t *testing.T) {
 	}
 	ns := decodeMap(t, body)
 	item := ns["items"].([]any)[0].(map[string]any)
-	if item["node_key"] != "nk_one" || item["health"].(map[string]any)["state"] != "healthy" {
+	itemHealth := item["health"].(map[string]any)
+	if item["node_key"] != "nk_one" || itemHealth["latency_ms"] != float64(35) ||
+		itemHealth["disabled_until"] != nil {
 		t.Fatalf("unexpected node-status item: %v", item)
+	}
+	// The new health model stores no derived state label.
+	if _, has := itemHealth["state"]; has {
+		t.Fatalf("node-status health still exposes retired state label: %v", itemHealth)
 	}
 	if item["profile"].(map[string]any)["exit_ip"] != "203.0.113.1" {
 		t.Fatalf("unexpected node-status profile: %v", item["profile"])
@@ -691,8 +697,12 @@ func TestSnapshotNodeStatusAndNodes(t *testing.T) {
 	}
 	nodes := decodeMap(t, body)
 	node := nodes["items"].([]any)[0].(map[string]any)
-	if node["health"].(map[string]any)["state"] != "healthy" {
+	nodeHealth := node["health"].(map[string]any)
+	if nodeHealth["latency_ms"] != float64(35) || nodeHealth["disabled_until"] != nil {
 		t.Fatalf("node list health missing: %v", node)
+	}
+	if _, has := nodeHealth["state"]; has {
+		t.Fatalf("node list health still exposes retired state label: %v", nodeHealth)
 	}
 	if node["profile"].(map[string]any)["exit_ip"] != "203.0.113.1" {
 		t.Fatalf("node list profile missing: %v", node)

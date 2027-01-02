@@ -48,11 +48,6 @@ func (s *lockedMemStore) DeleteNodeAccessLanding(ctx context.Context, landing do
 	defer s.lmu.Unlock()
 	return s.memStore.DeleteNodeAccessLanding(ctx, landing, expectRevision)
 }
-func (s *lockedMemStore) SetNodeAccessLandingHealth(ctx context.Context, landing domain.NodeKey, health domain.Health) error {
-	s.lmu.Lock()
-	defer s.lmu.Unlock()
-	return s.memStore.SetNodeAccessLandingHealth(ctx, landing, health)
-}
 func (s *lockedMemStore) ListNodeAccessPaths(ctx context.Context, landing domain.NodeKey) ([]domain.NodeAccessPath, error) {
 	s.lmu.Lock()
 	defer s.lmu.Unlock()
@@ -63,20 +58,10 @@ func (s *lockedMemStore) ListAllNodeAccessPaths(ctx context.Context) (map[domain
 	defer s.lmu.Unlock()
 	return s.memStore.ListAllNodeAccessPaths(ctx)
 }
-func (s *lockedMemStore) GetNodeAccessPathHealth(ctx context.Context, landing domain.NodeKey) (domain.PathHealthIndex, error) {
+func (s *lockedMemStore) SetNodeAccessPathSample(ctx context.Context, landing domain.NodeKey, tag string, latencyMS *int64, checkedAt time.Time) (bool, error) {
 	s.lmu.Lock()
 	defer s.lmu.Unlock()
-	return s.memStore.GetNodeAccessPathHealth(ctx, landing)
-}
-func (s *lockedMemStore) SetNodeAccessPathHealth(ctx context.Context, landing domain.NodeKey, tag string, health domain.NodeAccessPathHealth) error {
-	s.lmu.Lock()
-	defer s.lmu.Unlock()
-	return s.memStore.SetNodeAccessPathHealth(ctx, landing, tag, health)
-}
-func (s *lockedMemStore) SetNodeAccessPathHealthBatch(ctx context.Context, landing domain.NodeKey, health map[string]domain.NodeAccessPathHealth) error {
-	s.lmu.Lock()
-	defer s.lmu.Unlock()
-	return s.memStore.SetNodeAccessPathHealthBatch(ctx, landing, health)
+	return s.memStore.SetNodeAccessPathSample(ctx, landing, tag, latencyMS, checkedAt)
 }
 func (s *lockedMemStore) ListNodeConfigs(ctx context.Context) ([]domain.NodeConfig, error) {
 	s.lmu.Lock()
@@ -169,9 +154,9 @@ func TestNodeAccessLockSameLandingMutualExclusion(t *testing.T) {
 func newNodeAccessLockStore() *memStore {
 	store := newMemStore()
 	store.configs = nodeTestConfigs()
-	store.health["nk_l"] = domain.Health{State: domain.HealthHealthy}
-	store.health["nk_a"] = domain.Health{State: domain.HealthHealthy}
-	store.health["nk_b"] = domain.Health{State: domain.HealthHealthy}
+	store.health["nk_l"] = domain.Health{LatencyMS: int64Ptr(100)}
+	store.health["nk_a"] = domain.Health{LatencyMS: int64Ptr(50)}
+	store.health["nk_b"] = domain.Health{LatencyMS: int64Ptr(60)}
 	store.quality["nk_l"] = domain.NodeQualityState{NodeKey: "nk_l", Tier: domain.NodeTierNormal}
 	store.entries = []domain.Entry{{
 		ID: 1, Name: "lock-pool", ListenHost: "127.0.0.1", Port: 21000,
@@ -216,14 +201,11 @@ func TestProbeAndNodeAccessShareLandingLock(t *testing.T) {
 		}
 		now := a.NodeAccess.clock.Now()
 		measurement := relayMeasurement{
-			job:   relayScanJob{key: landing, created: l.CreatedAt, updated: *l.PathsUpdatedAt},
-			paths: measuredTestPaths(landing, "nk_a", "nk_b", "nk_c"),
-			results: []ProbeOutcome{
-				{OK: true, LatencyMS: 40, At: now}, {OK: true, LatencyMS: 45, At: now},
-				{OK: true, LatencyMS: 50, At: now}, {OK: true, LatencyMS: 55, At: now},
-			},
+			job:     relayScanJob{key: landing, created: l.CreatedAt, updated: *l.PathsUpdatedAt},
+			paths:   []domain.NodeAccessPath{testPath(landing, "nk_a", landing)},
+			results: []ProbeOutcome{{OK: true, LatencyMS: 40, At: now}},
 		}
-		_, err = a.NodeAccess.commitRelayMeasurement(ctx, measurement, store.settings, nodeRoutesFromConfigs(store.configs), store.health)
+		_, err = a.NodeAccess.commitRelayMeasurement(ctx, measurement, store.settings)
 		refreshDone <- err
 	}()
 	select {
@@ -260,8 +242,8 @@ func TestProbeAndNodeAccessShareLandingLock(t *testing.T) {
 		t.Fatal("probe path did not run after the lock was released")
 	}
 	paths, err := store.ListNodeAccessPaths(ctx, landing)
-	if err != nil || len(paths) != 4 {
-		t.Fatalf("paths after comparison = %d, %v, want 4", len(paths), err)
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("paths after comparison = %d, %v, want the single measured path", len(paths), err)
 	}
 }
 
@@ -367,7 +349,7 @@ func TestConcurrentLandingProbeAndReconcileNoDeadlock(t *testing.T) {
 					_ = store.DeleteNodeAccessLanding(ctx, landing, l.Revision)
 				}
 				_, err := store.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: landing}, a.NodeAccess.clock.Now(), func(l domain.NodeAccessLanding) []domain.NodeAccessPath {
-					return measuredTestPaths(l.LandingNodeKey, relays...)
+					return []domain.NodeAccessPath{testPath(l.LandingNodeKey, relays[0], l.LandingNodeKey)}
 				})
 				if !isToleratedLandingChurnError(err) {
 					recordErr(err)

@@ -129,7 +129,6 @@ type CatalogService struct {
 const (
 	concernHealth  = "health"
 	concernQuality = "quality"
-	concernPath    = "path_health"
 	concernExit    = "exit_profile"
 )
 
@@ -225,14 +224,12 @@ func (c *CatalogService) buildPolicyRound(ctx context.Context, limits *relayLimi
 	sort.Slice(routes, func(i, j int) bool { return routes[i].Key < routes[j].Key })
 
 	snap := domain.PolicySnapshot{
-		GeneratedAt: c.clock.Now(),
-		// Samples never expire by age; each cycle re-measures the current path.
-		NodeAccessSampleTTL: 0,
-		Entries:             entries,
-		Accounts:            accounts,
-		NodeAccessLandings:  landings,
-		Zones:               zones,
-		Nodes:               routes,
+		GeneratedAt:        c.clock.Now(),
+		Entries:            entries,
+		Accounts:           accounts,
+		NodeAccessLandings: landings,
+		Zones:              zones,
+		Nodes:              routes,
 	}
 	limited := c.limitRelayOutbounds(snap)
 	if limits != nil {
@@ -341,7 +338,7 @@ func (c *CatalogService) NodeStatus(ctx context.Context) (NodeStatusView, error)
 	}
 	items := make([]NodeStatusItem, 0, len(nodes))
 	for _, n := range nodes {
-		h := domain.Health{State: domain.HealthUnknown}
+		h := domain.Health{}
 		if v, ok := health[n.Key]; ok {
 			h = v
 		}
@@ -395,18 +392,13 @@ func (c *CatalogService) Refresh(ctx context.Context) error {
 	if err := c.publishCurrentPolicy(ctx); err != nil {
 		return err
 	}
-	// The three state pushes below fail independently: a quality-table failure
-	// must not skip path health or node-access
+	// The state pushes below fail independently: a quality-table failure
 	// selection evaluation. Their errors are reported through the rate-limited
 	// warning and recovery log and never turn into a failed refresh — a stale
 	// snapshot keeps routing on the last one, so a caller that edited the
 	// catalog must not see an error for a read-only quality table.
 	_ = c.pushHealth(ctx)
 	_ = c.pushQuality(ctx)
-	// Publish path health before reconciling so the builder sees the
-	// latest policy, but defer node-access selection evaluation until after the
-	// reconcile so a synchronous rebuild has the new outbound tags in place.
-	_ = c.pushPathHealthState(ctx, false)
 	var reconcileErr error
 	if c.engineSvc != nil {
 		// Refresh has just pushed health and quality, so the reconcile skips
@@ -426,7 +418,7 @@ func (c *CatalogService) HealthSummary(ctx context.Context) (domain.HealthCounts
 	if err != nil {
 		return domain.HealthCounts{}, mapStoreErr(err)
 	}
-	return domain.SummarizeHealth(idx), nil
+	return domain.SummarizeHealth(idx, c.clock.Now()), nil
 }
 
 // notifyFailover wakes the allocation pass after a policy/health/quality/path
@@ -468,13 +460,13 @@ func (c *CatalogService) PushHealth(ctx context.Context) error {
 	}
 	healthErr := c.pushHealth(ctx)
 	qualityErr := c.pushQuality(ctx)
-	pathErr := c.pushPathHealthState(ctx, true)
+	c.evaluateNodeAccessSelectionsForStore(ctx)
 	c.notifyFailover()
 	c.notifyFailoverRetest()
 	if c.nodeAccess != nil {
 		c.nodeAccess.Wake()
 	}
-	return errors.Join(healthErr, qualityErr, pathErr)
+	return errors.Join(healthErr, qualityErr)
 }
 
 // pushHealth publishes the node health index without rebuilding the engine.
@@ -513,20 +505,6 @@ func (c *CatalogService) pushQuality(ctx context.Context) error {
 	if setter, ok := c.engine.(QualityIndexSetter); ok {
 		setter.SetQuality(index)
 	}
-	return nil
-}
-
-// pushPathHealthState publishes path health and
-// evaluates node-access selection, recording the failure/recovery of that
-// concern. evaluate=false only publishes (Refresh defers the evaluation until
-// after the reconcile).
-func (c *CatalogService) pushPathHealthState(ctx context.Context, evaluate bool) error {
-	err := c.pushNodeAccessPathStateWithEval(ctx, evaluate)
-	if err != nil {
-		c.noteFailure(ctx, concernPath, err)
-		return err
-	}
-	c.noteRecovery(ctx, concernPath)
 	return nil
 }
 
@@ -680,9 +658,9 @@ func (c *CatalogService) PublishPolicy(ctx context.Context) error {
 	if err := c.publishCurrentPolicy(ctx); err != nil {
 		return err
 	}
-	_ = c.pushPathHealthState(ctx, true)
+	_ = c.pushHealth(ctx)
+	c.evaluateNodeAccessSelectionsForStore(ctx)
 	c.notifyFailover()
-	c.wakeNodeAccess()
 	return nil
 }
 
@@ -818,168 +796,6 @@ func routeCountryOf(country, exitCountry string) string {
 		return configured
 	}
 	return strings.ToLower(strings.TrimSpace(exitCountry))
-}
-
-// PushPathHealth publishes node-access path health to the
-// runtime without rebuilding the engine.
-func (c *CatalogService) PushPathHealth(ctx context.Context) error {
-	if c.engine == nil {
-		return nil
-	}
-	err := c.pushNodeAccessPathState(ctx)
-	c.notifyFailover()
-	return err
-}
-
-// PushNodeAccessPathHealth publishes one landing's active path health to the
-// runtime incrementally (preserving other landings' entries) and evaluates
-// only that landing's selection, publishing node.access_path_switched on a
-// real transition. It never rebuilds the engine or triggers a reconcile.
-// Runtimes without incremental merge fall back to one full path-health push
-// without evaluating all landings.
-func (c *CatalogService) PushNodeAccessPathHealth(ctx context.Context, landing domain.NodeKey) error {
-	if c.engine == nil {
-		return nil
-	}
-	health, err := c.store.GetNodeAccessPathHealth(ctx, landing)
-	if err != nil {
-		return mapStoreErr(err)
-	}
-	if updater, ok := c.engine.(PathHealthUpdater); ok {
-		if len(health) > 0 {
-			updater.UpdatePathHealth(health)
-		}
-	} else if err := c.pushNodeAccessPathStateWithEval(ctx, false); err != nil {
-		return err
-	}
-	c.evaluateNodeAccessSelection(ctx, landing)
-	// A probe round just wrote new path samples: notify candidate views and
-	// wake account evaluation/service retesting without requiring a UI poll.
-	// The probe still holds its per-landing lock here, so these notifications
-	// are asynchronous and never reconcile synchronously.
-	if _, cerr := c.store.GetNodeAccessLanding(ctx, landing); cerr == nil {
-		publish(ctx, c.bus, c.clock, domain.EventNodeAccessMeasured, map[string]any{
-			"node_key":    string(landing),
-			"measured_at": c.clock.Now(),
-		})
-		c.notifyFailover()
-		c.notifyFailoverRetest()
-		if c.nodeAccess != nil {
-			c.nodeAccess.Wake()
-		}
-	}
-	return nil
-}
-
-// PushNodeAccessPathHealthBatch is the bounded batch counterpart of
-// PushNodeAccessPathHealth for sweep-reused direct candidates: one bulk read
-// of paths/health, one incremental UpdatePathHealth merge (or one fallback
-// state push), per-landing selection evaluation and node.access_measured
-// events, and exactly one failover/retest/node-access wake for the batch.
-func (c *CatalogService) PushNodeAccessPathHealthBatch(ctx context.Context, landings []domain.NodeKey) error {
-	if c == nil || c.engine == nil || len(landings) == 0 {
-		return nil
-	}
-	seen := make(map[domain.NodeKey]bool, len(landings))
-	list := make([]domain.NodeKey, 0, len(landings))
-	for _, landing := range landings {
-		if landing == "" || seen[landing] {
-			continue
-		}
-		seen[landing] = true
-		list = append(list, landing)
-	}
-	if len(list) == 0 {
-		return nil
-	}
-	sort.Slice(list, func(i, j int) bool { return list[i] < list[j] })
-
-	allPaths, err := c.store.ListAllNodeAccessPaths(ctx)
-	if err != nil {
-		return mapStoreErr(err)
-	}
-	health := make(domain.PathHealthIndex)
-	for _, landing := range list {
-		for _, cand := range allPaths[landing] {
-			if cand.Active {
-				health[cand.Tag] = cand.Health
-			}
-		}
-	}
-	if updater, ok := c.engine.(PathHealthUpdater); ok {
-		if len(health) > 0 {
-			updater.UpdatePathHealth(health)
-		}
-	} else if err := c.pushNodeAccessPathStateWithEval(ctx, false); err != nil {
-		return err
-	}
-	if evaluator, ok := c.engine.(NodeAccessSelectionEvaluator); ok {
-		for _, landing := range list {
-			c.publishNodeAccessSelectionTransition(ctx, evaluator, landing)
-		}
-	}
-	now := c.clock.Now()
-	for _, landing := range list {
-		publish(ctx, c.bus, c.clock, domain.EventNodeAccessMeasured, map[string]any{
-			"node_key":    string(landing),
-			"measured_at": now,
-		})
-	}
-	c.notifyFailover()
-	c.notifyFailoverRetest()
-	c.wakeNodeAccess()
-	return nil
-}
-
-func (c *CatalogService) pushNodeAccessPathState(ctx context.Context) error {
-	return c.pushNodeAccessPathStateWithEval(ctx, true)
-}
-
-// collectPathHealth gathers active path health of all landings into one flat
-// index keyed by path content tag via a single ListAllNodeAccessPaths query.
-func (c *CatalogService) collectPathHealth(ctx context.Context) (domain.PathHealthIndex, error) {
-	allPaths, err := c.store.ListAllNodeAccessPaths(ctx)
-	if err != nil {
-		return nil, mapStoreErr(err)
-	}
-	index := domain.PathHealthIndex{}
-	for _, paths := range allPaths {
-		for _, cand := range paths {
-			if cand.Active {
-				index[cand.Tag] = cand.Health
-			}
-		}
-	}
-	return index, nil
-}
-
-func (c *CatalogService) pushNodeAccessPathStateWithEval(ctx context.Context, evaluate bool) error {
-	if c.engine == nil {
-		return nil
-	}
-	landings, err := c.store.ListNodeAccessLandings(ctx)
-	if err != nil {
-		return mapStoreErr(err)
-	}
-	// Skip the ListAllNodeAccessPaths batch query entirely when there are no
-	// landings, while still pushing an empty non-nil index to clear runtime
-	// path health.
-	index := domain.PathHealthIndex{}
-	if len(landings) > 0 {
-		index, err = c.collectPathHealth(ctx)
-		if err != nil {
-			return err
-		}
-	}
-	if setter, ok := c.engine.(PathHealthSetter); ok {
-		setter.SetPathHealth(index)
-	}
-	// Ask the runtime to re-evaluate node-access selection after the new policy,
-	// health and path health are visible. Only real transitions publish events.
-	if evaluate {
-		c.evaluateNodeAccessSelections(ctx, landings)
-	}
-	return nil
 }
 
 func (c *CatalogService) evaluateNodeAccessSelectionsForStore(ctx context.Context) {

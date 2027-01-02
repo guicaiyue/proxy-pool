@@ -602,7 +602,9 @@ func TestPublishOrderStatePushesFailIndependently(t *testing.T) {
 	t.Run("quality read fails", func(t *testing.T) {
 		store := newPublishOrderStore("nk_old")
 		store.setQualityErr(errors.New("quality table unavailable"))
-		store.setHealth(domain.HealthIndex{"nk_old": {State: domain.HealthHealthy}})
+		stamp := time.Now().UTC()
+		lat := int64(50)
+		store.setHealth(domain.HealthIndex{"nk_old": {LatencyMS: &lat, CheckedAt: &stamp}})
 		a, m, _ := newPublishOrderFixture(t, true, store)
 
 		if _, err := a.EngineService.Reconcile(context.Background()); err != nil {
@@ -611,7 +613,7 @@ func TestPublishOrderStatePushesFailIndependently(t *testing.T) {
 		if got := store.qualityReadCount(); got == 0 {
 			t.Fatal("reconcile never attempted the quality read")
 		}
-		if got := m.Health().State("nk_old"); got != domain.HealthHealthy {
+		if got := m.Health()["nk_old"].StateAt(stamp); got != domain.HealthHealthy {
 			t.Fatalf("published health state after the failed quality read = %v, want %v", got, domain.HealthHealthy)
 		}
 		waitPublishOrderRoute(t, m, "nk_old")

@@ -36,7 +36,7 @@ type Settings struct {
 	ProbeIPURLs               []string `json:"probe_ip_urls"`
 	ProbeTimeoutMS            int      `json:"probe_timeout_ms"`
 	ProbeConcurrency          int      `json:"probe_concurrency"`
-	ProbeDownAfter            int      `json:"probe_down_after"`
+	NodeProbeLadderS          []int    `json:"node_probe_ladder_s"`
 	ProbeRoundSuspectRatio    float64  `json:"probe_round_suspect_ratio"`
 	RelayPoolSize             int      `json:"relay_pool_size"`
 	RelayMaxLatencyMS         int      `json:"relay_max_latency_ms"`
@@ -66,7 +66,7 @@ func DefaultSettings() Settings {
 		ProbeIPURLs:               []string{"https://api.ipify.org?format=json"},
 		ProbeTimeoutMS:            8000,
 		ProbeConcurrency:          16,
-		ProbeDownAfter:            3,
+		NodeProbeLadderS:          []int{5, 20, 60, 600, 3600},
 		ProbeRoundSuspectRatio:    0.8,
 		RelayPoolSize:             10,
 		RelayMaxLatencyMS:         400,
@@ -108,8 +108,8 @@ func (s Settings) Validate() error {
 	if s.ProbeConcurrency < 1 || s.ProbeConcurrency > 128 {
 		return fmt.Errorf("%w: probe_concurrency must be 1..128", ErrInvalid)
 	}
-	if s.ProbeDownAfter < 1 || s.ProbeDownAfter > 100 {
-		return fmt.Errorf("%w: probe_down_after must be 1..100", ErrInvalid)
+	if err := ValidateNodeProbeLadder(s.NodeProbeLadderS); err != nil {
+		return err
 	}
 	if s.ProbeRoundSuspectRatio <= 0 || s.ProbeRoundSuspectRatio >= 1 {
 		return fmt.Errorf("%w: probe_round_suspect_ratio must be in (0,1)", ErrInvalid)
@@ -169,6 +169,23 @@ func (s Settings) Validate() error {
 	case "debug", "info", "warn", "error":
 	default:
 		return fmt.Errorf("%w: log_level must be debug, info, warn or error", ErrInvalid)
+	}
+	return nil
+}
+
+// ValidateNodeProbeLadder checks node_probe_ladder_s: 1..8 strictly increasing
+// positive second values, each in 1..86400.
+func ValidateNodeProbeLadder(ladder []int) error {
+	if len(ladder) < 1 || len(ladder) > 8 {
+		return fmt.Errorf("%w: node_probe_ladder_s must have 1..8 entries", ErrInvalid)
+	}
+	for i, v := range ladder {
+		if v < 1 || v > 86400 {
+			return fmt.Errorf("%w: node_probe_ladder_s entries must be 1..86400 seconds", ErrInvalid)
+		}
+		if i > 0 && v <= ladder[i-1] {
+			return fmt.Errorf("%w: node_probe_ladder_s must be strictly increasing", ErrInvalid)
+		}
 	}
 	return nil
 }

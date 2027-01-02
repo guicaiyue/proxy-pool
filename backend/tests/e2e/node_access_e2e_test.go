@@ -5,7 +5,6 @@ package e2e
 import (
 	"context"
 	"fmt"
-	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -69,27 +68,28 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	defer target.Close()
 	targetPort := target.Listener.Addr().(*net.TCPAddr).Port
 
-	// Direct-path addresses of E1/E2 accept TCP but close immediately, so no
-	// SOCKS5 handshake can complete: the direct [E] candidate always fails.
-	rejectE1 := newRejectTCPServer(t)
-	rejectE2 := newRejectTCPServer(t)
+	// Direct-path listeners of E1/E2/E3 are slow but reachable: the direct path
+	// is measured above the 50ms relay trigger while A's rewrite reaches the
+	// fast exit listeners. (A dead direct landing would open the landing's
+	// disabled_until window, which gates every path through it.)
+	upE1Direct := newRewriteSOCKSServer(t, nil, nodeAccessDirectDelay)
+	upE2Direct := newRewriteSOCKSServer(t, nil, nodeAccessDirectDelay)
+	upE3Direct := newRewriteSOCKSServer(t, nil, nodeAccessDirectDelay)
 
-	// Real exit listeners. E1/E2 are only reachable through A's rewrite; E3's
-	// configured direct listener is slow while the transit reaches the fast one.
+	// Real fast exit listeners, reached only through A's rewrite.
 	upE1 := newRewriteSOCKSServer(t, nil, 0)
 	upE2 := newRewriteSOCKSServer(t, nil, 0)
-	upE3Direct := newRewriteSOCKSServer(t, nil, nodeAccessDirectDelay)
 	upE3Fast := newRewriteSOCKSServer(t, nil, 0)
 	upA := newRewriteSOCKSServer(t, map[string]string{
-		rejectE1.addr:   upE1.addr,
-		rejectE2.addr:   upE2.addr,
+		upE1Direct.addr: upE1.addr,
+		upE2Direct.addr: upE2.addr,
 		upE3Direct.addr: upE3Fast.addr,
 	}, 0)
 
 	fixture := "proxies:\n" +
 		proxyYAML("e2e-na-transit-a", upA.addr) +
-		proxyYAML("e2e-na-landing-e1", rejectE1.addr) +
-		proxyYAML("e2e-na-landing-e2", rejectE2.addr) +
+		proxyYAML("e2e-na-landing-e1", upE1Direct.addr) +
+		proxyYAML("e2e-na-landing-e2", upE2Direct.addr) +
 		proxyYAML("e2e-na-landing-e3", upE3Direct.addr)
 	sub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/clash.yaml" {
@@ -194,7 +194,8 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 			latency := int64(180)
 			h.LatencyMS = &latency
 			h.CheckedAt = &seededAt
-			h.State = domain.HealthHealthy
+			h.FailStreak = 0
+			h.DisabledUntil = nil
 			return nil
 		}); err != nil {
 			t.Fatalf("seed %s health: %v", key, err)
@@ -269,20 +270,15 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 		}
 	}
 
-	// --- simulate a dead direct path: E1/E2 node health goes down ----------
-	// A landing whose direct probe is down must still be optimized through
-	// transit; this is the "direct timeout but transit succeeds" case.
-	for i := 0; i < 3; i++ {
-		e.probeNode(keyE1, fmt.Sprintf("e2e-na-e1-node-probe-%d", i))
-		e.probeNode(keyE2, fmt.Sprintf("e2e-na-e2-node-probe-%d", i))
+	// --- slow direct paths: E1/E2/E3 direct listeners delay past the 50ms
+	// relay trigger while transit through A reaches the fast exits ----------
+	for _, key := range []string{keyE1, keyE2} {
+		e.probeNode(key, "e2e-na-"+key+"-node-probe-1")
+		if state := nodeHealthState(t, e, key, clock.Now()); state != "healthy" {
+			t.Fatalf("%s node health after the slow direct probe = %q, want healthy (slow but reachable)", key, state)
+		}
 	}
-	if state := nodeHealthState(t, e, keyE1); state != "down" {
-		t.Fatalf("E1 node health after three failed direct probes = %q, want down", state)
-	}
-	if state := nodeHealthState(t, e, keyE2); state != "down" {
-		t.Fatalf("E2 node health after three failed direct probes = %q, want down", state)
-	}
-	if state := nodeHealthState(t, e, keyE3); state == "down" {
+	if state := nodeHealthState(t, e, keyE3, clock.Now()); state == "down" {
 		t.Fatalf("E3 node health = down, want directly reachable (slow)")
 	}
 
@@ -384,10 +380,8 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	stop()
 	// Evaluate the completed generation through the app's ordinary health
 	// publication path. The initial push can precede a debounced engine swap.
-	for _, key := range []string{keyE1, keyE2, keyE3} {
-		if err := stack.app.Catalog.PushNodeAccessPathHealth(ctx, domain.NodeKey(key)); err != nil {
-			t.Fatal(err)
-		}
+	if err := stack.app.Catalog.PushHealth(ctx); err != nil {
+		t.Fatal(err)
 	}
 	accessE1, accessE2, accessE3 := nodeAccessGet(t, e, keyE1), nodeAccessGet(t, e, keyE2), nodeAccessGet(t, e, keyE3)
 	managedTransitTag := map[string]string{}
@@ -463,8 +457,8 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	aBefore = upA.connects.Load()
 	e1Before := upE1.connects.Load()
 	e2Before := upE2.connects.Load()
-	aTargetE1Before := upA.targetCount(rejectE1.addr)
-	aTargetE2Before := upA.targetCount(rejectE2.addr)
+	aTargetE1Before := upA.targetCount(upE1Direct.addr)
+	aTargetE2Before := upA.targetCount(upE2Direct.addr)
 
 	if body := httpConnectGetBasicAuth(t, specifyProxy, "127.0.0.1", targetPort, "alice", alicePass); !strings.Contains(body, "echo-ok") {
 		t.Fatalf("alice traffic via E1 did not reach the target: %q", body)
@@ -475,10 +469,10 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	if got := upA.connects.Load(); got != aBefore+1 {
 		t.Fatalf("transit A connects after alice = %d, want %d", got, aBefore+1)
 	}
-	if got := upA.targetCount(rejectE1.addr); got != aTargetE1Before+1 {
+	if got := upA.targetCount(upE1Direct.addr); got != aTargetE1Before+1 {
 		t.Fatalf("A CONNECT targets for E1 configured address = %d, want %d", got, aTargetE1Before+1)
 	}
-	if got := upA.targetCount(rejectE2.addr); got != aTargetE2Before {
+	if got := upA.targetCount(upE2Direct.addr); got != aTargetE2Before {
 		t.Fatalf("alice traffic made A CONNECT to E2's address: %d -> %d", aTargetE2Before, got)
 	}
 	if got := upE1.connects.Load(); got != e1Before+1 {
@@ -501,23 +495,11 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	if current["tag"] != e1Tag || current["tag"] != "p:"+keyA+"/"+keyE1 {
 		t.Fatalf("E1 access current.tag = %v, want literal p:%s/%s", current["tag"], keyA, keyE1)
 	}
-	if accessE1["reason_code"] != "direct_unavailable" {
-		t.Fatalf("E1 reason_code = %v, want direct_unavailable", accessE1["reason_code"])
+	if direct != nil {
+		t.Fatalf("E1 direct = %v, want null", direct)
 	}
-	if direct["state"] == "healthy" {
-		t.Fatalf("E1 direct candidate state = %v, want failure evidence", direct["state"])
-	}
-	if got := mustNumber(t, direct["failure_count"], "E1 direct.failure_count"); got < 1 {
-		t.Fatalf("E1 direct failure_count = %v, want >= 1", got)
-	}
-	if got := mustNumber(t, direct["success_count"], "E1 direct.success_count"); got != 0 {
-		t.Fatalf("E1 direct success_count = %v, want 0", got)
-	}
-	if accessE1["gain_ms"] != nil || accessE1["gain_percent"] != nil {
-		t.Fatalf("E1 gain = %v/%v, want null/null (direct has no valid sample)", accessE1["gain_ms"], accessE1["gain_percent"])
-	}
-	if detail := mustString(t, accessE1["detail"], "E1 detail"); !strings.Contains(detail, "直连不可用") {
-		t.Fatalf("E1 detail = %q, want direct-unavailable explanation", detail)
+	if detail := mustString(t, accessE1["detail"], "E1 detail"); !strings.Contains(detail, "中转") {
+		t.Fatalf("E1 detail = %q, want transit explanation", detail)
 	}
 
 	// --- node-bound bob → E2: same landing-isolation check ------------------
@@ -529,8 +511,8 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	aBefore = upA.connects.Load()
 	e1Before = upE1.connects.Load()
 	e2Before = upE2.connects.Load()
-	aTargetE1Before = upA.targetCount(rejectE1.addr)
-	aTargetE2Before = upA.targetCount(rejectE2.addr)
+	aTargetE1Before = upA.targetCount(upE1Direct.addr)
+	aTargetE2Before = upA.targetCount(upE2Direct.addr)
 
 	if body := httpConnectGetBasicAuth(t, specifyProxy, "127.0.0.1", targetPort, "bob", bobPass); !strings.Contains(body, "echo-ok") {
 		t.Fatalf("bob traffic via E2 did not reach the target: %q", body)
@@ -541,10 +523,10 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	if got := upA.connects.Load(); got != aBefore+1 {
 		t.Fatalf("transit A connects after bob = %d, want %d", got, aBefore+1)
 	}
-	if got := upA.targetCount(rejectE2.addr); got != aTargetE2Before+1 {
+	if got := upA.targetCount(upE2Direct.addr); got != aTargetE2Before+1 {
 		t.Fatalf("A CONNECT targets for E2 configured address = %d, want %d", got, aTargetE2Before+1)
 	}
-	if got := upA.targetCount(rejectE1.addr); got != aTargetE1Before {
+	if got := upA.targetCount(upE1Direct.addr); got != aTargetE1Before {
 		t.Fatalf("bob traffic made A CONNECT to E1's address: %d -> %d", aTargetE1Before, got)
 	}
 	if got := upE2.connects.Load(); got != e2Before+1 {
@@ -570,14 +552,8 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	if current["tag"] != e2Tag || current["tag"] != "p:"+keyA+"/"+keyE2 {
 		t.Fatalf("E2 access current.tag = %v, want literal p:%s/%s", current["tag"], keyA, keyE2)
 	}
-	if accessE2["reason_code"] != "direct_unavailable" {
-		t.Fatalf("E2 reason_code = %v, want direct_unavailable", accessE2["reason_code"])
-	}
-	if direct["state"] == "healthy" {
-		t.Fatalf("E2 direct candidate state = %v, want failure evidence", direct["state"])
-	}
-	if accessE2["gain_ms"] != nil || accessE2["gain_percent"] != nil {
-		t.Fatalf("E2 gain = %v/%v, want null/null", accessE2["gain_ms"], accessE2["gain_percent"])
+	if direct != nil {
+		t.Fatalf("E2 direct = %v, want null", direct)
 	}
 
 	// --- random → E3: managed path A→E3, direct slow but measurable --------
@@ -620,28 +596,13 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	})
 	accessE3 = nodeAccessGet(t, e, keyE3)
 	current, direct, _ = nodeAccessAssertCommonView(t, accessE3, keyE3, keyA)
-	if accessE3["reason_code"] != "transit_faster" {
-		t.Fatalf("E3 reason_code = %v, want transit_faster", accessE3["reason_code"])
+	if direct != nil {
+		t.Fatalf("E3 direct = %v, want null", direct)
 	}
-	if direct["state"] != "healthy" {
-		t.Fatalf("E3 direct candidate state = %v, want healthy", direct["state"])
-	}
-	directEWMA := mustNumber(t, direct["ewma_ms"], "E3 direct.ewma_ms")
-	currentEWMA := mustNumber(t, current["ewma_ms"], "E3 current.ewma_ms")
-	if directEWMA <= currentEWMA {
-		t.Fatalf("E3 direct ewma %v not slower than current ewma %v", directEWMA, currentEWMA)
-	}
-	gain := mustNumber(t, accessE3["gain_ms"], "E3 gain_ms")
-	if gain <= 0 {
-		t.Fatalf("E3 gain_ms = %v, want > 0", gain)
-	}
-	directMS := mustNumber(t, direct["latency_ms"], "E3 direct.latency_ms")
 	currentMS := mustNumber(t, current["latency_ms"], "E3 current.latency_ms")
-	if want := directMS - currentMS; math.Abs(gain-want) > 0.001 {
-		t.Fatalf("E3 gain_ms = %v, want latest direct-current = %v", gain, want)
-	}
-	if pct := mustNumber(t, accessE3["gain_percent"], "E3 gain_percent"); pct <= 0 {
-		t.Fatalf("E3 gain_percent = %v, want > 0", pct)
+	transitBest := mustNumber(t, accessE3["transit_best_ms"], "E3 transit_best_ms")
+	if transitBest != currentMS {
+		t.Fatalf("E3 transit_best_ms = %v, want current path latency %v", transitBest, currentMS)
 	}
 	if detail := mustString(t, accessE3["detail"], "E3 detail"); !strings.Contains(detail, "中转") {
 		t.Fatalf("E3 detail = %q, want transit explanation", detail)
@@ -685,15 +646,12 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 		t.Fatalf("PATCH /api/v1/chains/1 = %d, want 404: %s", resp.StatusCode, body)
 	}
 
-	// Probe health writes never touched the node health (direct baseline).
-	if state := nodeHealthState(t, e, keyE1); state != "down" {
-		t.Fatalf("E1 node health changed by path probing: %q", state)
-	}
-	if state := nodeHealthState(t, e, keyE2); state != "down" {
-		t.Fatalf("E2 node health changed by path probing: %q", state)
-	}
-	if state := nodeHealthState(t, e, keyE3); state == "down" {
-		t.Fatalf("E3 node health changed by path probing: %q", state)
+	// The winning transit sample is written to node health on success: after
+	// relay optimization every landing is healthy with the transit latency.
+	for _, key := range []string{keyE1, keyE2, keyE3} {
+		if state := nodeHealthState(t, e, key, clock.Now()); state != "healthy" {
+			t.Fatalf("%s node health after the winning transit probe = %q, want healthy", key, state)
+		}
 	}
 
 	// The transit node is also an eligible landing: background discovery gives
@@ -708,8 +666,8 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	if hops := nodeAccessStrings(t, curA["hops"], "transit A current.hops"); !sameStrings(hops, []string{keyA}) {
 		t.Fatalf("transit node A current hops = %v, want direct [%s]", hops, keyA)
 	}
-	if cands := nodeAccessMapItems(t, accessA["candidates"], "transit A candidates"); len(cands) == 0 {
-		t.Fatalf("transit node A access candidates = 0, want measured discovery candidates")
+	if cands := nodeAccessMapItems(t, accessA["candidates"], "transit A candidates"); len(cands) != 1 {
+		t.Fatalf("transit node A access candidates = %d, want the single materialized path", len(cands))
 	}
 
 	accessE3After := nodeAccessGet(t, e, keyE3)
@@ -726,10 +684,10 @@ func TestNodeAccessAutoOptimizationE2E(t *testing.T) {
 	logRoute("sticky", stickyConn)
 	t.Logf("upstream connects: A=%d E1=%d E2=%d E3-direct=%d E3-fast=%d target-echo-hits=%d",
 		upA.connects.Load(), upE1.connects.Load(), upE2.connects.Load(), upE3Direct.connects.Load(), upE3Fast.connects.Load(), echoHits.Load())
-	t.Logf("access: E1 reason=%v gain=%v direct.state=%v | E2 reason=%v gain=%v direct.state=%v | E3 reason=%v gain=%v direct.state=%v",
-		accessE1["reason_code"], accessE1["gain_ms"], mustMap(t, accessE1["direct"], "E1 direct")["state"],
-		accessE2["reason_code"], accessE2["gain_ms"], mustMap(t, accessE2["direct"], "E2 direct")["state"],
-		accessE3After["reason_code"], accessE3After["gain_ms"], mustMap(t, accessE3After["direct"], "E3 direct")["state"])
+	t.Logf("access: E1 state=%v reason=%v gain=%v | E2 state=%v reason=%v gain=%v | E3 state=%v reason=%v gain=%v",
+		accessE1["state"], accessE1["reason_code"], accessE1["gain_ms"],
+		accessE2["state"], accessE2["reason_code"], accessE2["gain_ms"],
+		accessE3After["state"], accessE3After["reason_code"], accessE3After["gain_ms"])
 }
 
 // nodeAccessReveal reveals the generated password of one account.
@@ -826,12 +784,13 @@ func nodeAccessAssertRoute(t *testing.T, conn map[string]any, want nodeAccessRou
 	}
 }
 
-// nodeAccessAssertManagedChain checks the fixed lightweight NodeAccessLanding shape.
+// nodeAccessAssertManagedChain checks the fixed lightweight NodeAccessLanding
+// shape: the aggregate health field is gone; path samples live on the paths.
 func nodeAccessAssertManagedChain(t *testing.T, chain map[string]any, landing string) {
 	t.Helper()
-	wantKeys := map[string]bool{"landing_node_key": true, "hops": true, "paths_updated_at": true, "revision": true, "health": true}
+	wantKeys := map[string]bool{"landing_node_key": true, "hops": true, "paths_updated_at": true, "revision": true}
 	if len(chain) != len(wantKeys) {
-		t.Fatalf("landing object field count = %d (%v), want 5 fields", len(chain), chain)
+		t.Fatalf("landing object field count = %d (%v), want 4 fields", len(chain), chain)
 	}
 	for k := range chain {
 		if !wantKeys[k] {
@@ -849,74 +808,77 @@ func nodeAccessAssertManagedChain(t *testing.T, chain map[string]any, landing st
 	if rev := mustString(t, chain["revision"], "landing revision"); rev == "" {
 		t.Fatalf("landing revision must be non-empty: %v", chain)
 	}
-	if _, ok := chain["health"].(map[string]any); !ok {
-		t.Fatalf("landing health is not an object: %v", chain)
+	if _, has := chain["health"]; has {
+		t.Fatalf("landing object must not expose the removed aggregate health: %v", chain)
 	}
 }
 
-// nodeAccessAssertManagedCandidates checks the bounded post-scan candidate set
-// and validates the content tags, including direct and the expected relay.
+// nodeAccessAssertManagedCandidates checks the post-scan candidate set in the
+// single-path model: exactly the one winning transit path is materialized (the
+// direct baseline is no longer retained as a second candidate).
 func nodeAccessAssertManagedCandidates(t *testing.T, cands []map[string]any, landing, transit string) (directTag, transitTag string) {
 	t.Helper()
-	if len(cands) < 2 || len(cands) > domain.NodeAccessCandidateLimit {
-		t.Fatalf("landing %s candidates = %d, want 2..%d: %v", landing, len(cands), domain.NodeAccessCandidateLimit, cands)
+	directTag = "n:" + landing
+	if len(cands) != 1 {
+		t.Fatalf("landing %s candidates = %d, want the single winning path: %v", landing, len(cands), cands)
 	}
-	seenPath := map[string]bool{}
-	for _, c := range cands {
-		if c["active"] != true {
-			t.Fatalf("managed candidate not active: %v", c)
+	c := cands[0]
+	if c["active"] != true || c["selected"] != true {
+		t.Fatalf("managed candidate active/selected = %v/%v, want true/true: %v", c["active"], c["selected"], c)
+	}
+	hops := nodeAccessStrings(t, c["hops"], "candidate.hops")
+	if len(hops) < 2 || len(hops) > 3 || hops[len(hops)-1] != landing {
+		t.Fatalf("managed candidate hops = %v, want 2..3 hops ending at %s", hops, landing)
+	}
+	for i, h := range hops[:len(hops)-1] {
+		if h == landing {
+			t.Fatalf("managed candidate prefix contains landing: %v", hops)
 		}
-		hops := nodeAccessStrings(t, c["hops"], "candidate.hops")
-		if len(hops) < 1 || len(hops) > 2 || hops[len(hops)-1] != landing {
-			t.Fatalf("managed candidate hops = %v, want 1..2 ending at %s", hops, landing)
-		}
-		for i, h := range hops[:len(hops)-1] {
-			if h == landing {
-				t.Fatalf("managed candidate prefix contains landing: %v", hops)
-			}
-			for _, other := range hops[:i] {
-				if other == h {
-					t.Fatalf("managed candidate repeats hop %s: %v", h, hops)
-				}
-			}
-		}
-		for _, forbidden := range []string{"path_key", "chain_id", "slot"} {
-			if _, has := c[forbidden]; has {
-				t.Fatalf("candidate must not expose %q: %v", forbidden, c)
+		for _, other := range hops[:i] {
+			if other == h {
+				t.Fatalf("managed candidate repeats hop %s: %v", h, hops)
 			}
 		}
-		pathTag := mustString(t, c["tag"], "candidate.tag")
-		keys := make([]domain.NodeKey, len(hops))
-		for i, h := range hops {
-			keys[i] = domain.NodeKey(h)
-		}
-		if pathTag != domain.PathTerminalTag(keys) {
-			t.Fatalf("candidate tag = %q, want PathTerminalTag(hops) %q", pathTag, domain.PathTerminalTag(keys))
-		}
-		if seenPath[pathTag] {
-			t.Fatalf("duplicate managed candidate tag %s", pathTag)
-		}
-		seenPath[pathTag] = true
-		if len(hops) == 1 {
-			directTag = pathTag
-			continue
-		}
-		if hops[0] == transit {
-			transitTag = pathTag
+	}
+	if prefix := nodeAccessStrings(t, c["prefix"], "candidate.prefix"); !sameStrings(prefix, hops[:len(hops)-1]) {
+		t.Fatalf("managed candidate prefix = %v, want %v", prefix, hops[:len(hops)-1])
+	}
+	for _, forbidden := range []string{"path_key", "chain_id", "slot", "health", "state", "stale", "sample_count", "success_count", "ewma_ms"} {
+		if _, has := c[forbidden]; has {
+			t.Fatalf("candidate must not expose %q: %v", forbidden, c)
 		}
 	}
-	if directTag != "n:"+landing {
-		t.Fatalf("direct tag = %q, want literal n:%s", directTag, landing)
+	pathTag := mustString(t, c["tag"], "candidate.tag")
+	if pathTag != transitTagOf(hops) {
+		t.Fatalf("candidate tag = %q, want PathTerminalTag(hops) %q", pathTag, transitTagOf(hops))
 	}
+	if _, ok := c["latency_ms"].(float64); !ok {
+		t.Fatalf("candidate latency_ms = %v, want a measured number", c["latency_ms"])
+	}
+	if c["checked_at"] == nil {
+		t.Fatalf("candidate checked_at missing: %v", c)
+	}
+	transitTag = pathTag
 	if transitTag != "p:"+transit+"/"+landing {
 		t.Fatalf("transit tag = %q, want literal p:%s/%s", transitTag, transit, landing)
 	}
 	return directTag, transitTag
 }
 
+// transitTagOf derives the content tag from a JSON hop list.
+func transitTagOf(hops []string) string {
+	keys := make([]domain.NodeKey, len(hops))
+	for i, h := range hops {
+		keys[i] = domain.NodeKey(h)
+	}
+	return domain.PathTerminalTag(keys)
+}
+
 // nodeAccessAssertCommonView validates the fields shared by every optimized
-// node-access view (state, current path, direct baseline, candidates) and
-// returns the current path, direct path and candidate list.
+// node-access view in the single-path model: the current path is the single
+// materialized transit path, the direct baseline is no longer retained (null),
+// and the reason is primary_retained. It returns the current path, the (nil)
+// direct baseline and the candidate list.
 func nodeAccessAssertCommonView(t *testing.T, view map[string]any, landing string, transit string) (current, direct map[string]any, candidates []map[string]any) {
 	t.Helper()
 	if view["node_key"] != landing {
@@ -924,6 +886,9 @@ func nodeAccessAssertCommonView(t *testing.T, view map[string]any, landing strin
 	}
 	if view["state"] != "optimized" {
 		t.Fatalf("access state = %v, want optimized: %v", view["state"], view)
+	}
+	if view["reason_code"] != "primary_retained" {
+		t.Fatalf("access reason_code = %v, want primary_retained (the single path is kept)", view["reason_code"])
 	}
 	if view["demand"] != true {
 		t.Fatalf("access demand = %v, want true", view["demand"])
@@ -945,7 +910,25 @@ func nodeAccessAssertCommonView(t *testing.T, view map[string]any, landing strin
 	if detail := mustString(t, view["detail"], "access.detail"); detail == "" {
 		t.Fatalf("access detail is empty")
 	}
+	if view["gain_ms"] != nil || view["gain_percent"] != nil {
+		t.Fatalf("access gain = %v/%v, want null/null (no separate direct baseline is retained)", view["gain_ms"], view["gain_percent"])
+	}
+	if view["stale"] != false {
+		t.Fatalf("access stale = %v, want false (samples never expire by age)", view["stale"])
+	}
+	if transitBest := mustNumber(t, view["transit_best_ms"], "access.transit_best_ms"); transitBest <= 0 {
+		t.Fatalf("access transit_best_ms = %v, want > 0", transitBest)
+	}
+	if got := mustNumber(t, view["transit_measured"], "access.transit_measured"); got != 1 {
+		t.Fatalf("access transit_measured = %v, want 1 (single measured transit path)", got)
+	}
 
+	// The single path is the chosen transit path; the direct baseline is the
+	// removed comparison field and is null.
+	if raw, has := view["direct"]; has && raw != nil {
+		t.Fatalf("access direct = %v, want null (only the current path is materialized)", raw)
+	}
+	direct = nil
 	current = mustMap(t, view["current"], "access.current")
 	if current["selected"] != true || current["direct"] != false {
 		t.Fatalf("current selected/direct = %v/%v, want true/false", current["selected"], current["direct"])
@@ -957,87 +940,54 @@ func nodeAccessAssertCommonView(t *testing.T, view map[string]any, landing strin
 	if prefix := nodeAccessStrings(t, current["prefix"], "current.prefix"); !sameStrings(prefix, []string{transit}) {
 		t.Fatalf("current prefix = %v, want [%s]", prefix, transit)
 	}
-	if current["state"] != "healthy" {
-		t.Fatalf("current state = %v, want healthy", current["state"])
+	if current["tag"] != "p:"+transit+"/"+landing {
+		t.Fatalf("current.tag = %v, want literal p:%s/%s", current["tag"], transit, landing)
 	}
-	if current["stale"] != false {
-		t.Fatalf("current stale = %v, want false", current["stale"])
+	for _, forbidden := range []string{"state", "stale", "sample_count", "success_count", "ewma_ms", "path_key"} {
+		if _, has := current[forbidden]; has {
+			t.Fatalf("current must not expose %q: %v", forbidden, current)
+		}
 	}
-	if got := mustNumber(t, current["sample_count"], "current.sample_count"); got < 1 {
-		t.Fatalf("current sample_count = %v, want >= 1", got)
-	}
-	if got := mustNumber(t, current["success_count"], "current.success_count"); got < 1 {
-		t.Fatalf("current success_count = %v, want >= 1", got)
+	if ms, ok := current["latency_ms"].(float64); !ok || ms <= 0 {
+		t.Fatalf("current.latency_ms = %v, want a measured positive number", current["latency_ms"])
 	}
 	if current["checked_at"] == nil {
 		t.Fatalf("current missing checked_at: %v", current)
 	}
-	if ewma, ok := current["ewma_ms"].(float64); !ok || ewma <= 0 {
-		t.Fatalf("current ewma_ms = %v, want > 0", current["ewma_ms"])
-	}
-
-	direct = mustMap(t, view["direct"], "access.direct")
-	if direct["direct"] != true || direct["selected"] != false {
-		t.Fatalf("direct direct/selected = %v/%v, want true/false", direct["direct"], direct["selected"])
-	}
-	if dh := nodeAccessStrings(t, direct["hops"], "direct.hops"); !sameStrings(dh, []string{landing}) {
-		t.Fatalf("direct hops = %v, want [%s]", dh, landing)
-	}
-	if dp := nodeAccessStrings(t, direct["prefix"], "direct.prefix"); len(dp) != 0 {
-		t.Fatalf("direct prefix = %v, want empty", dp)
-	}
-	if direct["checked_at"] == nil {
-		t.Fatalf("direct missing checked_at: %v", direct)
-	}
 
 	candidates = nodeAccessMapItems(t, view["candidates"], "access.candidates")
-	if len(candidates) < 2 || len(candidates) > domain.NodeAccessCandidateLimit {
-		t.Fatalf("access candidates = %d, want 2..%d", len(candidates), domain.NodeAccessCandidateLimit)
+	if len(candidates) != 1 {
+		t.Fatalf("access candidates = %d, want the single materialized path: %v", len(candidates), candidates)
 	}
 	selectedCount := 0
 	selectedPath := ""
-	hasDirect, hasTransit := false, false
 	for _, c := range candidates {
-		if c["active"] != true {
-			t.Fatalf("access candidate not active: %v", c)
+		if c["active"] != true || c["selected"] != true {
+			t.Fatalf("access candidate active/selected = %v/%v, want true/true: %v", c["active"], c["selected"], c)
 		}
 		chops := nodeAccessStrings(t, c["hops"], "candidate.hops")
-		if len(chops) < 1 || len(chops) > 2 || chops[len(chops)-1] != landing {
-			t.Fatalf("access candidate hops = %v, want 1..2 ending at %s", chops, landing)
+		if len(chops) < 2 || len(chops) > 3 || chops[len(chops)-1] != landing {
+			t.Fatalf("access candidate hops = %v, want 2..3 hops ending at %s", chops, landing)
 		}
 		cprefix := nodeAccessStrings(t, c["prefix"], "candidate.prefix")
 		if !sameStrings(cprefix, chops[:len(chops)-1]) {
 			t.Fatalf("access candidate prefix = %v, want %v", cprefix, chops[:len(chops)-1])
 		}
-		for _, forbidden := range []string{"slot", "path_key", "chain_id"} {
+		for _, forbidden := range []string{"slot", "path_key", "chain_id", "health", "state", "stale", "sample_count", "success_count", "ewma_ms"} {
 			if _, has := c[forbidden]; has {
 				t.Fatalf("access candidate must not expose %s: %v", forbidden, c)
 			}
-		}
-		if _, ok := c["health"].(map[string]any); !ok {
-			t.Fatalf("access candidate health is not an object: %v", c["health"])
 		}
 		if c["selected"] == true {
 			selectedCount++
 			selectedPath = mustString(t, c["tag"], "candidate.tag")
 		}
-		if len(chops) == 1 {
-			hasDirect = true
-		} else {
-			hasTransit = true
-		}
-	}
-	if mustString(t, current["tag"], "current.tag") != "p:"+transit+"/"+landing {
-		t.Fatalf("current.tag = %v, want literal p:%s/%s", current["tag"], transit, landing)
-	}
-	if mustString(t, direct["tag"], "direct.tag") != "n:"+landing {
-		t.Fatalf("direct.tag = %v, want literal n:%s", direct["tag"], landing)
 	}
 	if selectedCount != 1 || selectedPath != mustString(t, current["tag"], "current.tag") {
 		t.Fatalf("selected candidates = %d (%q), want exactly current tag %v", selectedCount, selectedPath, current["tag"])
 	}
-	if !hasDirect || !hasTransit {
-		t.Fatalf("access candidates missing direct or transit path: %v", candidates)
+	if mustString(t, current["tag"], "current.tag") != "p:"+transit+"/"+landing {
+		t.Fatalf("current.tag = %v, want literal p:%s/%s", current["tag"], transit, landing)
 	}
 	return current, direct, candidates
 }

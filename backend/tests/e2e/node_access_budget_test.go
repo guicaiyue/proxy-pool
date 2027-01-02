@@ -72,27 +72,28 @@ func recheckBudgetApp(t *testing.T, keys ...string) (*app.App, *store.Store) {
 
 // TestNodeAccessBudgetReservesShortHopsActualOutbounds keeps the evidence-based
 // 4096 budget and reserves the fixed managed outbound cost
-// (NodeAccessCandidateLimit 4 x (NodeAccessMaxHops 3 - 1) = 8) per node-access
-// landing. Entries and accounts no longer reference paths explicitly, so the
-// shared budget is consumed by node-access landings. The fixture seeds
-// maxLandings = app.NodeAccessMaxLandings = 512 landings through the store
-// exactly as the node-access service does; they reserve 512 x 8 = 4096
-// outbounds, i.e. the entire budget. Each landing is then given the maximum 4
-// paths of the managed shape — one direct [landing] path (1 hop) plus three
-// [relay, landing] paths (2 hops each) — which is exactly what candidate
-// generation produces. Because hop 0 reuses n:<h0> and dedicated p: outbounds
-// are deduplicated by path-content tag, each landing occupies 3 dedicated
-// outbounds (<= its 8-outbound reservation for up to two-relay chains), and the
-// sum across all 512 landings (1536) stays within the 4096 budget.
+// (1 candidate x (NodeAccessMaxHops 3 - 1) = 2) per node-access landing: each
+// landing materializes at most one active path (the single winning chain), so
+// the worst case is a three-hop path [R1, R2, landing] whose two dedicated p:
+// outbounds fit the per-landing reservation. The fixture seeds
+// maxLandings = app.NodeAccessMaxLandings = 2048 landings through the store
+// exactly as the node-access service does; they reserve 2048 x 2 = 4096
+// outbounds, i.e. the entire budget. Each landing gets the densest single
+// three-hop path [relay_i, relay_(i+1), landing]; hop-1 tags are shared by
+// several landings while hop-2 tags are unique per landing, so the deduplicated
+// spec stays within the 4096 budget.
 func TestNodeAccessBudgetReservesShortHopsActualOutbounds(t *testing.T) {
 	ctx := context.Background()
 	start := time.Now()
-	// Reserved per landing: NodeAccessCandidateLimit x (NodeAccessMaxHops - 1) = 8.
-	const perLanding = domain.NodeAccessCandidateLimit * (domain.NodeAccessMaxHops - 1)
-	if perLanding != 8 {
-		t.Fatalf("per-landing reservation = %d, want 8", perLanding)
+	// Reserved per landing: 1 candidate x (NodeAccessMaxHops - 1) = 2.
+	const perLanding = 1 * (domain.NodeAccessMaxHops - 1)
+	if perLanding != 2 {
+		t.Fatalf("per-landing reservation = %d, want 2", perLanding)
 	}
-	maxLandings := app.NodeAccessMaxLandings // 512
+	maxLandings := app.NodeAccessMaxLandings // 2048
+	if maxLandings != 2048 {
+		t.Fatalf("NodeAccessMaxLandings = %d, want 2048", maxLandings)
+	}
 	if maxLandings*perLanding != app.NodeAccessOutboundBudget {
 		t.Fatalf("NodeAccessMaxLandings x perLanding = %d x %d = %d, want budget %d",
 			maxLandings, perLanding, maxLandings*perLanding, app.NodeAccessOutboundBudget)
@@ -109,35 +110,25 @@ func TestNodeAccessBudgetReservesShortHopsActualOutbounds(t *testing.T) {
 	}
 	a, st := recheckBudgetApp(t, keys...)
 
-	// Each landing gets at most 4 paths: 1 direct [landing] (1 hop) and 3
-	// transit [relay, landing] (2 hops each), modeling the densest managed path set.
+	at := time.Now().UTC()
 	for i := 0; i < maxLandings; i++ {
 		landing := domain.NodeKey(fmt.Sprintf("nk_land%d", i))
-		hopSets := [][]domain.NodeKey{{landing}}
-		for _, relay := range relays {
-			hopSets = append(hopSets, []domain.NodeKey{relay, landing})
-		}
+		r1 := relays[i%len(relays)]
+		r2 := relays[(i+1)%len(relays)]
+		hops := []domain.NodeKey{r1, r2, landing}
 		created, err := st.CreateNodeAccessLanding(ctx, domain.NodeAccessLanding{LandingNodeKey: landing})
 		if err != nil {
 			t.Fatal(err)
 		}
-		paths := make([]domain.NodeAccessPath, 0, len(hopSets))
-		for i, hops := range hopSets {
-			relay := domain.NodeKey("")
-			if len(hops) > 1 {
-				relay = hops[0]
-			}
-			paths = append(paths, domain.NodeAccessPath{
-				LandingNodeKey: created.LandingNodeKey,
-				RelayNodeKey:   relay,
-				Hops:           hops,
-				Tag:            domain.PathTerminalTag(hops),
-				Active:         true,
-				ScanRank:       i + 1,
-			})
+		// The store keeps exactly one active path per landing.
+		path := domain.NodeAccessPath{
+			LandingNodeKey: created.LandingNodeKey,
+			RelayNodeKey:   hops[0],
+			Hops:           hops,
+			Tag:            domain.PathTerminalTag(hops),
+			Active:         true,
 		}
-		at := time.Now().UTC()
-		if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, paths, &at); err != nil {
+		if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{path}, &at); err != nil {
 			t.Fatalf("seed node access landing %d: %v", i, err)
 		}
 	}
@@ -173,50 +164,52 @@ func TestNodeAccessBudgetReservesShortHopsActualOutbounds(t *testing.T) {
 
 	totalReservation := len(beforeLandings) * perLanding
 
-	// Dedicated outbounds per landing are computed from the fixed paths
-	// [landing] (0) and [relay, landing] (1 each -> 3 total).
-	expectedDedicatedPerLanding := len(relays) // 3 one-relay chains -> 3 p: outbounds
+	// Dedicated outbounds per landing: a single three-hop path emits one
+	// p:<r1>/<r2> tag (shared across landings) and one unique
+	// p:<r1>/<r2>/<landing> tag, for 2 hop tags per landing.
+	pairTags := map[string]struct{}{}
 	totalReservedBySpec := 0
 	for _, l := range beforeLandings {
 		landing := l.LandingNodeKey
-		perLandingTags := map[string]struct{}{}
-		paths := [][]domain.NodeKey{{landing}}
-		for _, relay := range relays {
-			paths = append(paths, []domain.NodeKey{relay, landing})
+		paths, err := st.ListNodeAccessPaths(ctx, landing)
+		if err != nil {
+			t.Fatal(err)
 		}
-		for _, hops := range paths {
-			for hop := 1; hop < len(hops); hop++ {
-				tag := domain.PathHopTag(hops, hop)
-				if tag == "" {
-					t.Fatalf("landing %s produced empty hop tag for %v", landing, hops)
-				}
-				if _, ok := byTag[tag]; !ok {
-					t.Fatalf("landing %s path outbound %s missing from spec", landing, tag)
-				}
-				perLandingTags[tag] = struct{}{}
+		if len(paths) != 1 {
+			t.Fatalf("landing %s active paths = %d, want exactly 1", landing, len(paths))
+		}
+		hops := paths[0].Hops
+		perLandingTags := map[string]struct{}{}
+		for hop := 1; hop < len(hops); hop++ {
+			tag := domain.PathHopTag(hops, hop)
+			if tag == "" {
+				t.Fatalf("landing %s produced empty hop tag for %v", landing, hops)
+			}
+			if _, ok := byTag[tag]; !ok {
+				t.Fatalf("landing %s path outbound %s missing from spec", landing, tag)
+			}
+			perLandingTags[tag] = struct{}{}
+			if hop == 1 {
+				pairTags[tag] = struct{}{}
 			}
 		}
 		perLandingDedicated := len(perLandingTags)
-		if perLandingDedicated != expectedDedicatedPerLanding {
-			t.Fatalf("landing %s dedicated outbounds = %d, want %d", landing, perLandingDedicated, expectedDedicatedPerLanding)
-		}
-		if perLandingDedicated > perLanding {
-			t.Fatalf("landing %s dedicated outbounds = %d > reservation %d", landing, perLandingDedicated, perLanding)
+		if perLandingDedicated != perLanding {
+			t.Fatalf("landing %s dedicated outbounds = %d, want %d (worst-case three-hop path)", landing, perLandingDedicated, perLanding)
 		}
 		totalReservedBySpec += perLandingDedicated
 	}
-	if totalReservedBySpec > totalReservation {
-		t.Fatalf("sum of per-landing dedicated outbounds = %d > total reservation %d", totalReservedBySpec, totalReservation)
+	if totalReservedBySpec != totalReservation {
+		t.Fatalf("sum of per-landing dedicated outbounds = %d, want reservation %d", totalReservedBySpec, totalReservation)
 	}
-	wantDedicated := maxLandings * expectedDedicatedPerLanding
-	if totalReservedBySpec != wantDedicated {
-		t.Fatalf("sum of per-landing dedicated outbounds = %d, want %d x %d = %d", totalReservedBySpec, maxLandings, expectedDedicatedPerLanding, wantDedicated)
+	// The spec deduplicates the shared hop-1 pair tags: actual p: outbounds are
+	// the 2048 unique terminal tags plus the distinct pair tags.
+	wantDedicated := maxLandings + len(pairTags)
+	if dedicated != wantDedicated {
+		t.Fatalf("actual dedicated p: outbounds = %d, want %d unique terminals + %d shared pair tags", dedicated, maxLandings, len(pairTags))
 	}
 	if dedicated > totalReservedBySpec {
 		t.Fatalf("deduplicated spec outbounds %d > sum of per-landing outbounds %d", dedicated, totalReservedBySpec)
-	}
-	if dedicated != wantDedicated {
-		t.Fatalf("actual dedicated p: outbounds = %d, want %d (3 per landing)", dedicated, wantDedicated)
 	}
 	if dedicated > app.NodeAccessOutboundBudget {
 		t.Fatalf("actual candidate outbounds = %d > budget %d", dedicated, app.NodeAccessOutboundBudget)

@@ -157,9 +157,9 @@ func TestNodeAccessLocal300Coverage(t *testing.T) {
 		view := stack.mgr.NodeAccessRuntimeView(key)
 		live := false
 		for _, path := range paths {
-			if path.RelayNodeKey != "" && path.ScanRank > 0 {
-				if path.Health.SuccessCount <= 0 {
-					t.Fatalf("relay path without successful scan sample: %+v", path)
+			if path.RelayNodeKey != "" {
+				if path.LatencyMS == nil || path.CheckedAt == nil {
+					t.Fatalf("relay path without scan sample: %+v", path)
 				}
 				live = live || view.CandidateReady[path.Tag]
 			}

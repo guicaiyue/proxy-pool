@@ -31,7 +31,10 @@ type ProbeService struct {
 	prober      Prober
 	geo         GeoResolver
 	catalog     *CatalogService
+	nodeAccess  *NodeAccessService
+	recovery    *NodeRecovery
 	nodeFlights *nodeAccessProbeCoordinator
+	pathFails   pathFailCounter
 	logger      *slog.Logger
 
 	tierMu      sync.Mutex
@@ -453,14 +456,6 @@ func mergeExitProfile(dst *domain.ExitProfile, src domain.ExitProfile) {
 	dst.Mobile = dst.Mobile || src.Mobile
 }
 
-func probePolicy(settings domain.Settings) domain.ProbePolicy {
-	p := domain.DefaultProbePolicy()
-	if settings.ProbeDownAfter > 0 {
-		p.DownAfter = settings.ProbeDownAfter
-	}
-	return p
-}
-
 // ProbeNode actively probes one node and applies its health/profile.
 func (s *ProbeService) ProbeNode(ctx context.Context, key domain.NodeKey) (domain.Health, error) {
 	if s.prober == nil {
@@ -487,8 +482,11 @@ func (s *ProbeService) ProbeNode(ctx context.Context, key domain.NodeKey) (domai
 	if err != nil {
 		return domain.Health{}, err
 	}
-	// Reuse the heartbeat sample for this landing's direct path after
-	// node health has been persisted. Candidate-side errors never fail ProbeNode.
+	if !outcome.OK && health.FailStreak >= 2 {
+		s.handleDisabledNodes(ctx, []domain.NodeKey{key})
+	}
+	// Reuse the heartbeat sample for this landing's direct path when its active
+	// path is direct. Candidate-side errors never fail ProbeNode.
 	s.recordSweepDirectCandidateSamples(ctx, []domain.NodeKey{key}, []ProbeOutcome{outcome}, nil, []ProbeOptions{probeOpts}, settings, nil)
 	// Node health changes invalidate reusable node-access probe results once
 	// per single-node probe (the sweep invalidates once after its whole loop).
@@ -522,13 +520,7 @@ func (s *ProbeService) applyOutcomeWithIndex(ctx context.Context, key domain.Nod
 		at = s.clock.Now()
 	}
 	cur := idx[key]
-	next := domain.ApplyProbe(cur, domain.ProbeResult{
-		OK:        outcome.OK,
-		LatencyMS: outcome.LatencyMS,
-		Error:     outcome.Error,
-		At:        at,
-		Source:    "probe",
-	}, probePolicy(settings))
+	next, _ := domain.ApplyProbe(cur, outcome.OK, outcome.LatencyMS, outcome.Error, at, settings.NodeProbeLadderS)
 	stored, err := s.store.UpdateNodeHealth(ctx, key, func(h *domain.Health) error {
 		*h = next
 		return nil
@@ -567,7 +559,8 @@ func (s *ProbeService) applyOutcomeWithIndex(ctx context.Context, key domain.Nod
 		})
 	}
 	publish(ctx, s.bus, s.clock, domain.EventNodeHealthChanged, map[string]any{
-		"node_key": string(key), "state": stored.State, "latency_ms": stored.LatencyMS,
+		"node_key": string(key), "state": string(stored.StateAt(at)), "latency_ms": stored.LatencyMS,
+		"fail_streak": stored.FailStreak, "disabled_until": stored.DisabledUntil,
 	})
 	if err := s.evaluateNodeTier(ctx, key, stored, at, settings); err != nil {
 		return stored, mapStoreErr(err)
@@ -704,8 +697,9 @@ func (s *ProbeService) Sweep(ctx context.Context, keys ...domain.NodeKey) (resul
 			targets = append(targets, k)
 		}
 	} else {
+		now := s.clock.Now()
 		for _, n := range nodes {
-			if n.Disabled {
+			if n.Disabled || !n.Health.UsableAt(now) {
 				continue
 			}
 			present := false
@@ -759,7 +753,7 @@ func (s *ProbeService) Sweep(ctx context.Context, keys ...domain.NodeKey) (resul
 			node = n
 			profile = n.Profile
 		}
-		recovery := node.Health.State == domain.HealthDown || qualityByKey[key] == domain.NodeTierBad
+		recovery := !node.Health.UsableAt(probeNow) || qualityByKey[key] == domain.NodeTierBad
 		if recovery {
 			// Down/T3 nodes get a fast latency-only recovery probe. Every
 			// nodeSweepRecoveryFullEvery attempt (or when its historical
@@ -899,9 +893,14 @@ func (s *ProbeService) Sweep(ctx context.Context, keys ...domain.NodeKey) (resul
 	// comparison against the last published snapshot, so a rewritten-but-
 	// identical profile publishes nothing.
 	profileRefreshed := make([]domain.NodeKey, 0, profileFetched)
+	disabledKeys := make([]domain.NodeKey, 0)
 	for i, key := range targets {
-		if _, err := s.applyOutcomeWithIndex(ctx, key, outcomes[i], settings, healthIdx); err != nil {
+		stored, err := s.applyOutcomeWithIndex(ctx, key, outcomes[i], settings, healthIdx)
+		if err != nil {
 			return result, err
+		}
+		if !outcomes[i].OK && stored.FailStreak >= 2 {
+			disabledKeys = append(disabledKeys, key)
 		}
 		if outcome := outcomes[i]; outcome.ExitProfile != nil && strings.TrimSpace(outcome.ExitProfile.ExitIP) != "" {
 			profileRefreshed = append(profileRefreshed, key)
@@ -911,6 +910,9 @@ func (s *ProbeService) Sweep(ctx context.Context, keys ...domain.NodeKey) (resul
 	// after node health persistence. Candidate failures are non-fatal; suspect
 	// rounds already returned above and probe-error nodes are skipped inside.
 	s.recordSweepDirectCandidateSamples(ctx, targets, outcomes, errs, optsByTarget, settings, qualityByKey)
+	if len(disabledKeys) > 0 {
+		s.handleDisabledNodes(ctx, disabledKeys)
+	}
 	advance(phaseHealth)
 	// Invalidate reusable node-access probe results once after the whole sweep
 	// instead of once per node.
@@ -931,6 +933,48 @@ func (s *ProbeService) Sweep(ctx context.Context, keys ...domain.NodeKey) (resul
 		"total": result.Total, "failed": result.Failed, "suspect": false, "applied": true,
 	})
 	return result, nil
+}
+
+// handleDisabledNodes starts ladder recovery goroutines for newly disabled
+// nodes, reselects relays for landings whose current path transits any of them,
+// and refreshes catalog/health/selections once.
+func (s *ProbeService) handleDisabledNodes(ctx context.Context, keys []domain.NodeKey) {
+	if len(keys) == 0 {
+		return
+	}
+	disabledSet := make(map[domain.NodeKey]bool, len(keys))
+	for _, key := range keys {
+		disabledSet[key] = true
+		if s.recovery != nil {
+			s.recovery.Ensure(key)
+		}
+	}
+	affected := make(map[domain.NodeKey]bool)
+	if s.nodeAccess != nil {
+		if allPaths, err := s.store.ListAllNodeAccessPaths(ctx); err == nil {
+			for landing, paths := range allPaths {
+				if landing == "" || disabledSet[landing] {
+					continue
+				}
+				for _, p := range paths {
+					if !p.Active || len(p.Hops) < 2 {
+						continue
+					}
+					for _, hop := range p.Hops[:len(p.Hops)-1] {
+						if disabledSet[hop] {
+							affected[landing] = true
+						}
+					}
+				}
+			}
+		}
+		for landing := range affected {
+			_, _ = s.nodeAccess.reselectRelayPath(ctx, landing)
+		}
+	}
+	if s.catalog != nil {
+		_ = s.catalog.Refresh(ctx)
+	}
 }
 
 // ProbeEntry dials through an entry listener to verify connectivity. It does

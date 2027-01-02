@@ -64,7 +64,7 @@ func TestPortPoolPublishFailureKeepsOldTargetBlockedUntilRecovery(t *testing.T) 
 	if _, err := st.UpdateNode(ctx, "nk_old", func(n *domain.Node) error { n.Country = "JP"; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UpdateNodeHealth(ctx, "nk_old", func(h *domain.Health) error { h.State = domain.HealthHealthy; return nil }); err != nil {
+	if _, err := st.UpdateNodeHealth(ctx, "nk_old", func(h *domain.Health) error { h.FailStreak = 0; h.DisabledUntil = nil; return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.UpdateEntry(ctx, entry.ID, entry.Revision, func(e *domain.Entry) error {
@@ -189,9 +189,12 @@ func portPoolPublishFixture(t *testing.T) (*store.Store, domain.Entry) {
 			v := int64(50 + i*10)
 			h.LatencyMS = &v
 			h.CheckedAt = &now
-			h.State = domain.HealthHealthy
 			if i == 0 {
-				h.State = domain.HealthDown
+				// nk_old starts inside a disabled_until window: the new model
+				// stores only the disable deadline, never a state label.
+				until := now.Add(time.Hour)
+				h.FailStreak = 2
+				h.DisabledUntil = &until
 			}
 			return nil
 		}); err != nil {

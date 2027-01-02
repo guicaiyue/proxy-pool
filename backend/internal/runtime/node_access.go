@@ -64,69 +64,30 @@ func nodeAccessCurrentLocked(st *nodeAccessSelectionState) nodeAccessCurrentSele
 }
 
 type nodeAccessSelectionResult struct {
-	chosen     domain.NodeAccessPath
-	found      bool
-	eligible   []domain.NodeAccessPath
-	pathHealth domain.PathHealthIndex
-	limitMS    int64
-	ttl        time.Duration
-	scanAt     time.Time
+	chosen   domain.NodeAccessPath
+	found    bool
+	eligible []domain.NodeAccessPath
+	limitMS  int64
 }
 
 // computeNodeAccessSelection is shared by routing and read-only observations.
+// Path usability depends only on active paths whose hop nodes are enabled and
+// outside disabled_until, and paths are ordered by their measured latency_ms.
 func (m *Manager) computeNodeAccessSelection(p *domain.PolicySnapshot, health domain.HealthIndex, tags outboundView, landing domain.NodeAccessLanding, now time.Time, cur nodeAccessCurrentSelection) nodeAccessSelectionResult {
 	tier := domain.NodeTierNormal
 	if q := m.quality.Load(); q != nil {
 		tier = q.Tier(landing.LandingNodeKey)
 	}
-	// ttl <= 0 means path samples do not expire by age (updated every cycle).
-	ttl := p.NodeAccessSampleTTL
-	res := nodeAccessSelectionResult{ttl: ttl, scanAt: cur.scanAt}
+	res := nodeAccessSelectionResult{}
 	lookup := m.nodeRouteLookup(p)
 	route, ok := lookup(landing.LandingNodeKey)
-	if !ok || route.Disabled {
+	if !ok || route.Disabled || !health.UsableAt(landing.LandingNodeKey, now) {
 		return res
 	}
 	res.eligible = m.nodeAccessEligibleCandidates(p, landing, tags)
-	res.pathHealth = m.nodeAccessPathHealth(res.eligible)
 	res.limitMS = domain.NodeAccessLatencyLimit(p.Entries, route, tier)
-	// Direct sweep evidence measures the exact same route. Only reuse it for
-	// bootstrap, never to mask a current path failure or an invalid ranked sample.
-	if h := res.pathHealth[NodeTag(route.Key)]; h.CheckedAt == nil && (h.State == "" || h.State == domain.HealthUnknown) {
-		bootTTL := m.healthSampleTTL()
-		if res.ttl > 0 {
-			bootTTL = min(res.ttl, bootTTL)
-		}
-		ep := directEffectivePath(route, health, tags, now, bootTTL)
-		if health[route.Key].State == domain.HealthHealthy && ep.LatencyFresh {
-			res.pathHealth[NodeTag(route.Key)] = domain.NodeAccessPathHealth{State: domain.HealthHealthy, SuccessCount: 1, LatencyMS: ep.LatencyMS, CheckedAt: ep.CheckedAt}
-		}
-	}
 	current := domain.NodeAccessSelection{Tag: cur.tag}
-	if stamp := landing.PathsUpdatedAt; len(landing.Paths) > 1 && stamp != nil && stamp.After(cur.scanAt) && tags.valid() {
-		// Do not consume a new ordering against an older engine that cannot
-		// yet dial some of the ranked paths. Reevaluate it after the swap.
-		allReady := true
-		for _, cand := range landing.Paths {
-			if !cand.Active || cand.ScanRank <= 0 || domain.ValidateNodeAccessHops(cand.Hops, landing.LandingNodeKey) != nil {
-				continue
-			}
-			if len(cand.Hops) > 1 {
-				if relay, exists := lookup(cand.Hops[0]); !exists || relay.Disabled {
-					continue
-				}
-			}
-			if _, ready := findNodeAccessPath(res.eligible, cand.Tag); !ready {
-				allReady = false
-				break
-			}
-		}
-		if allReady {
-			current.Tag = ""
-			res.scanAt = *stamp
-		}
-	}
-	res.chosen, res.found = domain.SelectNodeAccessCandidateLookup(res.eligible, res.pathHealth, lookup, health, landing.LandingNodeKey, current, now, res.limitMS, res.ttl)
+	res.chosen, res.found = domain.SelectNodeAccessCandidateLookup(res.eligible, lookup, health, landing.LandingNodeKey, current, now, res.limitMS)
 	return res
 }
 
@@ -146,24 +107,18 @@ func (m *Manager) evalNodeAccess(p *domain.PolicySnapshot, health domain.HealthI
 	st := m.nodeAccessStateLocked(key)
 
 	if len(landing.Paths) <= 1 {
-		// A direct-only publication may be a temporary capacity restriction.
-		// Reapply the saved comparison once its relay outbounds return.
 		st.scanAt = time.Time{}
-	} else if sel.scanAt.After(st.scanAt) {
-		st.scanAt = sel.scanAt
-		st.stickyTag = ""
 	}
 	selectionChanged := false
 	if sel.found {
 		chosen := sel.chosen
-		newState := nodeAccessHealthState(sel.pathHealth, chosen.Tag)
 		st.stickyTag = chosen.Tag
 		if st.available && st.tag == chosen.Tag {
-			st.state = newState
+			st.state = string(domain.HealthHealthy)
 		} else {
 			st.tag = chosen.Tag
 			st.hops = append([]domain.NodeKey(nil), chosen.Hops...)
-			st.state = newState
+			st.state = string(domain.HealthHealthy)
 			st.available = true
 			selectionChanged = true
 		}
@@ -184,14 +139,14 @@ func (m *Manager) evalNodeAccess(p *domain.PolicySnapshot, health domain.HealthI
 	}
 
 	if report {
-		res.transition, res.changed = m.nodeAccessTransitionLocked(st, landing, sel.eligible, sel.pathHealth, m.nodeRouteLookup(p), health, sel.limitMS, now, sel.ttl)
+		res.transition, res.changed = m.nodeAccessTransitionLocked(st, landing, sel.eligible, m.nodeRouteLookup(p), health, sel.limitMS, now)
 	}
 	return res
 }
 
 // nodeAccessTransitionLocked builds the node.access_path_switched transition
 // for a landing, judging the old path's usability with the node-access rule.
-func (m *Manager) nodeAccessTransitionLocked(st *nodeAccessSelectionState, landing domain.NodeAccessLanding, eligible []domain.NodeAccessPath, pathHealth domain.PathHealthIndex, lookup domain.NodeRouteLookup, health domain.HealthIndex, limitMS int64, now time.Time, staleAfter time.Duration) (app.NodeAccessSelectionTransition, bool) {
+func (m *Manager) nodeAccessTransitionLocked(st *nodeAccessSelectionState, landing domain.NodeAccessLanding, eligible []domain.NodeAccessPath, lookup domain.NodeRouteLookup, health domain.HealthIndex, limitMS int64, now time.Time) (app.NodeAccessSelectionTransition, bool) {
 	if st.reported.tag == st.tag {
 		st.reported.state = st.state
 		st.reported.scanAt = st.scanAt
@@ -211,8 +166,8 @@ func (m *Manager) nodeAccessTransitionLocked(st *nodeAccessSelectionState, landi
 	case old.tag == "":
 		reason = nodeAccessReasonRecovered
 	case st.scanAt.After(old.scanAt):
-		reason = nodeAccessReasonScanRank
-	case nodeAccessPathExceedsLimit(old.tag, landing.LandingNodeKey, eligible, pathHealth, lookup, health, now, staleAfter, limitMS):
+		reason = nodeAccessReasonLatencyOrder
+	case nodeAccessPathExceedsLimit(old.tag, landing.LandingNodeKey, eligible, lookup, health, now, limitMS):
 		reason = nodeAccessReasonLatencyLimit
 	default:
 		reason = nodeAccessReasonCurrentUnavailable
@@ -246,13 +201,13 @@ func (m *Manager) nodeAccessTransitionLocked(st *nodeAccessSelectionState, landi
 	return tr, true
 }
 
-func nodeAccessPathExceedsLimit(tag string, key domain.NodeKey, eligible []domain.NodeAccessPath, pathHealth domain.PathHealthIndex, lookup domain.NodeRouteLookup, health domain.HealthIndex, now time.Time, ttl time.Duration, limitMS int64) bool {
+func nodeAccessPathExceedsLimit(tag string, key domain.NodeKey, eligible []domain.NodeAccessPath, lookup domain.NodeRouteLookup, health domain.HealthIndex, now time.Time, limitMS int64) bool {
 	if limitMS <= 0 {
 		return false
 	}
 	cand, found := findNodeAccessPath(eligible, tag)
-	h, measured := pathHealth[tag]
-	return found && domain.CandidateSampleFresh(h, now, ttl) && *h.LatencyMS > limitMS && domain.NodeAccessCandidateUsableLookup(cand.Hops, key, h, measured, lookup, health, now, ttl)
+	return found && cand.LatencyMS != nil && *cand.LatencyMS > limitMS &&
+		domain.NodeAccessCandidateUsableLookup(cand.Hops, key, lookup, health, now)
 }
 
 // nodeAccessReachable overrides a down direct probe only when the exact
@@ -266,7 +221,7 @@ func (m *Manager) nodeAccessReachable(p *domain.PolicySnapshot, health domain.He
 	now := m.opts.Now()
 	for _, l := range p.NodeAccessLandings {
 		key := l.LandingNodeKey
-		if key == "" || m.nodeRouteUsable(p, health, key) {
+		if key == "" || !m.nodeRouteUsable(p, health, key, now) {
 			continue
 		}
 		if m.computeNodeAccessSelection(p, health, tags, l, now, cur[key]).found {
@@ -292,7 +247,7 @@ func (m *Manager) resolveNodeAccess(p *domain.PolicySnapshot, health domain.Heal
 				Hops:    append([]domain.NodeKey(nil), chosen.Hops...),
 			}, nil
 		}
-	} else if m.nodeRouteUsable(p, health, key) && tags.hasTag(NodeTag(key)) {
+	} else if m.nodeRouteUsable(p, health, key, m.opts.Now()) && tags.hasTag(NodeTag(key)) {
 		return RouteDecision{Tag: NodeTag(key), Node: key, Hops: []domain.NodeKey{key}}, nil
 	}
 	if !m.nodeAccessLandingUsable(p, key) {
@@ -365,8 +320,8 @@ func (m *Manager) LandingDemand() []app.LandingDemand {
 // together with which candidate paths have all their outbounds in the active
 // engine generation and whether an engine rebuild or reconcile is in flight.
 // CurrentTag is computed by the same read-only selection function routing uses
-// (computeNodeAccessSelection), using the current engine generation, sample
-// clock, scan order, matching port limits and the landing's tier-derived sample
+// (computeNodeAccessSelection), using the current engine generation, measured
+// path latency, matching port limits and the landing's tier-derived sample
 // TTL. Reading the view never mutates selection state, emits events, or
 // records landing demand.
 func (m *Manager) NodeAccessRuntimeView(landing domain.NodeKey) app.NodeAccessRuntimeView {
@@ -465,33 +420,4 @@ func (m *Manager) recordOrdinaryLandingDemand(p *domain.PolicySnapshot, d RouteD
 		}
 	}
 	m.recordLandingDemand(d.Node)
-}
-
-// pathHealthLoaded returns the published candidate health map without copying
-// it. Published maps are replaced wholesale under pathMu, never mutated after
-// publication, so callers may read them safely as long as they do not write.
-func (m *Manager) pathHealthLoaded() domain.PathHealthIndex {
-	h := m.pathHealth.Load()
-	if h == nil {
-		return domain.PathHealthIndex{}
-	}
-	return *h
-}
-
-// nodeAccessPathHealth returns the path health of the eligible node-access
-// paths only (falling back to health carried on the path row), avoiding a
-// per-connection copy of the whole path-health table.
-func (m *Manager) nodeAccessPathHealth(eligible []domain.NodeAccessPath) domain.PathHealthIndex {
-	out := make(domain.PathHealthIndex, len(eligible))
-	base := m.pathHealthLoaded()
-	for _, cand := range eligible {
-		if h, ok := base[cand.Tag]; ok && (cand.Health.CheckedAt == nil || h.CheckedAt != nil && !h.CheckedAt.Before(*cand.Health.CheckedAt)) {
-			out[cand.Tag] = h
-			continue
-		}
-		if cand.Health.State != "" || cand.Health.CheckedAt != nil {
-			out[cand.Tag] = cand.Health
-		}
-	}
-	return out
 }

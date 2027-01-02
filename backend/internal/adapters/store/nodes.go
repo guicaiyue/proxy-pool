@@ -114,18 +114,17 @@ func (s *Store) nodeSourceRefs(ctx context.Context, keys []domain.NodeKey) (map[
 	return refs, sourceIDs, mapDBErr(rows.Err())
 }
 
-// healthRows loads health for a set of target ids of one kind.
-func (s *Store) healthRows(ctx context.Context, kind string, ids []string) (map[string]domain.Health, error) {
+// healthRows loads node health for a set of node keys.
+func (s *Store) healthRows(ctx context.Context, ids []string) (map[string]domain.Health, error) {
 	out := map[string]domain.Health{}
 	if len(ids) == 0 {
 		return out, nil
 	}
-	args := make([]any, 0, len(ids)+1)
-	args = append(args, kind)
+	args := make([]any, 0, len(ids))
 	for _, id := range ids {
 		args = append(args, id)
 	}
-	rows, err := s.r.QueryContext(ctx, `SELECT `+healthCols+` FROM target_health WHERE target_kind = ? AND target_id IN (`+placeholders(len(ids))+`)`, args...)
+	rows, err := s.r.QueryContext(ctx, `SELECT `+healthCols+` FROM target_health WHERE target_kind = 'node' AND target_id IN (`+placeholders(len(ids))+`)`, args...)
 	if err != nil {
 		return nil, mapDBErr(err)
 	}
@@ -178,7 +177,7 @@ func (s *Store) assembleNodes(ctx context.Context, rows []nodeRow, includeStatus
 	var health map[string]domain.Health
 	var profiles map[domain.NodeKey]domain.NodeProfile
 	if includeStatus {
-		health, err = s.healthRows(ctx, "node", ids)
+		health, err = s.healthRows(ctx, ids)
 		if err != nil {
 			return nil, err
 		}
@@ -198,7 +197,7 @@ func (s *Store) assembleNodes(ctx context.Context, rows []nodeRow, includeStatus
 		if includeStatus {
 			h, ok := health[string(base.Key)]
 			if !ok {
-				h = domain.Health{State: domain.HealthUnknown}
+				h = domain.Health{}
 			}
 			n.Health = h
 			if p, ok := profiles[base.Key]; ok {
@@ -241,11 +240,20 @@ func (s *Store) ListNodes(ctx context.Context, filter app.NodeFilter, page app.P
 		args = append(args, filter.SourceID)
 	}
 	if filter.Health != "" {
-		if filter.Health == domain.HealthUnknown {
-			query += ` AND (th.state IS NULL OR th.state = 'unknown')`
-		} else {
-			query += ` AND th.state = ?`
-			args = append(args, string(filter.Health))
+		now := fmtTime(nowUTC())
+		switch filter.Health {
+		case domain.HealthUnknown:
+			query += ` AND (th.disabled_until IS NULL OR th.disabled_until <= ?) AND th.checked_at IS NULL`
+			args = append(args, now)
+		case domain.HealthDown:
+			query += ` AND th.disabled_until IS NOT NULL AND th.disabled_until > ?`
+			args = append(args, now)
+		case domain.HealthDegraded:
+			query += ` AND (th.disabled_until IS NULL OR th.disabled_until <= ?) AND th.fail_streak > 0`
+			args = append(args, now)
+		default:
+			query += ` AND (th.disabled_until IS NULL OR th.disabled_until <= ?) AND th.fail_streak = 0 AND th.checked_at IS NOT NULL`
+			args = append(args, now)
 		}
 	}
 	if filter.Tag != "" {
@@ -552,51 +560,39 @@ func (s *Store) UpdateNodesBulk(ctx context.Context, keys []domain.NodeKey, muta
 
 // Health --------------------------------------------------------------------
 
-const healthCols = `target_kind, target_id, state, latency_ms, checked_at, success_streak, fail_streak, last_error, stale, source, cooldown_until, updated_at`
+const healthCols = `target_kind, target_id, latency_ms, checked_at, fail_streak, last_error, disabled_until, updated_at`
 
 func scanHealth(sc interface{ Scan(...any) error }) (domain.Health, string, error) {
 	var h domain.Health
-	var kind, id, state, lastError, source, updated string
+	var kind, id, lastError, updated string
 	var latency sql.NullInt64
-	var checked, cooldown sql.NullString
-	var stale int
-	if err := sc.Scan(&kind, &id, &state, &latency, &checked, &h.SuccessStreak, &h.FailStreak, &lastError, &stale, &source, &cooldown, &updated); err != nil {
+	var checked, disabledUntil sql.NullString
+	if err := sc.Scan(&kind, &id, &latency, &checked, &h.FailStreak, &lastError, &disabledUntil, &updated); err != nil {
 		return domain.Health{}, "", err
 	}
-	h.State = domain.HealthState(state)
 	if latency.Valid {
 		v := latency.Int64
 		h.LatencyMS = &v
 	}
 	h.CheckedAt = parseTimePtr(checked)
 	h.LastError = lastError
-	h.Stale = stale == 1
-	h.Source = source
-	h.CooldownUntil = parseTimePtr(cooldown)
+	h.DisabledUntil = parseTimePtr(disabledUntil)
 	return h, id, nil
 }
 
-func normalizeHealth(h domain.Health) domain.Health {
-	if h.State == "" {
-		h.State = domain.HealthUnknown
-	}
-	return h
-}
-
 func (s *Store) writeHealth(ctx context.Context, kind, id string, h domain.Health) error {
-	h = normalizeHealth(h)
 	var latency any
 	if h.LatencyMS != nil {
 		latency = *h.LatencyMS
 	}
-	_, err := s.w.ExecContext(ctx, `INSERT INTO target_health (target_kind, target_id, state, latency_ms, checked_at, success_streak, fail_streak, last_error, stale, source, cooldown_until, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(target_kind, target_id) DO UPDATE SET state=excluded.state, latency_ms=excluded.latency_ms,
-			checked_at=excluded.checked_at, success_streak=excluded.success_streak, fail_streak=excluded.fail_streak,
-			last_error=excluded.last_error, stale=excluded.stale, source=excluded.source,
-			cooldown_until=excluded.cooldown_until, updated_at=excluded.updated_at`,
-		kind, id, string(h.State), latency, fmtTimePtr(h.CheckedAt), h.SuccessStreak, h.FailStreak, h.LastError,
-		boolInt(h.Stale), h.Source, fmtTimePtr(h.CooldownUntil), fmtTime(nowUTC()))
+	_, err := s.w.ExecContext(ctx, `INSERT INTO target_health (target_kind, target_id, latency_ms, checked_at, fail_streak, last_error, disabled_until, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(target_kind, target_id) DO UPDATE SET latency_ms=excluded.latency_ms,
+			checked_at=excluded.checked_at, fail_streak=excluded.fail_streak,
+			last_error=excluded.last_error, disabled_until=excluded.disabled_until,
+			updated_at=excluded.updated_at`,
+		kind, id, latency, fmtTimePtr(h.CheckedAt), h.FailStreak, h.LastError,
+		fmtTimePtr(h.DisabledUntil), fmtTime(nowUTC()))
 	return mapDBErr(err)
 }
 
@@ -613,12 +609,12 @@ func (s *Store) GetHealthIndex(ctx context.Context) (domain.HealthIndex, error) 
 		if err != nil {
 			return nil, mapDBErr(err)
 		}
-		idx[domain.NodeKey(id)] = normalizeHealth(h)
+		idx[domain.NodeKey(id)] = h
 	}
 	return idx, mapDBErr(rows.Err())
 }
 
-// UpdateNodeHealth loads the node's health (unknown if absent), applies mutate
+// UpdateNodeHealth loads the node's health (empty if absent), applies mutate
 // and stores the result.
 func (s *Store) UpdateNodeHealth(ctx context.Context, key domain.NodeKey, mutate func(*domain.Health) error) (domain.Health, error) {
 	var out domain.Health
@@ -630,18 +626,17 @@ func (s *Store) UpdateNodeHealth(ctx context.Context, key domain.NodeKey, mutate
 		if exists == 0 {
 			return domain.ErrNotFound
 		}
-		h := domain.Health{State: domain.HealthUnknown}
+		h := domain.Health{}
 		row := tx.r.QueryRowContext(ctx, `SELECT `+healthCols+` FROM target_health WHERE target_kind = 'node' AND target_id = ?`, string(key))
 		cur, _, err := scanHealth(row)
 		if err == nil {
-			h = normalizeHealth(cur)
+			h = cur
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return mapDBErr(err)
 		}
 		if err := mutate(&h); err != nil {
 			return err
 		}
-		h = normalizeHealth(h)
 		if err := tx.writeHealth(ctx, "node", string(key), h); err != nil {
 			return err
 		}

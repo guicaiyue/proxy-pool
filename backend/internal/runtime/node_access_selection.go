@@ -11,13 +11,13 @@ var _ app.NodeAccessSelectionEvaluator = (*Manager)(nil)
 var _ app.NodeAccessSelectionReader = (*Manager)(nil)
 
 // Node-access selection states and transition reasons reported through
-// node.access_path_switched. The state strings are the health state of the
-// selected path, or "unavailable" when nothing is selectable.
+// node.access_path_switched. Selected paths report "healthy" and unavailable
+// selections report "unavailable".
 const (
 	nodeAccessStateUnavailable = "unavailable"
 
 	nodeAccessReasonInitial            = "initial"
-	nodeAccessReasonScanRank           = "scan_rank"
+	nodeAccessReasonLatencyOrder       = "latency_order"
 	nodeAccessReasonLatencyLimit       = "latency_limit"
 	nodeAccessReasonCurrentUnavailable = "current_unavailable"
 	nodeAccessReasonRecovered          = "recovered"
@@ -147,7 +147,7 @@ func (m *Manager) CurrentNodeAccessPath(landing domain.NodeKey) (string, bool) {
 }
 
 // EvaluateNodeAccessSelection recomputes the shared selection state of one
-// landing from the current policy/health/path-health snapshots and returns a
+// landing from the current policy and health snapshots and returns a
 // transition only when the selected path or availability actually changed.
 // It is the app-facing hook for node.access_path_switched; routing uses the same
 // state and selection function.
@@ -256,11 +256,4 @@ func findNodeAccessPath(candidates []domain.NodeAccessPath, tag string) (domain.
 		}
 	}
 	return domain.NodeAccessPath{}, false
-}
-
-func nodeAccessHealthState(pathHealth domain.PathHealthIndex, tag string) string {
-	if h, ok := pathHealth[tag]; ok && h.State != "" {
-		return string(h.State)
-	}
-	return string(domain.HealthUnknown)
 }

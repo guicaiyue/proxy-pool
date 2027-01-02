@@ -131,13 +131,13 @@ func TestOpenPermissionsPragmasAndSchema(t *testing.T) {
 	if _, err := st.readDB.ExecContext(ctx, `INSERT INTO settings (key, value, updated_at) VALUES ('x','y','z')`); err == nil {
 		t.Fatalf("read pool accepted a write")
 	}
-	for _, tbl := range []string{"schema_migrations", "settings", "sources", "source_runs", "source_nodes", "nodes", "node_quality_state", "entry_categories", "entries", "accounts", "target_health", "node_profiles", "operations", "events", "logs", "zones", "node_access_landings", "node_access_paths", "node_access_path_health", "node_reachability", "account_failover_switches"} {
+	for _, tbl := range []string{"schema_migrations", "settings", "sources", "source_runs", "source_nodes", "nodes", "node_quality_state", "entry_categories", "entries", "accounts", "target_health", "node_profiles", "operations", "events", "logs", "zones", "node_access_landings", "node_access_paths", "node_reachability", "account_failover_switches"} {
 		var name string
 		if err := st.writeDB.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name=?`, tbl).Scan(&name); err != nil {
 			t.Errorf("table %s missing: %v", tbl, err)
 		}
 	}
-	for _, tbl := range []string{"chains", "chain_candidates", "chain_candidate_health"} {
+	for _, tbl := range []string{"chains", "chain_candidates", "chain_candidate_health", "node_access_path_health"} {
 		var n int
 		if err := st.writeDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, tbl).Scan(&n); err != nil || n != 0 {
 			t.Errorf("legacy table %s present: %d, %v", tbl, n, err)
@@ -372,7 +372,7 @@ func TestApplySourceRunDiffMergeAndProtection(t *testing.T) {
 	if n.Server != "a.example" || n.Port != 443 || n.Protocol != "trojan" || n.Security.Type != "tls" || n.Security.SNI != "a.example" {
 		t.Fatalf("node fields = %+v", n.NodeBase)
 	}
-	if n.Health.State != domain.HealthUnknown || n.Profile != nil || n.Revision != "1" {
+	if n.Health != (domain.Health{}) || n.Profile != nil || n.Revision != "1" {
 		t.Fatalf("node health/profile/revision = %+v", n)
 	}
 	if len(n.Sources) != 1 || n.Sources[0].SourceID != src.ID || !n.Sources[0].Present {
@@ -687,18 +687,19 @@ func TestHealthProfilesAndLandingHealth(t *testing.T) {
 	}
 	at := time.Now().UTC()
 	h, err := st.UpdateNodeHealth(ctx, "nk_h", func(h *domain.Health) error {
-		*h = domain.ApplyProbe(*h, domain.ProbeResult{OK: true, LatencyMS: 120, At: at, Source: "active"}, domain.DefaultProbePolicy())
+		next, _ := domain.ApplyProbe(*h, true, 120, "", at, domain.DefaultSettings().NodeProbeLadderS)
+		*h = next
 		return nil
 	})
-	if err != nil || h.State != domain.HealthHealthy || h.LatencyMS == nil || *h.LatencyMS != 120 {
+	if err != nil || h.StateAt(at) != domain.HealthHealthy || h.LatencyMS == nil || *h.LatencyMS != 120 {
 		t.Fatalf("health after success = %+v, %v", h, err)
 	}
 	idx, _ = st.GetHealthIndex(ctx)
-	if idx["nk_h"].State != domain.HealthHealthy {
+	if idx["nk_h"].StateAt(at) != domain.HealthHealthy {
 		t.Fatalf("health index = %+v", idx)
 	}
 	listed, _, err := st.ListNodes(ctx, app.NodeFilter{Health: domain.HealthHealthy}, app.Page{Limit: 10})
-	if err != nil || len(listed) != 1 || listed[0].Health.State != domain.HealthHealthy {
+	if err != nil || len(listed) != 1 || listed[0].Health.StateAt(at) != domain.HealthHealthy {
 		t.Fatalf("health filter healthy = %+v, %v", listed, err)
 	}
 	if _, err := st.UpdateNodeHealth(ctx, "nk_missing", func(h *domain.Health) error { return nil }); !errors.Is(err, domain.ErrNotFound) {
@@ -729,29 +730,29 @@ func TestHealthProfilesAndLandingHealth(t *testing.T) {
 		t.Fatalf("profile on missing node err = %v", err)
 	}
 
-	// Landing aggregate health.
+	// Node-access landings no longer own a health row: node-level health in
+	// target_health is the single availability authority.
 	landing, err := st.CreateNodeAccessLanding(ctx, domain.NodeAccessLanding{LandingNodeKey: "nk_h"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if landing.Health.State != domain.HealthUnknown {
-		t.Fatalf("new landing health = %+v", landing.Health)
+	if landing.LandingNodeKey != "nk_h" || landing.Revision != "1" {
+		t.Fatalf("new landing = %+v", landing)
 	}
-	dh := domain.Health{State: domain.HealthDegraded, LastError: "slow", Source: "probe"}
-	if err := st.SetNodeAccessLandingHealth(ctx, "nk_h", dh); err != nil {
-		t.Fatal(err)
+	// Deleting a landing never touches the node's health row.
+	idx, _ = st.GetHealthIndex(ctx)
+	if _, okBefore := idx["nk_h"]; !okBefore {
+		t.Fatalf("node health missing after landing creation: %+v", idx)
 	}
-	loaded, err := st.GetNodeAccessLanding(ctx, "nk_h")
-	if err != nil || loaded.Health.State != domain.HealthDegraded || loaded.Health.LastError != "slow" {
-		t.Fatalf("landing health = %+v, %v", loaded.Health, err)
-	}
-	if err := st.SetNodeAccessLandingHealth(ctx, "nk_missing", dh); !errors.Is(err, domain.ErrNotFound) {
-		t.Fatalf("landing health missing err = %v", err)
-	}
-	// Deleting a node clears its profile and health (via unreferenced apply).
 	if err := st.DeleteNodeAccessLanding(ctx, "nk_h", landing.Revision); err != nil {
 		t.Fatal(err)
 	}
+	idx, _ = st.GetHealthIndex(ctx)
+	if gotHealth, ok := idx["nk_h"]; !ok || !gotHealth.CheckedAt.Equal(at) || gotHealth.LatencyMS == nil || *gotHealth.LatencyMS != 120 {
+		t.Fatalf("node health changed by landing delete: %+v, %v", idx, ok)
+	}
+
+	// Deleting a node clears its profile and health (via unreferenced apply).
 	_, _ = applySnapshot(t, st, src.ID, []domain.NodeRecord{trec("nk_other", "O", "o.example", 443, "p")}, domain.SourceRunApplied)
 	if _, ok, _ := st.GetNodeProfile(ctx, "nk_h"); ok {
 		t.Fatalf("profile survived node deletion")
@@ -1160,7 +1161,8 @@ func TestTxRollbackAndConcurrency(t *testing.T) {
 		defer wg.Done()
 		for i := 0; i < 10; i++ {
 			_, err := st.UpdateNodeHealth(ctx, "nk_1", func(h *domain.Health) error {
-				h.State = domain.HealthHealthy
+				h.FailStreak = 0
+				h.DisabledUntil = nil
 				return nil
 			})
 			if err != nil {

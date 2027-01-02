@@ -478,12 +478,31 @@ func nodeTierState(t *testing.T, e *env, key string) (tier int, score float64, r
 	return tier, score, reason, hasTier
 }
 
-func nodeHealthState(t *testing.T, e *env, key string) string {
+// nodeHealthState derives the documented health state at now from the raw
+// simplified health snapshot (no stored state field): a disabled_until window
+// still open is down, a positive fail_streak is degraded, and latency/checked
+// evidence without failures is healthy.
+func nodeHealthState(t *testing.T, e *env, key string, now time.Time) string {
 	t.Helper()
 	node := e.doOK(http.MethodGet, "/api/v1/nodes/"+key, nil, nil, http.StatusOK)
 	h := mustMap(t, node["health"], "node.health")
-	state, _ := h["state"].(string)
-	return state
+	for _, field := range []string{"state", "stale", "source", "success_streak", "cooldown_until"} {
+		if _, has := h[field]; has {
+			t.Fatalf("node health exposes retired field %q: %v", field, h)
+		}
+	}
+	if raw, ok := h["disabled_until"].(string); ok && raw != "" {
+		if until, err := time.Parse(time.RFC3339Nano, raw); err == nil && until.After(now) {
+			return "down"
+		}
+	}
+	if fs, ok := h["fail_streak"].(float64); ok && fs > 0 {
+		return "degraded"
+	}
+	if h["latency_ms"] != nil || h["checked_at"] != nil {
+		return "healthy"
+	}
+	return "unknown"
 }
 
 func nodeHealthJSON(t *testing.T, e *env, key string) string {
@@ -658,22 +677,23 @@ func TestNodeTierScheduling(t *testing.T) {
 		t.Fatalf("H promotion event missing healthy metrics snapshot: %v", hEvents[0])
 	}
 
-	// B: three failing probes -> down and T3.
+	// B: the second consecutive failure opens the landing's disabled_until
+	// window (first ladder step) -> down and T3 health_down. A first failure is
+	// only degraded (fail_streak=1, no disabled window) and keeps T2.
 	upB.fail.Store(true)
 	e.probeNode(keyB, "e2e-tier-b-probe-1")
 	if tier, _, reason, _ := nodeTierState(t, e, keyB); tier != 2 || reason != "initial" {
 		t.Fatalf("B first failed probe = tier %d reason %q, want T2 initial", tier, reason)
 	}
+	if state := nodeHealthState(t, e, keyB, clock.Now()); state != "degraded" {
+		t.Fatalf("B after one failure health state = %q, want degraded", state)
+	}
 	e.probeNode(keyB, "e2e-tier-b-probe-2")
-	if tier, _, _, _ := nodeTierState(t, e, keyB); tier != 2 {
-		t.Fatalf("B second failed probe tier = %d, want T2", tier)
-	}
-	e.probeNode(keyB, "e2e-tier-b-probe-3")
 	if tier, _, reason, _ := nodeTierState(t, e, keyB); tier != 3 || reason != "health_down" {
-		t.Fatalf("B third failed probe = tier %d reason %q, want T3 health_down", tier, reason)
+		t.Fatalf("B second failed probe = tier %d reason %q, want T3 health_down", tier, reason)
 	}
-	if state := nodeHealthState(t, e, keyB); state != "down" {
-		t.Fatalf("B health state = %q, want down", state)
+	if state := nodeHealthState(t, e, keyB, clock.Now()); state != "down" {
+		t.Fatalf("B health state after two failures = %q, want down", state)
 	}
 	bEvents := nodeTierEvents(t, e, keyB)
 	if len(bEvents) != 1 || bEvents[0]["old_tier"] != float64(2) || bEvents[0]["new_tier"] != float64(3) || bEvents[0]["reason"] != "health_down" {
@@ -718,8 +738,12 @@ func TestNodeTierScheduling(t *testing.T) {
 	candidateSamples := func(landing string) float64 {
 		total := 0.0
 		for _, c := range e.listAccessCandidates(landing) {
-			h := mustMap(t, c["health"], "candidate.health")
-			total += mustNumber(t, h["sample_count"], "candidate sample_count")
+			if _, has := c["health"]; has {
+				t.Fatalf("candidate must not expose the removed aggregate health: %v", c)
+			}
+			if c["latency_ms"] != nil && c["checked_at"] != nil {
+				total++
+			}
 		}
 		return total
 	}
@@ -763,44 +787,39 @@ func TestNodeTierScheduling(t *testing.T) {
 		t.Fatal("manual measure H did not write path health samples")
 	}
 
-	// H: a single timeout must not demote T1; two low rounds demote to T2;
-	// reaching the down threshold moves T2 -> T3; a T3 recovery only returns
-	// to T2 (never straight back to T1).
+	// H: a single timeout must not demote T1 (degraded, FailStreak=1, no
+	// disabled window); the second consecutive failure opens the disabled_until
+	// window and moves T1 -> T3 health_down; a T3 recovery only returns to T2
+	// (never straight back to T1).
 	upH.fail.Store(true)
 	hEventCount := len(nodeTierEvents(t, e, keyH))
 	e.probeNode(keyH, "e2e-tier-h-fail-1")
 	if tier, _, _, _ := nodeTierState(t, e, keyH); tier != 1 {
 		t.Fatalf("single timeout demoted T1: tier %d", tier)
 	}
-	if state := nodeHealthState(t, e, keyH); state != "degraded" {
+	if state := nodeHealthState(t, e, keyH, clock.Now()); state != "degraded" {
 		t.Fatalf("H after single timeout health = %q, want degraded", state)
 	}
 	if got := len(nodeTierEvents(t, e, keyH)); got != hEventCount {
 		t.Fatalf("single timeout emitted tier event: %d -> %d", hEventCount, got)
 	}
 	e.probeNode(keyH, "e2e-tier-h-fail-2")
-	if tier, _, reason, _ := nodeTierState(t, e, keyH); tier != 2 || reason != "quality_low" {
-		t.Fatalf("H after two low rounds = tier %d reason %q, want T2 quality_low", tier, reason)
-	}
-	e.probeNode(keyH, "e2e-tier-h-fail-3")
 	if tier, _, reason, _ := nodeTierState(t, e, keyH); tier != 3 || reason != "health_down" {
-		t.Fatalf("H after down threshold = tier %d reason %q, want T3 health_down", tier, reason)
+		t.Fatalf("H after second consecutive failure = tier %d reason %q, want T3 health_down", tier, reason)
 	}
-	if state := nodeHealthState(t, e, keyH); state != "down" {
-		t.Fatalf("H health after three failures = %q, want down", state)
+	if state := nodeHealthState(t, e, keyH, clock.Now()); state != "down" {
+		t.Fatalf("H health after two failures = %q, want down", state)
 	}
 	upH.fail.Store(false)
 	e.probeNode(keyH, "e2e-tier-h-recover-1")
 	if tier, score, reason, _ := nodeTierState(t, e, keyH); tier != 2 || reason != "recovered" || score < 80 {
 		t.Fatalf("H after recovery = tier %d score %.2f reason %q, want T2 recovered with high score", tier, score, reason)
 	}
-	// Event sequence for H: 2->1 quality_high, 1->2 quality_low, 2->3
-	// health_down, 3->2 recovered.
+	// Event sequence for H: 2->1 quality_high, 1->3 health_down, 3->2 recovered.
 	hEvents = nodeTierEvents(t, e, keyH)
 	wantTransitions := [][3]any{
 		{float64(2), float64(1), "quality_high"},
-		{float64(1), float64(2), "quality_low"},
-		{float64(2), float64(3), "health_down"},
+		{float64(1), float64(3), "health_down"},
 		{float64(3), float64(2), "recovered"},
 	}
 	if len(hEvents) != len(wantTransitions) {
@@ -830,7 +849,7 @@ func TestNodeTierScheduling(t *testing.T) {
 // TestNodeAccessPublishedPathsAndManualMeasure verifies published path content
 // tags, retired setting rejection, and manual re-measure semantics: re-probing
 // published paths refreshes samples without expiring them by age and without
-// changing scan_rank, paths_updated_at or the engine outbound spec.
+// changing paths_updated_at or the engine outbound spec.
 func TestNodeAccessPublishedPathsAndManualMeasure(t *testing.T) {
 	var targetHits atomic.Int64
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -987,13 +1006,18 @@ func TestNodeAccessPublishedPathsAndManualMeasure(t *testing.T) {
 	if viewAfter["paths_updated_at"] != stampBefore {
 		t.Fatalf("manual measure changed paths_updated_at: %v -> %v", stampBefore, viewAfter["paths_updated_at"])
 	}
+	if viewAfter["stale"] != false {
+		t.Fatalf("access view marked stale after refresh / by age: %v", viewAfter)
+	}
 	tagSetAfter := map[string]bool{}
 	for _, raw := range viewAfter["candidates"].([]any) {
 		c := mustMap(t, raw, "candidate")
 		tagSetAfter[mustString(t, c["tag"], "candidate.tag")] = true
-		h := mustMap(t, c["health"], "candidate.health")
-		if h["stale"] != false {
-			t.Fatalf("candidate %v marked stale after refresh / by age: %v", c["tag"], h)
+		if _, has := c["health"]; has {
+			t.Fatalf("candidate must not expose the removed aggregate health: %v", c)
+		}
+		if c["latency_ms"] == nil || c["checked_at"] == nil {
+			t.Fatalf("candidate %v missing its refreshed path sample: %v", c["tag"], c)
 		}
 	}
 	if !slices.Equal(sortedKeys(tagSetBefore), sortedKeys(tagSetAfter)) {

@@ -1,35 +1,65 @@
 import { describe, expect, it } from 'vitest';
 import type { Health, HealthState, Node } from '../api';
+import { formatTime } from '../../../shared/format/format';
 import {
+  abnormalDisableText,
   countryFlag,
   DEFAULT_NODE_SORT,
   effectiveLatency,
   formatCoordinates,
+  healthStateAt,
   networkTypeLabel,
   normalizeNetworkType,
+  normalizeProbeLadder,
   optionalBoolText,
+  probeLadderTier,
   sortNodes,
   type NodeProfile,
   type NodeRow,
 } from '../model';
 
 const TIMESTAMP = '2026-12-18T05:00:00.000Z';
+const DISABLED_UNTIL = new Date(Date.now() + 3_600_000).toISOString();
 
 function makeHealth(
   state: HealthState,
   latency_ms: number | null,
 ): Health {
-  return {
-    state,
-    latency_ms,
-    checked_at: null,
-    success_streak: 0,
-    fail_streak: 0,
-    last_error: '',
-    stale: false,
-    source: '',
-    cooldown_until: null,
-  };
+  switch (state) {
+    case 'healthy':
+      return {
+        latency_ms,
+        checked_at: TIMESTAMP,
+        fail_streak: 0,
+        last_error: '',
+        disabled_until: null,
+      };
+    case 'degraded':
+      return {
+        latency_ms,
+        checked_at: TIMESTAMP,
+        fail_streak: 1,
+        last_error: 'timeout',
+        disabled_until: null,
+      };
+    case 'down':
+      return {
+        latency_ms,
+        checked_at: TIMESTAMP,
+        fail_streak: 2,
+        last_error: 'dial timeout',
+        disabled_until: DISABLED_UNTIL,
+      };
+    case 'unknown':
+    default:
+      return {
+        latency_ms,
+        checked_at: null,
+        fail_streak: 0,
+        last_error: '',
+        disabled_until: null,
+      };
+  }
 }
 
 function makeNode(
@@ -156,6 +186,72 @@ describe('node sorting', () => {
       'nk_a',
       'nk_b',
     ]);
+  });
+});
+
+describe('node health derivation', () => {
+  const base: Health = {
+    latency_ms: null,
+    checked_at: null,
+    fail_streak: 0,
+    last_error: '',
+    disabled_until: null,
+  };
+  const now = Date.parse('2026-12-18T06:00:00.000Z');
+  const future = '2026-12-18T06:00:05.000Z';
+  const past = '2026-12-18T05:59:59.000Z';
+
+  it('derives the four states exactly like the backend StateAt', () => {
+    expect(healthStateAt(base, now)).toBe('unknown');
+    expect(healthStateAt({ ...base, latency_ms: 120 }, now)).toBe('healthy');
+    expect(healthStateAt({ ...base, checked_at: TIMESTAMP }, now)).toBe('healthy');
+    expect(
+      healthStateAt({ ...base, latency_ms: 120, fail_streak: 1 }, now),
+    ).toBe('degraded');
+    expect(
+      healthStateAt(
+        { ...base, latency_ms: 120, fail_streak: 2, disabled_until: future },
+        now,
+      ),
+    ).toBe('down');
+    // An expired disable window is usable again: fall back to fail_streak.
+    expect(
+      healthStateAt({ ...base, fail_streak: 2, disabled_until: past }, now),
+    ).toBe('degraded');
+  });
+
+  it('maps fail_streak to a 1-based ladder tier clamped at the last step', () => {
+    const ladder = [5, 20, 60, 600, 3600];
+    expect(probeLadderTier(0, ladder)).toBeNull();
+    expect(probeLadderTier(1, ladder)).toBeNull();
+    expect(probeLadderTier(2, ladder)).toBe(1);
+    expect(probeLadderTier(3, ladder)).toBe(2);
+    expect(probeLadderTier(6, ladder)).toBe(5);
+    expect(probeLadderTier(7, ladder)).toBe(5);
+    expect(probeLadderTier(2, [10, 30])).toBe(1);
+    expect(probeLadderTier(4, [10, 30])).toBe(2);
+  });
+
+  it('renders the visible abnormal-disable notice only while disabled', () => {
+    const disabled: Health = {
+      ...base,
+      fail_streak: 3,
+      last_error: 'timeout',
+      disabled_until: future,
+    };
+    expect(abnormalDisableText(disabled, [5, 20, 60], now)).toBe(
+      `异常禁用中，下次探测 ${formatTime(future)}（第 2 档）`,
+    );
+    expect(abnormalDisableText({ ...disabled, disabled_until: past }, [5, 20, 60], now)).toBeNull();
+    expect(abnormalDisableText(base, [5, 20, 60], now)).toBeNull();
+    // No ladder supplied: the contract default ladder still yields the tier.
+    expect(abnormalDisableText(disabled, undefined, now)).toContain('（第 2 档）');
+  });
+
+  it('falls back to the default ladder when settings are missing or empty', () => {
+    expect(normalizeProbeLadder(undefined)).toEqual([5, 20, 60, 600, 3600]);
+    expect(normalizeProbeLadder([])).toEqual([5, 20, 60, 600, 3600]);
+    expect(normalizeProbeLadder([1, 2])).toEqual([1, 2]);
   });
 });
 

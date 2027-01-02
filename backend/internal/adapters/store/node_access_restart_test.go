@@ -44,9 +44,9 @@ func newRestartReviewApp(t *testing.T, st *Store) *app.App {
 }
 
 // TestNodeAccessRestartAgedTransitRemainsUsable covers the persisted restart
-// case: a 7-day-old successful transit sample is still stored with Stale=false
-// and remains the current path after a process restart (samples do not expire
-// by age); a newer measurement replaces it in place.
+// case: a 7-day-old successful transit sample lives on the path row itself and
+// remains the current path after a process restart (samples do not expire by
+// age); a newer measurement replaces it in place.
 func TestNodeAccessRestartAgedTransitRemainsUsable(t *testing.T) {
 	ctx := context.Background()
 	st, _ := openTestStore(t)
@@ -61,7 +61,10 @@ func TestNodeAccessRestartAgedTransitRemainsUsable(t *testing.T) {
 	relayCheckedAt := time.Now().UTC()
 	lat := int64(30)
 	if _, err := st.UpdateNodeHealth(ctx, hop.Key, func(h *domain.Health) error {
-		h.State, h.LatencyMS, h.CheckedAt = domain.HealthHealthy, &lat, &relayCheckedAt
+		h.FailStreak = 0
+		h.DisabledUntil = nil
+		h.LatencyMS = &lat
+		h.CheckedAt = &relayCheckedAt
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -71,27 +74,30 @@ func TestNodeAccessRestartAgedTransitRemainsUsable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The landing node is healthy so the persisted path stays selectable; the
+	// node-level health row is the only availability authority in the new model.
+	landCheckedAt := time.Now().UTC()
+	if _, err := st.UpdateNodeHealth(ctx, "nk_land", func(h *domain.Health) error {
+		h.FailStreak = 0
+		h.DisabledUntil = nil
+		h.LatencyMS = &lat
+		h.CheckedAt = &landCheckedAt
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	landing, err := st.GetNodeAccessLanding(ctx, land.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	direct, transit := naTestPath(land.Key), naTestPath(land.Key, hop.Key)
-	direct.ScanRank, transit.ScanRank = 2, 1
-	landing.Paths = []domain.NodeAccessPath{direct, transit}
+	transit := naTestPath(land.Key, hop.Key)
 	scanAt := time.Now().UTC()
 	past := scanAt.Add(-7 * 24 * time.Hour)
-	if changed, err := st.CommitRelayScan(ctx, landing, domain.PathHealthIndex{
-		direct.Tag: {State: domain.HealthDown, CheckedAt: &scanAt},
-		transit.Tag: {State: domain.HealthHealthy, SuccessCount: 2, SampleCount: 2,
-			EWMAms: 30, LatencyMS: &lat, CheckedAt: &past, UpdatedAt: past},
-	}, domain.Health{State: domain.HealthHealthy, CheckedAt: &past}, scanAt); err != nil || !changed {
-		t.Fatalf("seed ranked relay scan: changed=%v err=%v", changed, err)
-	}
-	if _, err := st.UpdateNodeHealth(ctx, "nk_land", func(h *domain.Health) error {
-		h.State = domain.HealthDown
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+	transit.LatencyMS = &lat
+	transit.CheckedAt = &past
+	landing.Paths = []domain.NodeAccessPath{transit}
+	if changed, err := st.CommitRelayScan(ctx, landing, scanAt); err != nil || !changed {
+		t.Fatalf("seed aged relay scan: changed=%v err=%v", changed, err)
 	}
 	dir := st.dir
 	if err := st.Close(); err != nil {
@@ -113,25 +119,29 @@ func TestNodeAccessRestartAgedTransitRemainsUsable(t *testing.T) {
 		t.Fatal(err)
 	}
 	paths, err := st.ListNodeAccessPaths(ctx, land.Key)
-	if err != nil || len(paths) != 2 || paths[0].Tag != direct.Tag || paths[0].ScanRank != 2 || paths[1].Tag != transit.Tag || paths[1].ScanRank != 1 {
-		t.Fatalf("ranked paths after restart = %+v, %v", paths, err)
+	if err != nil || len(paths) != 1 || paths[0].Tag != transit.Tag {
+		t.Fatalf("materialized paths after restart = %+v, %v", paths, err)
+	}
+	if paths[0].LatencyMS == nil || *paths[0].LatencyMS != lat || paths[0].CheckedAt == nil || !paths[0].CheckedAt.Equal(past) {
+		t.Fatalf("aged sample after restart = %+v, want %dms at %v", paths[0], lat, past)
 	}
 	view, err := a.NodeAccess.View(ctx, "nk_land")
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Path samples never expire by age: the stored transit sample stays usable
+	// Path samples never expire by age: the stored aged sample stays usable
 	// across restart until a newer measurement replaces it.
-	if view.Current == nil || view.Current.Tag != transit.Tag || view.Current.Stale {
-		t.Fatalf("last-good sample after restart current=%+v state=%s reason=%s, want non-stale transit current", view.Current, view.State, view.ReasonCode)
+	if view.Current == nil || view.Current.Tag != transit.Tag || view.State != app.NodeAccessStateOptimized {
+		t.Fatalf("last-good sample after restart current=%+v state=%s reason=%s, want optimized transit current", view.Current, view.State, view.ReasonCode)
+	}
+	if view.Current.CheckedAt == nil || !view.Current.CheckedAt.Equal(past) {
+		t.Fatalf("restart current checked_at = %v, want aged %v", view.Current.CheckedAt, past)
 	}
 	// Control: writing a fresh successful sample updates the current path sample.
 	now := time.Now().UTC()
-	if err := st.SetNodeAccessPathHealth(ctx, "nk_land", transit.Tag, domain.NodeAccessPathHealth{
-		State: domain.HealthHealthy, SuccessCount: 3, SampleCount: 3,
-		EWMAms: 30, LatencyMS: &lat, CheckedAt: &now, UpdatedAt: now,
-	}); err != nil {
-		t.Fatal(err)
+	freshLat := int64(25)
+	if ok, err := st.SetNodeAccessPathSample(ctx, "nk_land", transit.Tag, &freshLat, now); err != nil || !ok {
+		t.Fatalf("SetNodeAccessPathSample = %v, %v", ok, err)
 	}
 	if err := a.Catalog.Refresh(ctx); err != nil {
 		t.Fatal(err)
@@ -142,5 +152,8 @@ func TestNodeAccessRestartAgedTransitRemainsUsable(t *testing.T) {
 	}
 	if view.Current == nil || view.Current.Tag != transit.Tag || view.State != app.NodeAccessStateOptimized {
 		t.Fatalf("fresh sample after restart current=%+v state=%s reason=%s want optimized transit", view.Current, view.State, view.ReasonCode)
+	}
+	if view.Current.LatencyMS == nil || *view.Current.LatencyMS != freshLat || view.Current.CheckedAt == nil || !view.Current.CheckedAt.Equal(now) {
+		t.Fatalf("fresh sample after restart = %+v, want %dms at %v", view.Current, freshLat, now)
 	}
 }

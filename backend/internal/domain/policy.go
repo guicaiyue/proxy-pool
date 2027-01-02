@@ -12,16 +12,13 @@ type Zone struct {
 // PolicySnapshot is the cheap control-plane snapshot. Policy changes replace
 // it atomically; they never require rebuilding the engine box.
 type PolicySnapshot struct {
-	Revision    string    `json:"revision"`
-	GeneratedAt time.Time `json:"generated_at"`
-	// NodeAccessSampleTTL is the optional path-sample age limit; <=0 means
-	// samples never expire by age and stay valid until the next measurement.
-	NodeAccessSampleTTL time.Duration       `json:"node_access_sample_ttl"`
-	Entries             []Entry             `json:"entries"`
-	Accounts            []Account           `json:"accounts"`
-	NodeAccessLandings  []NodeAccessLanding `json:"node_access_landings"`
-	Zones               []Zone              `json:"zones"`
-	Nodes               []NodeRoute         `json:"nodes"`
+	Revision           string              `json:"revision"`
+	GeneratedAt        time.Time           `json:"generated_at"`
+	Entries            []Entry             `json:"entries"`
+	Accounts           []Account           `json:"accounts"`
+	NodeAccessLandings []NodeAccessLanding `json:"node_access_landings"`
+	Zones              []Zone              `json:"zones"`
+	Nodes              []NodeRoute         `json:"nodes"`
 }
 
 // EntryByID looks up an entry in the snapshot.

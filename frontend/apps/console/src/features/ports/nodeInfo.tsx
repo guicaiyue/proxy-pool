@@ -13,6 +13,7 @@ import {
   qualityTone,
 } from './nodeLabels';
 import type { NodeDetail } from './api';
+import { healthStateAt } from '../../shared/health/health';
 
 /**
  * The two detail rows shared by the account target summary and the node
@@ -26,7 +27,7 @@ export function NodeInfoFields({ node }: { node: NodeDetail }) {
   const country = profile?.country || node.country || '';
   const network = profile?.network_type ?? '';
   const latency = nodeLatency(node);
-  const healthState = node.health?.state ?? 'unknown';
+  const healthState = node.health ? healthStateAt(node.health) : 'unknown';
   const checkedAt = node.health?.checked_at ?? null;
   const tier = node.quality_tier ?? null;
   const qualityReason = node.quality_reason ?? '';

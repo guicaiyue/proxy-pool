@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"reflect"
 	"strings"
 	"testing"
@@ -44,21 +45,36 @@ func stampWriteCount(t *testing.T, st *Store, landing domain.NodeKey) int {
 	return n
 }
 
-// naPathByTag finds one active path by its content tag.
-func naPathByTag(paths []domain.NodeAccessPath, tag string) (domain.NodeAccessPath, bool) {
-	for _, p := range paths {
-		if p.Tag == tag {
-			return p, true
-		}
+// sampleOf returns a copy of p carrying the given latency/checked_at sample.
+func sampleOf(p domain.NodeAccessPath, latencyMS int64, at time.Time) domain.NodeAccessPath {
+	p.LatencyMS = &latencyMS
+	p.CheckedAt = &at
+	return p
+}
+
+// softPathRow reads one raw path row (active flag, latency, checked_at) from SQL.
+func softPathRow(t *testing.T, st *Store, landing domain.NodeKey, tag string) (active int, latency *int64, checkedAt *time.Time) {
+	t.Helper()
+	var shadow uint8
+	var lat sql.NullInt64
+	var checked sql.NullString
+	if err := st.writeDB.QueryRow(`SELECT active, latency_ms, checked_at FROM node_access_paths WHERE landing_node_key = ? AND tag = ?`,
+		string(landing), tag).Scan(&shadow, &lat, &checked); err != nil {
+		t.Fatalf("read raw path row %s/%s: %v", landing, tag, err)
 	}
-	return domain.NodeAccessPath{}, false
+	if lat.Valid {
+		v := lat.Int64
+		latency = &v
+	}
+	checkedAt = parseTimePtr(checked)
+	return int(shadow), latency, checkedAt
 }
 
 // TestReplaceNodeAccessPathsStampsRefreshTimeAtomically covers first write,
-// partial path replacement, identical set and empty set: every successful
-// refresh with a non-nil refreshedAt commits exactly one timestamp write,
-// while stable tags keep their health snapshot and the landing revision never
-// moves. A nil refreshedAt writes paths without touching the refresh time.
+// identical set, path switch and empty set: every successful refresh with a
+// non-nil refreshedAt commits exactly one timestamp write, the landing holds
+// one active path with its stored latency/checked_at, and the landing revision
+// never moves. A nil refreshedAt writes paths without touching the refresh time.
 func TestReplaceNodeAccessPathsStampsRefreshTimeAtomically(t *testing.T) {
 	ctx := context.Background()
 	st, _ := openTestStore(t)
@@ -75,35 +91,18 @@ func TestReplaceNodeAccessPathsStampsRefreshTimeAtomically(t *testing.T) {
 	t3 := t2.Add(time.Minute)
 	t4 := t3.Add(time.Minute)
 
-	// First write: two relay paths (no direct path yet).
-	a := naTestPath(landing, "nk_a")
-	b := naTestPath(landing, "nk_b")
-	changed, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{a, b}, &t0)
+	// First write: one relay path carrying its sample.
+	a := sampleOf(naTestPath(landing, "nk_a"), 80, t0)
+	changed, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{a}, &t0)
 	if err != nil || !changed {
 		t.Fatalf("first replace changed=%v err=%v", changed, err)
 	}
 	first, err := st.ListNodeAccessPaths(ctx, landing)
-	if err != nil || len(first) != 2 {
+	if err != nil || len(first) != 1 || first[0].Tag != a.Tag {
 		t.Fatalf("first paths = %+v, %v", first, err)
 	}
-	if first[0].Tag != a.Tag || first[1].Tag != b.Tag {
-		t.Fatalf("first paths tags = %q/%q, want %q/%q", first[0].Tag, first[1].Tag, a.Tag, b.Tag)
-	}
-	// Health rows for both paths.
-	latA, latB := int64(80), int64(120)
-	healthA := domain.NodeAccessPathHealth{
-		State: domain.HealthHealthy, LatencyMS: &latA, EWMAms: 80,
-		SuccessCount: 2, SampleCount: 2, Source: "probe", UpdatedAt: t0,
-	}
-	healthB := domain.NodeAccessPathHealth{
-		State: domain.HealthDegraded, LatencyMS: &latB, EWMAms: 120,
-		FailureCount: 1, ConsecutiveFailures: 1, SampleCount: 2, Source: "probe", UpdatedAt: t0,
-	}
-	if err := st.SetNodeAccessPathHealth(ctx, landing, a.Tag, healthA); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.SetNodeAccessPathHealth(ctx, landing, b.Tag, healthB); err != nil {
-		t.Fatal(err)
+	if first[0].LatencyMS == nil || *first[0].LatencyMS != 80 || first[0].CheckedAt == nil || !first[0].CheckedAt.Equal(t0) {
+		t.Fatalf("first path sample = %+v", first[0])
 	}
 	mustStamp := func(want time.Time) {
 		t.Helper()
@@ -123,59 +122,54 @@ func TestReplaceNodeAccessPathsStampsRefreshTimeAtomically(t *testing.T) {
 		t.Fatalf("stamp writes after first replace = %d, want 1", got)
 	}
 
-	// Identical set: tags and health stay; the refresh time still moves.
-	changed, err = st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{a, b}, &t1)
+	// Identical path: tag and sample stay; the refresh time still moves.
+	changed, err = st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{a}, &t1)
 	if err != nil || changed {
-		t.Fatalf("same-set replace changed=%v err=%v; want changed=false", changed, err)
+		t.Fatalf("same-path replace changed=%v err=%v; want changed=false", changed, err)
 	}
 	same, err := st.ListNodeAccessPaths(ctx, landing)
-	if err != nil || len(same) != 2 {
-		t.Fatalf("same-set paths = %+v, %v", same, err)
-	}
-	if !reflect.DeepEqual(same[0].Health, healthA) || !reflect.DeepEqual(same[1].Health, healthB) {
-		t.Fatalf("same-set replace changed health: %+v", same)
+	if err != nil || len(same) != 1 || same[0].Tag != a.Tag || same[0].LatencyMS == nil || *same[0].LatencyMS != 80 || same[0].CheckedAt == nil || !same[0].CheckedAt.Equal(t0) {
+		t.Fatalf("same-path replace changed the path: %+v, %v", same, err)
 	}
 	mustStamp(t1)
 	if got := stampWriteCount(t, st, landing); got != 2 {
-		t.Fatalf("stamp writes after same-set replace = %d, want 2", got)
+		t.Fatalf("stamp writes after same-path replace = %d, want 2", got)
 	}
 
-	// Partial replacement: a keeps health, c is new, b is soft-disabled.
-	c := naTestPath(landing, "nk_c")
-	changed, err = st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{a, c}, &t2)
+	// Switch: c becomes the single active path, a is soft-disabled and keeps
+	// its stored sample in SQL.
+	c := sampleOf(naTestPath(landing, "nk_c"), 120, t2)
+	changed, err = st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{c}, &t2)
 	if err != nil || !changed {
-		t.Fatalf("partial replace changed=%v err=%v", changed, err)
+		t.Fatalf("switch replace changed=%v err=%v", changed, err)
 	}
-	partial, err := st.ListNodeAccessPaths(ctx, landing)
-	if err != nil || len(partial) != 2 {
-		t.Fatalf("partial paths = %+v, %v", partial, err)
+	switched, err := st.ListNodeAccessPaths(ctx, landing)
+	if err != nil || len(switched) != 1 || switched[0].Tag != c.Tag {
+		t.Fatalf("switched paths = %+v, %v", switched, err)
 	}
-	gotA, ok := naPathByTag(partial, a.Tag)
-	if !ok || !reflect.DeepEqual(gotA.Health, healthA) {
-		t.Fatalf("retained path a = %+v (present=%v), want preserved health %+v", gotA, ok, healthA)
+	if switched[0].LatencyMS == nil || *switched[0].LatencyMS != 120 || switched[0].CheckedAt == nil || !switched[0].CheckedAt.Equal(t2) {
+		t.Fatalf("switched path sample = %+v", switched[0])
 	}
-	if _, ok := naPathByTag(partial, c.Tag); !ok {
-		t.Fatalf("new path c missing from %+v", partial)
-	}
-	if _, ok := idxOrEmpty(t, st, landing)[b.Tag]; ok {
-		t.Fatal("removed path b still returned by GetNodeAccessPathHealth")
+	aActive, aLatency, aChecked := softPathRow(t, st, landing, a.Tag)
+	if aActive != 0 || aLatency == nil || *aLatency != 80 || aChecked == nil || !aChecked.Equal(t0) {
+		t.Fatalf("soft-disabled a row = active %d latency %v checked %v; want 0/80/%v", aActive, aLatency, aChecked, t0)
 	}
 	mustStamp(t2)
 	if got := stampWriteCount(t, st, landing); got != 3 {
-		t.Fatalf("stamp writes after partial replace = %d, want 3", got)
+		t.Fatalf("stamp writes after switch = %d, want 3", got)
 	}
 
 	// nil refreshedAt: paths are written but the refresh time is untouched.
-	changed, err = st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{a, c}, nil)
-	if err != nil || changed {
+	changed, err = st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{a}, nil)
+	if err != nil || !changed {
 		t.Fatalf("nil-time replace changed=%v err=%v", changed, err)
 	}
 	kept, err := st.ListNodeAccessPaths(ctx, landing)
-	if err != nil || len(kept) != 2 {
+	if err != nil || len(kept) != 1 || kept[0].Tag != a.Tag {
 		t.Fatalf("nil-time paths = %+v, %v", kept, err)
 	}
-	if _, ok := naPathByTag(kept, a.Tag); !ok {
-		t.Fatalf("nil-time replace lost retained path: %+v", kept)
+	if kept[0].LatencyMS == nil || *kept[0].LatencyMS != 80 {
+		t.Fatalf("nil-time replace lost a's supplied sample: %+v", kept[0])
 	}
 	mustStamp(t2)
 	if got := stampWriteCount(t, st, landing); got != 3 {
@@ -195,23 +189,18 @@ func TestReplaceNodeAccessPathsStampsRefreshTimeAtomically(t *testing.T) {
 		t.Fatalf("stamp writes after empty replace = %d, want 4", got)
 	}
 
-	// Re-adding the earlier paths from an empty set preserves their retained
-	// health snapshots (active=0 rows kept the health rows).
-	changed, err = st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{a, b}, &t4)
+	// Re-adding a path from an empty set persists the supplied sample.
+	readd := sampleOf(naTestPath(landing, "nk_b"), 95, t4)
+	changed, err = st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{readd}, &t4)
 	if err != nil || !changed {
-		t.Fatalf("re-add b changed=%v err=%v", changed, err)
+		t.Fatalf("re-add changed=%v err=%v", changed, err)
 	}
 	readded, err := st.ListNodeAccessPaths(ctx, landing)
-	if err != nil || len(readded) != 2 {
+	if err != nil || len(readded) != 1 || readded[0].Tag != readd.Tag {
 		t.Fatalf("re-added paths = %+v, %v", readded, err)
 	}
-	gotA, okA := naPathByTag(readded, a.Tag)
-	gotB, okB := naPathByTag(readded, b.Tag)
-	if !okA || !okB {
-		t.Fatalf("re-added paths missing a/b: %+v", readded)
-	}
-	if !reflect.DeepEqual(gotA.Health, healthA) || !reflect.DeepEqual(gotB.Health, healthB) {
-		t.Fatalf("re-added health not preserved: a=%+v b=%+v", gotA.Health, gotB.Health)
+	if readded[0].LatencyMS == nil || *readded[0].LatencyMS != 95 || readded[0].CheckedAt == nil || !readded[0].CheckedAt.Equal(t4) {
+		t.Fatalf("re-added path sample = %+v", readded[0])
 	}
 	mustStamp(t4)
 	if got := stampWriteCount(t, st, landing); got != 5 {
@@ -219,21 +208,12 @@ func TestReplaceNodeAccessPathsStampsRefreshTimeAtomically(t *testing.T) {
 	}
 }
 
-func idxOrEmpty(t *testing.T, st *Store, landing domain.NodeKey) domain.PathHealthIndex {
-	t.Helper()
-	idx, err := st.GetNodeAccessPathHealth(context.Background(), landing)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return idx
-}
-
 // TestReplaceNodeAccessPathsStampFailureRollsBackAtomically installs a SQLite
 // BEFORE UPDATE OF paths_updated_at trigger that aborts the stamp write. The
-// whole replacement must roll back: the previous path rows, health snapshots
-// and refresh time stay intact, no timestamp write fires, and a retry after
-// removing the trigger succeeds while retaining the unchanged path's health.
-// The first write of a fresh landing behaves the same way.
+// whole replacement must roll back: the previous active path, its stored sample
+// and the refresh time stay intact, no timestamp write fires, and a retry after
+// removing the trigger succeeds. The first write of a fresh landing behaves the
+// same way.
 func TestReplaceNodeAccessPathsStampFailureRollsBackAtomically(t *testing.T) {
 	ctx := context.Background()
 	st, _ := openTestStore(t)
@@ -244,25 +224,14 @@ func TestReplaceNodeAccessPathsStampFailureRollsBackAtomically(t *testing.T) {
 	t0 := time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC)
 	t1 := t0.Add(time.Hour)
 	t2 := t1.Add(time.Hour)
-	a := naTestPath(landing, "nk_a")
-	b := naTestPath(landing, "nk_b")
-	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{a, b}, &t0); err != nil {
+	a := sampleOf(naTestPath(landing, "nk_a"), 80, t0)
+	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{a}, &t0); err != nil {
 		t.Fatalf("baseline replace: %v", err)
 	}
-	latA, latB := int64(80), int64(120)
-	healthA := domain.NodeAccessPathHealth{State: domain.HealthHealthy, LatencyMS: &latA, EWMAms: 80, SuccessCount: 2, SampleCount: 2, Source: "probe", UpdatedAt: t0}
-	healthB := domain.NodeAccessPathHealth{State: domain.HealthDegraded, LatencyMS: &latB, EWMAms: 120, FailureCount: 1, SampleCount: 1, Source: "probe", UpdatedAt: t0}
-	if err := st.SetNodeAccessPathHealth(ctx, landing, a.Tag, healthA); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.SetNodeAccessPathHealth(ctx, landing, b.Tag, healthB); err != nil {
-		t.Fatal(err)
-	}
 	before, err := st.ListNodeAccessPaths(ctx, landing)
-	if err != nil || len(before) != 2 {
+	if err != nil || len(before) != 1 || before[0].Tag != a.Tag {
 		t.Fatalf("baseline paths = %+v, %v", before, err)
 	}
-	beforeHealth := idxOrEmpty(t, st, landing)
 	beforeLanding, err := st.GetNodeAccessLanding(ctx, landing)
 	if err != nil {
 		t.Fatal(err)
@@ -276,8 +245,8 @@ func TestReplaceNodeAccessPathsStampFailureRollsBackAtomically(t *testing.T) {
 		t.Fatalf("install failing trigger: %v", err)
 	}
 
-	c := naTestPath(landing, "nk_c")
-	_, err = st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{a, c}, &t1)
+	c := sampleOf(naTestPath(landing, "nk_c"), 120, t1)
+	_, err = st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{c}, &t1)
 	if err == nil || !strings.Contains(err.Error(), "stamp failure") {
 		t.Fatalf("replace with failing stamp err = %v, want stamp failure", err)
 	}
@@ -291,9 +260,17 @@ func TestReplaceNodeAccessPathsStampFailureRollsBackAtomically(t *testing.T) {
 	if !reflect.DeepEqual(before, after) {
 		t.Fatalf("paths escaped a rolled-back replacement:\n before=%+v\n after=%+v", before, after)
 	}
-	afterHealth := idxOrEmpty(t, st, landing)
-	if !reflect.DeepEqual(beforeHealth, afterHealth) {
-		t.Fatalf("path health escaped a rolled-back replacement:\n before=%+v\n after=%+v", beforeHealth, afterHealth)
+	// Only the baseline row exists in SQL and it is still the active one.
+	var rowCount int
+	if err := st.writeDB.QueryRow(`SELECT COUNT(*) FROM node_access_paths WHERE landing_node_key = ?`, string(landing)).Scan(&rowCount); err != nil {
+		t.Fatal(err)
+	}
+	if rowCount != 1 {
+		t.Fatalf("path rows after aborted replacement = %d, want 1", rowCount)
+	}
+	aActive, aLatency, _ := softPathRow(t, st, landing, a.Tag)
+	if aActive != 1 || aLatency == nil || *aLatency != 80 {
+		t.Fatalf("a row after aborted replacement = active %d latency %v; want 1/80", aActive, aLatency)
 	}
 	afterLanding, err := st.GetNodeAccessLanding(ctx, landing)
 	if err != nil {
@@ -305,31 +282,19 @@ func TestReplaceNodeAccessPathsStampFailureRollsBackAtomically(t *testing.T) {
 	if afterLanding.Revision != beforeLanding.Revision {
 		t.Fatalf("revision changed after aborted replacement: %q -> %q", beforeLanding.Revision, afterLanding.Revision)
 	}
-	// Both health rows (including the path that was about to be removed) survive.
-	var healthRows int
-	if err := st.writeDB.QueryRow(`SELECT COUNT(*) FROM node_access_path_health WHERE landing_node_key = ?`, string(landing)).Scan(&healthRows); err != nil {
-		t.Fatal(err)
-	}
-	if healthRows != 2 {
-		t.Fatalf("health rows after aborted replacement = %d, want 2", healthRows)
-	}
 
 	if _, err := st.writeDB.Exec(`DROP TRIGGER fail_stamp`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{a, c}, &t1); err != nil {
+	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{c}, &t1); err != nil {
 		t.Fatalf("retry after dropping trigger: %v", err)
 	}
 	rows, err := st.ListNodeAccessPaths(ctx, landing)
-	if err != nil || len(rows) != 2 {
+	if err != nil || len(rows) != 1 || rows[0].Tag != c.Tag {
 		t.Fatalf("retry paths = %+v, %v", rows, err)
 	}
-	gotA, okA := naPathByTag(rows, a.Tag)
-	if !okA || !reflect.DeepEqual(gotA.Health, healthA) {
-		t.Fatalf("retry changed retained path health: %+v, want %+v", gotA.Health, healthA)
-	}
-	if _, ok := naPathByTag(rows, c.Tag); !ok {
-		t.Fatalf("retry new path c missing: %+v", rows)
+	if rows[0].LatencyMS == nil || *rows[0].LatencyMS != 120 || rows[0].CheckedAt == nil || !rows[0].CheckedAt.Equal(t1) {
+		t.Fatalf("retry path sample = %+v", rows[0])
 	}
 	if got, _ := st.GetNodeAccessLanding(ctx, landing); got.PathsUpdatedAt == nil || !got.PathsUpdatedAt.Equal(t1) {
 		t.Fatalf("retry refresh time = %v, want %v", got.PathsUpdatedAt, t1)
@@ -337,13 +302,19 @@ func TestReplaceNodeAccessPathsStampFailureRollsBackAtomically(t *testing.T) {
 	if got := stampWriteCount(t, st, landing); got != baselineWrites+1 {
 		t.Fatalf("stamp writes after retry = %d, want %d", got, baselineWrites+1)
 	}
+	// The replaced baseline a stays soft-disabled with its sample retained.
+	aActive, aLatency, _ = softPathRow(t, st, landing, a.Tag)
+	if aActive != 0 || aLatency == nil || *aLatency != 80 {
+		t.Fatalf("soft-disabled a row = active %d latency %v; want 0/80", aActive, aLatency)
+	}
 
-	// Re-adding the removed path keeps its retained health.
-	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{a, b}, &t2); err != nil {
+	// Re-adding a removed path writes the supplied sample of that path.
+	readd := sampleOf(naTestPath(landing, "nk_b"), 95, t2)
+	if _, err := st.ReplaceNodeAccessPaths(ctx, landing, created.Revision, []domain.NodeAccessPath{readd}, &t2); err != nil {
 		t.Fatalf("re-add b: %v", err)
 	}
-	if got := idxOrEmpty(t, st, landing)[b.Tag]; !reflect.DeepEqual(got, healthB) {
-		t.Fatalf("re-added b health = %+v, want %+v", got, healthB)
+	if got, _ := st.ListNodeAccessPaths(ctx, landing); len(got) != 1 || got[0].Tag != readd.Tag || got[0].LatencyMS == nil || *got[0].LatencyMS != 95 {
+		t.Fatalf("re-added b path = %+v", got)
 	}
 
 	// First write of a fresh landing: an aborted stamp leaves no paths and no
@@ -354,7 +325,7 @@ func TestReplaceNodeAccessPathsStampFailureRollsBackAtomically(t *testing.T) {
 		BEGIN SELECT RAISE(ABORT, 'stamp failure'); END`); err != nil {
 		t.Fatalf("install failing trigger again: %v", err)
 	}
-	first := naTestPath(freshLanding, "nk_a")
+	first := sampleOf(naTestPath(freshLanding, "nk_a"), 70, t1)
 	if _, err := st.ReplaceNodeAccessPaths(ctx, freshLanding, fresh.Revision, []domain.NodeAccessPath{first}, &t1); err == nil || !strings.Contains(err.Error(), "stamp failure") {
 		t.Fatalf("fresh replace with failing stamp err = %v, want stamp failure", err)
 	}
@@ -373,7 +344,7 @@ func TestReplaceNodeAccessPathsStampFailureRollsBackAtomically(t *testing.T) {
 	if _, err := st.ReplaceNodeAccessPaths(ctx, freshLanding, fresh.Revision, []domain.NodeAccessPath{first}, &t1); err != nil {
 		t.Fatalf("fresh retry: %v", err)
 	}
-	if got, _ := st.ListNodeAccessPaths(ctx, freshLanding); len(got) != 1 || got[0].Tag != first.Tag {
+	if got, _ := st.ListNodeAccessPaths(ctx, freshLanding); len(got) != 1 || got[0].Tag != first.Tag || got[0].LatencyMS == nil || *got[0].LatencyMS != 70 {
 		t.Fatalf("fresh retry paths = %+v", got)
 	}
 	if got, _ := st.GetNodeAccessLanding(ctx, freshLanding); got.PathsUpdatedAt == nil || !got.PathsUpdatedAt.Equal(t1) {

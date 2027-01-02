@@ -197,10 +197,10 @@ func TestCandidateReadyPathTagPresence(t *testing.T) {
 }
 
 // TestBuildSpecThreeHopCandidateTagChain keeps the content-derived tag chain
-// coverage for over-length paths. NodeAccessMaxHops is 3, so BuildSpec omits a
-// four-hop path as invalid; candidateOutbounds still derives the tag chain
-// (p:<h0>/<h1> detouring n:<h0>, p:<h0>/<h1>/<h2> detouring p:<h0>/<h1>) from
-// the hop sequence itself.
+// coverage for double-relay paths. NodeAccessMaxHops is 3, so a three-hop path
+// [nk_r1, nk_r2, nk_l] is valid and BuildSpec emits its chain (p:nk_r1/nk_r2
+// detouring n:nk_r1, p:nk_r1/nk_r2/nk_l detouring p:nk_r1/nk_r2); a four-hop
+// path would be omitted as invalid.
 func TestBuildSpecThreeHopCandidateTagChain(t *testing.T) {
 	m := newTestManager(t, newFakeBuilder(), Options{Debounce: time.Hour})
 	cand := testPath("nk_l", "nk_r1", "nk_r2", "nk_l")
@@ -214,11 +214,10 @@ func TestBuildSpecThreeHopCandidateTagChain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildSpec: %v", err)
 	}
-	// BuildSpec rejects paths longer than NodeAccessMaxHops: only node
-	// outbounds remain.
-	wantTags := []string{"n:nk_l", "n:nk_r1", "n:nk_r2"}
+	// A three-hop path is within NodeAccessMaxHops (3): its tag chain is built.
+	wantTags := []string{"n:nk_l", "n:nk_r1", "n:nk_r2", "p:nk_r1/nk_r2", "p:nk_r1/nk_r2/nk_l"}
 	if got := outboundTagSet(spec); !reflect.DeepEqual(got, wantTags) {
-		t.Fatalf("outbound tags = %v, want %v (three-hop path must be omitted)", got, wantTags)
+		t.Fatalf("outbound tags = %v, want %v (three-hop path chain must be built)", got, wantTags)
 	}
 
 	// candidateOutbounds itself derives the hop tag chain from the hops.
@@ -290,7 +289,7 @@ func TestBuildSpecTwoRelayChainEmitted(t *testing.T) {
 	hops := []domain.NodeKey{"nk_r1", "nk_r2", "nk_l"}
 	cand := domain.NodeAccessPath{
 		LandingNodeKey: "nk_l", RelayNodeKey: "nk_r1", Hops: hops,
-		Tag: domain.PathTerminalTag(hops), Active: true, ScanRank: 1,
+		Tag: domain.PathTerminalTag(hops), Active: true,
 	}
 	if err := domain.ValidateNodeAccessPath(cand.LandingNodeKey, cand.RelayNodeKey, cand.Tag, cand.Hops); err != nil {
 		t.Fatalf("three-hop [R1, X, L] rejected by ValidateNodeAccessPath: %v", err)

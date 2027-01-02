@@ -27,16 +27,18 @@ func TestRelayComparisonRejectsObsoleteInputs(t *testing.T) {
 	}
 }
 
-func TestRelayOrderIncludesDirectWithoutDisplacingVerifiedBackups(t *testing.T) {
+func TestRelayWinnersSelectsSingleFastestPath(t *testing.T) {
+	// relayPaths yields [direct n:L, p:a/L (90ms), p:b/L (30ms), p:c/L (20ms),
+	// p:d/L (10ms)]; the new model writes back only the single fastest path.
 	for _, tc := range []struct {
 		name   string
 		direct int64
-		ranks  []int
+		want   int
 	}{
-		{"direct wins tie", 10, []int{1, 2, 3, 4}},
-		{"direct between relays", 15, []int{2, 1, 3, 4}},
-		{"direct last", 700, []int{4, 1, 2, 3}},
-		{"failed direct", 0, []int{4, 1, 2, 3}},
+		{"direct wins tie by tag", 10, 0},
+		{"fastest relay wins between", 15, 4},
+		{"slow direct loses", 700, 4},
+		{"failed direct loses", 0, 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			row := relayMeasurement{paths: relayPaths("L", []domain.NodeKey{"a", "b", "c", "d"})}
@@ -44,15 +46,26 @@ func TestRelayOrderIncludesDirectWithoutDisplacingVerifiedBackups(t *testing.T) 
 				row.results = append(row.results, ProbeOutcome{At: time.Unix(1, 0), OK: ms > 0, LatencyMS: ms})
 			}
 			selected, err := row.winners()
-			if err != nil || !slices.Equal(selected, []int{0, 4, 3, 2}) {
-				t.Fatalf("winners=%v err=%v", selected, err)
-			}
-			for pos, idx := range selected {
-				if path := row.paths[idx]; path.ScanRank != tc.ranks[pos] {
-					t.Fatalf("%s rank=%d want %d", path.Tag, path.ScanRank, tc.ranks[pos])
-				}
+			if err != nil || !slices.Equal(selected, []int{tc.want}) {
+				t.Fatalf("winners=%v err=%v, want [%d]", selected, err, tc.want)
 			}
 		})
+	}
+	// An incomplete measurement (any outcome missing At) never selects a path.
+	incomplete := relayMeasurement{
+		paths:   relayPaths("L", []domain.NodeKey{"a"}),
+		results: []ProbeOutcome{{OK: true, LatencyMS: 10, At: time.Unix(1, 0)}, {OK: true, LatencyMS: 5}},
+	}
+	if got, err := incomplete.winners(); err == nil || len(got) != 0 {
+		t.Fatalf("incomplete winners = %v, %v; want an error and no selection", got, err)
+	}
+	// All failures select nothing (the current path is kept).
+	failed := relayMeasurement{
+		paths:   relayPaths("L", []domain.NodeKey{"a"}),
+		results: []ProbeOutcome{{At: time.Unix(1, 0)}, {At: time.Unix(1, 0)}},
+	}
+	if got, err := failed.winners(); err != nil || len(got) != 0 {
+		t.Fatalf("failed winners = %v, %v; want no selection without error", got, err)
 	}
 }
 
@@ -67,20 +80,23 @@ func (s *pruneStore) ReplaceNodeAccessPaths(_ context.Context, _ domain.NodeKey,
 	return true, nil
 }
 
-func TestRelayDeparturePreservesSurvivingRanksAndScanClock(t *testing.T) {
+func TestRelayPruneKeepsValidCurrentPathOrFallsBackToDirect(t *testing.T) {
+	// A valid current transit path survives pruning untouched: no replace call,
+	// no paths_updated_at stamp.
 	st := &pruneStore{}
 	s := &NodeAccessService{store: st}
-	paths := relayPaths("L", []domain.NodeKey{"a", "b", "c"})
-	for i, rank := range []int{4, 1, 3, 2} {
-		paths[i].ScanRank = rank
+	valid := []domain.NodeAccessPath{testPath("L", "b", "L")}
+	changed, err := s.pruneRelayPaths(context.Background(), domain.NodeAccessLanding{LandingNodeKey: "L"}, valid, map[domain.NodeKey]bool{"L": true, "b": true})
+	if err != nil || changed || st.stamp != nil || st.paths != nil {
+		t.Fatalf("valid prune changed=%v err=%v stamp=%v paths=%v, want untouched", changed, err, st.stamp, st.paths)
 	}
-	changed, err := s.pruneRelayPaths(context.Background(), domain.NodeAccessLanding{LandingNodeKey: "L"}, paths, map[domain.NodeKey]bool{"L": true, "b": true, "c": true})
-	if err != nil || !changed || st.stamp != nil || len(st.paths) != 3 {
-		t.Fatalf("prune changed=%v err=%v stamp=%v paths=%v", changed, err, st.stamp, st.paths)
-	}
-	for i, old := range []int{0, 2, 3} {
-		if st.paths[i].Tag != paths[old].Tag || st.paths[i].ScanRank != paths[old].ScanRank {
-			t.Fatalf("unexpected rank or tag after pruning: %+v", st.paths[i])
-		}
+	// A current path through a missing/disabled hop falls back to direct [L]
+	// without advancing paths_updated_at.
+	st = &pruneStore{}
+	s = &NodeAccessService{store: st}
+	broken := []domain.NodeAccessPath{testPath("L", "a", "L")}
+	changed, err = s.pruneRelayPaths(context.Background(), domain.NodeAccessLanding{LandingNodeKey: "L"}, broken, map[domain.NodeKey]bool{"L": true, "b": true})
+	if err != nil || !changed || st.stamp != nil || len(st.paths) != 1 || st.paths[0].Tag != "n:L" {
+		t.Fatalf("broken prune changed=%v err=%v stamp=%v paths=%v, want direct n:L without stamp", changed, err, st.stamp, st.paths)
 	}
 }

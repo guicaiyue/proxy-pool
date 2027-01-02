@@ -6,9 +6,9 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
-// Each published relay landing reserves up to NodeAccessCandidateLimit x
-// (NodeAccessMaxHops - 1) transit outbound slots (4 x 2 = 8 for two-relay
-// chains; shared intermediate prefixes dedupe further). Direct paths reuse n:L.
+// Each published relay landing reserves up to NodeAccessMaxHops - 1 = 2 transit
+// outbound slots. Direct paths reuse n:<L>. Direct paths of landings are not
+// bounded by this budget.
 const NodeAccessOutboundBudget = 4096
 
 type relayLimits map[domain.NodeKey]bool
@@ -18,29 +18,23 @@ func (c *CatalogService) relayCapped(key domain.NodeKey) bool {
 	return limits != nil && (*limits)[key]
 }
 
-// Limit only this policy's path slices. Stored rankings, isolated comparisons
-// and the set of managed landings are independent of the live engine budget.
+// limitRelayOutbounds caps how many landings may publish a transit path in the
+// live policy. It never touches stored paths, isolated comparisons or managed
+// landing rows; over-cap landings publish only direct [L].
 func (c *CatalogService) limitRelayOutbounds(policy domain.PolicySnapshot) relayLimits {
 	limit := c.nodeAccess.landingCap()
 	if len(policy.NodeAccessLandings) <= limit {
 		return nil
 	}
-	type candidate struct {
-		row     *domain.NodeAccessLanding
-		primary bool
-	}
+	type candidate struct{ row *domain.NodeAccessLanding }
 	var candidates []candidate
 	for i := range policy.NodeAccessLandings {
 		row := &policy.NodeAccessLandings[i]
-		var relay, primary bool
 		for _, path := range row.Paths {
-			if path.Active && path.RelayNodeKey != "" {
-				relay = true
-				primary = primary || path.ScanRank == 1
+			if path.Active && (path.RelayNodeKey != "" || len(path.Hops) > 1) {
+				candidates = append(candidates, candidate{row})
+				break
 			}
-		}
-		if relay {
-			candidates = append(candidates, candidate{row, primary})
 		}
 	}
 	if len(candidates) <= limit {
@@ -62,30 +56,28 @@ func (c *CatalogService) limitRelayOutbounds(policy domain.PolicySnapshot) relay
 			used[d.Key] = true
 		}
 	}
-	// No latency race. The scan's primary flag is stable between comparisons.
 	sort.Slice(candidates, func(i, j int) bool {
-		a, b := candidates[i], candidates[j]
-		x, y := a.row.LandingNodeKey, b.row.LandingNodeKey
-		if pinned[x] != pinned[y] {
-			return pinned[x]
+		a, b := candidates[i].row.LandingNodeKey, candidates[j].row.LandingNodeKey
+		if pinned[a] != pinned[b] {
+			return pinned[a]
 		}
-		if used[x] != used[y] {
-			return used[x]
+		if used[a] != used[b] {
+			return used[a]
 		}
-		if a.primary != b.primary {
-			return a.primary
-		}
-		return x < y
+		return a < b
 	})
 	limited := make(relayLimits, len(candidates)-limit)
 	for _, item := range candidates[limit:] {
 		row := item.row
 		limited[row.LandingNodeKey] = true
-		direct, ok := findUsableNodeAccessPath(row.Paths, directPath(row.LandingNodeKey).Tag)
-		row.Paths = nil
-		if ok {
-			row.Paths = []domain.NodeAccessPath{direct}
-		}
+		key := row.LandingNodeKey
+		hops := []domain.NodeKey{key}
+		row.Paths = []domain.NodeAccessPath{{
+			LandingNodeKey: key,
+			Hops:           hops,
+			Tag:            domain.PathTerminalTag(hops),
+			Active:         true,
+		}}
 	}
 	return limited
 }

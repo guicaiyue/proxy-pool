@@ -20,11 +20,35 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/runtime"
 )
 
+// sampleE2EPaths attaches path latency/checked_at samples to matching tags of
+// a policy snapshot (the simplified model stores samples on the path rows).
+func sampleE2EPaths(p domain.PolicySnapshot, samples map[string]int64, at time.Time) domain.PolicySnapshot {
+	landings := make([]domain.NodeAccessLanding, len(p.NodeAccessLandings))
+	for i, l := range p.NodeAccessLandings {
+		paths := make([]domain.NodeAccessPath, len(l.Paths))
+		for j, cand := range l.Paths {
+			if ms, ok := samples[cand.Tag]; ok {
+				v := ms
+				t := at
+				cand.LatencyMS = &v
+				cand.CheckedAt = &t
+			}
+			paths[j] = cand
+		}
+		l.Paths = paths
+		landings[i] = l
+	}
+	p.NodeAccessLandings = landings
+	return p
+}
+
 // TestNodeAccessPendingPathSwapRealEngine is the project e2e regression for
-// the pending-generation path reuse bug. While a policy update that swaps the
-// transit candidate from transit A to transit B (and disables A) is still
-// pending in a debounced rebuild, a new connection must not use the disabled
-// A through the old generation; after the rebuild it uses B.
+// the pending-generation path reuse bug. Each landing carries exactly one
+// current path, so swapping transit A -> transit B replaces the published path
+// (and disables A). While the debounced rebuild is pending, the new path's
+// dedicated outbound is not in the serving generation yet, so the landing has
+// no usable path and the old generation must never dial disabled A. After the
+// rebuild it uses B.
 func TestNodeAccessPendingPathSwapRealEngine(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -42,16 +66,13 @@ func TestNodeAccessPendingPathSwapRealEngine(t *testing.T) {
 		}
 		return domain.NodeAccessPath{LandingNodeKey: "nk_l", RelayNodeKey: relay, Active: true, Hops: hops, Tag: domain.PathTerminalTag(hops)}
 	}
-	direct := cand("nk_l")
-	direct.ScanRank = 2
 	input := func(transit domain.NodeKey) app.EngineInput {
 		via := cand(transit, "nk_l")
-		via.ScanRank = 1
 		at := time.Now().UTC()
 		p := domain.PolicySnapshot{
 			Entries:            []domain.Entry{{ID: 2, Enabled: true, Strategy: domain.StrategyRotate}},
 			Accounts:           []domain.Account{{ID: 1, EntryID: 2, Username: "alice", Enabled: true, Target: &domain.AccountTarget{NodeKey: "nk_l"}}},
-			NodeAccessLandings: []domain.NodeAccessLanding{{LandingNodeKey: "nk_l", PathsUpdatedAt: &at, Paths: []domain.NodeAccessPath{direct, via}}},
+			NodeAccessLandings: []domain.NodeAccessLanding{{LandingNodeKey: "nk_l", PathsUpdatedAt: &at, Paths: []domain.NodeAccessPath{via}}},
 		}
 		var configs []domain.NodeConfig
 		for i, s := range []*rewriteSOCKSServer{a, b, l} {
@@ -74,38 +95,32 @@ func TestNodeAccessPendingPathSwapRealEngine(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.SetPolicy(first.Policy)
-	m.SetPolicy(second.Policy)
-	ms, now := int64(30), time.Now().UTC()
-	m.SetPathHealth(domain.PathHealthIndex{
-		direct.Tag:    {State: domain.HealthHealthy, SuccessCount: 1, LatencyMS: &ms, CheckedAt: &now},
-		"p:nk_b/nk_l": {State: domain.HealthHealthy, SuccessCount: 1, LatencyMS: &ms, CheckedAt: &now},
-	})
+	m.SetPolicy(sampleE2EPaths(second.Policy, map[string]int64{"p:nk_b/nk_l": 20}, time.Now().UTC()))
 	next := build(second)
 	m.RequestReconcile(next)
 	targetPort := uint16(target.Listener.Addr().(*net.TCPAddr).Port)
 
-	// Pending: the new primary via B is not ready in the serving generation.
-	// Direct remains dialable; the old generation must not reach disabled A.
-	conn, pendingRoute, err := m.DialWithRoute(ctx, 2, "alice", "tcp", "127.0.0.1", targetPort)
-	if err != nil {
-		t.Fatalf("pending dial: %v", err)
+	// Pending: the new primary via B is not ready in the serving generation, and
+	// the landing no longer retains a direct candidate, so no usable path exists.
+	// The old generation must not reach disabled A through the removed path.
+	if conn, route, err := m.DialWithRoute(ctx, 2, "alice", "tcp", "127.0.0.1", targetPort); err == nil {
+		_ = conn.Close()
+		t.Fatalf("pending dial succeeded with route %+v, want target_unavailable while p:nk_b/nk_l is unbuilt", route)
+	} else if !strings.Contains(err.Error(), "no usable path") {
+		t.Fatalf("pending dial error = %v, want no usable path", err)
 	}
-	_ = conn.Close()
-	if pendingRoute.Tag != domain.PathTerminalTag(direct.Hops) {
-		t.Fatalf("pending route = %+v, want direct fallback rather than old-generation transit", pendingRoute)
+	if view := m.NodeAccessRuntimeView("nk_l"); view.CandidateReady["p:nk_b/nk_l"] {
+		t.Fatalf("pending view reports unbuilt p:nk_b/nk_l ready: %+v", view)
 	}
 	if a.connects.Load() != 0 {
 		t.Fatalf("pending connection used disabled A (%d connects)", a.connects.Load())
-	}
-	if view := m.NodeAccessRuntimeView("nk_l"); !view.Pending || view.CandidateReady[direct.Tag] != true {
-		t.Fatalf("pending view = %+v, want pending with direct candidate ready", view)
 	}
 
 	if _, err := m.Apply(ctx, next); err != nil {
 		t.Fatal(err)
 	}
-	if view := m.NodeAccessRuntimeView("nk_l"); !view.CandidateReady[direct.Tag] {
-		t.Fatalf("rebuilt view direct candidate not ready: %+v", view)
+	if view := m.NodeAccessRuntimeView("nk_l"); !view.CandidateReady["p:nk_b/nk_l"] {
+		t.Fatalf("rebuilt view p:nk_b/nk_l not ready: %+v", view)
 	}
 	conn, rebuiltRoute, err := m.DialWithRoute(ctx, 2, "alice", "tcp", "127.0.0.1", targetPort)
 	if err != nil {
@@ -189,7 +204,7 @@ func TestNodeAccessColdStartTransitSuccess(t *testing.T) {
 			for i := 0; i < 3; i++ {
 				e.probeNode(keyLanding, fmt.Sprintf("cold-project-probe-landing-%d", i))
 			}
-			if state := nodeHealthState(t, e, keyLanding); state != "down" {
+			if state := nodeHealthState(t, e, keyLanding, clock.Now()); state != "down" {
 				t.Fatalf("landing state after direct probes = %s, want down", state)
 			}
 

@@ -116,6 +116,7 @@ func TestPortPoolManualAdmissionAndLegacyBinding(t *testing.T) {
 		if err := stack.app.Catalog.Refresh(ctx); err != nil {
 			t.Fatal(err)
 		}
+		syncFailoverPathSamples(t, stack, slow, fast)
 		e.waitEngineReady("")
 		id := createFailoverEntry(t, e, "port-pool-300", map[string]any{"max_latency_ms": 300}, map[string]any{"rank_by": "latency", "minimize_reuse": true})
 		cands := e.doOK(http.MethodGet, fmt.Sprintf("/api/v1/entries/%d/candidates", id), nil, nil, http.StatusOK)
@@ -166,6 +167,7 @@ func TestPortPoolManualAdmissionAndLegacyBinding(t *testing.T) {
 		if err := stack.app.Catalog.Refresh(ctx); err != nil {
 			t.Fatal(err)
 		}
+		syncFailoverPathSamples(t, stack, slow, fast)
 		e.waitEngineReady("")
 		// No failover policy: this subtest isolates manual admission/update and
 		// the legacy-binding exception; the port still admits through the same

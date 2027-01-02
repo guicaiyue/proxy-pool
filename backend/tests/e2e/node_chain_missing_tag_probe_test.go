@@ -105,7 +105,6 @@ func TestNodeAccessProbeMissingTagDialsTagAndSkipsWithoutFailure(t *testing.T) {
 		Hops:           hops,
 		Tag:            wantTag,
 		Active:         true,
-		ScanRank:       1,
 	}}, &at); err != nil {
 		t.Fatal(err)
 	}
@@ -150,22 +149,19 @@ func TestNodeAccessProbeMissingTagDialsTagAndSkipsWithoutFailure(t *testing.T) {
 		if last.OK || !strings.Contains(last.Error, "outbound not available") {
 			t.Fatalf("round %d: probe outcome = %+v, want OK=false with 'outbound not available'", round, last)
 		}
-		idx, err := st.GetNodeAccessPathHealth(ctx, landing)
+		paths, err := st.ListNodeAccessPaths(ctx, landing)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if h, ok := idx[wantTag]; ok && (h.FailureCount != 0 || h.ConsecutiveFailures != 0 || h.SampleCount != 0) {
-			t.Fatalf("round %d: missing-tag probe recorded path failure/sample: %+v", round, h)
+		if len(paths) != 1 || paths[0].Tag != wantTag || paths[0].LatencyMS != nil || paths[0].CheckedAt != nil {
+			t.Fatalf("round %d: missing-tag probe wrote a path sample: %+v", round, paths)
 		}
-		if len(idx) != 0 {
-			t.Fatalf("round %d: missing-tag round wrote path health: %+v", round, idx)
-		}
-		stored, err := st.GetNodeAccessLanding(ctx, landing)
+		stored, err := st.GetNode(ctx, landing)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if stored.Health.CheckedAt != nil {
-			t.Fatalf("round %d: infra-only round stamped landing health: %+v", round, stored.Health)
+		if stored.Health.CheckedAt != nil || stored.Health.LatencyMS != nil || stored.Health.FailStreak != 0 {
+			t.Fatalf("round %d: infra-only round stamped node health: %+v", round, stored.Health)
 		}
 	}
 	if got := httpHits.Load(); got != 0 {

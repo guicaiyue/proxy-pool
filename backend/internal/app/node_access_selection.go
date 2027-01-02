@@ -35,18 +35,6 @@ type NodeAccessSelectionReader interface {
 	CurrentNodeAccessPath(landing domain.NodeKey) (tag string, ok bool)
 }
 
-// currentNodeAccessPath returns the runtime's current selected content tag for
-// a landing when the engine implements NodeAccessSelectionReader.
-func (c *CatalogService) currentNodeAccessPath(landing domain.NodeKey) (string, bool) {
-	if c == nil || c.engine == nil {
-		return "", false
-	}
-	if r, ok := c.engine.(NodeAccessSelectionReader); ok {
-		return r.CurrentNodeAccessPath(landing)
-	}
-	return "", false
-}
-
 // evaluateNodeAccessSelections asks the runtime to re-evaluate each landing
 // and publishes node.access_path_switched only for real transitions.
 func (c *CatalogService) evaluateNodeAccessSelections(ctx context.Context, landings []domain.NodeAccessLanding) {
@@ -66,16 +54,6 @@ func (c *CatalogService) evaluateNodeAccessSelections(ctx context.Context, landi
 
 // evaluateNodeAccessSelection re-evaluates only one landing and publishes
 // node.access_path_switched only when the runtime reports a real transition.
-func (c *CatalogService) evaluateNodeAccessSelection(ctx context.Context, landing domain.NodeKey) {
-	if c.engine == nil {
-		return
-	}
-	evaluator, ok := c.engine.(NodeAccessSelectionEvaluator)
-	if !ok {
-		return
-	}
-	c.publishNodeAccessSelectionTransition(ctx, evaluator, landing)
-}
 
 // publishNodeAccessSelectionTransition publishes the runtime-reported
 // transition. Publish failures are ignored (publish never fails the caller).

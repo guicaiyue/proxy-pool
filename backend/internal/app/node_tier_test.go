@@ -19,39 +19,48 @@ func approx(t *testing.T, what string, got, want float64) {
 }
 
 func TestNodeQualityScoreNeutralPurityAndBandwidth(t *testing.T) {
-	healthy := domain.Health{State: domain.HealthHealthy, LatencyMS: int64Ptr(100), SuccessStreak: 1}
+	now := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
+	healthy := domain.Health{LatencyMS: int64Ptr(100), CheckedAt: &now}
 	// No profile -> neutral purity (0.5); no bandwidth -> neutral (0.5).
-	score, purity, stability, bandwidth := nodeQualityScore(nil, healthy, nil)
+	score, purity, stability, bandwidth := nodeQualityScore(nil, healthy, nil, now)
 	approx(t, "purity", purity, 0.5)
 	approx(t, "bandwidth", bandwidth, 0.5)
 	if stability < 0.9 || stability > 1 {
 		t.Fatalf("stability = %v, want high healthy value", stability)
 	}
-	approx(t, "neutral score", score, 67.33)
+	approx(t, "neutral score", score, 70)
 
 	// A scored high-purity profile raises the score but missing bandwidth
 	// stays neutral (never fabricated).
 	profile := &domain.NodeProfile{Purity: domain.Purity{Score: 100, RulesVersion: domain.DefaultPurityRulesVersion}}
-	score, purity, _, bandwidth = nodeQualityScore(profile, healthy, nil)
+	score, purity, _, bandwidth = nodeQualityScore(profile, healthy, nil, now)
 	approx(t, "purity", purity, 1)
 	approx(t, "bandwidth", bandwidth, 0.5)
-	approx(t, "purity-only score", score, 92.33)
+	approx(t, "purity-only score", score, 95)
 
 	// Bandwidth present is normalized against the 100Mbps reference and
 	// clamped; 50Mbps is neutral while 200Mbps saturates at 1.
-	score, _, _, bandwidth = nodeQualityScore(profile, healthy, float64Ptr(50))
+	score, _, _, bandwidth = nodeQualityScore(profile, healthy, float64Ptr(50), now)
 	approx(t, "bandwidth@50", bandwidth, 0.5)
-	approx(t, "score@50", score, 92.33)
-	score, _, _, bandwidth = nodeQualityScore(profile, healthy, float64Ptr(200))
+	approx(t, "score@50", score, 95)
+	score, _, _, bandwidth = nodeQualityScore(profile, healthy, float64Ptr(200), now)
 	approx(t, "bandwidth@200", bandwidth, 1)
-	approx(t, "score@200", score, 97.33)
+	approx(t, "score@200", score, 100)
 
-	// Down health has zero stability and can never reach the T1 threshold.
-	down := domain.Health{State: domain.HealthDown, FailStreak: 3}
-	score, _, stability, _ = nodeQualityScore(profile, down, nil)
+	// A node inside its disabled window has zero stability and can never reach
+	// the T1 threshold.
+	until := now.Add(time.Hour)
+	down := domain.Health{FailStreak: 3, DisabledUntil: &until}
+	score, _, stability, _ = nodeQualityScore(profile, down, nil, now)
 	approx(t, "down stability", stability, 0)
 	if score >= nodeTierScoreT1Enter {
 		t.Fatalf("down node score = %v, must be below T1", score)
+	}
+	// A degraded node (fail_streak but still usable) keeps partial stability.
+	degraded := domain.Health{FailStreak: 1}
+	_, _, stability, _ = nodeQualityScore(profile, degraded, nil, now)
+	if stability <= 0 || stability >= 0.4 {
+		t.Fatalf("degraded stability = %v, want partial value below the healthy floor", stability)
 	}
 }
 
@@ -155,7 +164,7 @@ func TestNodeTierPromotionDemotionAndRecovery(t *testing.T) {
 	if q.QualityScore >= nodeTierScoreT1Exit {
 		t.Fatalf("failed-node score = %v, expected below exit threshold %v", q.QualityScore, nodeTierScoreT1Exit)
 	}
-	if h := store.health["nk_a"]; h.State != domain.HealthDegraded || h.FailStreak != 1 {
+	if h := store.health["nk_a"]; h.StateAt(clock.Now()) != domain.HealthDegraded || h.FailStreak != 1 {
 		t.Fatalf("health after single failure = %+v", h)
 	}
 	if got := len(store.tierEvents()); got != 1 {
@@ -171,7 +180,9 @@ func TestNodeTierPromotionDemotionAndRecovery(t *testing.T) {
 		t.Fatalf("recovery after single timeout changed tier: %+v", q)
 	}
 
-	// 6) Two consecutive low-quality rounds demote T1 -> T2.
+	// 6) Two consecutive low-quality rounds: the first keeps T1 under hysteresis;
+	// the second reaches the down threshold (the second failure sets
+	// disabled_until, so T1 moves straight to T3 health_down).
 	prober.setFail("nk_a")
 	if _, err := a.Probes.ProbeNode(ctx, "nk_a"); err != nil {
 		t.Fatalf("ProbeNode: %v", err)
@@ -182,39 +193,29 @@ func TestNodeTierPromotionDemotionAndRecovery(t *testing.T) {
 	if _, err := a.Probes.ProbeNode(ctx, "nk_a"); err != nil {
 		t.Fatalf("ProbeNode: %v", err)
 	}
-	q, _ = store.qualityOf("nk_a")
-	if q.Tier != domain.NodeTierT2 || q.Reason != "quality_low" {
-		t.Fatalf("after two low rounds = %+v, want T2 quality_low", q)
-	}
-	events = store.tierEvents()
-	if len(events) != 2 || events[1].Data["old_tier"] != 1 || events[1].Data["new_tier"] != 2 {
-		t.Fatalf("demotion events = %+v", events)
-	}
-
-	// 7) Reaching the down threshold (third consecutive failure) moves T2 -> T3.
-	if _, err := a.Probes.ProbeNode(ctx, "nk_a"); err != nil {
-		t.Fatalf("ProbeNode: %v", err)
-	}
-	if h := store.health["nk_a"]; h.State != domain.HealthDown {
-		t.Fatalf("health after three failures = %+v, want down", h)
+	if h := store.health["nk_a"]; h.FailStreak != 2 || h.StateAt(clock.Now()) != domain.HealthDown || h.DisabledUntil == nil {
+		t.Fatalf("health after two failures = %+v, want disabled window", h)
 	}
 	q, _ = store.qualityOf("nk_a")
 	if q.Tier != domain.NodeTierT3 || q.Reason != "health_down" {
-		t.Fatalf("after down = %+v, want T3 health_down", q)
+		t.Fatalf("after two low rounds = %+v, want T3 health_down", q)
 	}
 	events = store.tierEvents()
-	if len(events) != 3 || events[2].Data["old_tier"] != 2 || events[2].Data["new_tier"] != 3 {
-		t.Fatalf("down events = %+v", events)
+	if len(events) != 2 || events[1].Data["old_tier"] != 1 || events[1].Data["new_tier"] != 3 {
+		t.Fatalf("demotion events = %+v", events)
 	}
 
-	// A T3 node that is still failing stays T3 without emitting events.
+	// 7) A T3 node that keeps failing stays T3 without emitting events.
 	if _, err := a.Probes.ProbeNode(ctx, "nk_a"); err != nil {
 		t.Fatalf("ProbeNode: %v", err)
+	}
+	if h := store.health["nk_a"]; h.StateAt(clock.Now()) != domain.HealthDown || h.FailStreak != 3 {
+		t.Fatalf("health after three failures = %+v, want down with fail streak 3", h)
 	}
 	if q, _ = store.qualityOf("nk_a"); q.Tier != domain.NodeTierT3 {
 		t.Fatalf("failing T3 changed tier: %+v", q)
 	}
-	if got := len(store.tierEvents()); got != 3 {
+	if got := len(store.tierEvents()); got != 2 {
 		t.Fatalf("failing T3 emitted tier event: %d", got)
 	}
 
@@ -228,7 +229,7 @@ func TestNodeTierPromotionDemotionAndRecovery(t *testing.T) {
 		t.Fatalf("T3 recovery = %+v, want T2 recovered", q)
 	}
 	events = store.tierEvents()
-	if len(events) != 4 || events[3].Data["old_tier"] != 3 || events[3].Data["new_tier"] != 2 {
+	if len(events) != 3 || events[2].Data["old_tier"] != 3 || events[2].Data["new_tier"] != 2 {
 		t.Fatalf("recovery events = %+v", events)
 	}
 	// T2 immediately after recovery must not promote before dwell/2 rounds.
@@ -246,8 +247,8 @@ func TestNodeTierPromotionDemotionAndRecovery(t *testing.T) {
 	if q.Tier != domain.NodeTierT1 || q.Reason != "quality_high" {
 		t.Fatalf("after recovery promotion = %+v, want T1", q)
 	}
-	if got := len(store.tierEvents()); got != 5 {
-		t.Fatalf("tier events after promotion = %d, want 5", got)
+	if got := len(store.tierEvents()); got != 4 {
+		t.Fatalf("tier events after promotion = %d, want 4", got)
 	}
 }
 
@@ -257,14 +258,15 @@ func TestNodeTierSeededT3FailureAndDirectDown(t *testing.T) {
 	store := newTierTestStore()
 	store.addNode("nk_t3", false)
 	store.setProfile("nk_t3", 100)
-	store.setHealth("nk_t3", domain.Health{State: domain.HealthDown, FailStreak: 3})
+	t3Until := start.Add(time.Hour)
+	store.setHealth("nk_t3", domain.Health{FailStreak: 3, DisabledUntil: &t3Until})
 	store.setQuality(domain.NodeQualityState{
 		NodeKey: "nk_t3", Tier: domain.NodeTierT3, QualityScore: 10,
 		LastTierChangeAt: &start, Reason: "health_down", UpdatedAt: start,
 	})
 	store.addNode("nk_down", false)
 	store.setProfile("nk_down", 100)
-	store.setHealth("nk_down", domain.Health{State: domain.HealthDegraded, FailStreak: 2})
+	store.setHealth("nk_down", domain.Health{FailStreak: 2})
 	store.setQuality(domain.NodeQualityState{
 		NodeKey: "nk_down", Tier: domain.NodeTierT2, QualityScore: 80,
 		LastTierChangeAt: &start, Reason: "normal", UpdatedAt: start,
@@ -285,7 +287,7 @@ func TestNodeTierSeededT3FailureAndDirectDown(t *testing.T) {
 	if _, err := a.Probes.ProbeNode(ctx, "nk_down"); err != nil {
 		t.Fatalf("ProbeNode nk_down: %v", err)
 	}
-	if h := store.health["nk_down"]; h.State != domain.HealthDown || h.FailStreak != 3 {
+	if h := store.health["nk_down"]; h.StateAt(clock.Now()) != domain.HealthDown || h.FailStreak != 3 {
 		t.Fatalf("nk_down health = %+v", h)
 	}
 	q, _ := store.qualityOf("nk_down")
@@ -309,7 +311,7 @@ func TestEvaluateNodeTierPreservesBandwidthAndCleansDisabled(t *testing.T) {
 	store.addNode("nk_off", true)
 	store.setProfile("nk_bw", 100)
 	store.setProfile("nk_off", 100)
-	store.setHealth("nk_bw", domain.Health{State: domain.HealthHealthy, LatencyMS: int64Ptr(100)})
+	store.setHealth("nk_bw", domain.Health{LatencyMS: int64Ptr(100), CheckedAt: &start})
 	store.setQuality(domain.NodeQualityState{
 		NodeKey: "nk_bw", Tier: domain.NodeTierT2, BandwidthMbps: float64Ptr(200),
 		LastTierChangeAt: &start, UpdatedAt: start,
@@ -330,7 +332,7 @@ func TestEvaluateNodeTierPreservesBandwidthAndCleansDisabled(t *testing.T) {
 	if !ok || q.BandwidthMbps == nil || *q.BandwidthMbps != 200 {
 		t.Fatalf("bandwidth not preserved: %+v", q)
 	}
-	approx(t, "score with bandwidth", q.QualityScore, 97.33)
+	approx(t, "score with bandwidth", q.QualityScore, 100)
 
 	// A disabled node is never evaluated into a tier; its persisted state is
 	// cleaned instead.
@@ -351,9 +353,9 @@ func TestEvaluateNodeTierPreservesBandwidthAndCleansDisabled(t *testing.T) {
 func TestNextNodeTierPureMatrix(t *testing.T) {
 	now := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
 	oldChange := now.Add(-time.Hour)
-	healthy := domain.Health{State: domain.HealthHealthy, SuccessStreak: 2}
-	degraded := domain.Health{State: domain.HealthDegraded, FailStreak: 1}
-	down := domain.Health{State: domain.HealthDown, FailStreak: 3}
+	healthy := domain.Health{LatencyMS: int64Ptr(100), CheckedAt: &now}
+	degraded := domain.Health{FailStreak: 1}
+	down := domain.Health{FailStreak: 3}
 
 	// Unknown/missing old tier always initializes T2 without a change.
 	st := nodeTierStreak{High: 5}
@@ -400,7 +402,7 @@ func TestNextNodeTierPureMatrix(t *testing.T) {
 		t.Fatalf("down promote: tier=%v reason=%q changed=%v", tier, reason, changed)
 	}
 	// Unknown health is neutral and never promotes or demotes by itself.
-	unknown := domain.Health{State: domain.HealthUnknown}
+	unknown := domain.Health{}
 	st = nodeTierStreak{High: 1}
 	tier, _, changed = nextNodeTier(domain.NodeTierT2, true, 70, unknown, 3, now, &oldChange, &st)
 	if tier != domain.NodeTierT2 || changed || st.High != 0 {

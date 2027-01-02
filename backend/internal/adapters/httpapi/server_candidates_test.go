@@ -23,14 +23,15 @@ import (
 // environment (no runtime wired).
 func TestEntryCandidatesEndpoint(t *testing.T) {
 	env := newTestEnv(t)
+	now := env.clock.Now()
 	fast, slow := int64(120), int64(900)
 	env.store.seedNode(domain.Node{
 		NodeBase: domain.NodeBase{Key: "nk_fast", Name: "Fast 01", Protocol: "vless", Country: "JP"},
-		Health:   domain.Health{State: domain.HealthHealthy, LatencyMS: &fast},
+		Health:   domain.Health{LatencyMS: &fast, CheckedAt: &now},
 	})
 	env.store.seedNode(domain.Node{
 		NodeBase: domain.NodeBase{Key: "nk_slow", Name: "Slow 01", Protocol: "ss", Country: "HK"},
-		Health:   domain.Health{State: domain.HealthHealthy, LatencyMS: &slow},
+		Health:   domain.Health{LatencyMS: &slow, CheckedAt: &now},
 	})
 
 	resp, body := env.do(http.MethodPost, "/api/v1/entries", map[string]any{
@@ -200,9 +201,10 @@ func candidatesEnv(t *testing.T, st app.Store, engine app.EngineRuntime) (*testE
 // tests use.
 func seedFastNode(store *fakeStore) {
 	fast := int64(120)
+	at := httpapiTestNow
 	store.seedNode(domain.Node{
 		NodeBase: domain.NodeBase{Key: "nk_fast", Name: "Fast 01", Protocol: "vless", Country: "JP"},
-		Health:   domain.Health{State: domain.HealthHealthy, LatencyMS: &fast},
+		Health:   domain.Health{LatencyMS: &fast, CheckedAt: &at},
 	})
 }
 
@@ -288,7 +290,7 @@ func TestEntryCandidatesStaleQualityFromRuntime(t *testing.T) {
 	runtime := &viewRuntime{view: app.RoutingView{
 		Loaded:    true,
 		Nodes:     []domain.NodeRoute{{Key: "nk_fast", Protocol: "vless", Country: "JP"}},
-		Health:    domain.HealthIndex{"nk_fast": {State: domain.HealthHealthy, LatencyMS: &fast}},
+		Health:    domain.HealthIndex{"nk_fast": {LatencyMS: &fast, CheckedAt: &httpapiTestNow}},
 		Quality:   domain.QualityIndex{"nk_fast": domain.NodeTierHigh},
 		Outbounds: map[domain.NodeKey]bool{"nk_fast": true},
 	}}

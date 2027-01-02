@@ -220,19 +220,20 @@ func TestPublishOrderLockReleasedOutsidePublication(t *testing.T) {
 		}
 	})
 
-	t.Run("publish-policy-before-path-health", func(t *testing.T) {
+	t.Run("publish-policy-before-state-evaluation", func(t *testing.T) {
 		store := newOrderLockStore()
 		// ListNodeAccessLandings call 1 is buildPolicyRound inside the
-		// publish; call 2 is pushNodeAccessPathStateWithEval in the
-		// path-health push that runs after the publish returned.
+		// publish; call 2 is evaluateNodeAccessSelectionsForStore in the
+		// state push/evaluation that runs after the publish returned. The
+		// engine implements NodeAccessSelectionEvaluator so that call happens.
 		store.pauseChainCall = 2
-		a := newOrderLockApp(t, store, &fakeEngine{})
+		a := newOrderLockApp(t, store, &basePushEngine{})
 
 		done := make(chan error, 1)
 		go func() { done <- a.Catalog.PublishPolicy(context.Background()) }()
 		waitOrderBlocked(t, store, "publish policy")
 		if !lockFree(a.Catalog) {
-			t.Fatal("publishMu was still held while PublishPolicy pushed path health after its publish")
+			t.Fatal("publishMu was still held while PublishPolicy pushed state after its publish")
 		}
 		store.releasePaused()
 		waitOrderCall(t, done, "publish policy")

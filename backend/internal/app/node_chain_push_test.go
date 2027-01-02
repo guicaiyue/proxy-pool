@@ -10,13 +10,13 @@ import (
 	"github.com/guicaiyue/proxy-pool/backend/internal/domain"
 )
 
-// basePushEngine implements EngineRuntime, PathHealthSetter and
-// NodeAccessSelectionEvaluator but NOT PathHealthUpdater, so it exercises the
-// fallback path. updatingPushEngine adds incremental path-health merging.
+// basePushEngine implements EngineRuntime and NodeAccessSelectionEvaluator so
+// PushHealth exercises node-access selection evaluation without rebuilding.
+// The retired PathHealthSetter/PathHealthUpdater capabilities are gone: path
+// samples live on node_access_paths and reach the runtime only through the
+// policy snapshot, never through a separate path-health push.
 type basePushEngine struct {
 	mu          sync.Mutex
-	updates     []domain.PathHealthIndex
-	sets        []domain.PathHealthIndex
 	evaluated   []domain.NodeKey
 	transitions map[domain.NodeKey]NodeAccessSelectionTransition
 	setPolicy   int
@@ -50,12 +50,6 @@ func (e *basePushEngine) SetHealth(domain.HealthIndex) {
 func (e *basePushEngine) Status() EngineStatus { return EngineStatus{State: EngineStateReady} }
 func (e *basePushEngine) Close() error         { return nil }
 
-func (e *basePushEngine) SetPathHealth(index domain.PathHealthIndex) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.sets = append(e.sets, index)
-}
-
 func (e *basePushEngine) EvaluateNodeAccessSelection(landing domain.NodeKey) (NodeAccessSelectionTransition, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -65,16 +59,6 @@ func (e *basePushEngine) EvaluateNodeAccessSelection(landing domain.NodeKey) (No
 		return tr, true
 	}
 	return NodeAccessSelectionTransition{}, false
-}
-
-type updatingPushEngine struct {
-	*basePushEngine
-}
-
-func (e *updatingPushEngine) UpdatePathHealth(index domain.PathHealthIndex) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.updates = append(e.updates, index)
 }
 
 type captureBus struct {
@@ -113,63 +97,39 @@ func (b *captureBus) snapshot() []domain.Event {
 	return append([]domain.Event(nil), b.events...)
 }
 
-// pushTestNodeAccess creates one landing row with the given active paths and
-// returns the paths in the caller's order.
-func pushTestNodeAccess(t *testing.T, store *memStore, landing domain.NodeKey, paths ...[]domain.NodeKey) []domain.NodeAccessPath {
+// pushTestNodeAccess creates one landing row with a single active path (the new
+// model keeps at most one active path per landing) carrying a measured sample.
+func pushTestNodeAccess(t *testing.T, store *memStore, landing domain.NodeKey, hops ...domain.NodeKey) domain.NodeAccessPath {
 	t.Helper()
 	ctx := context.Background()
-	cands := make([]domain.NodeAccessPath, 0, len(paths))
-	for i, hops := range paths {
-		path := testPath(landing, hops...)
-		path.ScanRank = i + 1
-		cands = append(cands, path)
-	}
+	path := memSamplePath(testPath(landing, hops...), 80, time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC))
 	_, err := store.CreateNodeAccessLandingWithPaths(ctx, domain.NodeAccessLanding{LandingNodeKey: landing},
 		time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC), func(domain.NodeAccessLanding) []domain.NodeAccessPath {
-			return cands
+			return []domain.NodeAccessPath{path}
 		})
 	if err != nil {
 		t.Fatalf("CreateNodeAccessLandingWithPaths %s: %v", landing, err)
 	}
-	return cands
+	return path
 }
 
-func TestPushNodeAccessPathHealthIncrementalSingleLanding(t *testing.T) {
+func TestPushHealthEvaluatesNodeAccessSelectionsAndEmitsSwitchEvents(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	landing := domain.NodeKey("nk_l")
 	otherLanding := domain.NodeKey("nk_b")
-	candsA := pushTestNodeAccess(t, store, landing,
-		[]domain.NodeKey{"nk_a", landing},
-		[]domain.NodeKey{landing},
-	)
-	candsB := pushTestNodeAccess(t, store, otherLanding,
-		[]domain.NodeKey{"nk_c", otherLanding},
-	)
-	healthA := map[string]domain.NodeAccessPathHealth{
-		candsA[0].Tag: {State: domain.HealthHealthy, EWMAms: 80, Source: "probe"},
-		candsA[1].Tag: {State: domain.HealthDegraded, EWMAms: 200, Source: "probe"},
-	}
-	if err := store.SetNodeAccessPathHealthBatch(ctx, landing, healthA); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.SetNodeAccessPathHealthBatch(ctx, otherLanding, map[string]domain.NodeAccessPathHealth{
-		candsB[0].Tag: {State: domain.HealthHealthy, EWMAms: 55, Source: "probe"},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	pathA := pushTestNodeAccess(t, store, landing, "nk_a", landing)
+	pathB := pushTestNodeAccess(t, store, otherLanding, "nk_c", otherLanding)
 
 	trA := NodeAccessSelectionTransition{
 		LandingNodeKey: landing,
-		NewTag:         candsA[0].Tag, NewHops: candsA[0].Hops,
+		NewTag:         pathA.Tag, NewHops: pathA.Hops,
 		NewState: string(domain.HealthHealthy), Reason: "initial",
 	}
-	engine := &updatingPushEngine{basePushEngine: &basePushEngine{
-		transitions: map[domain.NodeKey]NodeAccessSelectionTransition{
-			landing: trA,
-			// A transition for another landing must never be emitted by this call.
-			otherLanding: {LandingNodeKey: otherLanding, NewTag: candsB[0].Tag, NewState: "healthy", Reason: "initial"},
-		},
+	engine := &basePushEngine{transitions: map[domain.NodeKey]NodeAccessSelectionTransition{
+		landing: trA,
+		otherLanding: {LandingNodeKey: otherLanding, NewTag: pathB.Tag, NewHops: pathB.Hops,
+			NewState: string(domain.HealthHealthy), Reason: "initial"},
 	}}
 	bus := &captureBus{}
 	clock := &fixedClock{now: time.Date(2026, 12, 19, 3, 0, 0, 0, time.UTC)}
@@ -178,127 +138,106 @@ func TestPushNodeAccessPathHealthIncrementalSingleLanding(t *testing.T) {
 		t.Fatal(err)
 	}
 	pauseNodeAccessWake(a)
+	pauseFailoverWake(a)
 
-	if err := a.Catalog.PushNodeAccessPathHealth(ctx, landing); err != nil {
-		t.Fatalf("PushNodeAccessPathHealth: %v", err)
+	if err := a.Catalog.PushHealth(ctx); err != nil {
+		t.Fatalf("PushHealth: %v", err)
 	}
 	engine.mu.Lock()
-	if len(engine.updates) != 1 {
-		t.Fatalf("UpdatePathHealth calls = %d, want 1", len(engine.updates))
-	}
-	gotIdx := engine.updates[0]
-	if len(gotIdx) != len(healthA) {
-		t.Fatalf("pushed index = %+v, want only landing %s's %d entries", gotIdx, landing, len(healthA))
-	}
-	for k, want := range healthA {
-		if got := gotIdx[k]; got.State != want.State || got.EWMAms != want.EWMAms {
-			t.Fatalf("pushed health[%s] = %+v, want %+v", k, got, want)
-		}
-	}
-	if _, leaked := gotIdx[candsB[0].Tag]; leaked {
-		t.Fatalf("pushed index leaked landing %s: %+v", otherLanding, gotIdx)
-	}
-	if len(engine.sets) != 0 {
-		t.Fatalf("incremental push called SetPathHealth %d times", len(engine.sets))
-	}
-	if engine.setPolicy != 0 || engine.setHealth != 0 || engine.applies != 0 {
+	if engine.setPolicy != 0 || engine.setHealth != 1 || engine.applies != 0 {
 		t.Fatalf("push triggered full work: setPolicy=%d setHealth=%d applies=%d", engine.setPolicy, engine.setHealth, engine.applies)
 	}
-	if len(engine.evaluated) != 1 || engine.evaluated[0] != landing {
-		t.Fatalf("evaluated landings = %v, want [%s]", engine.evaluated, landing)
+	if len(engine.evaluated) != 2 || engine.evaluated[0] != otherLanding || engine.evaluated[1] != landing {
+		t.Fatalf("evaluated landings = %v, want [%s %s]", engine.evaluated, otherLanding, landing)
 	}
 	engine.mu.Unlock()
 
 	events := bus.snapshot()
-	if len(events) != 2 || events[0].Type != domain.EventNodeAccessPathSwitched || events[1].Type != domain.EventNodeAccessMeasured {
-		t.Fatalf("events = %+v, want [node.access_path_switched, node.access_measured]", events)
+	if len(events) != 2 {
+		t.Fatalf("events = %+v, want two node.access_path_switched", events)
 	}
-	evt := events[0]
-	if evt.Data["new_tag"] != "p:nk_a/nk_l" || evt.Data["new_tag"] != domain.PathTerminalTag(candsA[0].Hops) ||
-		evt.Data["reason"] != "initial" || evt.Data["landing_node_key"] != string(landing) {
-		t.Fatalf("event data = %+v, want landing %s new_tag p:nk_a/nk_l", evt.Data, landing)
+	for i, evt := range events {
+		if evt.Type != domain.EventNodeAccessPathSwitched {
+			t.Fatalf("event %d = %q, want node.access_path_switched", i, evt.Type)
+		}
+	}
+	first := events[0]
+	if first.Data["landing_node_key"] != string(otherLanding) || first.Data["new_tag"] != pathB.Tag || first.Data["reason"] != "initial" {
+		t.Fatalf("first event data = %+v, want landing %s new_tag %s", first.Data, otherLanding, pathB.Tag)
+	}
+	second := events[1]
+	if second.Data["new_tag"] != "p:nk_a/nk_l" || second.Data["new_tag"] != domain.PathTerminalTag(pathA.Hops) ||
+		second.Data["reason"] != "initial" || second.Data["landing_node_key"] != string(landing) {
+		t.Fatalf("second event data = %+v, want landing %s new_tag p:nk_a/nk_l", second.Data, landing)
 	}
 	for _, forbidden := range []string{"chain_id", "managed", "old_path_key", "new_path_key", "path_key"} {
-		if _, has := evt.Data[forbidden]; has {
-			t.Fatalf("switch event must not carry %s: %+v", forbidden, evt.Data)
+		if _, has := second.Data[forbidden]; has {
+			t.Fatalf("switch event must not carry %s: %+v", forbidden, second.Data)
 		}
 	}
-	if events[1].Data["node_key"] != string(landing) || events[1].Data["measured_at"] == nil {
-		t.Fatalf("measured event data = %+v, want node_key and measured_at", events[1].Data)
-	}
-	for _, forbidden := range []string{"chain_id", "managed", "candidates_updated_at"} {
-		if _, has := events[1].Data[forbidden]; has {
-			t.Fatalf("measured event must not carry %s: %+v", forbidden, events[1].Data)
-		}
+	oldHops, _ := second.Data["old_hops"].([]string)
+	newHops, _ := second.Data["new_hops"].([]string)
+	if len(oldHops) != 0 || len(newHops) != 2 || newHops[0] != "nk_a" || newHops[1] != "nk_l" {
+		t.Fatalf("event hops = %#v %#v", second.Data["old_hops"], second.Data["new_hops"])
 	}
 
-	// A repeated push (same health, no new transition) must not emit a
-	// duplicate switch event (only the measured notification), and still only
-	// evaluates the requested chain.
-	if err := a.Catalog.PushNodeAccessPathHealth(ctx, landing); err != nil {
-		t.Fatalf("second PushNodeAccessPathHealth: %v", err)
+	// A repeated push with no new transition must not emit duplicate switch
+	// events, while still evaluating every landing.
+	if err := a.Catalog.PushHealth(ctx); err != nil {
+		t.Fatalf("second PushHealth: %v", err)
 	}
-	if events = bus.snapshot(); len(events) != 3 ||
-		events[2].Type != domain.EventNodeAccessMeasured || events[2].Data["node_key"] != string(landing) {
-		t.Fatalf("events after second push = %+v, want no duplicate switch event", events)
+	if got := bus.snapshot(); len(got) != 2 {
+		t.Fatalf("events after repeated push = %+v, want no duplicate switch event", got)
 	}
 	engine.mu.Lock()
-	if len(engine.evaluated) != 2 || engine.evaluated[1] != landing {
-		t.Fatalf("evaluated landings after second push = %v", engine.evaluated)
+	if len(engine.evaluated) != 4 {
+		t.Fatalf("evaluated landings after second push = %v, want 4 evaluations", engine.evaluated)
 	}
 	engine.mu.Unlock()
 }
 
-func TestPushNodeAccessPathHealthNoTransitionNoEvent(t *testing.T) {
+func TestPushHealthNoTransitionNoEvent(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	landing := domain.NodeKey("nk_l")
-	cands := pushTestNodeAccess(t, store, landing, []domain.NodeKey{"nk_a", landing})
-	if err := store.SetNodeAccessPathHealthBatch(ctx, landing, map[string]domain.NodeAccessPathHealth{
-		cands[0].Tag: {State: domain.HealthHealthy, EWMAms: 90, Source: "probe"},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	engine := &updatingPushEngine{basePushEngine: &basePushEngine{}}
+	path := pushTestNodeAccess(t, store, landing, "nk_a", landing)
+	engine := &basePushEngine{}
 	bus := &captureBus{}
 	a, err := New(Deps{Clock: &fixedClock{now: time.Unix(1, 0).UTC()}, Store: store, Engine: engine, Bus: bus})
 	if err != nil {
 		t.Fatal(err)
 	}
 	pauseNodeAccessWake(a)
-	if err := a.Catalog.PushNodeAccessPathHealth(ctx, landing); err != nil {
-		t.Fatalf("PushNodeAccessPathHealth: %v", err)
+	pauseFailoverWake(a)
+	if err := a.Catalog.PushHealth(ctx); err != nil {
+		t.Fatalf("PushHealth: %v", err)
 	}
-	// No transition suppresses node.access_path_switched, while the probe round's
-	// measured notification is still published.
-	events := bus.snapshot()
-	if len(events) != 1 || events[0].Type != domain.EventNodeAccessMeasured || events[0].Data["node_key"] != string(landing) {
-		t.Fatalf("events without transition = %+v, want only node.access_measured for the landing", events)
+	// No transition suppresses node.access_path_switched entirely.
+	if events := bus.snapshot(); len(events) != 0 {
+		t.Fatalf("events without transition = %+v, want none", events)
 	}
 	engine.mu.Lock()
 	defer engine.mu.Unlock()
 	if len(engine.evaluated) != 1 || engine.evaluated[0] != landing {
 		t.Fatalf("evaluated = %v, want [%s]", engine.evaluated, landing)
 	}
-	if len(engine.updates) != 1 {
-		t.Fatalf("updates = %d, want 1", len(engine.updates))
+	if engine.setHealth != 1 || engine.setPolicy != 0 || engine.applies != 0 {
+		t.Fatalf("push counts: setHealth=%d setPolicy=%d applies=%d", engine.setHealth, engine.setPolicy, engine.applies)
+	}
+	// The landing's active path sample is untouched by the health push.
+	paths, err := store.ListNodeAccessPaths(ctx, landing)
+	if err != nil || len(paths) != 1 || paths[0].Tag != path.Tag || paths[0].LatencyMS == nil || *paths[0].LatencyMS != 80 {
+		t.Fatalf("paths after push = %+v, %v", paths, err)
 	}
 }
 
-func TestPushNodeAccessPathHealthPublishFailureIgnored(t *testing.T) {
+func TestPushHealthPublishFailureIgnored(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	landing := domain.NodeKey("nk_l")
-	cands := pushTestNodeAccess(t, store, landing, []domain.NodeKey{"nk_a", landing})
-	if err := store.SetNodeAccessPathHealthBatch(ctx, landing, map[string]domain.NodeAccessPathHealth{
-		cands[0].Tag: {State: domain.HealthHealthy, EWMAms: 90},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	engine := &updatingPushEngine{basePushEngine: &basePushEngine{
-		transitions: map[domain.NodeKey]NodeAccessSelectionTransition{
-			landing: {LandingNodeKey: landing, NewTag: cands[0].Tag, NewState: "healthy", Reason: "initial"},
-		},
+	path := pushTestNodeAccess(t, store, landing, "nk_a", landing)
+	engine := &basePushEngine{transitions: map[domain.NodeKey]NodeAccessSelectionTransition{
+		landing: {LandingNodeKey: landing, NewTag: path.Tag, NewState: "healthy", Reason: "initial"},
 	}}
 	bus := &captureBus{failPublish: true}
 	a, err := New(Deps{Clock: &fixedClock{now: time.Unix(1, 0).UTC()}, Store: store, Engine: engine, Bus: bus})
@@ -306,7 +245,8 @@ func TestPushNodeAccessPathHealthPublishFailureIgnored(t *testing.T) {
 		t.Fatal(err)
 	}
 	pauseNodeAccessWake(a)
-	if err := a.Catalog.PushNodeAccessPathHealth(ctx, landing); err != nil {
+	pauseFailoverWake(a)
+	if err := a.Catalog.PushHealth(ctx); err != nil {
 		t.Fatalf("publish failure must be ignored, got %v", err)
 	}
 	if len(bus.snapshot()) != 0 {
@@ -319,108 +259,16 @@ func TestPushNodeAccessPathHealthPublishFailureIgnored(t *testing.T) {
 	}
 }
 
-func TestPushNodeAccessPathHealthFallbackWithoutUpdater(t *testing.T) {
-	ctx := context.Background()
-	store := newMemStore()
-	landing := domain.NodeKey("nk_l")
-	otherLanding := domain.NodeKey("nk_b")
-	candsA := pushTestNodeAccess(t, store, landing, []domain.NodeKey{"nk_a", landing})
-	candsB := pushTestNodeAccess(t, store, otherLanding, []domain.NodeKey{"nk_c", otherLanding})
-	if err := store.SetNodeAccessPathHealthBatch(ctx, landing, map[string]domain.NodeAccessPathHealth{
-		candsA[0].Tag: {State: domain.HealthHealthy, EWMAms: 80},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.SetNodeAccessPathHealthBatch(ctx, otherLanding, map[string]domain.NodeAccessPathHealth{
-		candsB[0].Tag: {State: domain.HealthHealthy, EWMAms: 70},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	engine := &basePushEngine{transitions: map[domain.NodeKey]NodeAccessSelectionTransition{
-		landing:      {LandingNodeKey: landing, NewTag: candsA[0].Tag, NewState: "healthy", Reason: "initial"},
-		otherLanding: {LandingNodeKey: otherLanding, NewTag: candsB[0].Tag, NewState: "healthy", Reason: "initial"},
-	}}
-	bus := &captureBus{}
-	a, err := New(Deps{Clock: &fixedClock{now: time.Unix(1, 0).UTC()}, Store: store, Engine: engine, Bus: bus})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pauseNodeAccessWake(a)
-	if err := a.Catalog.PushNodeAccessPathHealth(ctx, landing); err != nil {
-		t.Fatalf("PushNodeAccessPathHealth fallback: %v", err)
-	}
-	engine.mu.Lock()
-	defer engine.mu.Unlock()
-	if len(engine.sets) != 1 {
-		t.Fatalf("fallback SetPathHealth calls = %d, want 1", len(engine.sets))
-	}
-	full := engine.sets[0]
-	if _, ok := full[candsA[0].Tag]; !ok {
-		t.Fatalf("fallback index missing landing %s: %+v", landing, full)
-	}
-	if _, ok := full[candsB[0].Tag]; !ok {
-		t.Fatalf("fallback index missing landing %s: %+v", otherLanding, full)
-	}
-	if len(engine.evaluated) != 1 || engine.evaluated[0] != landing {
-		t.Fatalf("fallback evaluated landings = %v, want only [%s]", engine.evaluated, landing)
-	}
-	if engine.setPolicy != 0 || engine.applies != 0 {
-		t.Fatalf("fallback triggered full work: setPolicy=%d applies=%d", engine.setPolicy, engine.applies)
-	}
-	events := bus.snapshot()
-	if len(events) != 2 || events[0].Type != domain.EventNodeAccessPathSwitched || events[1].Type != domain.EventNodeAccessMeasured ||
-		events[0].Data["landing_node_key"] != string(landing) || events[1].Data["node_key"] != string(landing) {
-		t.Fatalf("fallback events = %+v, want only landing %s switch and measured events", events, landing)
-	}
-}
-
-type missingLandingHealthStore struct {
-	*memStore
-}
-
-func (s *missingLandingHealthStore) GetNodeAccessPathHealth(context.Context, domain.NodeKey) (domain.PathHealthIndex, error) {
-	return nil, domain.ErrNotFound
-}
-
-func TestPushNodeAccessPathHealthMissingLanding(t *testing.T) {
-	store := &missingLandingHealthStore{memStore: newMemStore()}
-	engine := &updatingPushEngine{basePushEngine: &basePushEngine{}}
-	a, err := New(Deps{Clock: &fixedClock{now: time.Unix(1, 0).UTC()}, Store: store, Engine: engine})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pauseNodeAccessWake(a)
-	err = a.Catalog.PushNodeAccessPathHealth(context.Background(), domain.NodeKey("nk_missing"))
-	if code, _ := CodeOf(err); code != CodeNotFound {
-		t.Fatalf("missing landing err = %v, want code %s", err, CodeNotFound)
-	}
-	engine.mu.Lock()
-	defer engine.mu.Unlock()
-	if len(engine.updates) != 0 || len(engine.evaluated) != 0 || len(engine.sets) != 0 {
-		t.Fatalf("missing landing touched engine: updates=%d evaluated=%d sets=%d", len(engine.updates), len(engine.evaluated), len(engine.sets))
-	}
-}
-
-func TestPushPathHealthFullRegression(t *testing.T) {
+func TestPushHealthFullRegression(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	landingA := domain.NodeKey("nk_a")
 	landingB := domain.NodeKey("nk_b")
-	candsA := pushTestNodeAccess(t, store, landingA, []domain.NodeKey{"nk_l", landingA})
-	candsB := pushTestNodeAccess(t, store, landingB, []domain.NodeKey{"nk_l", landingB})
-	if err := store.SetNodeAccessPathHealthBatch(ctx, landingA, map[string]domain.NodeAccessPathHealth{
-		candsA[0].Tag: {State: domain.HealthHealthy, EWMAms: 80},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.SetNodeAccessPathHealthBatch(ctx, landingB, map[string]domain.NodeAccessPathHealth{
-		candsB[0].Tag: {State: domain.HealthHealthy, EWMAms: 70},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	pathA := pushTestNodeAccess(t, store, landingA, "nk_l", landingA)
+	pathB := pushTestNodeAccess(t, store, landingB, "nk_l", landingB)
 	engine := &basePushEngine{transitions: map[domain.NodeKey]NodeAccessSelectionTransition{
-		landingA: {LandingNodeKey: landingA, NewTag: candsA[0].Tag, NewState: "healthy", Reason: "initial"},
-		landingB: {LandingNodeKey: landingB, NewTag: candsB[0].Tag, NewState: "healthy", Reason: "initial"},
+		landingA: {LandingNodeKey: landingA, NewTag: pathA.Tag, NewState: "healthy", Reason: "initial"},
+		landingB: {LandingNodeKey: landingB, NewTag: pathB.Tag, NewState: "healthy", Reason: "initial"},
 	}}
 	bus := &captureBus{}
 	a, err := New(Deps{Clock: &fixedClock{now: time.Unix(1, 0).UTC()}, Store: store, Engine: engine, Bus: bus})
@@ -428,26 +276,22 @@ func TestPushPathHealthFullRegression(t *testing.T) {
 		t.Fatal(err)
 	}
 	pauseNodeAccessWake(a)
-	// Full push keeps its existing semantics: one SetPathHealth with every
-	// landing's path health and evaluation of every landing.
-	if err := a.Catalog.PushPathHealth(ctx); err != nil {
-		t.Fatalf("PushPathHealth: %v", err)
+	pauseFailoverWake(a)
+	// Full push evaluates every landing and emits one switch event per reported
+	// transition, without rebuilding the policy or engine.
+	if err := a.Catalog.PushHealth(ctx); err != nil {
+		t.Fatalf("PushHealth: %v", err)
 	}
 	engine.mu.Lock()
-	if len(engine.sets) != 1 {
-		t.Fatalf("PushPathHealth SetPathHealth calls = %d, want 1", len(engine.sets))
-	}
-	if _, ok := engine.sets[0][candsA[0].Tag]; !ok {
-		t.Fatalf("full index missing landing %s: %+v", landingA, engine.sets[0])
-	}
-	if _, ok := engine.sets[0][candsB[0].Tag]; !ok {
-		t.Fatalf("full index missing landing %s: %+v", landingB, engine.sets[0])
-	}
 	if len(engine.evaluated) != 2 || engine.evaluated[0] != landingA || engine.evaluated[1] != landingB {
 		t.Fatalf("full push evaluated = %v, want both landings", engine.evaluated)
 	}
+	if engine.setPolicy != 0 || engine.applies != 0 {
+		t.Fatalf("push triggered policy/apply: setPolicy=%d applies=%d", engine.setPolicy, engine.applies)
+	}
 	engine.mu.Unlock()
-	if events := bus.snapshot(); len(events) != 2 {
-		t.Fatalf("full push events = %d, want 2", len(events))
+	events := bus.snapshot()
+	if len(events) != 2 || events[0].Data["landing_node_key"] != string(landingA) || events[1].Data["landing_node_key"] != string(landingB) {
+		t.Fatalf("full push events = %+v, want one switch event per landing", events)
 	}
 }

@@ -3,7 +3,7 @@ import {
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query';
-import { Badge, StatusBadge, type BadgeTone } from '@proxy-pool/ui';
+import { Badge, type BadgeTone } from '@proxy-pool/ui';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { formatTimestamp } from '../../../shared/format/format';
 import {
@@ -61,7 +61,7 @@ export const NODE_ACCESS_REASON_LABELS: Record<string, string> = {
   no_usable_path: '暂无可用路径',
   pending_engine: '引擎构建中，候选出站尚未就绪',
   no_candidates: '尚未生成可用的自动优化候选路径',
-  cap_exceeded: '正式中继发布名额已满，当前仅使用直连，路径比选不受影响',
+  cap_exceeded: '正式中继发布名额已满（上限 2048 个落地），当前仅使用直连，路径比选不受影响',
   disabled: '节点已停用，不参与自动路径优化',
   no_source: '节点没有可用来源或配置无效，不参与自动路径比选',
 };
@@ -106,8 +106,6 @@ export function accessPathLatencyMs(
   path: NodeAccessPath | null | undefined,
 ): number | null {
   if (!path) return null;
-  if ((path.sample_count ?? 0) <= 0) return null;
-  if (path.state === 'down') return null;
   const latency = path.latency_ms;
   if (typeof latency === 'number' && Number.isFinite(latency) && latency > 0) {
     return latency;
@@ -150,9 +148,9 @@ function currentPathText(view: NodeAccessView): string {
 function directLatencyText(view: NodeAccessView): string {
   const direct = view.direct;
   if (!direct) return view.state === 'unavailable' ? '直连不可用' : '未测';
-  if (direct.state === 'down') return '直连不可用';
   const latency = accessPathLatencyMs(direct);
-  return latency === null ? '未测' : formatMs(latency);
+  if (latency === null) return view.state === 'unavailable' ? '直连不可用' : '未测';
+  return formatMs(latency);
 }
 
 function currentLatencyText(view: NodeAccessView): string {
@@ -161,7 +159,6 @@ function currentLatencyText(view: NodeAccessView): string {
     if (view.state === 'unavailable') return '不可用';
     return '未测';
   }
-  if (current.state === 'down') return '不可用';
   const latency = accessPathLatencyMs(current);
   return latency === null ? '未测' : formatMs(latency);
 }
@@ -224,46 +221,26 @@ function transitBestText(view: NodeAccessView): string {
     Number.isFinite(best) &&
     best > 0
   ) {
-    return `${Math.round(best)} ms（已测 ${measured} 条中转候选）`;
+    return `${Math.round(best)} ms（本轮已测 ${measured} 条中转路径）`;
   }
-  return `未测（已测 ${measured} 条中转候选）`;
+  return `未测（本轮已测 ${measured} 条中转路径）`;
 }
 
-function candidateLatencyText(health: NodeAccessCandidate['health']): string {
-  if ((health.sample_count ?? 0) <= 0) return '未测';
-  const parts: string[] = [];
-  if (typeof health.ewma_ms === 'number' && health.ewma_ms > 0) {
-    parts.push(`EWMA ${Math.round(health.ewma_ms)} ms`);
+function candidateLatencyText(candidate: NodeAccessCandidate): string {
+  const latency = candidate.latency_ms;
+  if (typeof latency !== 'number' || !Number.isFinite(latency) || latency <= 0) {
+    return '未测';
   }
-  if (typeof health.p95_ms === 'number' && health.p95_ms > 0) {
-    parts.push(`P95 ${Math.round(health.p95_ms)} ms`);
-  }
-  if (
-    parts.length === 0 &&
-    typeof health.latency_ms === 'number' &&
-    health.latency_ms > 0
-  ) {
-    parts.push(formatMs(health.latency_ms));
-  }
-  return parts.length > 0 ? parts.join(' · ') : '未测';
+  return formatMs(latency);
 }
 
-function candidateSuccessRateText(health: NodeAccessCandidate['health']): string {
-  const success = health.success_count ?? 0;
-  const failure = health.failure_count ?? 0;
-  const total = success + failure;
-  if (total <= 0) return '未测';
-  return `${Math.round((success / total) * 100)}%`;
-}
-
-function candidateCheckedAtText(health: NodeAccessCandidate['health']): string {
-  return health.checked_at ? formatTimestamp(health.checked_at) : '未测';
+function candidateCheckedAtText(candidate: NodeAccessCandidate): string {
+  return candidate.checked_at ? formatTimestamp(candidate.checked_at) : '未测';
 }
 
 function CandidateRow({ candidate }: { candidate: NodeAccessCandidate }) {
   const selected = candidate.selected === true;
   const hops = candidate.hops ?? [];
-  const health = candidate.health;
   return (
     <li
       data-access-candidate={candidate.tag}
@@ -281,25 +258,16 @@ function CandidateRow({ candidate }: { candidate: NodeAccessCandidate }) {
             当前选中
           </Badge>
         ) : null}
-        <StatusBadge status={health.state} />
-        {candidate.scan_rank > 0 ? <Badge tone="neutral">比选第 {candidate.scan_rank} 名</Badge> : null}
         {candidate.active === false ? <Badge tone="neutral">未启用</Badge> : null}
-        {health.stale ? <Badge tone="warning">数据过期</Badge> : null}
       </div>
       <dl className="mt-1 grid gap-x-4 gap-y-0.5 text-[11px] text-text-muted sm:grid-cols-2">
         <div>
           <dt className="inline">延迟：</dt>
-          <dd className="inline font-mono text-text">{candidateLatencyText(health)}</dd>
-        </div>
-        <div>
-          <dt className="inline">成功率：</dt>
-          <dd className="inline font-mono text-text">
-            {candidateSuccessRateText(health)}
-          </dd>
+          <dd className="inline font-mono text-text">{candidateLatencyText(candidate)}</dd>
         </div>
         <div>
           <dt className="inline">测量时间：</dt>
-          <dd className="inline">{candidateCheckedAtText(health)}</dd>
+          <dd className="inline">{candidateCheckedAtText(candidate)}</dd>
         </div>
       </dl>
     </li>
@@ -435,7 +403,7 @@ function AccessView({ view }: { view: NodeAccessView }) {
           </span>,
         )}
         {detailRow(
-          '中转候选最佳（仅供参考）',
+          '中转路径实测最佳（仅供参考）',
           <>
             <span
               className="font-mono text-text"
@@ -452,12 +420,14 @@ function AccessView({ view }: { view: NodeAccessView }) {
 
       <div>
         <h4 className="mb-1 text-xs font-medium">
-          候选路径
-          <span className="ml-2 font-normal text-text-muted">共 {candidates.length} 条</span>
+          当前活动路径
+          <span className="ml-2 font-normal text-text-muted">
+            每个落地只保留 1 条当前最优路径（共 {candidates.length} 条）
+          </span>
         </h4>
         {candidates.length === 0 ? (
           <p className="rounded-md border border-dashed border-border p-2 text-xs text-text-muted">
-            暂无候选路径。
+            暂无当前活动路径。
           </p>
         ) : (
           <ul className="space-y-1.5">
@@ -470,7 +440,7 @@ function AccessView({ view }: { view: NodeAccessView }) {
           </ul>
         )}
         <p className="mt-1 text-[11px] text-text-muted">
-          当前路径由服务端按比选顺序和可用性决定，不按当前延迟重新排名；候选延迟为端到端探测结果。
+          当前路径由服务端按实测延迟与可用性选出并只保留 1 条；延迟为端到端探测结果。
         </p>
       </div>
     </div>
@@ -627,7 +597,7 @@ export function NodeAccessSection({ node }: { node: NodeRow }) {
             普通端口按落地节点自动选择路径，程序负责探测与切换，无需创建链路；落地固定。
           </p>
           <p className="mt-0.5 text-xs text-text-muted">
-            周期内先测上次最优路径（样本不过期），非中继池节点超触发门槛或测不通时才用池内前 3 个中继链再比选。
+            周期内先测上次最优路径（样本不过期），非中继池节点超触发门槛或测不通时才用池内前 3 个中继链重新选路；每个落地只保留 1 条当前最优路径。
           </p>
         </div>
         <button
@@ -639,7 +609,7 @@ export function NodeAccessSection({ node }: { node: NodeRow }) {
           title={
             node.disabled
               ? '节点已停用，不参与自动路径优化'
-              : '只复测当前已发布的直连/中转路径并刷新健康与切换；不重新比选中继、不改变排名或路径集合'
+              : '只复测当前已发布的直连/中转路径并刷新健康与切换；不重新比选中继、不改变候选路径集合'
           }
           className="shrink-0 whitespace-nowrap rounded-md border border-border bg-surface px-2.5 py-1 text-xs font-medium text-text hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-50"
         >

@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -70,38 +69,39 @@ func (s *NodeAccessService) wakeRelayDiscovery() {
 	s.Wake()
 }
 
-// pruneRelayPaths drops transit paths containing missing or disabled nodes and
-// guarantees a direct path. Pool departure alone does not prune working chains
-// (a chain may pass through a non-pool upstream relay). Pruning never advances
-// the cycle clock.
+// pruneRelayPaths replaces a current path whose nodes are missing or disabled
+// with direct [L] (without advancing paths_updated_at or cycle clock). A
+// landing that has no active path gets direct [L] published locally in paths.
 func (s *NodeAccessService) pruneRelayPaths(ctx context.Context, l domain.NodeAccessLanding, paths []domain.NodeAccessPath, validNodes map[domain.NodeKey]bool) (bool, error) {
-	broken := func(path domain.NodeAccessPath) bool {
-		if len(path.Hops) == 0 || domain.ValidateNodeAccessPath(l.LandingNodeKey, path.RelayNodeKey, path.Tag, path.Hops) != nil {
-			return true
+	broken := false
+	var keep *domain.NodeAccessPath
+	for i := range paths {
+		if !paths[i].Active {
+			continue
 		}
-		for _, hop := range path.Hops {
+		p := paths[i]
+		if len(p.Hops) == 0 || domain.ValidateNodeAccessPath(l.LandingNodeKey, p.RelayNodeKey, p.Tag, p.Hops) != nil {
+			broken = true
+			break
+		}
+		for _, hop := range p.Hops {
 			if !validNodes[hop] {
-				return true
+				broken = true
+				break
 			}
 		}
-		return false
+		if !broken {
+			keep = &p
+		}
+		break
 	}
-	direct := slices.ContainsFunc(paths, func(p domain.NodeAccessPath) bool { return p.RelayNodeKey == "" })
-	if direct && !slices.ContainsFunc(paths, broken) {
+	if keep != nil && !broken {
 		return false, nil
 	}
-	keep := make([]domain.NodeAccessPath, 0, len(paths))
-	for _, path := range paths {
-		if !broken(path) {
-			keep = append(keep, path)
-		}
-	}
-	if !direct {
-		keep = append(keep, directPath(l.LandingNodeKey))
-	}
+	direct := directPath(l.LandingNodeKey)
 	unlock := lockNodeAccessLanding(l.LandingNodeKey)
 	defer unlock()
-	return s.store.ReplaceNodeAccessPaths(ctx, l.LandingNodeKey, l.Revision, keep, nil)
+	return s.store.ReplaceNodeAccessPaths(ctx, l.LandingNodeKey, l.Revision, []domain.NodeAccessPath{direct}, nil)
 }
 
 func relayScanDue(settings domain.Settings, now, last time.Time) bool {
@@ -143,12 +143,13 @@ func (q *relayScanner) schedule(now time.Time, targets map[domain.NodeKey]relayS
 		if l.PathsUpdatedAt != nil {
 			job.updated = *l.PathsUpdatedAt
 		}
-		if l.Health.CheckedAt != nil {
-			job.lastCycle = *l.Health.CheckedAt
+		if n.current.CheckedAt != nil {
+			job.lastCycle = *n.current.CheckedAt
 		}
 		// A landing is "initial" until it has completed a real path-set commit
-		// or one non-seed cycle in this process (pool members' keep-only cycle
-		// counts as their complete cycle until they leave the pool).
+		// or one non-seed cycle in this process. Pool membership no longer
+		// exempts a landing from comparison, so a keep-only round is just its
+		// completed cycle.
 		if q.cycled == nil {
 			q.cycled = map[domain.NodeKey]bool{}
 		}
@@ -165,7 +166,7 @@ func (q *relayScanner) schedule(now time.Time, targets map[domain.NodeKey]relayS
 		// off at least 1m between seed-only tests of the same landing so an
 		// empty pool never causes a probe spin loop.
 		if len(members) == 0 {
-			if l.Health.CheckedAt != nil && now.Sub(*l.Health.CheckedAt) < time.Minute {
+			if n.current.CheckedAt != nil && now.Sub(*n.current.CheckedAt) < time.Minute {
 				continue
 			}
 			job.seed = true

@@ -3,7 +3,10 @@ import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { isApiError } from '@proxy-pool/api-client';
 import { formatTimestamp } from '../../../shared/format/format';
+import { settingsQueryOptions } from '../../../shared/api/settings';
 import {
+  abnormalDisableText,
+  normalizeProbeLadder,
   NODE_TIER_SCHEDULE,
   normalizeQualityTier,
   patchSnapshotNodes,
@@ -253,6 +256,16 @@ function DnsOverrideSection({ node }: { node: NodeRow }) {
 }
 
 function DrawerContent({ node, onClose }: { node: NodeRow; onClose: () => void }) {
+  // Ladder tier is decoration only: an unavailable settings read falls back to
+  // the contract default ladder instead of hiding the notice.
+  const settingsLadderQuery = useQuery({
+    ...settingsQueryOptions(),
+    retry: false,
+    select: (settings) => settings.node_probe_ladder_s,
+  });
+  const probeLadderS = normalizeProbeLadder(settingsLadderQuery.data);
+  const disableText = abnormalDisableText(node.health, probeLadderS);
+
   return (
     <div
       className="fixed inset-0 z-50 flex justify-end bg-black/40"
@@ -331,7 +344,7 @@ function DrawerContent({ node, onClose }: { node: NodeRow; onClose: () => void }
             <h3 className="mb-2 text-sm font-medium">健康状态</h3>
             <dl className="divide-y divide-border text-sm">
               <DetailRow label="状态">
-                <HealthBadge health={node.health} />
+                <HealthBadge health={node.health} probeLadderS={probeLadderS} />
               </DetailRow>
               <DetailRow label="延迟">
                 <LatencyText latencyMs={node.health.latency_ms} />
@@ -339,14 +352,17 @@ function DrawerContent({ node, onClose }: { node: NodeRow; onClose: () => void }
               <DetailRow label="最近测速">
                 {node.health.checked_at ? formatTimestamp(node.health.checked_at) : '未测速'}
               </DetailRow>
-              <DetailRow label="连续成功 / 失败">
-                {node.health.success_streak} / {node.health.fail_streak}
+              <DetailRow label="连续失败">
+                {node.health.fail_streak}
               </DetailRow>
-              <DetailRow label="健康来源">{node.health.source || '—'}</DetailRow>
-              <DetailRow label="冷却截止">
-                {node.health.cooldown_until
-                  ? formatTimestamp(node.health.cooldown_until)
-                  : '—'}
+              <DetailRow label="异常禁用">
+                {disableText ? (
+                  <span data-testid="node-health-disable-notice" className="text-warning">
+                    {disableText}
+                  </span>
+                ) : (
+                  '—'
+                )}
               </DetailRow>
               <DetailRow label="最近错误">{node.health.last_error || '—'}</DetailRow>
             </dl>

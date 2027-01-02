@@ -43,7 +43,6 @@ type fakeStore struct {
 
 	nodeAccessLandings map[domain.NodeKey]*fakeNodeAccessLanding
 	nodeAccessPaths    map[domain.NodeKey][]domain.NodeAccessPath
-	nodeAccessHealth   map[domain.NodeKey]domain.PathHealthIndex
 
 	zones []domain.Zone
 
@@ -86,7 +85,6 @@ type fakeAccount struct {
 
 type fakeNodeAccessLanding struct {
 	landing domain.NodeAccessLanding
-	health  domain.Health
 	rev     int
 }
 
@@ -104,7 +102,6 @@ func newFakeStore() *fakeStore {
 		accounts:           make(map[int64]map[int64]*fakeAccount),
 		nodeAccessLandings: make(map[domain.NodeKey]*fakeNodeAccessLanding),
 		nodeAccessPaths:    make(map[domain.NodeKey][]domain.NodeAccessPath),
-		nodeAccessHealth:   make(map[domain.NodeKey]domain.PathHealthIndex),
 		ops:                make(map[string]*domain.Operation),
 	}
 }
@@ -739,17 +736,17 @@ func nodeAccessLandingView(rec *fakeNodeAccessLanding) domain.NodeAccessLanding 
 	if l.Hops == nil {
 		l.Hops = []domain.NodeKey{}
 	}
-	l.Health = rec.health
-	if l.Health.State == "" {
-		l.Health = domain.Health{State: domain.HealthUnknown}
-	}
 	l.Paths = nil
 	return l
 }
 
+// normalizeFakeNodeAccessPaths mirrors the production guard: a landing holds
+// at most one active path.
 func normalizeFakeNodeAccessPaths(landing domain.NodeKey, paths []domain.NodeAccessPath) ([]domain.NodeAccessPath, error) {
+	if len(paths) > 1 {
+		return nil, fmt.Errorf("%w: a landing holds at most one active path", domain.ErrInvalid)
+	}
 	normalized := make([]domain.NodeAccessPath, len(paths))
-	seenTag := make(map[string]struct{}, len(paths))
 	for i, p := range paths {
 		if p.LandingNodeKey != "" && p.LandingNodeKey != landing {
 			return nil, fmt.Errorf("%w: path landing_node_key %q does not match landing %q", domain.ErrInvalid, p.LandingNodeKey, landing)
@@ -757,56 +754,12 @@ func normalizeFakeNodeAccessPaths(landing domain.NodeKey, paths []domain.NodeAcc
 		if err := domain.ValidateNodeAccessPath(landing, p.RelayNodeKey, p.Tag, p.Hops); err != nil {
 			return nil, err
 		}
-		if _, dup := seenTag[p.Tag]; dup {
-			return nil, fmt.Errorf("%w: duplicate path tag %q", domain.ErrInvalid, p.Tag)
-		}
-		seenTag[p.Tag] = struct{}{}
 		p.LandingNodeKey = landing
 		p.Active = true
 		p.Hops = append([]domain.NodeKey(nil), p.Hops...)
-		p.Health = domain.NodeAccessPathHealth{}
 		normalized[i] = p
 	}
 	return normalized, nil
-}
-
-func normalizeFakeNodeAccessPathHealth(health domain.NodeAccessPathHealth) (domain.NodeAccessPathHealth, error) {
-	if health.State == "" {
-		health.State = domain.HealthUnknown
-	}
-	if !health.State.Valid() {
-		return domain.NodeAccessPathHealth{}, fmt.Errorf("%w: invalid path health state %q", domain.ErrInvalid, health.State)
-	}
-	return health, nil
-}
-
-func nodeAccessPathHealthOrUnknown(health domain.PathHealthIndex, tag string) domain.NodeAccessPathHealth {
-	if h, ok := health[tag]; ok {
-		return h
-	}
-	return domain.NodeAccessPathHealth{State: domain.HealthUnknown}
-}
-
-// checkActiveNodeAccessPathLocked mirrors the production guard: the tag must
-// belong to an active path of the landing whose hops terminal tag matches.
-func (f *fakeStore) checkActiveNodeAccessPathLocked(landing domain.NodeKey, tag string) error {
-	for _, p := range f.nodeAccessPaths[landing] {
-		if !p.Active || p.Tag != tag {
-			continue
-		}
-		if domain.PathTerminalTag(p.Hops) != tag {
-			return fmt.Errorf("%w: path tag %q does not match hops", domain.ErrInvalid, tag)
-		}
-		return nil
-	}
-	return fmt.Errorf("%w: path %q is not active for landing %q", domain.ErrNotFound, tag, landing)
-}
-
-func (f *fakeStore) putNodeAccessPathHealthLocked(landing domain.NodeKey, tag string, health domain.NodeAccessPathHealth) {
-	if f.nodeAccessHealth[landing] == nil {
-		f.nodeAccessHealth[landing] = domain.PathHealthIndex{}
-	}
-	f.nodeAccessHealth[landing][tag] = health
 }
 
 func (f *fakeStore) ListNodeAccessLandings(context.Context) ([]domain.NodeAccessLanding, error) {
@@ -831,7 +784,7 @@ func (f *fakeStore) GetNodeAccessLanding(_ context.Context, landing domain.NodeK
 }
 
 func (f *fakeStore) CreateRelayLanding(_ context.Context, key domain.NodeKey, direct domain.NodeAccessPath) (domain.NodeAccessLanding, error) {
-	if direct.RelayNodeKey != "" || direct.ScanRank != 0 {
+	if direct.RelayNodeKey != "" || len(direct.Hops) != 1 || direct.Hops[0] != key {
 		return domain.NodeAccessLanding{}, domain.ErrInvalid
 	}
 	now := time.Now().UTC()
@@ -847,8 +800,7 @@ func (f *fakeStore) CreateRelayLanding(_ context.Context, key domain.NodeKey, di
 	landing.Revision = "1"
 	landing.CreatedAt = now
 	landing.UpdatedAt = now
-	landing.Health = domain.Health{State: domain.HealthUnknown}
-	rec := &fakeNodeAccessLanding{landing: landing, health: domain.Health{State: domain.HealthUnknown}, rev: 1}
+	rec := &fakeNodeAccessLanding{landing: landing, rev: 1}
 	normalized, err := normalizeFakeNodeAccessPaths(key, []domain.NodeAccessPath{direct})
 	if err != nil {
 		return domain.NodeAccessLanding{}, err
@@ -857,7 +809,6 @@ func (f *fakeStore) CreateRelayLanding(_ context.Context, key domain.NodeKey, di
 	if _, err := f.replaceNodeAccessPathsLocked(key, normalized, nil, now); err != nil {
 		delete(f.nodeAccessLandings, landing.LandingNodeKey)
 		delete(f.nodeAccessPaths, landing.LandingNodeKey)
-		delete(f.nodeAccessHealth, landing.LandingNodeKey)
 		return domain.NodeAccessLanding{}, err
 	}
 	return nodeAccessLandingView(rec), nil
@@ -884,10 +835,10 @@ func (f *fakeStore) ReplaceNodeAccessPaths(_ context.Context, landing domain.Nod
 	return f.replaceNodeAccessPathsLocked(landing, normalized, refreshedAt, time.Now().UTC())
 }
 
-// replaceNodeAccessPathsLocked reconciles the active path set of one landing:
-// incoming paths are upserted with active=true, previously active tags absent
-// from paths are soft-disabled keeping their health rows, and revision is never
-// bumped. It returns whether the active tag set changed.
+// replaceNodeAccessPathsLocked reconciles the single active path of one
+// landing: the incoming path is upserted with active=true, any other active tag
+// is soft-disabled (keeping its latency sample), and revision is never bumped.
+// It returns whether the active tag set changed.
 func (f *fakeStore) replaceNodeAccessPathsLocked(landing domain.NodeKey, paths []domain.NodeAccessPath, refreshedAt *time.Time, now time.Time) (bool, error) {
 	rec, ok := f.nodeAccessLandings[landing]
 	if !ok {
@@ -935,7 +886,6 @@ func (f *fakeStore) replaceNodeAccessPathsLocked(landing domain.NodeKey, paths [
 			p.CreatedAt = now
 		}
 		p.UpdatedAt = now
-		p.Health = domain.NodeAccessPathHealth{}
 		byTag[p.Tag] = p
 	}
 	next := make([]domain.NodeAccessPath, 0, len(byTag))
@@ -965,21 +915,6 @@ func (f *fakeStore) DeleteNodeAccessLanding(_ context.Context, landing domain.No
 	}
 	delete(f.nodeAccessLandings, landing)
 	delete(f.nodeAccessPaths, landing)
-	delete(f.nodeAccessHealth, landing)
-	return nil
-}
-
-func (f *fakeStore) SetNodeAccessLandingHealth(_ context.Context, landing domain.NodeKey, health domain.Health) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	rec, ok := f.nodeAccessLandings[landing]
-	if !ok {
-		return domain.ErrNotFound
-	}
-	if health.State == "" {
-		health.State = domain.HealthUnknown
-	}
-	rec.health = health
 	return nil
 }
 
@@ -989,7 +924,6 @@ func (f *fakeStore) ListNodeAccessPaths(_ context.Context, landing domain.NodeKe
 	if _, ok := f.nodeAccessLandings[landing]; !ok {
 		return nil, domain.ErrNotFound
 	}
-	health := f.nodeAccessHealth[landing]
 	out := make([]domain.NodeAccessPath, 0, len(f.nodeAccessPaths[landing]))
 	for _, p := range f.nodeAccessPaths[landing] {
 		if !p.Active {
@@ -997,7 +931,6 @@ func (f *fakeStore) ListNodeAccessPaths(_ context.Context, landing domain.NodeKe
 		}
 		cp := p
 		cp.Hops = append([]domain.NodeKey(nil), p.Hops...)
-		cp.Health = nodeAccessPathHealthOrUnknown(health, p.Tag)
 		out = append(out, cp)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Tag < out[j].Tag })
@@ -1009,7 +942,6 @@ func (f *fakeStore) ListAllNodeAccessPaths(context.Context) (map[domain.NodeKey]
 	defer f.mu.Unlock()
 	out := make(map[domain.NodeKey][]domain.NodeAccessPath)
 	for landing := range f.nodeAccessPaths {
-		health := f.nodeAccessHealth[landing]
 		paths := make([]domain.NodeAccessPath, 0)
 		for _, p := range f.nodeAccessPaths[landing] {
 			if !p.Active {
@@ -1017,7 +949,6 @@ func (f *fakeStore) ListAllNodeAccessPaths(context.Context) (map[domain.NodeKey]
 			}
 			cp := p
 			cp.Hops = append([]domain.NodeKey(nil), p.Hops...)
-			cp.Health = nodeAccessPathHealthOrUnknown(health, p.Tag)
 			paths = append(paths, cp)
 		}
 		if len(paths) == 0 {
@@ -1029,79 +960,26 @@ func (f *fakeStore) ListAllNodeAccessPaths(context.Context) (map[domain.NodeKey]
 	return out, nil
 }
 
-func (f *fakeStore) GetNodeAccessPathHealth(_ context.Context, landing domain.NodeKey) (domain.PathHealthIndex, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if _, ok := f.nodeAccessLandings[landing]; !ok {
-		return nil, domain.ErrNotFound
-	}
-	health := f.nodeAccessHealth[landing]
-	out := domain.PathHealthIndex{}
-	for _, p := range f.nodeAccessPaths[landing] {
-		if !p.Active {
-			continue
-		}
-		if h, ok := health[p.Tag]; ok {
-			out[p.Tag] = h
-		}
-	}
-	return out, nil
-}
-
-func (f *fakeStore) SetNodeAccessPathHealth(_ context.Context, landing domain.NodeKey, tag string, health domain.NodeAccessPathHealth) error {
-	if strings.TrimSpace(tag) == "" {
-		return fmt.Errorf("%w: path tag is required", domain.ErrInvalid)
-	}
-	normalized, err := normalizeFakeNodeAccessPathHealth(health)
-	if err != nil {
-		return err
+// SetNodeAccessPathSample refreshes latency_ms and checked_at of the active
+// path without changing the active tag set or paths_updated_at.
+func (f *fakeStore) SetNodeAccessPathSample(_ context.Context, landing domain.NodeKey, tag string, latencyMS *int64, checkedAt time.Time) (bool, error) {
+	if strings.TrimSpace(string(landing)) == "" || strings.TrimSpace(tag) == "" || checkedAt.IsZero() {
+		return false, fmt.Errorf("%w: landing, tag and non-zero checkedAt are required", domain.ErrInvalid)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if _, ok := f.nodeAccessLandings[landing]; !ok {
-		return domain.ErrNotFound
-	}
-	if err := f.checkActiveNodeAccessPathLocked(landing, tag); err != nil {
-		return err
-	}
-	f.putNodeAccessPathHealthLocked(landing, tag, normalized)
-	return nil
-}
-
-func (f *fakeStore) SetNodeAccessPathHealthBatch(_ context.Context, landing domain.NodeKey, health map[string]domain.NodeAccessPathHealth) error {
-	if strings.TrimSpace(string(landing)) == "" {
-		return fmt.Errorf("%w: landing_node_key is required", domain.ErrInvalid)
-	}
-	normalized := make(map[string]domain.NodeAccessPathHealth, len(health))
-	for tag, h := range health {
-		if strings.TrimSpace(tag) == "" {
-			return fmt.Errorf("%w: path tag is required", domain.ErrInvalid)
-		}
-		nh, err := normalizeFakeNodeAccessPathHealth(h)
-		if err != nil {
-			return err
-		}
-		normalized[tag] = nh
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if _, ok := f.nodeAccessLandings[landing]; !ok {
-		return domain.ErrNotFound
-	}
-	tags := make([]string, 0, len(normalized))
-	for tag := range normalized {
-		tags = append(tags, tag)
-	}
-	sort.Strings(tags)
-	for _, tag := range tags {
-		if err := f.checkActiveNodeAccessPathLocked(landing, tag); err != nil {
-			return err
+	paths := f.nodeAccessPaths[landing]
+	for i := range paths {
+		if paths[i].Active && paths[i].Tag == tag {
+			paths[i].LatencyMS = latencyMS
+			at := checkedAt
+			paths[i].CheckedAt = &at
+			paths[i].UpdatedAt = checkedAt
+			f.nodeAccessPaths[landing] = paths
+			return true, nil
 		}
 	}
-	for tag, h := range normalized {
-		f.putNodeAccessPathHealthLocked(landing, tag, h)
-	}
-	return nil
+	return false, nil
 }
 
 // ---- zones ----
